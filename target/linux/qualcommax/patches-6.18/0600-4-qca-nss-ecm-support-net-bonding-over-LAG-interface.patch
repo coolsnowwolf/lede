@@ -228,7 +228,7 @@ Signed-off-by: lean <chenlin@fnnas.com>
  /**
   * bond_dev_queue_xmit - Prepare skb for xmit.
   *
-@@ -1292,6 +1307,23 @@
+@@ -1296,6 +1311,23 @@
  			if (BOND_MODE(bond) == BOND_MODE_8023AD)
  				bond_3ad_handle_link_change(new_active, BOND_LINK_UP);
  
@@ -252,7 +252,7 @@ Signed-off-by: lean <chenlin@fnnas.com>
  			if (bond_is_lb(bond))
  				bond_alb_handle_link_change(bond, new_active, BOND_LINK_UP);
  		} else {
-@@ -1891,6 +1923,7 @@
+@@ -1895,6 +1927,7 @@
  	const struct net_device_ops *slave_ops = slave_dev->netdev_ops;
  	struct slave *new_slave = NULL, *prev_slave;
  	struct sockaddr_storage ss;
@@ -260,7 +260,7 @@ Signed-off-by: lean <chenlin@fnnas.com>
  	int res = 0, i;
  
  	if (slave_dev->type == ARPHRD_CAN) {
-@@ -2340,6 +2373,15 @@
+@@ -2346,6 +2379,15 @@
  		   bond_is_active_slave(new_slave) ? "an active" : "a backup",
  		   new_slave->link != BOND_LINK_DOWN ? "an up" : "a down");
  
@@ -276,7 +276,7 @@ Signed-off-by: lean <chenlin@fnnas.com>
  	/* enslave is successful */
  	bond_queue_slave_event(new_slave);
  	return 0;
-@@ -2405,6 +2447,15 @@
+@@ -2414,6 +2456,15 @@
  		}
  	}
  
@@ -292,7 +292,7 @@ Signed-off-by: lean <chenlin@fnnas.com>
  	return res;
  }
  
-@@ -2426,6 +2477,7 @@
+@@ -2435,6 +2486,7 @@
  	struct bonding *bond = netdev_priv(bond_dev);
  	struct slave *slave, *oldcurrent;
  	struct sockaddr_storage ss;
@@ -300,7 +300,7 @@ Signed-off-by: lean <chenlin@fnnas.com>
  	int old_flags = bond_dev->flags;
  	netdev_features_t old_features = bond_dev->features;
  
-@@ -2448,6 +2500,15 @@
+@@ -2457,6 +2509,15 @@
  
  	bond_set_slave_inactive_flags(slave, BOND_SLAVE_NOTIFY_NOW);
  
@@ -316,16 +316,16 @@ Signed-off-by: lean <chenlin@fnnas.com>
  	bond_sysfs_slave_del(slave);
  
  	/* recompute stats just before removing the slave */
-@@ -2781,6 +2842,8 @@
+@@ -2811,6 +2872,8 @@
  	struct slave *slave, *primary, *active;
  	bool do_failover = false;
  	struct list_head *iter;
 +	struct net_device *slave_dev = NULL; /* QCA NSS ECM bonding support */
 +	struct bond_cb *lag_cb_main; /* QCA NSS ECM bonding support */
+ 	int err;
  
  	ASSERT_RTNL();
- 
-@@ -2820,6 +2883,12 @@
+@@ -2865,6 +2928,12 @@
  				bond_set_active_slave(slave);
  			}
  
@@ -338,7 +338,7 @@ Signed-off-by: lean <chenlin@fnnas.com>
  			slave_info(bond->dev, slave->dev, "link status definitely up, %u Mbps %s duplex\n",
  				   slave->speed == SPEED_UNKNOWN ? 0 : slave->speed,
  				   slave->duplex ? "full" : "half");
-@@ -2874,6 +2943,16 @@
+@@ -2904,6 +2973,16 @@
  		unblock_netpoll_tx();
  	}
  
@@ -355,14 +355,14 @@ Signed-off-by: lean <chenlin@fnnas.com>
  	bond_set_carrier(bond);
  }
  
-@@ -4112,9 +4191,225 @@
+@@ -4130,9 +4209,225 @@
  		return 0;
  
  	ep = (struct ethhdr *)(data + mhoff);
 -	return ep->h_dest[5] ^ ep->h_source[5] ^ be16_to_cpu(ep->h_proto);
 +	return ep->h_dest[5] ^ ep->h_source[5]; /* QCA NSS ECM bonding support */
- }
- 
++}
++
 +/* QCA NSS ECM bonding support - Start */
 +/* Extract the appropriate headers based on bond's xmit policy */
 +static bool bond_flow_dissect_without_skb(struct bonding *bond,
@@ -396,8 +396,8 @@ Signed-off-by: lean <chenlin@fnnas.com>
 +		fk->ports.ports = *layer4hdr;
 +
 +	return true;
-+}
-+
+ }
+ 
 +/* bond_xmit_hash_without_skb - Applies load balancing algorithm for a packet,
 + * to calculate hash for a given set of L2/L3 addresses. Does not
 + * calculate egress interface.
@@ -582,33 +582,29 @@ Signed-off-by: lean <chenlin@fnnas.com>
  static bool bond_flow_ip(struct sk_buff *skb, struct flow_keys *fk, const void *data,
  			 int hlen, __be16 l2_proto, int *nhoff, int *ip_proto, bool l34)
  {
-@@ -5297,15 +5592,18 @@
+@@ -5315,15 +5610,14 @@
  				     struct net_device *dev)
  {
  	struct bonding *bond = netdev_priv(dev);
 -	struct bond_up_slave *slaves;
 -	struct slave *slave;
-+	/* QCA NSS ECM bonding support - Start */
-+	struct net_device *outdev = NULL;
++	struct net_device *outdev;
  
 -	slaves = rcu_dereference(bond->usable_slaves);
 -	slave = bond_xmit_3ad_xor_slave_get(bond, skb, slaves);
 -	if (likely(slave))
 -		return bond_dev_queue_xmit(bond, skb, slave->dev);
 +	outdev = bond_3ad_get_tx_dev(skb, NULL, NULL, NULL,
-+				     NULL, 0, dev, NULL);
-+	if (!outdev) {
-+		dev_kfree_skb(skb);
-+		return NETDEV_TX_OK;
-+	}
++				    NULL, 0, dev, NULL);
++	if (!outdev)
++		return bond_tx_drop(dev, skb);
  
 -	return bond_tx_drop(dev, skb);
 +	return bond_dev_queue_xmit(bond, skb, outdev);
-+	/* QCA NSS ECM bonding support - End */
  }
  
  /* in broadcast mode, we send everything to all or usable slave interfaces.
-@@ -5568,9 +5866,9 @@
+@@ -5586,9 +5880,9 @@
  	case BOND_MODE_8023AD:
  		if (bond_should_broadcast_neighbor(skb, dev))
  			return bond_xmit_broadcast(skb, dev, false);
