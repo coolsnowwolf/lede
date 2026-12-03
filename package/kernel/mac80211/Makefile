@@ -33,7 +33,7 @@ PATCH_DIR:=./patchs
 endif
 endif
 
-PKG_RELEASE:=$(if $(CONFIG_TARGET_qualcommbe),27,7)
+PKG_RELEASE:=$(if $(CONFIG_TARGET_qualcommbe),28,8)
 PKG_LICENSE:=GPL-2.0-only
 PKG_LICENSE_FILES:=COPYING
 
@@ -415,6 +415,7 @@ ifdef CONFIG_ATH11K_NSS_SUPPORT
 	$(call PatchDir,$(PKG_BUILD_DIR),$(PATCH_DIR)/nss/ath10k,nss/ath10k/)
 	$(call PatchDir,$(PKG_BUILD_DIR),$(PATCH_DIR)/nss/ath11k,nss/ath11k/)
 endif
+	$(call PatchDir,$(PKG_BUILD_DIR),./patches-common,common/)
 	$(if $(QUILT),touch $(PKG_BUILD_DIR)/.quilt_used)
 endef
 
@@ -437,6 +438,7 @@ ifdef CONFIG_ATH11K_NSS_SUPPORT
 	$(call Quilt/RefreshDir,$(PKG_BUILD_DIR),$(PATCH_DIR)/nss/ath10k,nss/ath10k/)
 	$(call Quilt/RefreshDir,$(PKG_BUILD_DIR),$(PATCH_DIR)/nss/ath11k,nss/ath11k/)
 endif
+	$(call Quilt/RefreshDir,$(PKG_BUILD_DIR),./patches-common,common/)
 endef
 
 define Build/Compile
