@@ -54,7 +54,7 @@ legacy_sdcard_do_upgrade() {
 	if [ -n "$diff" ]; then
 		get_image_dd "$1" of="/dev/$diskdev" bs=4096 conv=fsync
 
-		# Separate removal and addtion is necessary; otherwise, partition 1
+		# Separate removal and addition is necessary; otherwise, partition 1
 		# will be missing if it overlaps with the old partition 2
 		partx -d - "/dev/$diskdev"
 		partx -a - "/dev/$diskdev"
