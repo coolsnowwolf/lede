@@ -94,7 +94,7 @@ Signed-off-by: Jakub Kicinski <kuba@kernel.org>
  
  #define AT803X_PAGE_FIBER			0
  #define AT803X_PAGE_COPPER			1
-@@ -379,12 +366,6 @@ MODULE_DESCRIPTION("Qualcomm Atheros AR8
+@@ -379,12 +366,6 @@
  MODULE_AUTHOR("Matus Ujhelyi");
  MODULE_LICENSE("GPL");
  
@@ -107,7 +107,7 @@ Signed-off-by: Jakub Kicinski <kuba@kernel.org>
  struct at803x_ss_mask {
  	u16 speed_mask;
  	u8 speed_shift;
-@@ -400,7 +381,6 @@ struct at803x_priv {
+@@ -400,7 +381,6 @@
  	bool is_1000basex;
  	struct regulator_dev *vddio_rdev;
  	struct regulator_dev *vddh_rdev;
@@ -115,7 +115,7 @@ Signed-off-by: Jakub Kicinski <kuba@kernel.org>
  	int led_polarity_mode;
  };
  
-@@ -564,53 +544,6 @@ static void at803x_get_wol(struct phy_de
+@@ -564,53 +544,6 @@
  		wol->wolopts |= WAKE_MAGIC;
  }
  
@@ -169,7 +169,67 @@ Signed-off-by: Jakub Kicinski <kuba@kernel.org>
  static int at803x_suspend(struct phy_device *phydev)
  {
  	int value;
-@@ -1707,124 +1640,6 @@ static int at8035_probe(struct phy_devic
+@@ -1364,59 +1297,6 @@
+ 	return 0;
+ }
+ 
+-static int qca8337_read_status(struct phy_device *phydev)
+-{
+-	int ret, old_link = phydev->link;
+-
+-	ret = genphy_read_status(phydev);
+-	if (ret)
+-		return ret;
+-
+-	/* Keep the state resolved at link-up while the link stays up */
+-	if (phydev->autoneg == AUTONEG_ENABLE && old_link && phydev->link)
+-		goto out;
+-
+-	phydev->mdix = ETH_TP_MDI_INVALID;
+-
+-	/* genphy_read_status() derives speed and duplex from the
+-	 * advertisements, which is wrong after a SmartSpeed downshift.
+-	 * Use what the PHY resolved instead.
+-	 */
+-	if (phydev->autoneg == AUTONEG_ENABLE && phydev->autoneg_complete &&
+-	    phydev->link) {
+-		phydev->speed = SPEED_UNKNOWN;
+-		phydev->duplex = DUPLEX_UNKNOWN;
+-		phydev->pause = false;
+-		phydev->asym_pause = false;
+-
+-		ret = at803x_read_specific_status(phydev);
+-		if (ret)
+-			return ret;
+-
+-		/* Report the link down until speed and duplex are resolved,
+-		 * so that the next poll reads them again. Also clear what
+-		 * genphy_read_status() read for an up link, as the
+-		 * PHY_HALTED path of the state machine does.
+-		 */
+-		if (phydev->speed == SPEED_UNKNOWN ||
+-		    phydev->duplex == DUPLEX_UNKNOWN) {
+-			phydev->link = 0;
+-			phydev->duplex = DUPLEX_UNKNOWN;
+-			phydev->mdix = ETH_TP_MDI_INVALID;
+-			phydev->master_slave_state = MASTER_SLAVE_STATE_UNKNOWN;
+-			linkmode_zero(phydev->lp_advertising);
+-		} else {
+-			phy_resolve_aneg_pause(phydev);
+-		}
+-	}
+-
+-out:
+-	/* MDI-X configuration is not implemented */
+-	phydev->mdix_ctrl = ETH_TP_MDI_INVALID;
+-
+-	return 0;
+-}
+-
+ static int at8031_rgmii_reg_set_voltage_sel(struct regulator_dev *rdev,
+ 					    unsigned int selector)
+ {
+@@ -1760,124 +1640,6 @@
  	return at8035_parse_dt(phydev);
  }
  
@@ -294,7 +354,7 @@ Signed-off-by: Jakub Kicinski <kuba@kernel.org>
  static int qca808x_phy_fast_retrain_config(struct phy_device *phydev)
  {
  	int ret;
-@@ -2599,53 +2414,6 @@ static struct phy_driver at803x_driver[]
+@@ -2652,54 +2414,6 @@
  	.soft_reset		= genphy_soft_reset,
  	.config_aneg		= at803x_config_aneg,
  }, {
@@ -307,6 +367,7 @@ Signed-off-by: Jakub Kicinski <kuba@kernel.org>
 -	.flags			= PHY_IS_INTERNAL,
 -	.config_init		= qca83xx_config_init,
 -	.soft_reset		= genphy_soft_reset,
+-	.read_status		= qca8337_read_status,
 -	.get_sset_count		= qca83xx_get_sset_count,
 -	.get_strings		= qca83xx_get_strings,
 -	.get_stats		= qca83xx_get_stats,
@@ -348,7 +409,7 @@ Signed-off-by: Jakub Kicinski <kuba@kernel.org>
  	/* Qualcomm QCA8081 */
  	PHY_ID_MATCH_EXACT(QCA8081_PHY_ID),
  	.name			= "Qualcomm QCA8081",
-@@ -2683,9 +2451,6 @@ static struct mdio_device_id __maybe_unu
+@@ -2737,9 +2451,6 @@
  	{ PHY_ID_MATCH_EXACT(ATH8032_PHY_ID) },
  	{ PHY_ID_MATCH_EXACT(ATH8035_PHY_ID) },
  	{ PHY_ID_MATCH_EXACT(ATH9331_PHY_ID) },
@@ -360,7 +421,7 @@ Signed-off-by: Jakub Kicinski <kuba@kernel.org>
  	{ }
 --- /dev/null
 +++ b/drivers/net/phy/qcom/qca83xx.c
-@@ -0,0 +1,275 @@
+@@ -0,0 +1,333 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +
 +#include <linux/phy.h>
@@ -576,6 +637,63 @@ Signed-off-by: Jakub Kicinski <kuba@kernel.org>
 +	return qca83xx_suspend(phydev);
 +}
 +
++static int qca8337_read_status(struct phy_device *phydev)
++{
++	const struct at803x_ss_mask ss_mask = {
++		.speed_mask = AT803X_SS_SPEED_MASK,
++		.speed_shift = __bf_shf(AT803X_SS_SPEED_MASK),
++	};
++	int ret, old_link = phydev->link;
++
++	ret = genphy_read_status(phydev);
++	if (ret)
++		return ret;
++
++	/* Keep the state resolved at link-up while the link stays up */
++	if (phydev->autoneg == AUTONEG_ENABLE && old_link && phydev->link)
++		goto out;
++
++	phydev->mdix = ETH_TP_MDI_INVALID;
++
++	/* genphy_read_status() derives speed and duplex from the
++	 * advertisements, which is wrong after a SmartSpeed downshift.
++	 * Use what the PHY resolved instead.
++	 */
++	if (phydev->autoneg == AUTONEG_ENABLE && phydev->autoneg_complete &&
++	    phydev->link) {
++		phydev->speed = SPEED_UNKNOWN;
++		phydev->duplex = DUPLEX_UNKNOWN;
++		phydev->pause = false;
++		phydev->asym_pause = false;
++
++		ret = at803x_read_specific_status(phydev, ss_mask);
++		if (ret)
++			return ret;
++
++		/* Report the link down until speed and duplex are resolved,
++		 * so that the next poll reads them again. Also clear what
++		 * genphy_read_status() read for an up link, as the
++		 * PHY_HALTED path of the state machine does.
++		 */
++		if (phydev->speed == SPEED_UNKNOWN ||
++		    phydev->duplex == DUPLEX_UNKNOWN) {
++			phydev->link = 0;
++			phydev->duplex = DUPLEX_UNKNOWN;
++			phydev->mdix = ETH_TP_MDI_INVALID;
++			phydev->master_slave_state = MASTER_SLAVE_STATE_UNKNOWN;
++			linkmode_zero(phydev->lp_advertising);
++		} else {
++			phy_resolve_aneg_pause(phydev);
++		}
++	}
++
++out:
++	/* MDI-X configuration is not implemented */
++	phydev->mdix_ctrl = ETH_TP_MDI_INVALID;
++
++	return 0;
++}
++
 +static struct phy_driver qca83xx_driver[] = {
 +{
 +	/* QCA8337 */
@@ -587,6 +705,7 @@ Signed-off-by: Jakub Kicinski <kuba@kernel.org>
 +	.flags			= PHY_IS_INTERNAL,
 +	.config_init		= qca83xx_config_init,
 +	.soft_reset		= genphy_soft_reset,
++	.read_status		= qca8337_read_status,
 +	.get_sset_count		= qca83xx_get_sset_count,
 +	.get_strings		= qca83xx_get_strings,
 +	.get_stats		= qca83xx_get_stats,
