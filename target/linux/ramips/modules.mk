@@ -4,6 +4,17 @@
 
 OTHER_MENU:=Other modules
 
+define KernelPackage/mt753x-switch
+  SUBMENU:=Network Devices
+  TITLE:=MediaTek MT7530/MT7531 switch support
+  DEPENDS:=@TARGET_ramips_mt7621
+  KCONFIG:=CONFIG_MT753X_GSW
+  FILES:=$(LINUX_DIR)/drivers/net/ethernet/mt7621-vendor/mt753x/mt753x.ko
+  AUTOLOAD:=$(call AutoLoad,40,mt753x,1)
+endef
+
+$(eval $(call KernelPackage,mt753x-switch))
+
 define KernelPackage/mmc-mtk
   SUBMENU:=Other modules
   TITLE:=MediaTek SD/MMC Card Interface support

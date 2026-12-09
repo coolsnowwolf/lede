@@ -162,7 +162,7 @@ struct mtk_mii_ioctl_data {
 	unsigned int reg_addr;
 };
 
-#if defined(CONFIG_NET_DSA_MT7530) || defined(CONFIG_MT753X_GSW)
+#if IS_ENABLED(CONFIG_NET_DSA_MT7530) || IS_ENABLED(CONFIG_MT753X_GSW)
 static inline bool mt7530_exist(struct mtk_eth *eth)
 {
 	return true;
