@@ -65,9 +65,9 @@ define FeedSourcesAppendAPK
   echo '%U/targets/%S/packages/packages.adb'; \
   $(strip $(if $(CONFIG_PER_FEED_REPO), \
 	echo '%U/packages/%A/base/packages.adb'; \
-	$(if $(CONFIG_BUILDBOT), \
+	$(if $(and $(CONFIG_BUILDBOT),$(filter-out $(APK_DEFAULT_REPO),$(VERSION_REPO))), \
 		echo '%U/targets/%S/kmods/$(LINUX_VERSION)-$(LINUX_RELEASE)-$(LINUX_VERMAGIC)/packages.adb';) \
-	$(foreach feed,$(FEEDS_AVAILABLE), \
+	$(foreach feed,$(filter-out $(if $(filter $(APK_DEFAULT_REPO),$(VERSION_REPO)),helloworld),$(FEEDS_AVAILABLE)), \
 		$(if $(CONFIG_FEED_$(feed)), \
 			echo '$(if $(filter m,$(CONFIG_FEED_$(feed))),# )%U/packages/%A/$(feed)/packages.adb';)))) \
 ) >> $(1)
