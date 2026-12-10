@@ -9,6 +9,7 @@ GCC_CONFIGURE += \
 	--enable-languages=c \
 	--disable-shared \
 	--disable-threads \
+	$(if $(filter 16,$(GCC_MAJOR_VERSION)),--disable-libatomic) \
 
 define Host/Compile
 	+$(GCC_MAKE) $(HOST_JOBS) -C $(GCC_BUILD_DIR) \

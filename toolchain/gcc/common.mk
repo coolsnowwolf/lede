@@ -50,6 +50,10 @@ ifeq ($(PKG_VERSION),15.2.0)
   PKG_HASH:=438fd996826b0c82485a29da03a72d71d6e3541a83ec702df4271f6fe025d24e
 endif
 
+ifeq ($(PKG_VERSION),16.2.0)
+  PKG_HASH:=e6738e29597f733270731aa90600f37ffdc045079dfc27ec7e8192cc81085c3e
+endif
+
 PATCH_DIR=../patches-$(GCC_MAJOR_VERSION).x
 
 BUGURL=http://bugs.openwrt.org/
