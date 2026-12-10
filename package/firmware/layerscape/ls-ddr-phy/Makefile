@@ -20,6 +20,8 @@ PKG_LICENSE_FILES:=NXP-Binary-EULA.txt
 
 PKG_FLAGS:=nonshared
 
+PKG_APK_VERSION:=$(subst -update-,.,$(patsubst LSDK-%,%,$(PKG_VERSION)))-r$(PKG_RELEASE)
+
 include $(INCLUDE_DIR)/package.mk
 
 define Package/layerscape-ddr-phy

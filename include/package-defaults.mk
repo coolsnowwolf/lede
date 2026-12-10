@@ -23,13 +23,14 @@ define Package/Default
   SOURCE:=$(patsubst $(TOPDIR)/%,%,$(CURDIR))
   ifneq ($(PKG_VERSION),)
     ifneq ($(PKG_RELEASE),)
-      VERSION:=$(PKG_VERSION)-$(PKG_RELEASE)
+      VERSION:=$(PKG_VERSION)-$(if $(CONFIG_USE_APK),r)$(PKG_RELEASE)
     else
       VERSION:=$(PKG_VERSION)
     endif
   else
     VERSION:=$(PKG_RELEASE)
   endif
+  APK_VERSION:=$(PKG_APK_VERSION)
   ABI_VERSION:=
   ifneq ($(PKG_FLAGS),)
     PKGFLAGS:=$(PKG_FLAGS)

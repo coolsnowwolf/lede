@@ -40,6 +40,22 @@ $(BIN_DIR)/$(IB_NAME).tar.xz: clean
 		$(TMP_DIR)/.packageinfo \
 		$(PKG_BUILD_DIR)/
 
+ifneq ($(CONFIG_USE_APK),)
+	$(INSTALL_DIR) $(PKG_BUILD_DIR)/packages $(PKG_BUILD_DIR)/keys
+	$(CP) $(STAGING_DIR_ROOT)/etc/apk/keys/. $(PKG_BUILD_DIR)/keys/
+	touch $(PKG_BUILD_DIR)/repositories
+  ifeq ($(CONFIG_IB_STANDALONE),)
+	$(call FeedSourcesAppendAPK,$(PKG_BUILD_DIR)/repositories)
+	$(VERSION_SED_SCRIPT) $(PKG_BUILD_DIR)/repositories
+	$(FIND) $(call FeedPackageDir,libc) -type f \
+		\( -name 'libc-[0-9]*.apk' -or -name 'kernel-[0-9]*.apk' -or -name 'base-files-[0-9]*.apk' \) \
+		-exec $(CP) -t $(PKG_BUILD_DIR)/packages {} +
+  else
+	$(INSTALL_DATA) $(TMP_DIR)/apk_install_list $(PKG_BUILD_DIR)/default-packages
+	$(FIND) $(wildcard $(PACKAGE_SUBDIRS)) -type f -name '*.apk' \
+		-exec $(CP) -t $(PKG_BUILD_DIR)/packages {} +
+  endif
+else
 ifeq ($(CONFIG_IB_STANDALONE),)
 	echo '## Remote package repositories' >> $(PKG_BUILD_DIR)/repositories.conf
 	$(call FeedSourcesAppendOPKG,$(PKG_BUILD_DIR)/repositories.conf)
@@ -76,6 +92,7 @@ ifneq ($(CONFIG_SIGNATURE_CHECK),)
 	$(INSTALL_DIR) $(PKG_BUILD_DIR)/keys
 	$(CP) -L $(STAGING_DIR_ROOT)/etc/opkg/keys/ $(PKG_BUILD_DIR)/
 	$(CP) -L $(STAGING_DIR_ROOT)/usr/sbin/opkg-key $(PKG_BUILD_DIR)/scripts/
+endif
 endif
 
 	$(CP) -L $(TOPDIR)/target/linux $(PKG_BUILD_DIR)/target/

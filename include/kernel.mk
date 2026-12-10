@@ -202,6 +202,8 @@ define KernelPackage/depends
   endef
 endef
 
+APK_KERNEL_VERSION = $(subst -rc,_rc,$(LINUX_VERSION))~$(LINUX_VERMAGIC)-r$(LINUX_RELEASE)
+
 define KernelPackage
   NAME:=$(1)
   $(eval $(call Package/Default))
@@ -215,8 +217,13 @@ define KernelPackage
     SECTION:=kernel
     CATEGORY:=Kernel modules
     DESCRIPTION:=$(DESCRIPTION)
+    ifneq ($(CONFIG_USE_APK),)
+      EXTRA_DEPENDS:=kernel (=$(APK_KERNEL_VERSION))
+      VERSION:=$(subst -rc,_rc,$(LINUX_VERSION))$(if $(PKG_VERSION),+$(PKG_VERSION))-r$(if $(PKG_RELEASE),$(PKG_RELEASE),$(LINUX_RELEASE))
+    else
     EXTRA_DEPENDS:=kernel (=$(LINUX_VERSION)-$(LINUX_RELEASE)-$(LINUX_VERMAGIC))
     VERSION:=$(LINUX_VERSION)$(if $(PKG_VERSION),+$(PKG_VERSION))-$(if $(PKG_RELEASE),$(PKG_RELEASE),$(LINUX_RELEASE))
+    endif
     PKGFLAGS:=$(PKGFLAGS)
     $(call KernelPackage/$(1))
     $(call KernelPackage/$(1)/$(BOARD))

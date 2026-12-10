@@ -16,6 +16,8 @@ PKG_MIRROR_HASH:=4f106d215c01c4d024c4612bbd3ef189188d19abc1ab2cc316b257d308534fe
 PKG_SOURCE_VERSION:=0e1d1b6efb7f8e27c372279a906fcd2524df09da
 
 include $(INCLUDE_DIR)/u-boot.mk
+PKG_APK_VERSION:=$(patsubst linux4sam-%,%,$(PKG_VERSION))-r$(PKG_RELEASE)
+
 include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/kernel.mk
 

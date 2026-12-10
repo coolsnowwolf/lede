@@ -21,11 +21,14 @@ DEFAULT_PACKAGES:=\
 	logd \
 	mtd \
 	netifd \
-	opkg \
 	uci \
 	uclient-fetch \
 	urandom-seed \
 	urngd
+
+ifdef IB
+DEFAULT_PACKAGES+=$(if $(CONFIG_USE_APK),apk-openssl,opkg)
+endif
 
 ifneq ($(CONFIG_SELINUX),)
 DEFAULT_PACKAGES+=busybox-selinux procd-selinux

@@ -60,7 +60,7 @@ else
 endif
 
 $(BUILD_KEY_APK_SEC):
-	$(STAGING_DIR_HOST)/bin/openssl ecparam -name prime256v1 -genkey -noout -out $(BUILD_KEY_APK_SEC)
+	umask 077; $(STAGING_DIR_HOST)/bin/openssl ecparam -name prime256v1 -genkey -noout -out $(BUILD_KEY_APK_SEC)
 
 $(BUILD_KEY_APK_PUB): $(BUILD_KEY_APK_SEC)
 	$(STAGING_DIR_HOST)/bin/openssl ec -in $(BUILD_KEY_APK_SEC) -pubout > $(BUILD_KEY_APK_PUB)
@@ -92,7 +92,7 @@ ifneq ($(CONFIG_USE_APK),)
 endif
 endif
 
-$(curdir)/install: $(TMP_DIR)/.build $(curdir)/merge $(if $(CONFIG_TARGET_PER_DEVICE_ROOTFS),$(curdir)/merge-index)
+$(curdir)/install: $(TMP_DIR)/.build $(curdir)/merge $(if $(or $(CONFIG_USE_APK),$(CONFIG_TARGET_PER_DEVICE_ROOTFS)),$(curdir)/merge-index)
 	- find $(STAGING_DIR_ROOT) -type d | $(XARGS) chmod 0755
 	rm -rf $(TARGET_DIR) $(TARGET_DIR_ORIG)
 	mkdir -p $(TARGET_DIR)/tmp
@@ -134,7 +134,7 @@ ifneq ($(CONFIG_USE_APK),)
 			--allow-untrusted \
 			--sign $(BUILD_KEY_APK_SEC) \
 			--output packages.adb \
-			*.apk; \
+			*.apk || exit 1; \
 	done
 else
 	@for d in $(PACKAGE_SUBDIRS); do ( \

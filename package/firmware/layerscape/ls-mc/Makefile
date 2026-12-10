@@ -18,6 +18,8 @@ PKG_MIRROR_HASH:=1cba30c2a6814763c3e155c1cc5fa21998bb6ad5814fcb09e99f98bf36f65d9
 
 PKG_FLAGS:=nonshared
 
+PKG_APK_VERSION:=$(subst -update-,.,$(patsubst LSDK-%,%,$(PKG_VERSION)))-r$(PKG_RELEASE)
+
 include $(INCLUDE_DIR)/package.mk
 
 define Package/layerscape-mc

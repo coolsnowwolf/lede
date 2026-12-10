@@ -9,6 +9,7 @@ PKG_SOURCE_VERSION:=b5a31c0d865342ad80be10d68f1bb3d3ad9b0866
 PKG_MIRROR_HASH:=bdb70571302d4baeafd4558522a49ce4c834c2acb51b954a19a3eea7f20b01b7
 
 PKG_VERSION=3.0.5
+PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.zst
 
 PKG_MAINTAINER:=Paul Spooren <mail@aparcar.org>
 PKG_LICENSE:=GPL-2.0-only
@@ -35,17 +36,17 @@ define Package/apk-mbedtls
   $(Package/apk/default)
   TITLE += (mbedtls)
   DEPENDS +=+libmbedtls
-  DEFAULT:=y if USE_APK
   VARIANT:=mbedtls
-  DEFAULT_VARIANT:=1
-  CONFLICTS:=apk-openssl
 endef
 
 define Package/apk-openssl
   $(Package/apk/default)
   TITLE += (openssl)
   DEPENDS +=+libopenssl
+  DEFAULT:=y if USE_APK
   VARIANT:=openssl
+  DEFAULT_VARIANT:=1
+  CONFLICTS:=apk-mbedtls
 endef
 
 MESON_HOST_VARS+=VERSION=$(PKG_VERSION)

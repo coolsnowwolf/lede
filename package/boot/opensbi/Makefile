@@ -24,6 +24,8 @@ PKG_BUILD_PARALLEL:=1
 
 PKG_MAINTAINER:=Zoltan HERPAI <wigyori@uid0.hu>
 
+PKG_APK_VERSION:=$(PKG_RELEASE)~$(PKG_SOURCE_VERSION)
+
 include $(INCLUDE_DIR)/package.mk
 
 define Package/opensbi

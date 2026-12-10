@@ -46,7 +46,7 @@ define Package/base-files
 	+SELINUX:busybox-selinux +!SELINUX:busybox
   TITLE:=Base filesystem for LEDE
   URL:=http://openwrt.org/
-  VERSION:=$(PKG_RELEASE)-$(REVISION)
+  VERSION:=$(if $(CONFIG_USE_APK),$(subst -,~,$(patsubst r%,%,$(REVISION)))-r$(PKG_RELEASE),$(PKG_RELEASE)-$(REVISION))
 endef
 
 define Package/base-files/conffiles

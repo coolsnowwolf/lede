@@ -18,6 +18,8 @@ PKG_MIRROR_HASH:=4b8ad3148aee1e0c034206543472aebb435655fd03a661c4c1be545dcac7ddf
 
 PKG_FLAGS:=nonshared
 
+PKG_APK_VERSION:=$(subst -update-,.,$(patsubst LSDK-%,%,$(PKG_VERSION)))-r$(PKG_RELEASE)
+
 include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/kernel.mk
 

@@ -16,6 +16,8 @@ PKG_BUILD_DEPENDS:=bsdiff/host
 
 PKG_FLAGS:=nonshared
 
+PKG_APK_VERSION:=5.8.1.8.1.6.5.8.0.11.1.1-r$(PKG_RELEASE)
+
 include $(INCLUDE_DIR)/package.mk
 
 PKG_B_NAME:=dsl_vr9_firmware_xdsl

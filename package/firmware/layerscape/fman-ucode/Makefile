@@ -18,6 +18,8 @@ PKG_MIRROR_HASH:=90b619ed501462b92f34f2fabfa09d6aaa5235990891d1c3132821c7d18a39b
 
 PKG_FLAGS:=nonshared
 
+PKG_APK_VERSION:=$(subst -update-,.,$(patsubst LSDK-%,%,$(PKG_VERSION)))-r$(PKG_RELEASE)
+
 include $(INCLUDE_DIR)/package.mk
 
 define Package/layerscape-fman

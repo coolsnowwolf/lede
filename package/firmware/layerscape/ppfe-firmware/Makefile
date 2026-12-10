@@ -18,6 +18,8 @@ PKG_MIRROR_HASH:=64be93b8249d298e7b5fd0846787835f0659b6ab6c55b40b809366c79e272eb
 
 PKG_FLAGS:=nonshared
 
+PKG_APK_VERSION:=$(subst -update-,.,$(patsubst LSDK-%,%,$(PKG_VERSION)))-r$(PKG_RELEASE)
+
 include $(INCLUDE_DIR)/package.mk
 
 RSTRIP:=:
