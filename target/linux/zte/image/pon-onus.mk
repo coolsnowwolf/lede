@@ -27,20 +27,15 @@
 
 ZTE_ONU_COMMON_PACKAGES := \
 	kmod-gpio-button-hotplug \
-	kmod-zte-direct-ge kmod-zte-npu-pon \
-	zte-pon-tools luci-app-zte-pon luci-i18n-zte-pon-zh-cn \
-	npu-qos sqm-npu-policy luci-app-zte-sqm luci-i18n-zte-sqm-zh-cn \
-	kmod-usb-core kmod-usb-storage kmod-usb-storage-uas kmod-loop \
 	dnsmasq-full ip-bridge mdio-tools i2c-tools \
 	firewall4 nftables-json \
-	kmod-usb-ledtrig-usbport \
 	luci-base luci-mod-admin-full luci-app-firewall luci-theme-bootstrap luci-theme-design \
 	luci-proto-ipv6 luci-proto-ppp ppp ppp-mod-pppoe \
 	odhcp6c odhcpd-ipv6only \
 	dropbear uhttpd uhttpd-mod-ubus uhttpd-mod-ucode openssh-sftp-server \
 	mtd ubi-utils nand-utils
 
-# Pure shared PON ONU base (SoC NPU/SQM/PON packages + FIT kernel/initramfs).
+# Shared PON ONU base and FIT kernel/initramfs.
 define Device/zte-xgpon-onu
   DEVICE_VENDOR := ZTE
   DEVICE_DTS_DIR := $(DTS_DIR)/zte
@@ -104,7 +99,6 @@ define Device/zte_f7005mv3
   $(Device/zte-xgpon-onu-nand-ubi)
   DEVICE_VENDOR := ZTE
   DEVICE_MODEL := ZXHN F7005MV3
-  DEVICE_PACKAGES += kmod-phy-realtek kmod-usb3
   DEVICE_DTS := zx279133-zte-f7005mv3
   KERNEL_SIZE := 16384k
   SUPPORTED_DEVICES += zte,zxhn-f7005mv3

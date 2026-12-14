@@ -4,11 +4,18 @@ BOARDNAME:=ZX279133 based boards
 CPU_TYPE:=cortex-a53
 KERNELNAME:=Image dtbs
 
+# All profiles ship the direct Ethernet, RTL8221B, PON and USB stacks.
+# Board-specific switches and flash layouts stay in the device profiles.
+DEFAULT_PACKAGES += \
+	kmod-zte-direct-ge kmod-phy-realtek \
+	kmod-zte-npu-pon zte-pon-tools luci-app-zte-pon luci-i18n-zte-pon-zh-cn \
+	kmod-usb-core kmod-usb3 kmod-usb-storage kmod-usb-storage-uas \
+	kmod-usb-ledtrig-usbport kmod-loop
+
 # ZX279133 SoC-wide default hardware acceleration & diagnostics packages:
 # 1. NPPT NPU L2/L3/VLAN/PPPoE/NAT44/NAT66/4in6 flowtable hardware offload
 # 2. Cross-family tunnel fastpath (DS-Lite/MAP-E/IPIP6, 6in4/6rd, IPIP, GRE, WG, VXLAN)
-# 3. Unified NPU Smart SQM v5 + 32 MiB se-ddr (enabled
-#    across SR1010 and PON ONUs via routers.mk/pon-onus.mk; experimental_sqm=0 default)
+# 3. Unified NPU Smart SQM v5 + 32 MiB se-ddr (experimental_sqm=0 by default)
 # 4. BTTL SEC + TRNG hardware crypto (24 algs: AES-GCM/RFC4106/CCM/CBC/CTR/ECB,
 #    SM4/SM3, 3DES/DES, SHA1/224/256/384/512, MD5) & XFRM/IPsec ESP GRO offload
 # 5. Userspace OpenSSL /dev/crypto + kTLS engine & benchmark utilities
@@ -19,6 +26,7 @@ DEFAULT_PACKAGES += \
 	kmod-zte-npu \
 	kmod-npu-tun \
 	kmod-zte-fnoffload \
+	npu-qos sqm-npu-policy luci-app-zte-sqm luci-i18n-zte-sqm-zh-cn \
 	zte-core \
 	zte-client-limits \
 	zte-wan-ports \
