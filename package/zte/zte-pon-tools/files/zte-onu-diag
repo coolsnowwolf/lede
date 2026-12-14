@@ -1,0 +1,80 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -u
+
+list_zx_netdevs() {
+	local p
+	for p in \
+		/sys/bus/platform/drivers/zx279133-eth/*/net/* \
+		/sys/bus/platform/drivers/zx279133-ge/*/net/* \
+		/sys/bus/platform/drivers/zx279133-sg351-ge/*/net/* \
+		/sys/bus/platform/drivers/zx279133-pon/*/net/*; do
+		[ -d "$p" ] && printf '%s\n' "${p##*/}"
+	done
+}
+
+primary_eth_dev() {
+	local p
+	for p in /sys/bus/platform/drivers/zx279133-eth/*/net/*; do
+		[ -d "$p" ] && { printf '%s\n' "${p##*/}"; return 0; }
+	done
+	printf 'eth0\n'
+}
+
+case "${1:-snapshot}" in
+  snapshot)
+	date
+	cat /proc/uptime
+	printf '\n-- links --\n'
+	ip -br link
+	printf '\n-- zx279133 hardware ports --\n'
+	for dev in $(list_zx_netdevs); do
+		ip -d link show dev "$dev" 2>/dev/null || true
+	done
+	printf '\n-- watchdog --\n'
+	[ -r /sys/module/zx279133_wdt/parameters/timeout ] && \
+		printf 'zx279133_wdt timeout parameter: %s\n' "$(cat /sys/module/zx279133_wdt/parameters/timeout)"
+	for wd in /sys/class/watchdog/watchdog*; do
+		[ -d "$wd" ] || continue
+		for key in identity timeout timeleft status bootstatus; do
+			f="$wd/$key"
+			[ -r "$f" ] && printf '%s: %s\n' "$f" "$(cat "$f")"
+		done
+	done
+	printf '\n-- modules --\n'
+	lsmod | grep -Ei 'npu|conduit|direct|pon|gpy|phy|sec' || true
+	printf '\n-- interrupts --\n'
+	cat /proc/interrupts
+	printf '\n-- memory --\n'
+	cat /proc/meminfo
+	printf '\n-- recent kernel log --\n'
+	dmesg | tail -n 160
+	;;
+  up)
+	dev="$(primary_eth_dev)"
+	ip link set dev "$dev" up
+	rc=$?
+	echo "$dev open rc=$rc"
+	dmesg | tail -n 160
+	exit "$rc"
+	;;
+  down)
+	dev="$(primary_eth_dev)"
+	ip link set dev "$dev" down
+	;;
+  stable)
+	seconds="${2:-90}"
+	case "$seconds" in
+		''|*[!0-9]*) echo "seconds must be a positive integer" >&2; exit 2 ;;
+	esac
+	[ "$seconds" -gt 0 ] || { echo "seconds must be positive" >&2; exit 2; }
+	echo "ZX279133 DEBUG: stability window started for ${seconds}s" > /dev/kmsg
+	sleep "$seconds"
+	echo "ZX279133 DEBUG: stability window ended after ${seconds}s" > /dev/kmsg
+	"$0" snapshot
+	;;
+  *)
+	echo "usage: zte-onu-diag [snapshot|stable [seconds]|up|down]" >&2
+	exit 2
+	;;
+esac

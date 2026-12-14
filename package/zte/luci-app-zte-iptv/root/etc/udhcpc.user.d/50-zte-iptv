@@ -1,0 +1,233 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# udhcpc hook for ZTE Dedicated IPTV (network.zte_iptv_wan)
+# Installs isolated default & Option 121 routes into table 108 without touching
+# main WAN default route or system resolv.conf, maintains leak-proof guard route,
+# and notifies zte-iptv-omcproxy / zte-iptv-msd.
+
+[ "${INTERFACE:-}" = "zte_iptv_wan" ] || return 0 2>/dev/null || exit 0
+
+STATE_DIR="/var/run/zte-iptv"
+LEASE_FILE="$STATE_DIR/lease.env"
+OPT121_FILE="$STATE_DIR/opt121.routes"
+MAIN_OPT121_FILE="$STATE_DIR/main_opt121.routes"
+
+iptv_get_uci() {
+	uci -q get "zte_iptv.main.$1" 2>/dev/null || printf '%s' "${2:-}"
+}
+
+iptv_clean_main_opt121() {
+	[ -f "$MAIN_OPT121_FILE" ] || return 0
+	while IFS=' ' read -r dst gw dev; do
+		[ -n "$dst" ] || continue
+		if [ -n "$gw" ] && [ "$gw" != "0.0.0.0" ]; then
+			ip -4 route del "$dst" via "$gw" dev "$dev" metric 208 2>/dev/null || true
+		elif [ -n "$dev" ]; then
+			ip -4 route del "$dst" dev "$dev" metric 208 2>/dev/null || true
+		fi
+	done < "$MAIN_OPT121_FILE"
+	rm -f "$MAIN_OPT121_FILE"
+}
+
+iptv_set_rpfilter_zero() {
+	local d
+	for d in all default "${interface:-}" br-iptv; do
+		[ -n "$d" ] && [ -w "/proc/sys/net/ipv4/conf/$d/rp_filter" ] && \
+			echo 0 > "/proc/sys/net/ipv4/conf/$d/rp_filter" 2>/dev/null || true
+	done
+}
+
+iptv_seed_base_routes() {
+	local tbl="$1" mode lan_ip lan_mask mcast_dev mcast_ip mcast_mask
+	# Prevent table lookup fallthrough to main / Mihomo TUN when upstream lease is down
+	ip -4 route replace unreachable default metric 65535 table "$tbl" 2>/dev/null || true
+
+	mode="$(iptv_get_uci mode ipoe_wan_only)"
+	if [ "$mode" = "ipoe_route" ] && [ -d /sys/class/net/br-iptv ]; then
+		lan_ip="$(iptv_get_uci lan_ipaddr 192.168.88.1)"
+		lan_mask="$(iptv_get_uci lan_netmask 255.255.255.0)"
+		if [ -n "$lan_ip" ] && [ -n "$lan_mask" ]; then
+			NETWORK=""
+			PREFIX=""
+			eval "$(ipcalc.sh "$lan_ip" "$lan_mask" 2>/dev/null || true)"
+			if [ -n "${NETWORK:-}" ] && [ -n "${PREFIX:-}" ]; then
+				ip -4 route replace "$NETWORK/$PREFIX" dev br-iptv scope link src "$lan_ip" table "$tbl" 2>/dev/null || true
+			fi
+		fi
+	fi
+
+	mcast_dev="$(uci -q get network.zte_iptv_mcast.device 2>/dev/null || true)"
+	if [ -n "$mcast_dev" ] && [ -d "/sys/class/net/$mcast_dev" ]; then
+		mcast_ip="$(uci -q get network.zte_iptv_mcast.ipaddr 2>/dev/null || true)"
+		mcast_mask="$(uci -q get network.zte_iptv_mcast.netmask 2>/dev/null || echo 255.255.255.252)"
+		if [ -n "$mcast_ip" ]; then
+			NETWORK=""
+			PREFIX=""
+			eval "$(ipcalc.sh "$mcast_ip" "$mcast_mask" 2>/dev/null || true)"
+			if [ -n "${NETWORK:-}" ] && [ -n "${PREFIX:-}" ]; then
+				ip -4 route replace "$NETWORK/$PREFIX" dev "$mcast_dev" scope link src "$mcast_ip" table "$tbl" 2>/dev/null || true
+			fi
+		fi
+	fi
+}
+
+iptv_install_classless() {
+	local tbl="$1" sync_main="$2" max=128 dest gw
+	shift 2
+	while [ -n "${1:-}" ] && [ -n "${2:-}" ] && [ "$max" -gt 0 ]; do
+		dest="$1"
+		gw="$2"
+		shift 2
+		max=$((max - 1))
+
+		case "$dest" in
+			*/*) ;;
+			*) continue ;;
+		esac
+
+		if [ "$gw" = "0.0.0.0" ] || [ -z "$gw" ]; then
+			ip -4 route replace "$dest" dev "$interface" ${ip:+src "$ip"} table "$tbl" 2>/dev/null || true
+		else
+			ip -4 route replace "$gw/32" dev "$interface" scope link ${ip:+src "$ip"} table "$tbl" 2>/dev/null || true
+			ip -4 route replace "$dest" via "$gw" dev "$interface" ${ip:+src "$ip"} table "$tbl" 2>/dev/null || true
+		fi
+		printf '%s %s\n' "$dest" "$gw" >> "$OPT121_FILE.tmp"
+
+		if [ "$sync_main" = "1" ] && [ "$dest" != "0.0.0.0/0" ]; then
+			if [ "$gw" = "0.0.0.0" ] || [ -z "$gw" ]; then
+				ip -4 route replace "$dest" dev "$interface" ${ip:+src "$ip"} metric 208 2>/dev/null || true
+			else
+				ip -4 route replace "$dest" via "$gw" dev "$interface" ${ip:+src "$ip"} metric 208 2>/dev/null || true
+			fi
+			printf '%s %s %s\n' "$dest" "$gw" "$interface" >> "$MAIN_OPT121_FILE.tmp"
+		fi
+	done
+}
+
+TABLE_ID="$(iptv_get_uci ip4table 108)"
+case "$TABLE_ID" in
+	''|*[!0-9]*) TABLE_ID=108 ;;
+esac
+[ "$TABLE_ID" -ge 1 ] && [ "$TABLE_ID" -le 252 ] || TABLE_ID=108
+
+case "${1:-}" in
+	deconfig)
+		iptv_clean_main_opt121
+		ip -4 route flush table "$TABLE_ID" 2>/dev/null || true
+		rm -f "$LEASE_FILE" "$OPT121_FILE"
+		if [ "$(iptv_get_uci enabled 0)" = "1" ]; then
+			iptv_seed_base_routes "$TABLE_ID"
+		fi
+		;;
+
+	bound|renew)
+		mkdir -p "$STATE_DIR"
+		iptv_set_rpfilter_zero
+		iptv_clean_main_opt121
+		rm -f "$OPT121_FILE.tmp" "$MAIN_OPT121_FILE.tmp"
+		iptv_seed_base_routes "$TABLE_ID"
+
+		if [ -n "${ip:-}" ]; then
+			NETWORK=""
+			PREFIX=""
+			eval "$(ipcalc.sh "$ip" "${subnet:-255.255.255.0}" 2>/dev/null || true)"
+			if [ -n "${NETWORK:-}" ] && [ -n "${PREFIX:-}" ]; then
+				ip -4 route replace "$NETWORK/$PREFIX" dev "$interface" scope link src "$ip" table "$TABLE_ID" 2>/dev/null || true
+			fi
+		fi
+
+		FIRST_GW=""
+		for gw in ${router:-}; do
+			FIRST_GW="$gw"
+			ip -4 route replace "$gw/32" dev "$interface" scope link ${ip:+src "$ip"} table "$TABLE_ID" 2>/dev/null || true
+			ip -4 route replace default via "$gw" dev "$interface" ${ip:+src "$ip"} table "$TABLE_ID" 2>/dev/null || true
+			break
+		done
+
+		SYNC_MAIN="$(iptv_get_uci sync_opt121_main 0)"
+		[ -n "${staticroutes:-}" ] && iptv_install_classless "$TABLE_ID" "$SYNC_MAIN" $staticroutes
+		[ -n "${msstaticroutes:-}" ] && iptv_install_classless "$TABLE_ID" "$SYNC_MAIN" $msstaticroutes
+
+		if [ -f "$OPT121_FILE.tmp" ]; then
+			mv -f "$OPT121_FILE.tmp" "$OPT121_FILE"
+		else
+			rm -f "$OPT121_FILE"
+		fi
+		if [ -f "$MAIN_OPT121_FILE.tmp" ]; then
+			mv -f "$MAIN_OPT121_FILE.tmp" "$MAIN_OPT121_FILE"
+		fi
+
+		if [ -z "$FIRST_GW" ] && [ -f "$OPT121_FILE" ]; then
+			FIRST_GW="$(awk 'NR==1 && $2 != "0.0.0.0" { print $2; exit }' "$OPT121_FILE" 2>/dev/null || true)"
+			if [ -n "$FIRST_GW" ]; then
+				ip -4 route replace default via "$FIRST_GW" dev "$interface" ${ip:+src "$ip"} metric 500 table "$TABLE_ID" 2>/dev/null || true
+			fi
+		fi
+
+		NOW_TS="$(date +%s 2>/dev/null || echo 0)"
+		{
+			printf 'l3_device=%s\n' "${interface:-}"
+			printf 'ip=%s\n' "${ip:-}"
+			printf 'subnet=%s\n' "${subnet:-255.255.255.0}"
+			printf 'mask=%s\n' "${mask:-24}"
+			printf 'router=%s\n' "${router:-$FIRST_GW}"
+			printf 'dns=%s\n' "${dns:-}"
+			printf 'serverid=%s\n' "${serverid:-}"
+			printf 'lease=%s\n' "${lease:-0}"
+			printf 'updated_at=%s\n' "$NOW_TS"
+		} > "$LEASE_FILE.tmp"
+		mv -f "$LEASE_FILE.tmp" "$LEASE_FILE"
+
+		mkdir -p /var/lock 2>/dev/null || true
+		DHCP_CHANGED=0
+		if (
+			tries=20
+			while [ "$tries" -gt 0 ]; do
+				if flock -n 9 2>/dev/null; then
+					break
+				fi
+				tries=$((tries - 1))
+				sleep 1
+			done
+			[ "$tries" -gt 0 ] || exit 2
+
+			[ "$(iptv_get_uci enabled 0)" = "1" ] || exit 0
+			PASS_DNS="$(iptv_get_uci pass_iptv_dns 1)"
+			CUSTOM_DNS="$(iptv_get_uci custom_dns '')"
+			DHCP_EN="$(iptv_get_uci dhcp_enable 1)"
+			if [ "$DHCP_EN" = "1" ] && uci -q get dhcp.zte_iptv_lan >/dev/null 2>&1; then
+				WANT_OPT=""
+				if [ -n "$CUSTOM_DNS" ]; then
+					DNS_CSV="$(printf '%s' "$CUSTOM_DNS" | tr ',' ' ' | awk '{for(i=1;i<=NF;i++){printf "%s%s",(i>1?",":""),$i}}')"
+					[ -n "$DNS_CSV" ] && WANT_OPT="6,$DNS_CSV"
+				elif [ "$PASS_DNS" = "1" ] && [ -n "${dns:-}" ]; then
+					DNS_CSV="$(printf '%s' "$dns" | awk '{for(i=1;i<=NF;i++){printf "%s%s",(i>1?",":""),$i}}')"
+					[ -n "$DNS_CSV" ] && WANT_OPT="6,$DNS_CSV"
+				fi
+				CUR_OPT="$(uci -q get dhcp.zte_iptv_lan.dhcp_option 2>/dev/null || true)"
+				if [ "$CUR_OPT" != "$WANT_OPT" ]; then
+					uci -q delete dhcp.zte_iptv_lan.dhcp_option 2>/dev/null || true
+					[ -n "$WANT_OPT" ] && uci -q add_list "dhcp.zte_iptv_lan.dhcp_option=$WANT_OPT"
+					uci -q commit dhcp && exit 10
+				fi
+			fi
+			exit 0
+		) 9>"/var/lock/zte-iptv.flock"; then
+			:
+		else
+			case "$?" in
+				10) DHCP_CHANGED=1 ;;
+			esac
+		fi
+		if [ "$DHCP_CHANGED" = "1" ]; then
+			/etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+		fi
+
+		if [ "$(uci -q get zte_omcproxy.main.enabled 2>/dev/null || echo 0)" = "1" ] && [ -x /etc/init.d/zte-iptv-omcproxy ]; then
+			/etc/init.d/zte-iptv-omcproxy reload >/dev/null 2>&1 || /etc/init.d/zte-iptv-omcproxy restart >/dev/null 2>&1 || true
+		fi
+		if [ "$(uci -q get zte_msd.main.enabled 2>/dev/null || echo 0)" = "1" ] && [ -x /etc/init.d/zte-iptv-msd ]; then
+			/etc/init.d/zte-iptv-msd reload >/dev/null 2>&1 || /etc/init.d/zte-iptv-msd restart >/dev/null 2>&1 || true
+		fi
+		;;
+esac

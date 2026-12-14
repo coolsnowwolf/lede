@@ -1,8 +1,10 @@
-Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
+Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi-port datapath
 
---- /dev/null
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
 +++ b/drivers/net/ethernet/zte/zx279133-idm.c
-@@ -0,0 +1,1573 @@
+@@ -0,0 +1,1778 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/dma-mapping.h>
@@ -75,6 +77,22 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +static struct page_pool *zx279133_rx_page_pool(struct page *page)
 +{
 +	return netmem_get_pp(page_to_netmem(page));
++}
++
++static bool zx279133_rx_page_is_ours(const struct zx279133_eth *eth,
++				     struct page *page)
++{
++	struct page_pool *pp;
++	netmem_ref netmem;
++
++	if (unlikely(!page || !page_pool_page_is_pp(page)))
++		return false;
++	netmem = page_to_netmem(page);
++	pp = netmem_get_pp(netmem);
++	if (unlikely(!pp ||
++		     (pp != eth->rx_page_pool && pp != eth->lan_rx_page_pool)))
++		return false;
++	return atomic_long_read(netmem_get_pp_ref_count_ref(netmem)) >= 1;
 +}
 +
 +static void zx279133_rx_recycle_page(struct page *page)
@@ -281,13 +299,26 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +				if (dma == xsk_buff_xdp_get_dma(buffer->xdp))
 +					return true;
 +				xsk_buff_free(buffer->xdp);
-+			} else if (dma == page_pool_get_dma_addr(buffer->page) +
++			} else if (likely(zx279133_rx_page_is_ours(eth,
++								   buffer->page)) &&
++				   dma == page_pool_get_dma_addr(buffer->page) +
 +					  ZX279133_IDM_RX_PAYLOAD_OFFSET) {
 +				return true;
 +			} else {
-+				zx279133_rx_recycle_page(buffer->page);
++				struct page *p = buffer->page;
++				bool ours = zx279133_rx_page_is_ours(eth, p);
++
++				netdev_err_once(eth->ndev,
++						"quarantined stale RX page map entry (dma=%pad key=%#x is_pp=%d ours=%d)\n",
++						&dma, key,
++						p ? page_pool_page_is_pp(p) : 0,
++						ours);
++				if (ours &&
++				    (page_pool_get_dma_addr(p) & PAGE_MASK) ==
++				    (dma & PAGE_MASK))
++					zx279133_rx_recycle_page(p);
 +			}
-+			/* The buffer is released; the caller must not use it. */
++			/* The buffer is released or quarantined; the caller must not use it. */
 +			WARN_ON_ONCE(1);
 +			memset(buffer, 0, sizeof(*buffer));
 +			return false;
@@ -331,9 +362,12 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +}
 +
 +/* Whether word 1 names the port of a frame the PPU parsed for this side. */
-+static bool zx279133_idm_rx_parsed(u32 word1, bool lan_source)
++static bool zx279133_idm_rx_parsed(struct zx279133_eth *eth, u32 word1, bool lan_source)
 +{
 +	u16 port = (word1 >> 16) & 0x3f;
++
++	if (eth->multi_port_mode)
++		return port == 0 || (port >= 1 && port <= 6);
 +
 +	if (lan_source)
 +		return port == ZX279133_LAN_TX_PORT ||
@@ -359,10 +393,15 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +		return 0;
 +	}
 +
-+	skb_put(skb, VLAN_HLEN);
-+	memmove(skb->data + 2 * ETH_ALEN + VLAN_HLEN,
-+		skb->data + 2 * ETH_ALEN,
-+		skb->len - 2 * ETH_ALEN - VLAN_HLEN);
++	if (likely(skb_headroom(skb) >= VLAN_HLEN && !skb_header_cloned(skb))) {
++		__skb_push(skb, VLAN_HLEN);
++		memmove(skb->data, skb->data + VLAN_HLEN, 2 * ETH_ALEN);
++	} else {
++		skb_put(skb, VLAN_HLEN);
++		memmove(skb->data + 2 * ETH_ALEN + VLAN_HLEN,
++			skb->data + 2 * ETH_ALEN,
++			skb->len - 2 * ETH_ALEN - VLAN_HLEN);
++	}
 +	put_unaligned_be16(protocol, skb->data + 2 * ETH_ALEN);
 +	put_unaligned_be16(l3_prefix,
 +			   skb->data + 2 * ETH_ALEN + sizeof(protocol));
@@ -790,29 +829,58 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +		if (skb) {
 +			struct net_device *rx_ndev = ndev;
 +			bool lan_dsa_active;
++			u8 source_port = (word1 >> 16) & 0x3f;
 +
-+			lan_dsa_active = READ_ONCE(eth->lan_dsa_active);
-+			/* Factory CPU RX queues 0..7 belong to the external switch;
-+			 * queues 8..15 belong to the other CPU datapath group. Unlike the
-+			 * parsed descriptor fields, that split remains stable when CPU8
-+			 * strips the LAN transport VLAN before PPU.
-+			 */
-+			if (queue < ZX279133_LAN_RX_QUEUE_COUNT)
-+				len += zx279133_idm_rx_restore_lan_l2(
-+					skb, le32_to_cpu(READ_ONCE(desc->metadata[0])));
-+			if (lan_source && !lan_dsa_active) {
-+				if (eth->lan_ndev)
-+					zx279133_stats_rx_dropped(eth, eth->lan_ndev);
-+				dev_kfree_skb_any(skb);
-+				goto release_desc;
-+			}
++			if (eth->multi_port_mode) {
++				if (source_port == eth->primary_hw_port) {
++					rx_ndev = eth->ndev;
++				} else if (source_port == 4) {
++					rx_ndev = eth->phys_ports[0].ndev;
++				} else if (source_port == 3) {
++					rx_ndev = eth->phys_ports[1].ndev;
++				} else if (source_port == 2) {
++					rx_ndev = eth->phys_ports[2].ndev;
++				} else if (source_port == 1) {
++					rx_ndev = eth->phys_ports[3].ndev;
++				} else if (source_port == 6 || source_port == 0) {
++					void (*rx_fixup)(struct sk_buff *skb) =
++						READ_ONCE(zx279133_pon_rx_fixup_hook);
 +
-+			if (lan_dsa_active && lan_source && eth->lan_ndev) {
-+				rx_ndev = eth->lan_ndev;
-+				zx279133_idm_rx_prepare_dsa(skb, word1);
++					rx_ndev = READ_ONCE(eth->pon_ndev);
++					if (unlikely(rx_fixup) && rx_ndev &&
++					    netif_running(rx_ndev)) {
++						rx_fixup(skb);
++						len = skb->len;
++					}
++				} else {
++					rx_ndev = eth->ndev;
++				}
++
++				if (!rx_ndev || !netif_running(rx_ndev)) {
++					if (rx_ndev)
++						zx279133_stats_rx_dropped(eth, rx_ndev);
++					dev_kfree_skb_any(skb);
++					goto release_desc;
++				}
++			} else {
++				lan_dsa_active = READ_ONCE(eth->lan_dsa_active);
++				/* Factory CPU RX queues 0..7 belong to external switch */
++				if (queue < ZX279133_LAN_RX_QUEUE_COUNT)
++					len += zx279133_idm_rx_restore_lan_l2(
++						skb, le32_to_cpu(READ_ONCE(desc->metadata[0])));
++				if (lan_source && !lan_dsa_active) {
++					if (eth->lan_ndev)
++						zx279133_stats_rx_dropped(eth, eth->lan_ndev);
++					dev_kfree_skb_any(skb);
++					goto release_desc;
++				}
++				if (lan_dsa_active && lan_source && eth->lan_ndev) {
++					rx_ndev = eth->lan_ndev;
++					zx279133_idm_rx_prepare_dsa(skb, word1);
++				}
 +			}
 +			if (!xdp_ran && (rx_ndev->features & NETIF_F_RXCSUM) &&
-+			    zx279133_idm_rx_parsed(word1, lan_source) &&
++			    zx279133_idm_rx_parsed(eth, word1, lan_source) &&
 +			    zx279133_idm_rx_l4_valid(skb)) {
 +				skb->ip_summed = CHECKSUM_UNNECESSARY;
 +				u64_stats_inc(&stats->rx_hw_csum_packets);
@@ -1049,7 +1117,7 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	if (READ_ONCE(eth->rx_refill_deficit) &&
 +	    READ_ONCE(eth->rx_page_map_count) < ZX279133_IDM_RX_BUFFER_COUNT &&
 +	    READ_ONCE(eth->rx_running))
-+		mod_delayed_work(system_wq, &eth->rx_refill_work,
++		mod_delayed_work(system_dfl_wq, &eth->rx_refill_work,
 +				 msecs_to_jiffies(ZX279133_RX_REFILL_RETRY_MS));
 +
 +	u64_stats_add(&stats->rx_napi_work, work);
@@ -1130,8 +1198,15 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +			continue;
 +		if (entry->xsk)
 +			xsk_buff_free(entry->xdp);
-+		else
++		else if (likely(zx279133_rx_page_is_ours(eth, entry->page)) &&
++			 zx279133_idm_rx_page_key(
++				 page_pool_get_dma_addr(entry->page) +
++				 ZX279133_IDM_RX_PAYLOAD_OFFSET) == entry->key)
 +			zx279133_rx_recycle_page(entry->page);
++		else
++			netdev_err_once(eth->ndev,
++					"skipped stale RX page on teardown (slot=%u key=%#x)\n",
++					i, entry->key);
 +		entry->page = NULL;
 +		entry->key = 0;
 +		entry->xsk = false;
@@ -1245,15 +1320,19 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +			&tx->slots[tx->consumer];
 +
 +		if (slot->skb) {
-+			struct net_device *ndev = slot->ndev ?: eth->ndev;
++			struct net_device *ndev = slot->ndev;
 +			unsigned int owner = ndev != eth->ndev;
 +
 +			if (slot->dma_mapped)
 +				dma_unmap_single(eth->dev, slot->dma, slot->len,
 +						 DMA_TO_DEVICE);
-+			dev_sw_netstats_tx_add(ndev, 1, slot->len);
-+			bytes[owner] += slot->len;
-+			packets[owner]++;
++			if (ndev) {
++				dev_sw_netstats_tx_add(ndev, 1, slot->len);
++				netdev_tx_completed_queue(netdev_get_tx_queue(ndev, queue),
++							  1, slot->len);
++				bytes[owner] += slot->len;
++				packets[owner]++;
++			}
 +			dev_consume_skb_any(slot->skb);
 +		} else if (slot->xdpf) {
 +			if (slot->dma_mapped)
@@ -1274,19 +1353,15 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +		tx->pending--;
 +	}
 +
-+	/* BQL requires one completion report per reclaim round, not per skb. */
-+	if (packets[0])
-+		netdev_tx_completed_queue(netdev_get_tx_queue(eth->ndev, queue),
-+					  packets[0], bytes[0]);
-+	if (packets[1])
-+		netdev_tx_completed_queue(netdev_get_tx_queue(eth->lan_ndev, queue),
-+					  packets[1], bytes[1]);
 +	tx->completed += reclaimed;
 +	if (xsk_completed)
 +		xsk_tx_completed(eth->xsk_pool, xsk_completed);
 +
 +	if (!READ_ONCE(eth->tx_stopping) &&
 +	    tx->pending < ZX279133_IDM_TX_DEPTH - 1) {
++		struct net_device *pon = READ_ONCE(eth->pon_ndev);
++		int p;
++
 +		if (__netif_subqueue_stopped(eth->ndev, queue))
 +			netif_wake_subqueue(eth->ndev, queue);
 +		if ((READ_ONCE(eth->datapath_users) &
@@ -1295,6 +1370,17 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +		    netif_running(eth->lan_ndev) &&
 +		    __netif_subqueue_stopped(eth->lan_ndev, queue))
 +			netif_wake_subqueue(eth->lan_ndev, queue);
++		if (pon && queue < pon->num_tx_queues && netif_running(pon) &&
++		    __netif_subqueue_stopped(pon, queue))
++			netif_wake_subqueue(pon, queue);
++		for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
++			struct net_device *pdev = READ_ONCE(eth->phys_ports[p].ndev);
++
++			if (pdev && queue < pdev->num_tx_queues &&
++			    netif_running(pdev) &&
++			    __netif_subqueue_stopped(pdev, queue))
++				netif_wake_subqueue(pdev, queue);
++		}
 +	}
 +
 +	return reclaimed;
@@ -1331,7 +1417,7 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	zx279133_xsk_tx(eth);
 +
 +	if (rearm && !READ_ONCE(eth->tx_stopping))
-+		mod_delayed_work(system_wq, &eth->tx_reclaim_work,
++		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
 +				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
 +}
 +
@@ -1472,6 +1558,10 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +
 +	eth->idm_tx_base_saved = readl(eth->base + ZX279133_IDM_BASE +
 +					ZX279133_IDM_TX_BASE);
++	eth->omci_tx_done = readl(eth->base + ZX279133_IDM_BASE +
++				  zx279133_idm_tx_done_reg(0)) & 0xffff;
++	eth->omci_tx_sub = eth->omci_tx_done;
++	eth->omci_tx_prod = eth->omci_tx_done & (ZX279133_IDM_TX_DEPTH - 1);
 +	for (i = 0; i < ZX279133_CPU_TX_QUEUES; i++) {
 +		struct zx279133_tx_ring *tx = &eth->tx[i];
 +
@@ -1484,8 +1574,21 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +		tx->notify_pending = 0;
 +		memset(tx->slots, 0, sizeof(*tx->slots) * ZX279133_IDM_TX_DEPTH);
 +		netdev_tx_reset_queue(netdev_get_tx_queue(eth->ndev, i));
-+		if (eth->lan_ndev)
++		if (eth->lan_ndev && i < eth->lan_ndev->num_tx_queues)
 +			netdev_tx_reset_queue(netdev_get_tx_queue(eth->lan_ndev, i));
++		{
++			struct net_device *pon = READ_ONCE(eth->pon_ndev);
++			int p;
++
++			if (pon && i < pon->num_tx_queues)
++				netdev_tx_reset_queue(netdev_get_tx_queue(pon, i));
++			for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
++				struct net_device *pdev = READ_ONCE(eth->phys_ports[p].ndev);
++
++				if (pdev && i < pdev->num_tx_queues)
++					netdev_tx_reset_queue(netdev_get_tx_queue(pdev, i));
++			}
++		}
 +	}
 +	zx279133_idm_tx_configure(eth);
 +	writel(lower_32_bits(eth->tx_descs_dma),
@@ -1523,15 +1626,24 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +		spin_unlock_bh(&eth->tx_lock);
 +
 +		if (owner.skb) {
-+			struct net_device *ndev = owner.ndev ?: eth->ndev;
-+			unsigned int dev = ndev != eth->ndev;
++			struct net_device *ndev = owner.ndev;
 +
 +			if (owner.dma_mapped)
 +				dma_unmap_single(eth->dev, owner.dma, owner.len,
 +						 DMA_TO_DEVICE);
-+			zx279133_stats_tx_dropped(eth, ndev);
-+			completed_packets[dev]++;
-+			completed_bytes[dev] += owner.len;
++			if (ndev) {
++				zx279133_stats_tx_dropped(eth, ndev);
++				if (ndev == eth->ndev) {
++					completed_packets[0]++;
++					completed_bytes[0] += owner.len;
++				} else if (eth->lan_ndev && ndev == eth->lan_ndev) {
++					completed_packets[1]++;
++					completed_bytes[1] += owner.len;
++				} else if (queue < ndev->num_tx_queues) {
++					netdev_tx_completed_queue(netdev_get_tx_queue(ndev, queue),
++								  1, owner.len);
++				}
++			}
 +			dev_kfree_skb_any(owner.skb);
 +		} else if (owner.xdpf) {
 +			if (owner.dma_mapped)
@@ -1549,7 +1661,7 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	if (completed_packets[0])
 +		netdev_tx_completed_queue(netdev_get_tx_queue(eth->ndev, queue),
 +					  completed_packets[0], completed_bytes[0]);
-+	if (completed_packets[1])
++	if (completed_packets[1] && eth->lan_ndev)
 +		netdev_tx_completed_queue(netdev_get_tx_queue(eth->lan_ndev, queue),
 +					  completed_packets[1], completed_bytes[1]);
 +	if (xsk_completed)
@@ -1576,9 +1688,104 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +		zx279133_idm_tx_deactivate(eth);
 +	eth->tx_prepared = false;
 +}
---- /dev/null
++
++/*
++ * Hardware upstream OMCI injection via IDM TX Queue 0 on mcode_intel.bin
++ * (v0x10001.0x1, plat_132.ko:cpu_net_tx @ 0xdc04 -> PC 1 -> PC 3934..3955):
++ *  - Queue 0 occupies eth->tx_descs[0 .. ZX279133_IDM_TX_DEPTH - 1],
++ *    doorbell idm + 0x0080, completion counter idm + 0x0084;
++ *  - length_flags = (wire_len << 1) | (0x0f << 24);
++ *  - metadata[0] = ZX279133_IDM_TX_CONTROL | BIT(0) (0x00400001);
++ *  - metadata[4] = (7 << 16) | omcc_gem_id (0x00070000 | omcc_gem_id ->
++ *                  USCH Q7 -> UOPC T-CONT 0).
++ */
++int zx279133_idm_omci_xmit_ppu(struct zx279133_eth *eth, const void *data,
++			       size_t len, u16 omcc_gem_id, bool add_ppu_hdr)
++{
++	void __iomem *idm;
++	struct zx279133_idm_desc *desc;
++	dma_addr_t slot_dma;
++	size_t total_len, wire_len;
++	u8 *slot_buf;
++	u16 done, slot_idx;
++
++	if (!eth || !data || len < 14 || len > 1984)
++		return -EINVAL;
++
++	total_len = add_ppu_hdr ? (len + 16) : len;
++	if (total_len > ZX279133_OMCI_TX_BUF_SIZE)
++		return -EMSGSIZE;
++
++	idm = eth->base + ZX279133_IDM_BASE;
++	spin_lock_bh(&eth->tx_lock);
++	if (!eth->tx_prepared || READ_ONCE(eth->tx_stopping) ||
++	    !eth->omci_tx_buf) {
++		eth->omci_tx_drops++;
++		spin_unlock_bh(&eth->tx_lock);
++		return -ENETDOWN;
++	}
++
++	done = readl(idm + zx279133_idm_tx_done_reg(0)) & 0xffff;
++	eth->omci_tx_done = done;
++	if ((u16)(eth->omci_tx_sub - done) >= ZX279133_OMCI_TX_SLOTS) {
++		eth->omci_tx_drops++;
++		spin_unlock_bh(&eth->tx_lock);
++		return -EBUSY;
++	}
++
++	slot_idx = eth->omci_tx_prod & (ZX279133_OMCI_TX_SLOTS - 1);
++	slot_buf = eth->omci_tx_buf +
++		   (size_t)slot_idx * ZX279133_OMCI_TX_BUF_SIZE;
++	slot_dma = eth->omci_tx_dma +
++		   (dma_addr_t)slot_idx * ZX279133_OMCI_TX_BUF_SIZE;
++
++	wire_len = max_t(size_t, total_len, 15);
++	if (add_ppu_hdr) {
++		memset(slot_buf, 0, 16);
++		slot_buf[0] = 0x80;
++		slot_buf[1] = 0x81;
++		slot_buf[2] = (u8)(omcc_gem_id >> 8);
++		slot_buf[3] = (u8)(omcc_gem_id & 0xff);
++		memcpy(slot_buf + 16, data, len);
++	} else {
++		memcpy(slot_buf, data, len);
++	}
++	if (wire_len > total_len)
++		memset(slot_buf + total_len, 0, wire_len - total_len);
++
++	/*
++	 * mcode_intel.bin (v0x10001.0x1, plat_132.ko:cpu_net_tx @ 0xdc04):
++	 * bare-OMCI frames entering PC 1 -> PC 3934..3955 require metadata[4]
++	 * bits [31:25] = 0 (0x00070000 | omcc_gem_id), NOT mcode_133.bin's
++	 * 0x1e070000 | omcc_gem_id which corrupts spr[10]/spr[23] at PC 3948.
++	 */
++	desc = &eth->tx_descs[eth->omci_tx_prod];
++	memset(desc, 0, sizeof(*desc));
++	desc->address = cpu_to_le32(lower_32_bits(slot_dma));
++	desc->length_flags = cpu_to_le32(((u32)wire_len << 1) |
++					 (add_ppu_hdr ? BIT(15) :
++					  ((u32)zx279133_tx_selector << 24)));
++	desc->metadata[0] = cpu_to_le32(ZX279133_IDM_TX_CONTROL |
++					(add_ppu_hdr ? 0U : BIT(0)));
++	desc->metadata[4] = cpu_to_le32((add_ppu_hdr ?
++					 ((u32)zx279133_tx_selector << 25) : 0U) |
++					(7U << 16) | (omcc_gem_id & 0xffffU));
++
++	eth->omci_tx_prod = (eth->omci_tx_prod + 1) &
++			    (ZX279133_IDM_TX_DEPTH - 1);
++	eth->omci_tx_sub++;
++	eth->omci_tx_packets++;
++
++	wmb();
++	writel(1U << ZX279133_IDM_TX_DOORBELL_COUNT_SHIFT,
++	       idm + zx279133_idm_tx_doorbell_reg(0));
++	spin_unlock_bh(&eth->tx_lock);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279133_idm_omci_xmit_ppu);
+--- a/drivers/net/ethernet/zte/zx279133-mac.c
 +++ b/drivers/net/ethernet/zte/zx279133-mac.c
-@@ -0,0 +1,692 @@
+@@ -0,0 +1,887 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
@@ -1592,6 +1799,32 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +#include <linux/phylink.h>
 +
 +#include "zx279133.h"
++
++static inline u32 zx279133_xmac_base(struct zx279133_eth *eth)
++{
++	return eth->primary_xmac_index == 0 ? ZX279133_XMAC0_BASE :
++					      ZX279133_XMAC1_BASE;
++}
++
++static inline u32 zx279133_xmac_reset_mask(struct zx279133_eth *eth)
++{
++	return eth->primary_xmac_index == 0 ? BIT(10) : BIT(11);
++}
++
++static inline u32 zx279133_xmac_sopc_ready_reg(struct zx279133_eth *eth)
++{
++	return eth->primary_xmac_index == 0 ? 0x342a4 : 0x342a8;
++}
++
++static inline u32 zx279133_xmac_sopc_send_reg(struct zx279133_eth *eth)
++{
++	return eth->primary_xmac_index == 0 ? 0x342c0 : 0x342c4;
++}
++
++static inline u32 zx279133_xmac_sopc_duplex_mask(struct zx279133_eth *eth)
++{
++	return eth->primary_xmac_index == 0 ? BIT(4) : BIT(5);
++}
 +
 +static struct phylink_pcs *
 +zx279133_mac_select_pcs(struct phylink_config *config,
@@ -1609,7 +1842,7 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +
 +void zx279133_xmac_set_enabled(struct zx279133_eth *eth, bool enabled)
 +{
-+	void __iomem *xmac = eth->base + ZX279133_XMAC1_BASE;
++	void __iomem *xmac = eth->base + zx279133_xmac_base(eth);
 +	u32 value;
 +
 +	value = readl(xmac + ZX279133_XMAC_RX_CTRL);
@@ -1701,25 +1934,43 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +}
 +
 +static int zx279133_xpcs_apply_sgmii_vend2(struct zx279133_eth *eth,
-+					   int duplex)
++					   int speed, int duplex,
++					   bool sgmii_an)
 +{
-+	u32 bmcr = BMCR_ANENABLE | BMCR_SPEED1000;
++	u32 an_ctrl = ZX279133_XPCS_SGMII_LINK_STS |
++		      FIELD_PREP(ZX279133_XPCS_PCS_MODE_MASK, 2);
++	u32 dig_ctrl1 = 0x2000;
++	u32 bmcr = 0;
 +	int ret;
++
++	switch (speed) {
++	case SPEED_1000:
++		bmcr |= BMCR_SPEED1000;
++		break;
++	case SPEED_100:
++		bmcr |= BMCR_SPEED100;
++		break;
++	case SPEED_10:
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
 +
 +	if (duplex != DUPLEX_HALF)
 +		bmcr |= BMCR_FULLDPLX;
++	if (sgmii_an) {
++		an_ctrl |= ZX279133_XPCS_AN_INTR_EN;
++		dig_ctrl1 |= ZX279133_XPCS_MAC_AUTO_SW;
++		bmcr |= BMCR_ANENABLE;
++	}
 +
 +	ret = zx279133_xpcs_write(eth, MDIO_MMD_VEND2,
-+				  ZX279133_XPCS_VR_MII_AN_CTRL,
-+				 ZX279133_XPCS_SGMII_LINK_STS |
-+				 ZX279133_XPCS_AN_INTR_EN |
-+				 FIELD_PREP(ZX279133_XPCS_PCS_MODE_MASK, 2));
++				  ZX279133_XPCS_VR_MII_AN_CTRL, an_ctrl);
 +	if (ret)
 +		return ret;
 +
 +	ret = zx279133_xpcs_write(eth, MDIO_MMD_VEND2,
-+				  ZX279133_XPCS_VR_MII_DIG_CTRL1,
-+				 0x2000 | ZX279133_XPCS_MAC_AUTO_SW);
++				  ZX279133_XPCS_VR_MII_DIG_CTRL1, dig_ctrl1);
 +	if (ret)
 +		return ret;
 +
@@ -1991,7 +2242,7 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +static void zx279133_xmac_program(struct zx279133_eth *eth, u32 speed_code,
 +				  int duplex)
 +{
-+	void __iomem *xmac = eth->base + ZX279133_XMAC1_BASE;
++	void __iomem *xmac = eth->base + zx279133_xmac_base(eth);
 +	u32 value;
 +
 +	writel(0x00010000, xmac + ZX279133_XMAC_TX_CTRL);
@@ -2025,7 +2276,7 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +static void zx279133_xmac_set_pause(struct zx279133_eth *eth,
 +				    bool tx_pause, bool rx_pause)
 +{
-+	void __iomem *xmac = eth->base + ZX279133_XMAC1_BASE;
++	void __iomem *xmac = eth->base + zx279133_xmac_base(eth);
 +	u32 flow;
 +
 +	flow = readl(xmac + ZX279133_XMAC_FLOW_CTRL);
@@ -2051,27 +2302,28 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +{
 +	void __iomem *reset = eth->base + ZX279133_SYS_SOFT_RESET;
 +	bool counting;
++	u32 mask = zx279133_xmac_reset_mask(eth);
 +	u32 value;
 +
 +	counting = zx279133_xmac_stats_stop(eth);
 +	/* smac_reset(): preserve the shared reset word and pulse XMAC1 only. */
 +	value = readl(reset);
-+	writel(value & ~ZX279133_XMAC_RESET_MASK, reset);
++	writel(value & ~mask, reset);
 +	/* Vendor smac_reset(): __const_udelay(1718000) ~= 1.718 ms. */
 +	usleep_range(1718, 1818);
-+	writel(value | ZX279133_XMAC_RESET_MASK, reset);
++	writel(value | mask, reset);
 +	if (counting)
 +		zx279133_xmac_stats_start(eth);
 +}
 +
 +static int zx279133_xmac_2500basex_init(struct zx279133_eth *eth)
 +{
-+	u32 value;
++	u32 gate, value;
 +	int ret;
 +
 +	/* xmac_init_by_work_mode(4): reset/configure, then publish SOPC. */
 +	zx279133_xmac_set_enabled(eth, false);
-+	writel(0, eth->base + ZX279133_XMAC1_SOPC_SEND_ENABLE);
++	writel(0, eth->base + zx279133_xmac_sopc_send_reg(eth));
 +
 +	ret = zx279133_xpcs_init(eth);
 +	if (ret)
@@ -2085,20 +2337,27 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +		return ret;
 +
 +	zx279133_xmac_program(eth, 6, DUPLEX_FULL);
++	gate = readl(eth->base + 0x00b8);
++	if (gate & BIT(4))
++		writel(gate & ~BIT(4), eth->base + 0x00b8);
 +	value = readl(eth->base + 0x343f0);
-+	writel(value & ~ZX279133_XMAC1_SOPC_DUPLEX_MASK,
++	writel(value & ~zx279133_xmac_sopc_duplex_mask(eth),
 +	       eth->base + 0x343f0);
++	readl_poll_timeout(eth->base + zx279133_xmac_sopc_ready_reg(eth),
++			   value, value & BIT(0), 100, 10000);
 +	usleep_range(4295, 4395);
-+	writel(1, eth->base + ZX279133_XMAC1_SOPC_SEND_ENABLE);
++	writel(1, eth->base + zx279133_xmac_sopc_send_reg(eth));
++	if (gate & BIT(4))
++		writel(gate, eth->base + 0x00b8);
 +	zx279133_xmac_set_enabled(eth, true);
 +
 +	return 0;
 +}
 +
 +static int zx279133_xmac_sgmii_init(struct zx279133_eth *eth, int speed,
-+				    int duplex)
++				    int duplex, bool sgmii_an)
 +{
-+	u32 value;
++	u32 gate, value;
 +	u32 speed_code;
 +	int ret;
 +
@@ -2108,7 +2367,7 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +
 +	/* xmac_init_by_work_mode(3): reset/configure, then publish SOPC enable. */
 +	zx279133_xmac_set_enabled(eth, false);
-+	writel(0, eth->base + ZX279133_XMAC1_SOPC_SEND_ENABLE);
++	writel(0, eth->base + zx279133_xmac_sopc_send_reg(eth));
 +	zx279133_xmac_reset(eth);
 +
 +	ret = zx279133_xpcs_sgmii_quirk(eth);
@@ -2121,22 +2380,29 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +
 +	zx279133_xmac_program(eth, speed_code, duplex);
 +
++	gate = readl(eth->base + 0x00b8);
++	if (gate & BIT(4))
++		writel(gate & ~BIT(4), eth->base + 0x00b8);
 +	value = readl(eth->base + 0x343f0);
 +	if (duplex == DUPLEX_HALF)
-+		writel(value | ZX279133_XMAC1_SOPC_DUPLEX_MASK,
++		writel(value | zx279133_xmac_sopc_duplex_mask(eth),
 +		       eth->base + 0x343f0);
 +	else
-+		writel(value & ~ZX279133_XMAC1_SOPC_DUPLEX_MASK,
++		writel(value & ~zx279133_xmac_sopc_duplex_mask(eth),
 +		       eth->base + 0x343f0);
++	readl_poll_timeout(eth->base + zx279133_xmac_sopc_ready_reg(eth),
++			   value, value & BIT(0), 100, 10000);
 +	/* Vendor xmac_init_by_work_mode(): __const_udelay(4295000). */
 +	usleep_range(4295, 4395);
-+	writel(1, eth->base + ZX279133_XMAC1_SOPC_SEND_ENABLE);
++	writel(1, eth->base + zx279133_xmac_sopc_send_reg(eth));
++	if (gate & BIT(4))
++		writel(gate, eth->base + 0x00b8);
 +	zx279133_xmac_set_enabled(eth, true);
 +	/* Re-apply after XMAC/SOPC; C45 AN bits are otherwise lost. */
-+	ret = zx279133_xpcs_apply_sgmii_vend2(eth, duplex);
++	ret = zx279133_xpcs_apply_sgmii_vend2(eth, speed, duplex, sgmii_an);
 +	if (ret) {
 +		zx279133_xmac_set_enabled(eth, false);
-+		writel(0, eth->base + ZX279133_XMAC1_SOPC_SEND_ENABLE);
++		writel(0, eth->base + zx279133_xmac_sopc_send_reg(eth));
 +		return ret;
 +	}
 +
@@ -2192,7 +2458,16 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +			goto out_unlock;
 +		}
 +
-+		ret = zx279133_xmac_sgmii_init(eth, speed, duplex);
++		/*
++		 * PHYs implementing config_inband() (e.g. GPY211C, RTL8221B)
++		 * disable SGMII in-band AN under MLO_AN_PHY; match their
++		 * polarity on XPCS while keeping AN enabled for PHYs without
++		 * config_inband() (e.g. SR1010 ZX279051) or MLO_AN_INBAND.
++		 */
++		ret = zx279133_xmac_sgmii_init(eth, speed, duplex,
++					       phylink_autoneg_inband(mode) ||
++					       !(phy && phy->drv &&
++						 phy->drv->config_inband));
 +		if (ret) {
 +			dev_err(eth->dev,
 +				"SGMII XMAC initialization failed: %d\n", ret);
@@ -2216,27 +2491,154 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +
 +	zx279133_xmac_set_pause(eth, tx_pause, rx_pause);
 +
-+	if (zx279133_wan_port_bringup(eth))
++	if (!eth->multi_port_mode && zx279133_wan_port_bringup(eth))
 +		dev_err(eth->dev, "WAN port bring-up failed\n");
 +
 +out_unlock:
 +	mutex_unlock(&eth->xmac_lock);
 +}
 +
++/*
++ * Exact vendor SMAC0..3 initialization recovered from SG351 np_133.ko:
++ * - zte_gephy_set_ref_clk_25M (0x1db14): base + 0x200018 |= BIT(12)
++ * - nppt_smac_set_uni_mode (0xd068): base + 0x14 + 4*idx &= ~GENMASK(25, 23)
++ * - greg_smac_mask_runt_err (0xd018): base + 0x34 + 4*idx &= ~BIT(18)
++ * - nppt_smac_init (0xda1c), nppt_smac_config_speed_duplex (0xd330),
++ *   nppt_smac_enable (0xd1c4), smac_reset (0xd29c), cf8c (0xcf8c).
++ */
++void zx279133_smac_init(struct zx279133_eth *eth, unsigned int smac_idx)
++{
++	void __iomem *smac = eth->base + ZX279133_SMAC_BASE(smac_idx);
++	void __iomem *reset = eth->base + ZX279133_SYS_SOFT_RESET;
++	void __iomem *uni_reg = eth->base + 0x0014 + 4 * smac_idx;
++	void __iomem *runt_reg = eth->base + 0x0034 + 4 * smac_idx;
++	u32 val;
++
++	/* Ensure 25MHz reference clock is enabled for internal GEPHYs */
++	val = readl(eth->base + ZX279133_GEPHY_REFCLK_REG);
++	writel(val | ZX279133_GEPHY_REFCLK_25M,
++	       eth->base + ZX279133_GEPHY_REFCLK_REG);
++
++	/* nppt_smac_set_uni_mode(smac_idx, 0) */
++	val = readl(uni_reg);
++	writel(val & ~GENMASK(25, 23), uni_reg);
++
++	/* greg_smac_mask_runt_err(smac_idx, 0) */
++	val = readl(runt_reg);
++	if (!val)
++		val = 0x01010080;
++	writel(val & ~BIT(18), runt_reg);
++
++	/* Disable SOPC auto gate (0x00b8 BIT(4) = 0) */
++	val = readl(eth->base + 0x00b8);
++	writel(val & ~BIT(4), eth->base + 0x00b8);
++
++	/* Disable SOPC send and SMAC TX/RX (BIT(0) | BIT(1)) */
++	writel(0, eth->base + ZX279133_SMAC_SOPC_SEND_ENABLE(smac_idx));
++	writel(0x00ba2200, smac + 0x0000);
++
++	/* Pulse SMAC reset bit BIT(smac_idx) in 0x2c0004 */
++	val = readl(reset);
++	writel(val & ~ZX279133_SMAC_RESET_BIT(smac_idx), reset);
++	usleep_range(1718, 1818);
++	writel(val | ZX279133_SMAC_RESET_BIT(smac_idx), reset);
++
++	/* Vendor sub-register initialization from nppt_smac_init(0xda1c) */
++	writel(0x00003fff, smac + 0x0004);
++	writel(0x80000001, smac + 0x0008);
++	writel(0xffff0006, smac + 0x0018);
++	writel(0x00011200, smac + 0x00e0);
++	writel(readl(smac + 0x0b00) | BIT(9), smac + 0x0b00);
++	writel(readl(smac + 0x0d00) | BIT(1), smac + 0x0d00);
++	writel(readl(smac + 0x0d30) | BIT(5), smac + 0x0d30);
++
++	/* Re-enable SOPC auto gate */
++	val = readl(eth->base + 0x00b8);
++	writel(val | BIT(4), eth->base + 0x00b8);
++}
++
++void zx279133_smac_link_up(struct zx279133_eth *eth, unsigned int smac_idx,
++			   int speed, int duplex)
++{
++	void __iomem *smac = eth->base + ZX279133_SMAC_BASE(smac_idx);
++	u32 conf = 0x00fa2203; /* Includes RX_EN (BIT 0) | TX_EN (BIT 1) */
++	u32 val;
++
++	zx279133_smac_init(eth, smac_idx);
++
++	/* Disable SOPC auto gate while updating speed/duplex & SOPC state */
++	val = readl(eth->base + 0x00b8);
++	writel(val & ~BIT(4), eth->base + 0x00b8);
++
++	/*
++	 * Vendor nppt_smac_config_speed_duplex(0xd330):
++	 * BIT(15) = PS (0: GMII 1000M, 1: MII 10/100M)
++	 * BIT(14) = FES (0: 10M, 1: 100M)
++	 * BIT(13) = Full Duplex (1: Full, 0: Half)
++	 * BIT(0) | BIT(1) = RX_EN | TX_EN
++	 */
++	if (speed == SPEED_1000) {
++		if (duplex == DUPLEX_FULL)
++			conf = (conf & ~0x8000) | 0x2000;
++		else
++			conf = conf & ~0xa000;
++	} else if (speed == SPEED_100) {
++		if (duplex == DUPLEX_FULL)
++			conf |= 0xe000;
++		else
++			conf = (conf & ~0x2000) | 0xc000;
++	} else {
++		if (duplex == DUPLEX_FULL)
++			conf = (conf & ~0x4000) | 0xa000;
++		else
++			conf = (conf & ~0x6000) | 0x8000;
++	}
++
++	writel(conf, smac + 0x0000);
++
++	/* Update SOPC duplex in 0x343f0 (0 = Full, 1 = Half) */
++	val = readl(eth->base + 0x343f0);
++	if (duplex == DUPLEX_HALF)
++		val |= ZX279133_SMAC_SOPC_DUPLEX_BIT(smac_idx);
++	else
++		val &= ~ZX279133_SMAC_SOPC_DUPLEX_BIT(smac_idx);
++	writel(val, eth->base + 0x343f0);
++
++	/* Poll SOPC ready at 0x34294 + 4*smac_idx, then enable SOPC send */
++	readl_poll_timeout(eth->base + ZX279133_SMAC_SOPC_READY(smac_idx),
++			   val, val & BIT(0), 100, 10000);
++	usleep_range(4295, 4395);
++	writel(1, eth->base + ZX279133_SMAC_SOPC_SEND_ENABLE(smac_idx));
++
++	/* Re-enable SOPC auto gate */
++	val = readl(eth->base + 0x00b8);
++	writel(val | BIT(4), eth->base + 0x00b8);
++}
++
++void zx279133_smac_link_down(struct zx279133_eth *eth, unsigned int smac_idx)
++{
++	void __iomem *smac = eth->base + ZX279133_SMAC_BASE(smac_idx);
++	u32 val;
++
++	writel(0, eth->base + ZX279133_SMAC_SOPC_SEND_ENABLE(smac_idx));
++	val = readl(smac + 0x0000);
++	writel(val & ~(BIT(0) | BIT(1)), smac + 0x0000);
++}
++
++
 +static void zx279133_mac_disable_tx_lpi(struct phylink_config *config)
 +{
 +	struct zx279133_eth *eth = container_of(config, struct zx279133_eth,
 +					       phylink_config);
++	void __iomem *xmac = eth->base + zx279133_xmac_base(eth);
 +	u32 val;
 +
-+	/* XMAC1 programming recovered from factory xmac_eee_conf(1, enable). */
++	/* XMAC programming recovered from factory xmac_eee_conf(idx, enable). */
 +	mutex_lock(&eth->xmac_lock);
-+	val = readl(eth->base + ZX279133_XMAC1_EEE_CTRL);
-+	writel(val & ~ZX279133_XMAC_EEE_ENABLE_MASK,
-+	       eth->base + ZX279133_XMAC1_EEE_CTRL);
-+	writel(readl(eth->base + ZX279133_XMAC1_EEE_TIMER) &
-+	       ~ZX279133_XMAC_EEE_TIMER_ENABLE,
-+	       eth->base + ZX279133_XMAC1_EEE_TIMER);
++	val = readl(xmac + 0x0340);
++	writel(val & ~ZX279133_XMAC_EEE_ENABLE_MASK, xmac + 0x0340);
++	writel(readl(xmac + 0x0350) & ~ZX279133_XMAC_EEE_TIMER_ENABLE,
++	       xmac + 0x0350);
 +	mutex_unlock(&eth->xmac_lock);
 +}
 +
@@ -2245,18 +2647,18 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +{
 +	struct zx279133_eth *eth = container_of(config, struct zx279133_eth,
 +					       phylink_config);
++	void __iomem *xmac = eth->base + zx279133_xmac_base(eth);
 +	u32 val;
 +
 +	if (timer > FIELD_MAX(ZX279133_XMAC_EEE_TIMER_MASK))
 +		return -EINVAL;
 +
 +	mutex_lock(&eth->xmac_lock);
-+	val = readl(eth->base + ZX279133_XMAC1_EEE_CTRL);
-+	writel(val | ZX279133_XMAC_EEE_ENABLE_MASK,
-+	       eth->base + ZX279133_XMAC1_EEE_CTRL);
++	val = readl(xmac + 0x0340);
++	writel(val | ZX279133_XMAC_EEE_ENABLE_MASK, xmac + 0x0340);
 +	writel(FIELD_PREP(ZX279133_XMAC_EEE_TIMER_MASK, timer) |
 +	       ZX279133_XMAC_EEE_TIMER_ENABLE,
-+	       eth->base + ZX279133_XMAC1_EEE_TIMER);
++	       xmac + 0x0350);
 +	mutex_unlock(&eth->xmac_lock);
 +	return 0;
 +}
@@ -2271,9 +2673,9 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	.mac_disable_tx_lpi = zx279133_mac_disable_tx_lpi,
 +	.mac_enable_tx_lpi = zx279133_mac_enable_tx_lpi,
 +};
---- /dev/null
+--- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -0,0 +1,767 @@
+@@ -0,0 +1,866 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
@@ -2480,6 +2882,25 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	eth->serdes_interface = eth->host_interface;
 +	usleep_range(2000, 2500);
 +	eth->hardware_prepared = true;
++	if (eth->multi_port_mode) {
++		int p;
++		u32 val = readl(eth->base + ZX279133_GEPHY_REFCLK_REG);
++
++		writel(val | ZX279133_GEPHY_REFCLK_25M,
++		       eth->base + ZX279133_GEPHY_REFCLK_REG);
++		for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
++			u8 mac_idx = eth->phys_ports[p].mac_index;
++
++			if (!READ_ONCE(eth->phys_ports[p].ndev))
++				continue;
++			if (eth->phys_ports[p].link_up)
++				zx279133_smac_link_up(eth, mac_idx,
++						      eth->phys_ports[p].speed,
++						      eth->phys_ports[p].duplex);
++			else
++				zx279133_smac_init(eth, mac_idx);
++		}
++	}
 +	zx279133_xmac_stats_start(eth);
 +	zx279133_ptp_start(eth);
 +
@@ -2541,6 +2962,14 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	cancel_delayed_work_sync(&eth->xmac_stats_work);
 +}
 +
++static void zx279133_idm_works_cancel(void *data)
++{
++	struct zx279133_eth *eth = data;
++
++	cancel_delayed_work_sync(&eth->tx_reclaim_work);
++	cancel_delayed_work_sync(&eth->rx_refill_work);
++}
++
 +static int zx279133_eth_probe(struct platform_device *pdev)
 +{
 +	struct device *dev = &pdev->dev;
@@ -2562,6 +2991,15 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +		return -ENOMEM;
 +
 +	SET_NETDEV_DEV(ndev, dev);
++	{
++		const char *nppt_label = NULL;
++
++		if (dev->of_node &&
++		    !of_property_read_string(dev->of_node, "label", &nppt_label) &&
++		    nppt_label && nppt_label[0] && dev_valid_name(nppt_label) &&
++		    !strchr(nppt_label, '%'))
++			strscpy(ndev->name, nppt_label, IFNAMSIZ);
++	}
 +	/* Normal completion is interrupt/NAPI driven; one second keeps a lost
 +	 * completion interrupt below common protocol retry timeouts.
 +	 */
@@ -2569,6 +3007,37 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	eth = netdev_priv(ndev);
 +	eth->dev = dev;
 +	eth->ndev = ndev;
++
++	{
++		struct device_node *ge_np =
++			of_get_child_by_name(dev->of_node, "ge-ports");
++
++		if (!ge_np)
++			ge_np = of_get_child_by_name(dev->of_node,
++						     "sg351-ge-ports");
++		if (ge_np ||
++		    of_property_read_bool(dev->of_node, "zte,direct-multi-port")) {
++			u32 prop_val;
++
++			of_node_put(ge_np);
++			eth->multi_port_mode = true;
++			eth->primary_xmac_index = 0;
++			eth->primary_hw_port = 5;
++			if (!of_property_read_u32(dev->of_node,
++						  "zte,primary-xmac", &prop_val))
++				eth->primary_xmac_index = prop_val;
++			if (!of_property_read_u32(dev->of_node,
++						  "zte,primary-hw-port", &prop_val))
++				eth->primary_hw_port = prop_val;
++		} else {
++			eth->primary_xmac_index = 1;
++			eth->primary_hw_port = 6;
++		}
++	}
++	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++)
++		zx279133_netdev_stats_init(&eth->phys_ports[i].stats);
++	zx279133_netdev_stats_init(&eth->pon_stats);
++
 +	dev_info(dev, "NPU probe: begin\n");
 +	ndev->tstats = devm_netdev_alloc_pcpu_stats(dev,
 +						    struct pcpu_sw_netstats);
@@ -2645,15 +3114,30 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	if (bmu_rmem->size < ZX279133_BMU_REQUIRED_SIZE)
 +		return dev_err_probe(dev, -EINVAL,
 +				     "BMU reserved memory is too small\n");
-+	if (upper_32_bits(bmu_rmem->base + ZX279133_BMU_REQUIRED_SIZE - 1))
-+		return dev_err_probe(dev, -ERANGE,
-+				     "BMU reserved memory exceeds 32-bit DMA range\n");
-+	eth->bmu_base = bmu_rmem->base;
-+	eth->bmu_size = bmu_rmem->size;
-+	eth->bmu_mem = devm_ioremap_wc(dev, eth->bmu_base, eth->bmu_size);
-+	if (!eth->bmu_mem)
-+		return dev_err_probe(dev, -ENOMEM,
-+				     "failed to map BMU reserved memory\n");
++	{
++		phys_addr_t bmu_used_size;
++
++		if (bmu_rmem->size >= ZX279133_BMU_ONU_REQUIRED_SIZE) {
++			eth->bmu_normal_count = ZX279133_BMU_ONU_NORMAL_COUNT;
++			bmu_used_size = ZX279133_BMU_ONU_REQUIRED_SIZE;
++		} else {
++			eth->bmu_normal_count = ZX279133_BMU_NORMAL_COUNT;
++			bmu_used_size = ZX279133_BMU_REQUIRED_SIZE;
++		}
++		if (bmu_rmem->base > U32_MAX ||
++		    bmu_used_size - 1 > U32_MAX - bmu_rmem->base)
++			return dev_err_probe(dev, -ERANGE,
++					     "BMU reserved memory exceeds 32-bit DMA range\n");
++		eth->bmu_base = bmu_rmem->base;
++		eth->bmu_size = bmu_rmem->size;
++		eth->bmu_mem = devm_ioremap_wc(dev, eth->bmu_base,
++					       bmu_used_size);
++		if (!eth->bmu_mem)
++			return dev_err_probe(dev, -ENOMEM,
++					     "failed to map BMU reserved memory\n");
++		dev_info(dev, "BMU normal buffers: %u (reserved %pa bytes)\n",
++			 eth->bmu_normal_count, &eth->bmu_size);
++	}
 +
 +	se_hash_np = of_parse_phandle(dev->of_node, "memory-region", 1);
 +	if (!se_hash_np)
@@ -2724,6 +3208,8 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +		size_t rx_normal_bp_size = ZX279133_IDM_FREE_RING_SIZE;
 +		size_t tx_descs_size = sizeof(*eth->tx_descs) *
 +			ZX279133_IDM_TX_QUEUES * ZX279133_IDM_TX_DEPTH;
++		size_t omci_tx_size = ZX279133_OMCI_TX_SLOTS *
++			ZX279133_OMCI_TX_BUF_SIZE;
 +
 +		eth->rx_descs = dmam_alloc_coherent(dev, rx_descs_size,
 +						    &eth->rx_descs_dma,
@@ -2752,6 +3238,15 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +		if (upper_32_bits(eth->tx_descs_dma + tx_descs_size - 1))
 +			return dev_err_probe(dev, -ERANGE,
 +					     "TX coherent descriptor ring is above 4GiB\n");
++
++		eth->omci_tx_buf = dmam_alloc_coherent(dev, omci_tx_size,
++						       &eth->omci_tx_dma,
++						       GFP_KERNEL);
++		if (!eth->omci_tx_buf)
++			return -ENOMEM;
++		if (upper_32_bits(eth->omci_tx_dma + omci_tx_size - 1))
++			return dev_err_probe(dev, -ERANGE,
++					     "OMCI coherent TX buffer is above 4GiB\n");
 +	}
 +	for (i = 0; i < ARRAY_SIZE(eth->irqs); i++) {
 +		eth->irqs[i] = platform_get_irq_byname(pdev, zx279133_irq_names[i]);
@@ -2856,7 +3351,10 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	ndev->hw_features |= NETIF_F_HW_TC;
 +	ndev->features |= NETIF_F_HW_TC;
 +	/* SDT0 admission must exist before the first tagged WAN packet. */
-+	ndev->features |= NETIF_F_HW_VLAN_CTAG_FILTER;
++	if (!eth->multi_port_mode) {
++		ndev->hw_features |= NETIF_F_HW_VLAN_CTAG_FILTER;
++		ndev->features |= NETIF_F_HW_VLAN_CTAG_FILTER;
++	}
 +	ndev->hw_features |= NETIF_F_RXCSUM;
 +	ndev->features |= NETIF_F_RXCSUM;
 +	ndev->vlan_features |= NETIF_F_RXCSUM;
@@ -2993,6 +3491,9 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +				       eth);
 +	if (ret)
 +		return ret;
++	ret = devm_add_action_or_reset(dev, zx279133_idm_works_cancel, eth);
++	if (ret)
++		return ret;
 +	ret = devm_register_netdev(dev, ndev);
 +	if (ret)
 +		return dev_err_probe(dev, ret, "failed to register netdev\n");
@@ -3041,12 +3542,14 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +MODULE_FIRMWARE("zte/zx279133/mcode_intel.bin");
 +MODULE_DESCRIPTION("ZTE ZX279133 NPPT Ethernet driver");
 +MODULE_LICENSE("GPL");
---- /dev/null
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
 +++ b/drivers/net/ethernet/zte/zx279133-netdev.c
-@@ -0,0 +1,2153 @@
+@@ -0,0 +1,2529 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
++#include <linux/debugfs.h>
++#include <linux/delay.h>
 +#include <linux/filter.h>
 +#include <linux/dma-mapping.h>
 +#include <linux/etherdevice.h>
@@ -3068,6 +3571,23 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +
 +#include "zx279133.h"
 +#include "zx279133-lan.h"
++
++u32 zx279133_tx_pon_control = 0x080003ff;
++EXPORT_SYMBOL_GPL(zx279133_tx_pon_control);
++module_param_named(tx_pon_control, zx279133_tx_pon_control, uint, 0644);
++
++u16 zx279133_omcc_gem_id = 0x3ff;
++EXPORT_SYMBOL_GPL(zx279133_omcc_gem_id);
++
++u32 (*zx279133_pon_tx_ctrl_hook)(const struct sk_buff *skb);
++EXPORT_SYMBOL_GPL(zx279133_pon_tx_ctrl_hook);
++
++int (*zx279133_pon_flow_gem_hook)(u16 vlan_id, u8 pcp, u16 *gem_id,
++				  u8 *tcont_idx);
++EXPORT_SYMBOL_GPL(zx279133_pon_flow_gem_hook);
++
++void (*zx279133_pon_rx_fixup_hook)(struct sk_buff *skb);
++EXPORT_SYMBOL_GPL(zx279133_pon_rx_fixup_hook);
 +
 +static int zx279133_shared_idm_prepare(struct zx279133_eth *eth)
 +{
@@ -3158,6 +3678,19 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +		netif_tx_disable(eth->ndev);
 +	if (eth->lan_ndev && netif_running(eth->lan_ndev))
 +		netif_tx_disable(eth->lan_ndev);
++	{
++		struct net_device *pon = READ_ONCE(eth->pon_ndev);
++		int p;
++
++		if (pon && netif_running(pon))
++			netif_tx_disable(pon);
++		for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
++			struct net_device *pdev = READ_ONCE(eth->phys_ports[p].ndev);
++
++			if (pdev && netif_running(pdev))
++				netif_tx_disable(pdev);
++		}
++	}
 +	cancel_delayed_work_sync(&eth->tx_reclaim_work);
 +
 +	return zx279133_idm_tx_drain(eth);
@@ -3172,7 +3705,7 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	rearm = zx279133_idm_tx_pending(eth);
 +	spin_unlock_bh(&eth->tx_lock);
 +	if (rearm)
-+		mod_delayed_work(system_wq, &eth->tx_reclaim_work,
++		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
 +				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
 +	if ((eth->datapath_users & ZX279133_DATAPATH_USER_WAN) &&
 +	    netif_running(eth->ndev))
@@ -3181,6 +3714,21 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	    eth->lan_datapath_ready && eth->lan_ndev &&
 +	    netif_running(eth->lan_ndev))
 +		netif_tx_wake_all_queues(eth->lan_ndev);
++	if (eth->multi_port_mode) {
++		struct net_device *pon = READ_ONCE(eth->pon_ndev);
++		int p;
++
++		if ((eth->datapath_users & ZX279133_DATAPATH_USER_PON) &&
++		    pon && netif_running(pon))
++			netif_tx_wake_all_queues(pon);
++		for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
++			struct net_device *pdev = READ_ONCE(eth->phys_ports[p].ndev);
++
++			if ((eth->datapath_users & ZX279133_DATAPATH_USER_PORT(p)) &&
++			    pdev && netif_running(pdev))
++				netif_tx_wake_all_queues(pdev);
++		}
++	}
 +}
 +
 +static void zx279133_shared_idm_release(struct zx279133_eth *eth,
@@ -3198,10 +3746,11 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +		 */
 +		zx279133_idm_tx_deactivate(eth);
 +		zx279133_qos_stop(eth);
-+		zx279133_hardware_unprepare(eth);
++		if (!eth->multi_port_mode)
++			zx279133_hardware_unprepare(eth);
 +	}
 +	zx279133_idm_tx_release(eth, tx_quiesced);
-+	if (tx_quiesced)
++	if (tx_quiesced && !eth->multi_port_mode)
 +		zx279133_hardware_unprepare(eth);
 +	zx279133_idm_rx_release(eth);
 +}
@@ -3219,20 +3768,30 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	}
 +	first_user = !eth->datapath_users;
 +
-+	if (first_user) {
++	if (!eth->hardware_prepared) {
 +		ret = zx279133_hardware_prepare(eth);
 +		if (ret)
 +			goto out_unlock;
++	} else {
++		zx279133_program_spa_cpu_mac(eth, ndev->dev_addr);
++		ret = zx279133_program_wanid_cpu_mac(eth, ndev->dev_addr);
++		if (ret)
++			goto out_unlock;
++		zx279133_program_spa_uc_macs(eth);
++	}
 +
-+		/* The XPCS platform runtime reference belongs to the shared
-+		 * hardware lifetime. hardware_unprepare() clears PCS bypass and
-+		 * must run before the last reference is dropped.
-+		 */
++	/* The XPCS platform runtime reference belongs to the shared
++	 * hardware lifetime. hardware_unprepare() clears PCS bypass and
++	 * must run before the last reference is dropped.
++	 */
++	if (!eth->xpcs_runtime_held) {
 +		ret = pm_runtime_resume_and_get(eth->xpcs_mdiodev->bus->parent);
 +		if (ret < 0)
 +			goto err_hardware_unprepare;
 +		eth->xpcs_runtime_held = true;
++	}
 +
++	if (!eth->tx_prepared || !eth->rx_prepared) {
 +		ret = zx279133_shared_idm_prepare(eth);
 +		if (ret)
 +			goto err_hardware_unprepare;
@@ -3243,7 +3802,7 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +		goto err_idm_abort;
 +
 +	phylink_start(eth->phylink);
-+	if (first_user)
++	if (!READ_ONCE(eth->rx_running))
 +		zx279133_shared_rx_start(eth);
 +	eth->datapath_users |= ZX279133_DATAPATH_USER_WAN;
 +	netif_tx_start_all_queues(ndev);
@@ -3255,7 +3814,7 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	if (first_user)
 +		zx279133_shared_idm_abort(eth);
 +err_hardware_unprepare:
-+	if (first_user) {
++	if (first_user && !eth->multi_port_mode) {
 +		zx279133_hardware_unprepare(eth);
 +		if (eth->xpcs_runtime_held) {
 +			pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
@@ -3315,24 +3874,27 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	bool tx_quiesced;
 +
 +	mutex_lock(&eth->datapath_lock);
-+	last_user = eth->datapath_users == ZX279133_DATAPATH_USER_WAN;
-+	if (last_user)
-+		zx279133_shared_rx_stop(eth);
-+	tx_quiesced = zx279133_shared_tx_pause(eth);
 +	phylink_stop(eth->phylink);
 +	phylink_disconnect_phy(eth->phylink);
 +	eth->datapath_users &= ~ZX279133_DATAPATH_USER_WAN;
-+	if (last_user) {
-+		zx279133_shared_idm_release(eth, ndev, tx_quiesced);
-+		if (eth->xpcs_runtime_held) {
-+			pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
-+			eth->xpcs_runtime_held = false;
++
++	if (!eth->multi_port_mode) {
++		last_user = !eth->datapath_users;
++		if (last_user)
++			zx279133_shared_rx_stop(eth);
++		tx_quiesced = zx279133_shared_tx_pause(eth);
++		if (last_user) {
++			zx279133_shared_idm_release(eth, ndev, tx_quiesced);
++			if (eth->xpcs_runtime_held) {
++				pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
++				eth->xpcs_runtime_held = false;
++			}
++		} else {
++			if (!tx_quiesced)
++				netdev_warn(ndev,
++					    "shared TX did not quiesce while LAN remains active\n");
++			zx279133_shared_tx_resume(eth);
 +		}
-+	} else {
-+		if (!tx_quiesced)
-+			netdev_warn(ndev,
-+				    "shared TX did not quiesce while LAN remains active\n");
-+		zx279133_shared_tx_resume(eth);
 +	}
 +	mutex_unlock(&eth->datapath_lock);
 +
@@ -3376,6 +3938,8 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	dma_addr_t dma;
 +	u16 producer;
 +	u8 tx_port;
++	u32 pon_ctrl = 0;
++	bool is_pon_tx = eth->multi_port_mode && ndev == eth->pon_ndev;
 +	bool arm_reclaim;
 +	bool hw_csum = false;
 +	bool sw_csum = false;
@@ -3395,7 +3959,7 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	if (skb_linearize(skb))
 +		goto drop;
 +	if (skb->ip_summed == CHECKSUM_PARTIAL) {
-+		hw_csum = zx279133_tx_hw_csum &&
++		hw_csum = !is_pon_tx && zx279133_tx_hw_csum &&
 +			skb->len >= ETH_ZLEN &&
 +			zx279133_tx_csum_supported(skb);
 +		if (!hw_csum) {
@@ -3411,7 +3975,39 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +		zx279133_stats_tx_dropped(eth, ndev);
 +		return NETDEV_TX_OK;
 +	}
-+	tx_port = ndev != hw_ndev ? ZX279133_LAN_TX_PORT : zx279133_tx_port;
++	if (eth->multi_port_mode) {
++		if (ndev == eth->ndev) {
++			tx_port = eth->primary_hw_port;
++		} else if (is_pon_tx) {
++			tx_port = 6;
++		} else {
++			int p;
++			tx_port = 4;
++			for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
++				if (eth->phys_ports[p].ndev == ndev) {
++					tx_port = eth->phys_ports[p].hw_port;
++					break;
++				}
++			}
++		}
++	} else {
++		tx_port = ndev != hw_ndev ? ZX279133_LAN_TX_PORT : zx279133_tx_port;
++	}
++
++	if (is_pon_tx) {
++		u32 (*tx_ctrl_fn)(const struct sk_buff *) =
++			READ_ONCE(zx279133_pon_tx_ctrl_hook);
++
++		if (tx_ctrl_fn) {
++			pon_ctrl = tx_ctrl_fn(skb);
++		} else {
++			pon_ctrl = READ_ONCE(zx279133_tx_pon_control);
++			if ((pon_ctrl & 0xfe000000U) == 0x08000000U ||
++			    (pon_ctrl & 0xfff80000U) == 0x1e080000U)
++				pon_ctrl = (pon_ctrl & ~0x00070000U) |
++					   ((skb->priority & 7U) << 16);
++		}
++	}
 +
 +	dma = dma_map_single(eth->dev, skb->data, skb->len, DMA_TO_DEVICE);
 +	if (dma_mapping_error(eth->dev, dma))
@@ -3442,7 +4038,7 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +				   (zx279133_tx_selector & 0xff) << 24 |
 +				   (zx279133_tx_word4_bit23 ? BIT(23) : 0);
 +		u32 metadata0 = ZX279133_IDM_TX_CONTROL |
-+				(tx_port & 0xff) << 16;
++				(is_pon_tx ? 0 : ((tx_port & 0xff) << 16));
 +
 +		if (hw_csum) {
 +			length_flags |= BIT(15);
@@ -3452,7 +4048,14 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +		desc->length_flags = cpu_to_le32(length_flags);
 +		desc->metadata[0] = cpu_to_le32(metadata0);
 +	}
-+	desc->metadata[4] = cpu_to_le32(zx279133_tx_pon_control);
++	if (is_pon_tx) {
++		desc->metadata[4] = cpu_to_le32(pon_ctrl);
++	} else if (tx_port == 6) {
++		desc->metadata[1] = cpu_to_le32(0x00000701);
++		desc->metadata[4] = cpu_to_le32(READ_ONCE(zx279133_tx_pon_control));
++	} else {
++		desc->metadata[4] = cpu_to_le32(0x08000000);
++	}
 +	slot->skb = skb;
 +	slot->ndev = ndev;
 +	slot->dma = dma;
@@ -3476,7 +4079,7 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	spin_unlock_bh(&eth->tx_lock);
 +
 +	if (arm_reclaim)
-+		mod_delayed_work(system_wq, &eth->tx_reclaim_work,
++		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
 +				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
 +
 +	return NETDEV_TX_OK;
@@ -3568,7 +4171,7 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	spin_unlock_bh(&eth->tx_lock);
 +
 +	if (arm_reclaim)
-+		mod_delayed_work(system_wq, &eth->tx_reclaim_work,
++		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
 +				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
 +
 +	return 0;
@@ -3632,7 +4235,7 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	spin_unlock_bh(&eth->tx_lock);
 +
 +	if (arm_reclaim)
-+		mod_delayed_work(system_wq, &eth->tx_reclaim_work,
++		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
 +				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
 +
 +	return 0;
@@ -3719,7 +4322,7 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +			xsk_set_tx_need_wakeup(pool);
 +	}
 +	if (queued)
-+		mod_delayed_work(system_wq, &eth->tx_reclaim_work,
++		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
 +				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
 +}
 +
@@ -3942,9 +4545,12 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	 * from immediately retriggering after the common recovery attempt.
 +	 */
 +	txq_trans_update(eth->ndev, netdev_get_tx_queue(eth->ndev, txqueue));
-+	if (eth->lan_ndev)
++	if (eth->lan_ndev && txqueue < eth->lan_ndev->num_tx_queues)
 +		txq_trans_update(eth->lan_ndev,
 +				 netdev_get_tx_queue(eth->lan_ndev, txqueue));
++	if (ndev && ndev != eth->ndev && ndev != eth->lan_ndev &&
++	    txqueue < ndev->num_tx_queues)
++		txq_trans_update(ndev, netdev_get_tx_queue(ndev, txqueue));
 +
 +	if (!prepared || stopping) {
 +		netdev_warn(ndev,
@@ -3983,13 +4589,19 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	ret = eth_prepare_mac_addr_change(ndev, p);
 +	if (ret)
 +		return ret;
-+	if (netif_running(ndev) && READ_ONCE(eth->hardware_prepared)) {
++	mutex_lock(&eth->datapath_lock);
++	if (eth->hardware_prepared) {
 +		zx279133_program_spa_cpu_mac(eth, addr->sa_data);
 +		ret = zx279133_program_wanid_cpu_mac(eth, addr->sa_data);
-+		if (ret)
++		if (ret) {
++			mutex_unlock(&eth->datapath_lock);
 +			return ret;
++		}
 +	}
 +	eth_commit_mac_addr_change(ndev, p);
++	if (eth->hardware_prepared)
++		zx279133_program_spa_uc_macs(eth);
++	mutex_unlock(&eth->datapath_lock);
 +	return 0;
 +}
 +
@@ -4030,7 +4642,8 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +
 +static u32 zx279133_xmac_stat_read(struct zx279133_eth *eth, unsigned int i)
 +{
-+	return readl(eth->base + ZX279133_XMAC1_BASE +
++	u32 base = eth->primary_xmac_index == 0 ? ZX279133_XMAC0_BASE : ZX279133_XMAC1_BASE;
++	return readl(eth->base + base +
 +		     zx279133_xmac_stat_regs[i]);
 +}
 +
@@ -4066,7 +4679,7 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	eth->xmac_stats_live = true;
 +	spin_unlock_irqrestore(&eth->xmac_stats_lock, flags);
 +
-+	mod_delayed_work(system_wq, &eth->xmac_stats_work,
++	mod_delayed_work(system_dfl_wq, &eth->xmac_stats_work,
 +			 ZX279133_XMAC_STATS_INTERVAL);
 +}
 +
@@ -4102,8 +4715,8 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	spin_unlock_irqrestore(&eth->xmac_stats_lock, flags);
 +
 +	if (live)
-+		schedule_delayed_work(&eth->xmac_stats_work,
-+				      ZX279133_XMAC_STATS_INTERVAL);
++		queue_delayed_work(system_dfl_wq, &eth->xmac_stats_work,
++				   ZX279133_XMAC_STATS_INTERVAL);
 +}
 +
 +static void zx279133_get_stats64(struct net_device *ndev,
@@ -4372,16 +4985,23 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	data[ZX279133_STAT_RX_DROPPED] = sw_stats.rx_dropped;
 +	data[ZX279133_STAT_TX_DROPPED] = sw_stats.tx_dropped;
 +	data[ZX279133_STAT_RX_LENGTH] = sw_stats.rx_length_errors;
-+	data[ZX279133_STAT_XMAC_TX_FRAMES] =
-+		zx279133_hw_stat(eth, ZX279133_XMAC1_BASE +
-+				 ZX279133_XMAC_STAT_TX_FRAMES);
-+	data[ZX279133_STAT_XMAC_TX_GOOD] =
-+		zx279133_hw_stat(eth, ZX279133_XMAC1_BASE +
-+				 ZX279133_XMAC_STAT_TX_GOOD);
-+	data[ZX279133_STAT_SOPC_READY] =
-+		zx279133_hw_stat(eth, ZX279133_XMAC1_SOPC_READY);
-+	data[ZX279133_STAT_SOPC_SEND] =
-+		zx279133_hw_stat(eth, ZX279133_XMAC1_SOPC_SEND_ENABLE);
++	{
++		u32 xmac_base = eth->primary_xmac_index == 0 ?
++				ZX279133_XMAC0_BASE : ZX279133_XMAC1_BASE;
++
++		data[ZX279133_STAT_XMAC_TX_FRAMES] =
++			zx279133_hw_stat(eth, xmac_base +
++					 ZX279133_XMAC_STAT_TX_FRAMES);
++		data[ZX279133_STAT_XMAC_TX_GOOD] =
++			zx279133_hw_stat(eth, xmac_base +
++					 ZX279133_XMAC_STAT_TX_GOOD);
++		data[ZX279133_STAT_SOPC_READY] =
++			zx279133_hw_stat(eth, eth->primary_xmac_index == 0 ?
++					 0x342a4 : ZX279133_XMAC1_SOPC_READY);
++		data[ZX279133_STAT_SOPC_SEND] =
++			zx279133_hw_stat(eth, eth->primary_xmac_index == 0 ?
++					 0x342c0 : ZX279133_XMAC1_SOPC_SEND_ENABLE);
++	}
 +	data[ZX279133_STAT_NPPT_XMAC_ERR] =
 +		zx279133_hw_stat(eth, ZX279133_NPPT_XMAC_ERR);
 +	data[ZX279133_STAT_SMCT_DONE] =
@@ -4967,9 +5587,9 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +				struct net_device *ndev,
 +			       struct rtnl_link_stats64 *stats)
 +{
-+	struct zx279133_lan_netdev_priv *priv = netdev_priv(ndev);
++	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
 +
-+	zx279133_fill_stats64(ndev, &priv->stats, stats);
++	zx279133_fill_stats64(ndev, zx279133_netdev_stats(eth, ndev), stats);
 +}
 +
 +static struct zx279133_eth *
@@ -5172,6 +5792,254 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	return zx279133_vlan_config_sync(zx279133_lan_service_to_eth(service), vids);
 +}
 +
++static void __iomem *zx279133_sg351_get_nppt_base(struct zx279133_lan_service *service)
++{
++	return zx279133_lan_service_to_eth(service)->base;
++}
++
++static int zx279133_sg351_ge_register(struct zx279133_lan_service *service,
++				      u8 port_idx, u8 mac_idx, u8 hw_port,
++				      struct net_device *ndev)
++{
++	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
++	u8 addr[ETH_ALEN];
++
++	if (port_idx >= ARRAY_SIZE(eth->phys_ports))
++		return -EINVAL;
++
++	mutex_lock(&eth->datapath_lock);
++	eth->phys_ports[port_idx].mac_index = mac_idx;
++	eth->phys_ports[port_idx].hw_port = hw_port;
++	WRITE_ONCE(eth->phys_ports[port_idx].ndev, ndev);
++	mutex_unlock(&eth->datapath_lock);
++	ether_addr_copy(addr, eth->ndev->dev_addr);
++	addr[5] ^= (port_idx < 3) ? (port_idx + 1) : 0x05;
++	eth_hw_addr_set(ndev, addr);
++
++	return 0;
++}
++
++static void zx279133_sg351_ge_unregister(struct zx279133_lan_service *service,
++					u8 port_idx)
++{
++	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
++	struct net_device *ndev;
++	unsigned int q, i;
++
++	if (port_idx >= ARRAY_SIZE(eth->phys_ports))
++		return;
++
++	mutex_lock(&eth->datapath_lock);
++	ndev = READ_ONCE(eth->phys_ports[port_idx].ndev);
++	if (ndev)
++		zx279133_qos_forget_dev(eth, ndev);
++	WRITE_ONCE(eth->phys_ports[port_idx].ndev, NULL);
++	eth->phys_ports[port_idx].link_up = false;
++	eth->phys_ports[port_idx].opened = false;
++	spin_lock_bh(&eth->tx_lock);
++	for (q = 0; q < ZX279133_CPU_TX_QUEUES; q++) {
++		struct zx279133_tx_slot *slots = eth->tx[q].slots;
++
++		if (!slots)
++			continue;
++		for (i = 0; i < ZX279133_IDM_TX_DEPTH; i++)
++			if (slots[i].ndev == ndev)
++				slots[i].ndev = NULL;
++	}
++	spin_unlock_bh(&eth->tx_lock);
++	mutex_unlock(&eth->datapath_lock);
++	synchronize_net();
++}
++
++static int zx279133_sg351_ge_open(struct zx279133_lan_service *service,
++				  u8 port_idx)
++{
++	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
++	bool did_hw = false, did_xpcs = false;
++	int ret = 0;
++
++	if (port_idx >= ARRAY_SIZE(eth->phys_ports))
++		return -EINVAL;
++
++	mutex_lock(&eth->datapath_lock);
++	if (!eth->hardware_prepared) {
++		ret = zx279133_hardware_prepare(eth);
++		if (ret)
++			goto out_unlock;
++		did_hw = true;
++	} else if (port_idx == 3 && eth->phys_ports[3].ndev) {
++		ret = zx279133_direct_port_bringup(eth,
++						   eth->phys_ports[3].hw_port);
++		if (ret)
++			goto out_unlock;
++	}
++
++	if (!eth->xpcs_runtime_held) {
++		ret = pm_runtime_resume_and_get(eth->xpcs_mdiodev->bus->parent);
++		if (ret < 0)
++			goto err_hw;
++		eth->xpcs_runtime_held = true;
++		did_xpcs = true;
++	}
++
++	if (!eth->tx_prepared || !eth->rx_prepared) {
++		ret = zx279133_shared_idm_prepare(eth);
++		if (ret)
++			goto err_xpcs;
++	}
++
++	if (!READ_ONCE(eth->rx_running))
++		zx279133_shared_rx_start(eth);
++
++	eth->datapath_users |= ZX279133_DATAPATH_USER_PORT(port_idx);
++	eth->phys_ports[port_idx].opened = true;
++	mutex_unlock(&eth->datapath_lock);
++	return 0;
++
++err_xpcs:
++	if (did_xpcs && !eth->datapath_users) {
++		pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
++		eth->xpcs_runtime_held = false;
++	}
++err_hw:
++	if (did_hw && !eth->datapath_users && !eth->multi_port_mode)
++		zx279133_hardware_unprepare(eth);
++out_unlock:
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
++
++static void zx279133_sg351_ge_stop(struct zx279133_lan_service *service,
++				   u8 port_idx)
++{
++	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
++
++	if (port_idx >= ARRAY_SIZE(eth->phys_ports))
++		return;
++
++	mutex_lock(&eth->datapath_lock);
++	eth->phys_ports[port_idx].opened = false;
++	eth->datapath_users &= ~ZX279133_DATAPATH_USER_PORT(port_idx);
++	mutex_unlock(&eth->datapath_lock);
++}
++
++static void zx279133_sg351_ge_link_up(struct zx279133_lan_service *service,
++				      u8 mac_idx, int speed, int duplex)
++{
++	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
++	int p;
++
++	mutex_lock(&eth->xmac_lock);
++	for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
++		if (READ_ONCE(eth->phys_ports[p].ndev) &&
++		    eth->phys_ports[p].mac_index == mac_idx) {
++			eth->phys_ports[p].link_up = true;
++			eth->phys_ports[p].speed = speed;
++			eth->phys_ports[p].duplex = duplex;
++		}
++	}
++	if (eth->hardware_prepared)
++		zx279133_smac_link_up(eth, mac_idx, speed, duplex);
++	mutex_unlock(&eth->xmac_lock);
++}
++
++static void zx279133_sg351_ge_link_down(struct zx279133_lan_service *service,
++					u8 mac_idx)
++{
++	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
++	int p;
++
++	mutex_lock(&eth->xmac_lock);
++	for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
++		if (READ_ONCE(eth->phys_ports[p].ndev) &&
++		    eth->phys_ports[p].mac_index == mac_idx)
++			eth->phys_ports[p].link_up = false;
++	}
++	if (eth->hardware_prepared)
++		zx279133_smac_link_down(eth, mac_idx);
++	mutex_unlock(&eth->xmac_lock);
++}
++
++static netdev_tx_t zx279133_sg351_ge_xmit(struct zx279133_lan_service *service,
++					  struct sk_buff *skb,
++					  struct net_device *ndev, u8 hw_port)
++{
++	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
++
++	if (!READ_ONCE(eth->hardware_prepared)) {
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++
++	return zx279133_start_xmit_common(skb, eth->ndev, ndev);
++}
++
++static void zx279133_sg351_ge_rx_mode(struct zx279133_lan_service *service)
++{
++	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
++
++	schedule_work(&eth->rx_mode_work);
++}
++
++/* The SG351 PON child shares the IDM rings with the four Ethernet ports. */
++int zx279133_pon_prepare(struct zx279133_eth *eth, bool datapath)
++{
++	int ret;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	if (!eth->hardware_prepared) {
++		ret = zx279133_hardware_prepare(eth);
++		if (ret)
++			return ret;
++	}
++	if (!datapath)
++		return 0;
++
++	if (eth->multi_port_mode) {
++		ret = zx279133_direct_port_bringup(eth, 6);
++		if (ret)
++			return ret;
++	}
++
++	if (!eth->xpcs_runtime_held) {
++		ret = pm_runtime_resume_and_get(eth->xpcs_mdiodev->bus->parent);
++		if (ret < 0)
++			return ret;
++		eth->xpcs_runtime_held = true;
++	}
++	if (!eth->tx_prepared || !eth->rx_prepared) {
++		ret = zx279133_shared_idm_prepare(eth);
++		if (ret)
++			return ret;
++	}
++	if (!READ_ONCE(eth->rx_running))
++		zx279133_shared_rx_start(eth);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279133_pon_prepare);
++
++void zx279133_pon_detach(struct zx279133_eth *eth, struct net_device *ndev)
++{
++	unsigned int q, i;
++
++	mutex_lock(&eth->datapath_lock);
++	WRITE_ONCE(eth->pon_ndev, NULL);
++	spin_lock_bh(&eth->tx_lock);
++	for (q = 0; q < ZX279133_CPU_TX_QUEUES; q++) {
++		struct zx279133_tx_slot *slots = eth->tx[q].slots;
++
++		if (!slots)
++			continue;
++		for (i = 0; i < ZX279133_IDM_TX_DEPTH; i++)
++			if (slots[i].ndev == ndev)
++				slots[i].ndev = NULL;
++	}
++	spin_unlock_bh(&eth->tx_lock);
++	mutex_unlock(&eth->datapath_lock);
++	synchronize_net();
++}
++EXPORT_SYMBOL_GPL(zx279133_pon_detach);
++
 +const struct zx279133_lan_service_ops zx279133_lan_service_ops = {
 +	.get_rxfh = zx279133_lan_get_rxfh,
 +	.set_rxfh = zx279133_lan_set_rxfh,
@@ -5196,8 +6064,17 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	.netdev_setup_tc = zx279133_lan_netdev_setup_tc,
 +	.port_wan_set = zx279133_lan_port_wan_set,
 +	.vlan_sync = zx279133_lan_vlan_sync,
++	.sg351_ge_register = zx279133_sg351_ge_register,
++	.sg351_ge_unregister = zx279133_sg351_ge_unregister,
++	.sg351_ge_open = zx279133_sg351_ge_open,
++	.sg351_ge_stop = zx279133_sg351_ge_stop,
++	.sg351_ge_link_up = zx279133_sg351_ge_link_up,
++	.sg351_ge_link_down = zx279133_sg351_ge_link_down,
++	.sg351_ge_xmit = zx279133_sg351_ge_xmit,
++	.sg351_get_nppt_base = zx279133_sg351_get_nppt_base,
++	.sg351_ge_rx_mode = zx279133_sg351_ge_rx_mode,
 +};
---- /dev/null
+--- a/drivers/net/ethernet/zte/zx279133-ptp.c
 +++ b/drivers/net/ethernet/zte/zx279133-ptp.c
 @@ -0,0 +1,215 @@
 +// SPDX-License-Identifier: GPL-2.0-only
@@ -5415,9 +6292,9 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +
 +	return 0;
 +}
---- /dev/null
+--- a/drivers/net/ethernet/zte/zx279133-tm.c
 +++ b/drivers/net/ethernet/zte/zx279133-tm.c
-@@ -0,0 +1,899 @@
+@@ -0,0 +1,1014 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/delay.h>
@@ -5584,12 +6461,15 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	ZX279133_BMU_JUMBO_COUNT_REG,
 +	ZX279133_BMU_USABLE_SIZE,
 +};
++static_assert(ARRAY_SIZE(zx279133_bmu_offsets) ==
++	      ARRAY_SIZE(((struct zx279133_eth *)0)->bmu_saved));
 +
 +static void zx279133_bmu_prepare(struct zx279133_eth *eth)
 +{
++	u32 normal_count = eth->bmu_normal_count ?: ZX279133_BMU_NORMAL_COUNT;
 +	phys_addr_t normal_base = eth->bmu_base + ZX279133_BMU_BPPE_SIZE;
 +	phys_addr_t jumbo_base = normal_base +
-+		ZX279133_BMU_NORMAL_COUNT * ZX279133_BMU_NORMAL_SIZE;
++		(phys_addr_t)normal_count * ZX279133_BMU_NORMAL_SIZE;
 +	phys_addr_t desc_base = jumbo_base +
 +		ZX279133_BMU_JUMBO_COUNT * ZX279133_BMU_JUMBO_SIZE;
 +	unsigned int i;
@@ -5598,7 +6478,7 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +		eth->bmu_saved[i] = readl(eth->base + zx279133_bmu_offsets[i]);
 +
 +	writel(0, eth->base + ZX279133_BMU_ENABLE);
-+	for (i = 0; i < ZX279133_BMU_NORMAL_COUNT; i++)
++	for (i = 0; i < normal_count; i++)
 +		iowrite16be(i, eth->bmu_mem + 2 * i);
 +	for (i = 0; i < ZX279133_BMU_JUMBO_COUNT; i++)
 +		iowrite16be(i, eth->bmu_mem + ZX279133_BMU_JUMBO_BPPE_OFFSET +
@@ -5618,19 +6498,19 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	writel(ZX279133_BMU_NORMAL_SIZE |
 +	       ZX279133_BMU_JUMBO_SIZE << 16,
 +	       eth->base + ZX279133_BMU_BUFFER_SIZE);
-+	writel(ZX279133_BMU_NORMAL_COUNT << 16,
++	writel(normal_count << 16,
 +	       eth->base + ZX279133_BMU_NORMAL_CFG);
 +	writel(ZX279133_BMU_JUMBO_COUNT << 16,
 +	       eth->base + ZX279133_BMU_JUMBO_CFG);
-+	writel((ZX279133_BMU_NORMAL_COUNT >> 5) - 1,
++	writel((normal_count >> 5) - 1,
 +	       eth->base + ZX279133_BMU_NORMAL_INDEX_MAX);
 +	writel((ZX279133_BMU_JUMBO_COUNT >> 5) - 1,
 +	       eth->base + ZX279133_BMU_JUMBO_INDEX_MAX);
-+	writel(ZX279133_BMU_NORMAL_COUNT << 16,
++	writel(normal_count << 16,
 +	       eth->base + ZX279133_BMU_NORMAL_RLS_CFG);
 +	writel(ZX279133_BMU_JUMBO_COUNT << 16,
 +	       eth->base + ZX279133_BMU_JUMBO_RLS_CFG);
-+	writel(ZX279133_BMU_NORMAL_COUNT,
++	writel(normal_count,
 +	       eth->base + ZX279133_BMU_NORMAL_COUNT_REG);
 +	writel(ZX279133_BMU_JUMBO_COUNT,
 +	       eth->base + ZX279133_BMU_JUMBO_COUNT_REG);
@@ -5765,23 +6645,31 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	ZX279133_RED_DESC_WATERMARK,
 +	ZX279133_RED_IDM_DESC_WATERMARK,
 +};
++static_assert(ARRAY_SIZE(zx279133_red_offsets) ==
++	      ARRAY_SIZE(((struct zx279133_eth *)0)->red_saved));
 +
 +static const u32 zx279133_red_np1_offsets[] = {
 +	ZX279133_RED_NP1_Q0_TH,
-+	ZX279133_RED_NP1_Q1_TH + 0x0,
-+	ZX279133_RED_NP1_Q1_TH + 0x4,
-+	ZX279133_RED_NP1_Q1_TH + 0x8,
-+	ZX279133_RED_NP1_Q1_TH + 0xc,
++	ZX279133_RED_NP1_Q1_TH + 0x00,
++	ZX279133_RED_NP1_Q1_TH + 0x04,
++	ZX279133_RED_NP1_Q1_TH + 0x08,
++	ZX279133_RED_NP1_Q1_TH + 0x0c,
 +	ZX279133_RED_NP1_Q1_TH + 0x10,
-+	ZX279133_RED_NP1_DESC_WM,
++	ZX279133_RED_NP1_DESC_WM + 0x00,
++	ZX279133_RED_NP1_DESC_WM + 0x04,
++	ZX279133_RED_NP1_DESC_WM + 0x08,
++	ZX279133_RED_NP1_DESC_WM + 0x0c,
++	ZX279133_RED_NP1_DESC_WM + 0x10,
++	ZX279133_RED_NP1_DESC_WM + 0x14,
 +	ZX279133_RED_NP1_ISU_TH + 0x00,
 +	ZX279133_RED_NP1_ISU_TH + 0x04,
 +	ZX279133_RED_NP1_ISU_TH + 0x08,
 +	ZX279133_RED_NP1_ISU_TH + 0x0c,
 +	ZX279133_RED_NP1_ISU_TH + 0x10,
 +	ZX279133_RED_NP1_ISU_TH + 0x14,
-+	ZX279133_RED_NP1_ISU_TH + 0x18,
 +};
++static_assert(ARRAY_SIZE(zx279133_red_np1_offsets) ==
++	      ARRAY_SIZE(((struct zx279133_eth *)0)->red_np1_saved));
 +
 +/* red_ind_write(): gate the auto-gate, wait idle, command, data words. */
 +static void zx279133_red_ind_write(struct zx279133_eth *eth, u32 ram_id,
@@ -5807,10 +6695,15 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	writel(gate, eth->base + ZX279133_RED_AUTO_GATE_REG);
 +}
 +
-+/* red_np1_config(256, 0x100): CPU-facing queue thresholds and watermarks. */
++/*
++ * F7005MV3 np.ko red_init (0xdb7b0) + red_np1_config(256, 256) (0x54134):
++ * program all 6 NP1 loopback queues (0..5) with Q_TH = 272, DESC_WM = 0x100,
++ * and LEFT_ISU_TH = (20 << 16) | 0x100 so IPv6 SDT 0x0d Pass 1 (QID 7 ->
++ * RED 399) never deadlocks on cold-reset-zero descriptor watermarks.
++ */
 +static void zx279133_red_np1_prepare(struct zx279133_eth *eth)
 +{
-+	unsigned int i;
++	unsigned int i, q;
 +
 +	for (i = 0; i < ARRAY_SIZE(zx279133_red_np1_offsets); i++)
 +		eth->red_np1_saved[i] =
@@ -5819,17 +6712,23 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	writel((eth->red_np1_saved[0] & ~ZX279133_RED_NP1_TH_MASK) |
 +	       ZX279133_RED_NP1_TH_VALUE,
 +	       eth->base + ZX279133_RED_NP1_Q0_TH);
-+	for (i = 1; i <= 5; i++)
-+		writel((eth->red_np1_saved[i] & ~ZX279133_RED_NP1_TH_MASK) |
++	for (q = 1; q < ZX279133_RED_NP1_QUEUE_COUNT; q++)
++		writel((eth->red_np1_saved[q] & ~ZX279133_RED_NP1_TH_MASK) |
 +		       ZX279133_RED_NP1_TH_VALUE,
-+		       eth->base + ZX279133_RED_NP1_Q1_TH + 4 * (i - 1));
-+	writel((eth->red_np1_saved[6] & ~ZX279133_RED_NP1_DESC_MASK) |
-+	       ZX279133_RED_NP1_DESC_VALUE,
-+	       eth->base + ZX279133_RED_NP1_DESC_WM);
-+	for (i = 7; i < ARRAY_SIZE(zx279133_red_np1_offsets); i++)
-+		writel((eth->red_np1_saved[i] & ~ZX279133_RED_NP1_TH_MASK) |
++		       eth->base + ZX279133_RED_NP1_Q1_TH + 4 * (q - 1));
++	for (q = 0; q < ZX279133_RED_NP1_QUEUE_COUNT; q++)
++		writel((eth->red_np1_saved[6 + q] &
++			~ZX279133_RED_NP1_DESC_MASK) |
++		       ZX279133_RED_NP1_DESC_VALUE,
++		       eth->base + ZX279133_RED_NP1_DESC_WM + 4 * q);
++	for (q = 0; q < ZX279133_RED_NP1_QUEUE_COUNT; q++)
++		writel((eth->red_np1_saved[12 + q] &
++			~(ZX279133_RED_NP1_LEFT_MASK |
++			  ZX279133_RED_NP1_TH_MASK)) |
++		       FIELD_PREP(ZX279133_RED_NP1_LEFT_MASK,
++				  ZX279133_RED_NP1_LEFT_VALUE) |
 +		       ZX279133_RED_NP1_ISU_VALUE,
-+		       eth->base + ZX279133_RED_NP1_ISU_TH + 4 * (i - 7));
++		       eth->base + ZX279133_RED_NP1_ISU_TH + 4 * q);
 +}
 +
 +static void zx279133_red_np1_restore(struct zx279133_eth *eth)
@@ -5884,6 +6783,11 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +
 +static void zx279133_red_prepare(struct zx279133_eth *eth)
 +{
++	u32 normal_count = eth->bmu_normal_count ?: ZX279133_BMU_NORMAL_COUNT;
++	u32 in_share_max = (normal_count < ZX279133_BMU_ONU_NORMAL_COUNT) ?
++			   0x1000 : 0x1400;
++	u32 up_in_share_max = (normal_count < ZX279133_BMU_ONU_NORMAL_COUNT) ?
++			      0x0e00 : 0x1200;
 +	unsigned int i;
 +
 +	for (i = 0; i < ARRAY_SIZE(zx279133_red_offsets); i++)
@@ -5891,15 +6795,15 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +
 +	writel((eth->red_saved[0] & ~ZX279133_RED_CFG_MASK) | 0x7e,
 +	       eth->base + ZX279133_RED_CFG);
-+	writel((eth->red_saved[1] & ~ZX279133_RED_SHARE14_MASK) | 0x1400,
++	writel((eth->red_saved[1] & ~ZX279133_RED_SHARE14_MASK) | in_share_max,
 +	       eth->base + ZX279133_RED_IN_SHARE_MAX);
 +	writel(0x000a0001, eth->base + ZX279133_RED_CPU133_CFG);
 +	writel((eth->red_saved[3] & ~ZX279133_RED_SHARE15_MASK) | 0x500,
 +	       eth->base + ZX279133_RED_IDM_IN_SHARE_MAX);
 +	writel((eth->red_saved[4] & ~ZX279133_RED_SHARE15_MASK) | 0x500,
 +	       eth->base + ZX279133_RED_WOE_IN_SHARE_MAX);
-+	writel((eth->red_saved[5] & ~ZX279133_RED_SHARE14_MASK) | 0x1200,
-+	       eth->base + ZX279133_RED_UP_IN_SHARE_MAX);
++	writel((eth->red_saved[5] & ~ZX279133_RED_SHARE14_MASK) |
++	       up_in_share_max, eth->base + ZX279133_RED_UP_IN_SHARE_MAX);
 +	writel((eth->red_saved[6] & ~ZX279133_RED_SHARE14_MASK) | 0x400,
 +	       eth->base + ZX279133_RED_DOWN_IN_SHARE_MAX);
 +	writel((eth->red_saved[7] & ~ZX279133_RED_LOW16_MASK) | 0x1000,
@@ -5967,25 +6871,67 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	eth->ssch_prepared = false;
 +}
 +
++static const u32 zx279133_wsch_offsets[] = {
++	ZX279133_WSCH_CFG,
++	ZX279133_WSCH_SPEND_BYTE,
++	ZX279133_WSCH_FILL_TIME,
++	ZX279133_WSCH_NP1_FILL(0),
++	ZX279133_WSCH_NP1_FILL(1),
++	ZX279133_WSCH_NP1_FILL(2),
++	ZX279133_WSCH_NP1_FILL(3),
++	ZX279133_WSCH_NP1_FILL(4),
++	ZX279133_WSCH_NP1_FILL(5),
++	ZX279133_WSCH_NP1_MAX(0),
++	ZX279133_WSCH_NP1_MAX(1),
++	ZX279133_WSCH_NP1_MAX(2),
++	ZX279133_WSCH_NP1_MAX(3),
++	ZX279133_WSCH_NP1_MAX(4),
++	ZX279133_WSCH_NP1_MAX(5),
++};
++static_assert(ARRAY_SIZE(zx279133_wsch_offsets) ==
++	      ARRAY_SIZE(((struct zx279133_eth *)0)->wsch_saved));
++
++/*
++ * F7005MV3 np.ko wschRegTable (.data+0xaf50) + tm_wsch_initial (0xdaf34):
++ * clear per-queue shaper gates [13:2], set woe/np1 spend_byte = 24 (0x1818),
++ * fill_time = 0x400, and open all 6 NP1 loopback queue token buckets to max.
++ */
 +static void zx279133_wsch_prepare(struct zx279133_eth *eth)
 +{
-+	eth->wsch_saved[0] = readl(eth->base + ZX279133_WSCH_CFG);
-+	eth->wsch_saved[1] = readl(eth->base + ZX279133_WSCH_FILL_TIME);
++	unsigned int i, q;
 +
-+	writel(eth->wsch_saved[0] | ZX279133_WSCH_SHARP_ENABLE,
-+	       eth->base + ZX279133_WSCH_CFG);
-+	writel((eth->wsch_saved[1] & ~ZX279133_WSCH_FILL_TIME_MASK) | 0x400,
++	for (i = 0; i < ARRAY_SIZE(zx279133_wsch_offsets); i++)
++		eth->wsch_saved[i] = readl(eth->base + zx279133_wsch_offsets[i]);
++
++	for (q = 0; q < ZX279133_RED_NP1_QUEUE_COUNT; q++) {
++		writel((eth->wsch_saved[3 + q] & ~ZX279133_WSCH_NP1_FILL_MASK) |
++		       ZX279133_WSCH_NP1_FILL_MASK,
++		       eth->base + ZX279133_WSCH_NP1_FILL(q));
++		writel((eth->wsch_saved[9 + q] & ~ZX279133_WSCH_NP1_MAX_MASK) |
++		       ZX279133_WSCH_NP1_MAX_MASK,
++		       eth->base + ZX279133_WSCH_NP1_MAX(q));
++	}
++	writel((eth->wsch_saved[1] & ~ZX279133_WSCH_SPEND_BYTE_MASK) |
++	       ZX279133_WSCH_SPEND_BYTE_VALUE,
++	       eth->base + ZX279133_WSCH_SPEND_BYTE);
++	writel((eth->wsch_saved[2] & ~ZX279133_WSCH_FILL_TIME_MASK) | 0x400,
 +	       eth->base + ZX279133_WSCH_FILL_TIME);
++	writel((eth->wsch_saved[0] & ~ZX279133_WSCH_QUEUE_SHARP_MASK) |
++	       ZX279133_WSCH_SHARP_ENABLE,
++	       eth->base + ZX279133_WSCH_CFG);
 +	eth->wsch_prepared = true;
 +}
 +
 +static void zx279133_wsch_restore(struct zx279133_eth *eth)
 +{
++	unsigned int i;
++
 +	if (!eth->wsch_prepared)
 +		return;
 +
++	for (i = 1; i < ARRAY_SIZE(zx279133_wsch_offsets); i++)
++		writel(eth->wsch_saved[i], eth->base + zx279133_wsch_offsets[i]);
 +	writel(eth->wsch_saved[0], eth->base + ZX279133_WSCH_CFG);
-+	writel(eth->wsch_saved[1], eth->base + ZX279133_WSCH_FILL_TIME);
 +	eth->wsch_prepared = false;
 +}
 +
@@ -6015,9 +6961,18 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +{
 +	eth->usch_saved[0] = readl(eth->base + ZX279133_USCH_CFG);
 +	eth->usch_saved[1] = readl(eth->base + ZX279133_USCH_AGING_TIME);
++	eth->usch_saved[2] = readl(eth->base + ZX279133_USCH_SPEND_BYTE);
 +
-+	writel(eth->usch_saved[0] | ZX279133_USCH_CFG_MASK,
-+	       eth->base + ZX279133_USCH_CFG);
++	if (eth->multi_port_mode) {
++		writel((eth->usch_saved[0] & ~ZX279133_USCH_CFG_MASK) |
++		       ZX279133_USCH_SG351_CFG_MASK,
++		       eth->base + ZX279133_USCH_CFG);
++		writel((eth->usch_saved[2] & ~ZX279133_USCH_SPEND_BYTE_MASK) | 20,
++		       eth->base + ZX279133_USCH_SPEND_BYTE);
++	} else {
++		writel(eth->usch_saved[0] | ZX279133_USCH_CFG_MASK,
++		       eth->base + ZX279133_USCH_CFG);
++	}
 +	writel(250000000, eth->base + ZX279133_USCH_AGING_TIME);
 +	eth->usch_prepared = true;
 +}
@@ -6029,6 +6984,7 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +
 +	writel(eth->usch_saved[0], eth->base + ZX279133_USCH_CFG);
 +	writel(eth->usch_saved[1], eth->base + ZX279133_USCH_AGING_TIME);
++	writel(eth->usch_saved[2], eth->base + ZX279133_USCH_SPEND_BYTE);
 +	eth->usch_prepared = false;
 +}
 +
@@ -6047,6 +7003,7 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	ZX279133_UOPC_INFO_AFULL_GAP,
 +	ZX279133_UOPC_PRE_AFULL_GAP0,
 +	ZX279133_UOPC_PRE_AFULL_GAP1,
++	ZX279133_UOPC_GAP_MODE,
 +};
 +
 +static int zx279133_uopc_command(struct zx279133_eth *eth, bool set_mode)
@@ -6088,6 +7045,41 @@ Subject: [PATCH] net: zte: add NP Ethernet DMA and MAC datapath
 +	for (i = 0; i < ARRAY_SIZE(zx279133_uopc_offsets); i++)
 +		eth->uopc_saved[i] = readl(eth->base + zx279133_uopc_offsets[i]);
 +	eth->uopc_prepared = true;
++
++	if (eth->multi_port_mode) {
++		ret = zx279133_uopc_command(eth, true);
++		if (ret)
++			return ret;
++
++		writel(0x06060606U, eth->base + ZX279133_UOPC_BURST_NUM);
++		writel(0x08090a08U, eth->base + ZX279133_UOPC_FIFO_DEPTH);
++		writel(0x0000ffffU, eth->base + ZX279133_UOPC_FIFO_ENABLE0);
++		writel(eth->uopc_saved[3] & ~ZX279133_UOPC_LOW8_MASK,
++		       eth->base + ZX279133_UOPC_FIFO_ENABLE1);
++		writel(0xffffffffU, eth->base + ZX279133_UOPC_FIFO_SELECT0);
++		writel(eth->uopc_saved[5] & ~ZX279133_UOPC_LOW2_MASK,
++		       eth->base + ZX279133_UOPC_FIFO_SELECT1);
++		writel(0x18100800U, eth->base + ZX279133_UOPC_FIFO_BASE0);
++		writel(0x38302820U, eth->base + ZX279133_UOPC_FIFO_BASE1);
++		writel(0x58504840U, eth->base + ZX279133_UOPC_FIFO_BASE2);
++		writel(0x78706860U, eth->base + ZX279133_UOPC_FIFO_BASE3);
++		writel(eth->uopc_saved[10] & ~ZX279133_UOPC_LOW8_MASK,
++		       eth->base + ZX279133_UOPC_FIFO_BASE4);
++		writel((eth->uopc_saved[12] & ~ZX279133_UOPC_PRE_GAP_MASK) |
++		       0x00110011U, eth->base + ZX279133_UOPC_PRE_AFULL_GAP0);
++		writel((eth->uopc_saved[13] & ~ZX279133_UOPC_PRE_GAP_MASK) |
++		       0x00110011U, eth->base + ZX279133_UOPC_PRE_AFULL_GAP1);
++
++		ret = zx279133_uopc_command(eth, false);
++		if (ret)
++			return ret;
++
++		writel((eth->uopc_saved[11] & ~ZX279133_UOPC_INFO_GAP_MASK) | 10U,
++		       eth->base + ZX279133_UOPC_INFO_AFULL_GAP);
++		writel(eth->uopc_saved[14] | BIT(0),
++		       eth->base + ZX279133_UOPC_GAP_MODE);
++		return 0;
++	}
 +
 +	ret = zx279133_uopc_command(eth, true);
 +	if (ret)

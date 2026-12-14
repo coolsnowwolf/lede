@@ -1,0 +1,683 @@
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/ethernet/zte/zx279133-qos.h
++++ b/drivers/net/ethernet/zte/zx279133-qos.h
+@@ -20,7 +20,10 @@
+ 	struct zte_nppt_ssch_shaper original;
+ 	struct zte_nppt_shaper_request request;
+ 	struct zte_nppt_red_buffer red_original[8];
++	u32 red_out_original[8];
++	u32 red_in_original[8];
+ 	bool red_saved;
++	bool red_limits_saved;
+ 	bool red_tcont0;
+ };
+ 
+@@ -159,6 +162,90 @@
+ 	return jhash(skb->data, min_t(unsigned int, hlen, ETH_HLEN), 0x53514d31U);
+ }
+ 
++static inline bool zx279133_skb_is_ctrl_prio0(const struct sk_buff *skb)
++{
++	unsigned int hlen, off = ETH_HLEN;
++	__be16 proto;
++	int v;
++
++	if (!skb)
++		return false;
++	hlen = skb_headlen(skb);
++	if (hlen < ETH_HLEN)
++		return false;
++
++	proto = ((const struct ethhdr *)skb->data)->h_proto;
++	for (v = 0; v < 2; v++) {
++		if (proto != htons(ETH_P_8021Q) && proto != htons(ETH_P_8021AD))
++			break;
++		if (hlen < off + VLAN_HLEN)
++			return false;
++		proto = get_unaligned((const __be16 *)(skb->data + off + 2U));
++		off += VLAN_HLEN;
++	}
++
++	if (proto == htons(ETH_P_ARP) || proto == htons(ETH_P_PPP_DISC) ||
++	    proto == htons(ETH_P_PAE) || proto == htons(ETH_P_SLOW))
++		return true;
++
++	if (proto == htons(ETH_P_PPP_SES)) {
++		__be16 ppp_proto;
++
++		if (hlen < off + 8U)
++			return false;
++		ppp_proto = get_unaligned((const __be16 *)(skb->data + off + 6U));
++		if (ntohs(ppp_proto) & 0x8000U)
++			return true;
++		if (ppp_proto == htons(0x0021U))
++			proto = htons(ETH_P_IP);
++		else if (ppp_proto == htons(0x0057U))
++			proto = htons(ETH_P_IPV6);
++		else
++			return false;
++		off += 8U;
++	}
++
++	if (skb->len > off + 192U)
++		return false;
++
++	if (proto == htons(ETH_P_IP) && hlen >= off + sizeof(struct iphdr)) {
++		const struct iphdr *iph = (const struct iphdr *)(skb->data + off);
++		unsigned int ihl = (unsigned int)iph->ihl * 4U;
++
++		if (iph->protocol == IPPROTO_ICMP)
++			return true;
++		if (iph->protocol == IPPROTO_UDP && ihl >= sizeof(*iph) &&
++		    hlen >= off + ihl + 4U) {
++			__be16 sport = get_unaligned((const __be16 *)(skb->data + off + ihl));
++			__be16 dport = get_unaligned((const __be16 *)(skb->data + off + ihl + 2U));
++
++			if (sport == htons(53) || dport == htons(53) ||
++			    sport == htons(123) || dport == htons(123))
++				return true;
++		}
++		return false;
++	}
++
++	if (proto == htons(ETH_P_IPV6) && hlen >= off + sizeof(struct ipv6hdr)) {
++		const struct ipv6hdr *ip6h = (const struct ipv6hdr *)(skb->data + off);
++
++		if (ip6h->nexthdr == IPPROTO_ICMPV6)
++			return true;
++		if (ip6h->nexthdr == IPPROTO_UDP &&
++		    hlen >= off + sizeof(*ip6h) + 4U) {
++			__be16 sport = get_unaligned((const __be16 *)(skb->data + off + sizeof(*ip6h)));
++			__be16 dport = get_unaligned((const __be16 *)(skb->data + off + sizeof(*ip6h) + 2U));
++
++			if (sport == htons(53) || dport == htons(53) ||
++			    sport == htons(123) || dport == htons(123))
++				return true;
++		}
++		return false;
++	}
++
++	return false;
++}
++
+ static inline u8 zx279133_skb_sqm_qid(const struct sk_buff *skb,
+ 				      u8 pcp, bool pcp_fallback)
+ {
+@@ -167,6 +254,8 @@
+ 	if (zx279133_qos_split_enabled()) {
+ 		if ((prio & ZX279133_SQM_SKB_PRIO_MASK) == ZX279133_SQM_SKB_PRIO_MAGIC)
+ 			return (u8)(prio & 7U);
++		if (zx279133_skb_is_ctrl_prio0(skb))
++			return 0U;
+ 		if (pcp_fallback && pcp != 0U)
+ 			return pcp & 7U;
+ 		return zx279133_select_qmask_queue(zx279133_qos_live_qmask(),
+--- a/drivers/net/ethernet/zte/zx279133-native.h
++++ b/drivers/net/ethernet/zte/zx279133-native.h
+@@ -92,8 +92,14 @@
+ 				   struct zte_nppt_red_buffer *config);
+ int zx279133_native_red_buffer_set(struct zx279133_eth *eth, u16 queue,
+ 				   const struct zte_nppt_red_buffer *config);
++int zx279133_native_red_limits_get(struct zx279133_eth *eth, u16 queue,
++				   u32 *out_word, u32 *in_word);
++int zx279133_native_red_limits_set(struct zx279133_eth *eth, u16 queue,
++				   u32 out_word, u32 in_word);
+ int zx279133_native_red_usage_full_get(struct zx279133_eth *eth, u16 queue,
+ 				       struct zte_nppt_red_usage_full *usage);
++int zx279133_native_red_output_qlen_get(struct zx279133_eth *eth, u16 queue,
++					u32 *out_qlen);
+ 
+ int zx279133_native_vlan_get(struct zx279133_eth *eth,
+ 			     u16 vid, struct zte_nppt_vlan_row *row);
+--- a/drivers/net/ethernet/zte/zx279133-native.c
++++ b/drivers/net/ethernet/zte/zx279133-native.c
+@@ -137,6 +137,77 @@
+ 	return ret;
+ }
+ 
++static int zx279133_red_word_io(struct zx279133_eth *eth, u8 ram, u16 queue,
++				u32 *word, bool write)
++{
++	u32 gate, val;
++	int ret;
++
++	gate = zx279133_nppt_gate_get(eth, ZX279133_RED_AUTO_GATE_BIT);
++	ret = readl_poll_timeout_atomic(eth->base + ZX279133_RED_IND_DONE, val,
++					val & ZX279133_RED_IND_DONE_BIT, 1, 1000);
++	if (ret)
++		goto restore_gate;
++	writel(FIELD_PREP(ZX279133_RED_IND_RAM_ID_MASK, ram) | queue |
++	       (write ? 0 : BIT(27)), eth->base + ZX279133_RED_IND_CMD);
++	if (write)
++		writel(*word, eth->base + ZX279133_RED_IND_DATA);
++	ret = readl_poll_timeout_atomic(eth->base + ZX279133_RED_IND_DONE, val,
++					val & ZX279133_RED_IND_DONE_BIT, 1, 1000);
++	if (!ret && !write)
++		*word = readl(eth->base + ZX279133_RED_IND_DATA);
++restore_gate:
++	zx279133_nppt_gate_put(eth, gate);
++	return ret;
++}
++
++int zx279133_native_red_limits_get(struct zx279133_eth *eth, u16 queue,
++				   u32 *out_word, u32 *in_word)
++{
++	u32 out_val = 0, in_val = 0;
++	int ret;
++
++	if (!out_word || !in_word || queue >= ZTE_NPPT_RED_QUEUES)
++		return -EINVAL;
++	mutex_lock(&eth->np_ind_lock);
++	ret = zx279133_red_word_io(eth, 0, queue, &out_val, false);
++	if (!ret)
++		ret = zx279133_red_word_io(eth, 2, queue, &in_val, false);
++	mutex_unlock(&eth->np_ind_lock);
++	if (!ret) {
++		*out_word = out_val;
++		*in_word = in_val;
++	}
++	return ret;
++}
++
++int zx279133_native_red_limits_set(struct zx279133_eth *eth, u16 queue,
++				   u32 out_word, u32 in_word)
++{
++	u32 cur_out = 0, cur_in = 0;
++	int ret;
++
++	if (queue >= ZTE_NPPT_RED_QUEUES)
++		return -EINVAL;
++	mutex_lock(&eth->np_ind_lock);
++	ret = zx279133_red_word_io(eth, 0, queue, &cur_out, false);
++	if (ret)
++		goto out;
++	if (cur_out != out_word) {
++		ret = zx279133_red_word_io(eth, 0, queue, &out_word, true);
++		if (ret)
++			goto out;
++	}
++	ret = zx279133_red_word_io(eth, 2, queue, &cur_in, false);
++	if (ret)
++		goto out;
++	if (cur_in != in_word)
++		ret = zx279133_red_word_io(eth, 2, queue, &in_word, true);
++out:
++	mutex_unlock(&eth->np_ind_lock);
++	return ret;
++}
++
+ int zx279133_native_red_usage_full_get(struct zx279133_eth *eth, u16 queue,
+ 				       struct zte_nppt_red_usage_full *usage)
+ {
+@@ -167,6 +238,23 @@
+ 	return ret;
+ }
+ 
++int zx279133_native_red_output_qlen_get(struct zx279133_eth *eth, u16 queue,
++					u32 *out_qlen)
++{
++	u32 word = 0;
++	int ret;
++
++	if (!out_qlen || queue >= ZTE_NPPT_RED_QUEUES)
++		return -EINVAL;
++	mutex_lock(&eth->np_ind_lock);
++	ret = zx279133_red_word_io(eth, 1, queue, &word, false);
++	mutex_unlock(&eth->np_ind_lock);
++	if (!ret)
++		*out_qlen = (word & GENMASK(11, 0)) +
++			    FIELD_GET(GENMASK(27, 12), word);
++	return ret;
++}
++
+ static int zx279133_plcr_pack(const struct zte_nppt_plcr_profile *p, u32 *w)
+ {
+ 	if (!p || p->cir > GENMASK(17, 0) || p->eir > GENMASK(17, 0) ||
+@@ -533,6 +621,22 @@
+ 	u32 reg, bit;
+ 
+ 	if (queue == ZTE_NPPT_SHAPER_PORT) {
++		if (eth->zx201_tagging &&
++		    port == 4U + eth->primary_xmac_index) {
++			u32 comp_fill = zx279133_ssch_companion_fill(eth);
++
++			if (comp_fill < 0x1fffffffU) {
++				struct zte_nppt_ssch_shaper comp = {
++					.fill = comp_fill,
++					.cap = 2560U,
++					.enabled = true,
++				};
++
++				(void)zx279133_native_ssch_exact_set(
++					eth, port, ZTE_NPPT_SHAPER_PORT, &comp);
++				return;
++			}
++		}
+ 		reg = ZX279133_SSCH_CFG;
+ 		bit = BIT(port + 2);
+ 	} else {
+@@ -979,6 +1083,7 @@
+ 			if (ret)
+ 				return ret;
+ 		}
++		mutex_lock(&eth->np_ind_lock);
+ 		cfg = readl(eth->base + ZX279133_USCH_CFG);
+ 		cfg &= ~(ZX279133_USCH_PON_SHARP_EN |
+ 			 ZX279133_USCH_QUESCH_SHARP_EN);
+@@ -988,6 +1093,7 @@
+ 		else
+ 			cfg &= ~ZX279133_USCH_TCONT_SHARP_EN;
+ 		writel(cfg, eth->base + ZX279133_USCH_CFG);
++		mutex_unlock(&eth->np_ind_lock);
+ 		return 0;
+ 	}
+ 
+@@ -1026,6 +1132,7 @@
+ 			}
+ 		}
+ 	}
++	mutex_lock(&eth->np_ind_lock);
+ 	cfg = readl(eth->base + ZX279133_USCH_CFG);
+ 	cfg &= ~(ZX279133_USCH_PON_SHARP_EN | ZX279133_USCH_QUESCH_SHARP_EN);
+ 	cfg |= ZX279133_USCH_FLAT_CFG_MASK;
+@@ -1034,6 +1141,7 @@
+ 	else
+ 		cfg &= ~ZX279133_USCH_PQ_SHARP_EN;
+ 	writel(cfg, eth->base + ZX279133_USCH_CFG);
++	mutex_unlock(&eth->np_ind_lock);
+ 	return 0;
+ }
+ 
+--- a/drivers/net/ethernet/zte/zx279133-qos.c
++++ b/drivers/net/ethernet/zte/zx279133-qos.c
+@@ -8,6 +8,7 @@
+  *   - BDP-proportional dynamic RED buffer watermarks per shaped port.
+  *   - Zero-risk flat-Q0 fallback when experimental_sqm=0.
+  */
++#include <linux/bitfield.h>
+ #include <linux/capability.h>
+ #include <linux/math64.h>
+ #include <linux/module.h>
+@@ -179,7 +180,9 @@
+ 		return 0;
+ 	if (eth->has_pon_port && dev == eth->pon_ndev)
+ 		return ZX279133_QOS_PORT_PON;
+-	if (dev == eth->ndev) {
++	if (dev == eth->ndev ||
++	    (eth->zx201_tagging &&
++	     dev == rcu_access_pointer(eth->companion_lan_ndev))) {
+ 		u8 ssch = 4 + eth->primary_xmac_index;
+ 
+ 		return ssch < ZX279133_QOS_SSCH_PORTS ? ssch : -EOPNOTSUPP;
+@@ -201,8 +204,16 @@
+ 
+ 	if (slot == ZX279133_QOS_PORT_PON)
+ 		return eth->has_pon_port ? eth->pon_ndev : NULL;
+-	if (slot == 4U + eth->primary_xmac_index && eth->ndev)
+-		return eth->ndev;
++	if (slot == 4U + eth->primary_xmac_index) {
++		struct net_device *c_lan =
++			eth->zx201_tagging ?
++			rcu_access_pointer(eth->companion_lan_ndev) : NULL;
++
++		if (c_lan)
++			return c_lan;
++		if (eth->ndev)
++			return eth->ndev;
++	}
+ 	if (slot == 4U && eth->lan_ndev)
+ 		return eth->lan_ndev;
+ 	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
+@@ -261,7 +272,8 @@
+ 				   u8 port, u32 rate_kbps)
+ {
+ 	static const u32 target_ms[8] = { 4, 5, 6, 12, 12, 15, 25, 25 };
+-	u32 in_max = zx279133_qos_red_in_max(port);
++	static const u32 hard_ms[8] = { 8, 10, 12, 16, 16, 18, 25, 30 };
++	u32 in_max_cap = zx279133_qos_red_in_max(port);
+ 	unsigned int q;
+ 
+ 	if (!eth->red_prepared)
+@@ -278,14 +290,33 @@
+ 		}
+ 		policy->red_saved = true;
+ 	}
++	if (!policy->red_limits_saved) {
++		bool ok = true;
++
++		for (q = 0; q < 8; q++) {
++			u16 rqid = (port == ZX279133_QOS_PORT_PON) ?
++				   (16U + q) : (320U + port * 8U + q);
++
++			if (zx279133_native_red_limits_get(
++				    eth, rqid,
++				    &policy->red_out_original[q],
++				    &policy->red_in_original[q])) {
++				ok = false;
++				break;
++			}
++		}
++		policy->red_limits_saved = ok;
++	}
+ 
+ 	for (q = 0; q < 8; q++) {
+ 		struct zte_nppt_red_buffer cfg = policy->red_original[q];
+ 		u64 bdp_bytes = div_u64((u64)rate_kbps * target_ms[q], 8U);
+ 		u64 raw_blocks = div_u64(bdp_bytes + 255U, 256U);
+-		u32 max_blocks = min_t(u32, cfg.max_space ?: 0x0e00U, in_max);
++		u32 max_blocks = min_t(u32, cfg.max_space ?: 0x0e00U, in_max_cap);
+ 		u32 min_blocks = min_t(u32, 64U, max_blocks);
+ 		u32 blocks = (u32)clamp_t(u64, raw_blocks, min_blocks, max_blocks);
++		u32 new_out = policy->red_out_original[q];
++		u32 new_in = policy->red_in_original[q];
+ 
+ 		cfg.green_th0 = clamp_t(u32, (blocks * 3U) / 4U,
+ 					min_t(u32, 32U, blocks), blocks);
+@@ -293,6 +324,54 @@
+ 		cfg.yellow_th0 = cfg.green_th0;
+ 		cfg.yellow_th1 = cfg.green_th1;
+ 
++		/*
++		 * RED_CFG BIT(0) (WRED probabilistic drop) stays disabled to
++		 * match OEM baseline across unshaped/WOE/CPU queues, so silicon
++		 * enforces per-queue hard ceilings in RAM 0 (DDR BMU 1-pkt
++		 * buffers) + RAM 2 (256 B SRAM cells). Scale both proportionally
++		 * to BDP so low uplink rates stay in the ~16 ms range instead of
++		 * buffering the OEM 5 MB (3072 DDR pkts + 2100 SRAM cells).
++		 */
++		if (policy->red_limits_saved) {
++			u32 orig_out = policy->red_out_original[q];
++			u32 orig_in = policy->red_in_original[q];
++			u32 orig_out_guard = orig_out & GENMASK(11, 0);
++			u32 orig_out_max = FIELD_GET(GENMASK(27, 12), orig_out);
++			u32 orig_in_guard = orig_in & GENMASK(13, 0);
++			u32 orig_in_max = FIELD_GET(GENMASK(27, 14), orig_in);
++			u64 hard_bytes = div_u64((u64)rate_kbps * hard_ms[q], 8U);
++			u32 q_in_max = orig_in_max;
++			u32 q_in_guard = orig_in_guard;
++			u32 q_out_max = orig_out_max;
++			u32 q_out_guard = orig_out_guard;
++
++			if (orig_in_max) {
++				u64 sram_cells = div_u64((hard_bytes / 4U) + 255U, 256U);
++				u32 min_in = min_t(u32, 16U, orig_in_max);
++
++				q_in_max = (u32)clamp_t(u64, sram_cells, min_in, orig_in_max);
++				q_in_guard = min_t(u32, orig_in_guard,
++						   max_t(u32, q_in_max / 2U, 1U));
++			}
++			if (orig_out_max) {
++				u64 sram_used = (u64)q_in_max * 256U;
++				u64 ddr_bytes = hard_bytes > sram_used ?
++						hard_bytes - sram_used : 0;
++				u64 ddr_pkts = div_u64(ddr_bytes + 1499U, 1500U);
++				u32 min_out = min_t(u32, 12U, orig_out_max);
++
++				q_out_max = (u32)clamp_t(u64, ddr_pkts, min_out, orig_out_max);
++				q_out_guard = min_t(u32, orig_out_guard,
++						    max_t(u32, q_out_max / 2U, 1U));
++			}
++			new_out = (orig_out & ~GENMASK(27, 0)) |
++				  (q_out_guard & GENMASK(11, 0)) |
++				  FIELD_PREP(GENMASK(27, 12), q_out_max);
++			new_in = (orig_in & ~GENMASK(27, 0)) |
++				 (q_in_guard & GENMASK(13, 0)) |
++				 FIELD_PREP(GENMASK(27, 14), q_in_max);
++		}
++
+ 		if (port == ZX279133_QOS_PORT_PON) {
+ 			bool is_epon = zx279133_qos_is_epon(eth);
+ 			unsigned int t;
+@@ -303,16 +382,26 @@
+ 			 *  - EPON/10G-EPON: odd T-CONTs (esp. T-CONT 1 Q0 = OAM Q8)
+ 			 *  - GPON/XG(S)-PON: T-CONT 0 (OMCI)
+ 			 */
+-			for (t = 0; t <= 15; t++) {
++			for (t = 0; t < ZX279133_USCH_TCONT_COUNT; t++) {
+ 				bool data = is_epon ? ((t & 1U) == 0U) : (t >= 1U);
++				u16 rqid = t * 8U + q;
+ 
+ 				(void)zx279133_native_red_buffer_set(
+-					eth, t * 8U + q,
++					eth, rqid,
+ 					data ? &cfg : &policy->red_original[q]);
++				if (policy->red_limits_saved)
++					(void)zx279133_native_red_limits_set(
++						eth, rqid,
++						data ? new_out : policy->red_out_original[q],
++						data ? new_in : policy->red_in_original[q]);
+ 			}
+ 		} else if (port < ZX279133_QOS_SSCH_PORTS) {
+-			(void)zx279133_native_red_buffer_set(
+-				eth, 320U + port * 8U + q, &cfg);
++			u16 rqid = 320U + port * 8U + q;
++
++			(void)zx279133_native_red_buffer_set(eth, rqid, &cfg);
++			if (policy->red_limits_saved)
++				(void)zx279133_native_red_limits_set(
++					eth, rqid, new_out, new_in);
+ 		}
+ 	}
+ }
+@@ -327,14 +416,27 @@
+ 		return;
+ 	for (q = 0; q < 8; q++) {
+ 		if (port == ZX279133_QOS_PORT_PON) {
+-			for (t = 0; t <= 15; t++)
++			for (t = 0; t < ZX279133_USCH_TCONT_COUNT; t++) {
++				u16 rqid = t * 8U + q;
++
+ 				(void)zx279133_native_red_buffer_set(
+-					eth, t * 8U + q,
+-					&policy->red_original[q]);
++					eth, rqid, &policy->red_original[q]);
++				if (policy->red_limits_saved)
++					(void)zx279133_native_red_limits_set(
++						eth, rqid,
++						policy->red_out_original[q],
++						policy->red_in_original[q]);
++			}
+ 		} else if (port < ZX279133_QOS_SSCH_PORTS) {
++			u16 rqid = 320U + port * 8U + q;
++
+ 			(void)zx279133_native_red_buffer_set(
+-				eth, 320U + port * 8U + q,
+-				&policy->red_original[q]);
++				eth, rqid, &policy->red_original[q]);
++			if (policy->red_limits_saved)
++				(void)zx279133_native_red_limits_set(
++					eth, rqid,
++					policy->red_out_original[q],
++					policy->red_in_original[q]);
+ 		}
+ 	}
+ 	policy->red_tcont0 = false;
+@@ -430,10 +532,18 @@
+ 			clock = clk_get_rate(eth->clocks[i].clk);
+ 	if (!clock || clock > U32_MAX)
+ 		return -ERANGE;
+-	clock = div64_u64(clock * ZX279133_SSCH_RATE_CLOCK_NUM,
+-			  ZX279133_SSCH_RATE_CLOCK_DEN);
+-	if (!clock)
+-		return -ERANGE;
++	/*
++	 * Ethernet SSCH (ports 0..5) was empirically calibrated on SR1010 at
++	 * 0.768 * woe1-wclk (320 MHz at 416.667 MHz NPPT wclk). PON USCH ticks
++	 * directly at raw woe1-wclk; applying 768/1000 to USCH inflates fill by
++	 * 1000/768 (+30.2%).
++	 */
++	if (port != ZX279133_QOS_PORT_PON) {
++		clock = div64_u64(clock * ZX279133_SSCH_RATE_CLOCK_NUM,
++				  ZX279133_SSCH_RATE_CLOCK_DEN);
++		if (!clock)
++			return -ERANGE;
++	}
+ 
+ 	if (port == ZX279133_QOS_PORT_PON)
+ 		ret = zx279133_native_usch_global_get(eth, &global);
+--- a/drivers/net/ethernet/zte/zx279133-seddr.c
++++ b/drivers/net/ethernet/zte/zx279133-seddr.c
+@@ -216,10 +216,10 @@
+ 						seddr_telemetry_work);
+ 	struct zte_seddr_sqm_telemetry snap = {};
+ 	struct zte_seddr_sqm_telemetry __iomem *out;
+-	u64 ul_bytes = 0, dl_bytes = 0;
++	u64 ul_bytes = 0, dl_bytes = 0, sample_ns;
+ 	bool hw_ready, sample_red, red_aborted = false;
+-	bool has_pon, multi_port, usb_ul_active;
+-	u8 pon_mode, primary_xmac;
++	bool has_pon, usb_ul_active;
++	u8 pon_mode, primary_xmac, active_ssch_mask = 0;
+ 	unsigned int p, q;
+ 	u32 seq;
+ 
+@@ -271,29 +271,46 @@
+ 	}
+ 	if (eth->ndev) {
+ 		if (!eth->multi_port_mode ||
+-		    test_bit(eth->primary_hw_port, &eth->multi_wan_ports))
++		    test_bit(eth->primary_hw_port, &eth->multi_wan_ports)) {
+ 			ul_bytes += zx279133_seddr_dev_tx_bytes(eth->ndev);
+-		else
++		} else {
+ 			dl_bytes += zx279133_seddr_dev_tx_bytes(eth->ndev);
++			if ((4U + eth->primary_xmac_index) <= 5U &&
++			    (eth->zx201_tagging ?
++			     netif_running(eth->ndev) :
++			     (netif_running(eth->ndev) &&
++			      READ_ONCE(eth->primary_link_up))))
++				active_ssch_mask |=
++					BIT(4U + eth->primary_xmac_index);
++		}
+ 	}
+ 
+-	if (eth->lan_ndev)
++	if (eth->lan_ndev) {
+ 		dl_bytes += zx279133_seddr_dev_tx_bytes(eth->lan_ndev);
++		if (netif_running(eth->lan_ndev))
++			active_ssch_mask |= BIT(4);
++	}
+ 	for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
+ 		struct net_device *ndev = READ_ONCE(eth->phys_ports[p].ndev);
+ 
+ 		if (!ndev)
+ 			continue;
+-		if (test_bit(eth->phys_ports[p].hw_port, &eth->multi_wan_ports))
++		if (test_bit(eth->phys_ports[p].hw_port, &eth->multi_wan_ports)) {
+ 			ul_bytes += zx279133_seddr_dev_tx_bytes(ndev);
+-		else
++		} else {
+ 			dl_bytes += zx279133_seddr_dev_tx_bytes(ndev);
++			if (eth->phys_ports[p].mac_index <= 5U &&
++			    eth->phys_ports[p].opened &&
++			    eth->phys_ports[p].link_up)
++				active_ssch_mask |=
++					BIT(eth->phys_ports[p].mac_index);
++		}
+ 	}
++	sample_ns = ktime_get_ns();
+ 
+ 	out = eth->se_ddr_mem;
+ 	hw_ready = eth->hardware_prepared;
+ 	has_pon = eth->has_pon_port;
+-	multi_port = eth->multi_port_mode;
+ 	usb_ul_active = READ_ONCE(eth->usb.smac0_active) &&
+ 			zx279133_qos_port_shaped(eth, 0);
+ 	primary_xmac = eth->primary_xmac_index;
+@@ -318,13 +335,11 @@
+ 					break;
+ 				}
+ 				for (q = 0; q < 8; q++) {
+-					struct zte_nppt_red_usage_full u;
+-					u32 cur;
++					u32 cur = 0;
+ 
+-					if (zx279133_native_red_usage_full_get(
+-						    eth, t * 8U + q, &u))
++					if (zx279133_native_red_output_qlen_get(
++						    eth, t * 8U + q, &cur))
+ 						continue;
+-					cur = u.output_self_raw;
+ 					snap.usch_red_qlen_sum += cur;
+ 					if (cur > snap.usch_red_qlen_max)
+ 						snap.usch_red_qlen_max = cur;
+@@ -338,18 +353,16 @@
+ 			wan_ssch = 4 + primary_xmac;
+ 
+ 			for (q = 0; q < 8; q++) {
+-				struct zte_nppt_red_usage_full u;
+-				u32 cur;
++				u32 cur = 0;
+ 
+ 				if (READ_ONCE(eth->se_ddr_stopping) ||
+ 				    !READ_ONCE(eth->se_ddr_prepared)) {
+ 					red_aborted = true;
+ 					break;
+ 				}
+-				if (zx279133_native_red_usage_full_get(
+-					    eth, 320U + wan_ssch * 8U + q, &u))
++				if (zx279133_native_red_output_qlen_get(
++					    eth, 320U + wan_ssch * 8U + q, &cur))
+ 					continue;
+-				cur = u.output_self_raw;
+ 				snap.usch_red_qlen_sum += cur;
+ 				if (cur > snap.usch_red_qlen_max)
+ 					snap.usch_red_qlen_max = cur;
+@@ -359,18 +372,16 @@
+ 
+ 		if (!red_aborted && usb_ul_active) {
+ 			for (q = 0; q < 8; q++) {
+-				struct zte_nppt_red_usage_full u;
+-				u32 cur;
++				u32 cur = 0;
+ 
+ 				if (READ_ONCE(eth->se_ddr_stopping) ||
+ 				    !READ_ONCE(eth->se_ddr_prepared)) {
+ 					red_aborted = true;
+ 					break;
+ 				}
+-				if (zx279133_native_red_usage_full_get(
+-					    eth, 320U + q, &u))
++				if (zx279133_native_red_output_qlen_get(
++					    eth, 320U + q, &cur))
+ 					continue;
+-				cur = u.output_self_raw;
+ 				snap.usch_red_qlen_sum += cur;
+ 				if (cur > snap.usch_red_qlen_max)
+ 					snap.usch_red_qlen_max = cur;
+@@ -384,7 +395,7 @@
+ 		for (p = 0; !red_aborted && p <= 5; p++) {
+ 			if (p == wan_ssch || (usb_ul_active && p == 0))
+ 				continue;
+-			if (!multi_port && p != 4)
++			if (!(active_ssch_mask & BIT(p)))
+ 				continue;
+ 			if (READ_ONCE(eth->se_ddr_stopping) ||
+ 			    !READ_ONCE(eth->se_ddr_prepared)) {
+@@ -392,13 +403,11 @@
+ 				break;
+ 			}
+ 			for (q = 0; q < 8; q++) {
+-				struct zte_nppt_red_usage_full u;
+-				u32 cur;
++				u32 cur = 0;
+ 
+-				if (zx279133_native_red_usage_full_get(
+-					    eth, 320U + p * 8U + q, &u))
++				if (zx279133_native_red_output_qlen_get(
++					    eth, 320U + p * 8U + q, &cur))
+ 					continue;
+-				cur = u.output_self_raw;
+ 				snap.ssch_red_qlen_sum += cur;
+ 				if (cur > snap.ssch_red_qlen_max)
+ 					snap.ssch_red_qlen_max = cur;
+@@ -416,7 +425,7 @@
+ 	snap.magic = ZTE_SEDDR_TELEMETRY_MAGIC;
+ 	snap.version = ZTE_SEDDR_TELEMETRY_VERSION;
+ 	snap.flags = hw_ready ? 1U : 0U;
+-	snap.mono_ns = ktime_get_ns();
++	snap.mono_ns = sample_ns;
+ 	snap.ul_tx_bytes = ul_bytes;
+ 	snap.dl_tx_bytes = dl_bytes;
+ 	snap.plcr_active_buckets = READ_ONCE(eth->seddr_plcr_active);

@@ -1,0 +1,311 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Pure-fw4 init script for zte-iptv-msd (Multicast/FCC/RTSP -> HTTP Unicast Hub)
+
+START=99
+STOP=13
+USE_PROCD=1
+
+PROG="/usr/sbin/zte-iptv-msd"
+STATE_DIR="/var/run/zte-iptv-msd"
+NFT_HOOK_IN="/usr/share/nftables.d/chain-prepend/input/21-zte-iptv-msd.nft"
+# Matches hub_start_fcc() local RTP/RTCP port pool in zte_iptv_msd.c (32000..52063)
+FCC_UDP_PORT_RANGE="32000-52063"
+
+. /lib/functions/network.sh
+
+resolve_dev_from_token() {
+	local tok="$1" dev=""
+	[ -n "$tok" ] || return 1
+	network_flush_cache
+	if network_get_device dev "$tok" 2>/dev/null && [ -n "$dev" ]; then
+		printf '%s' "$dev"
+		return 0
+	fi
+	dev="$(uci -q get "network.$tok.device" 2>/dev/null || true)"
+	if [ -n "$dev" ] && [ -d "/sys/class/net/$dev" ]; then
+		printf '%s' "$dev"
+		return 0
+	fi
+	if [ -d "/sys/class/net/$tok" ]; then
+		printf '%s' "$tok"
+		return 0
+	fi
+	return 1
+}
+
+is_public_wan_dev() {
+	local cand="$1" net d="" pd=""
+	[ -n "$cand" ] || return 1
+	network_flush_cache
+	for net in wan wan6; do
+		d=""
+		pd=""
+		network_get_device d "$net" 2>/dev/null || true
+		[ -n "$d" ] && [ "$d" = "$cand" ] && return 0
+		network_get_physdev pd "$net" 2>/dev/null || true
+		[ -n "$pd" ] && [ "$pd" = "$cand" ] && return 0
+		d="$(uci -q get "network.$net.device" 2>/dev/null || uci -q get "network.$net.ifname" 2>/dev/null || true)"
+		[ -n "$d" ] && [ "$d" = "$cand" ] && return 0
+	done
+	return 1
+}
+
+resolve_auto_mcast_dev() {
+	local dev="" mode=""
+	[ "$(uci -q get zte_iptv.main.enabled 2>/dev/null || echo 0)" = "1" ] || return 0
+	if uci -q get network.zte_iptv_mcast >/dev/null 2>&1; then
+		dev="$(resolve_dev_from_token zte_iptv_mcast || true)"
+		[ -n "$dev" ] && { printf '%s' "$dev"; return 0; }
+	fi
+	if uci -q get network.zte_iptv_wan >/dev/null 2>&1; then
+		dev="$(resolve_dev_from_token zte_iptv_wan || true)"
+		[ -n "$dev" ] && { printf '%s' "$dev"; return 0; }
+	fi
+	mode="$(uci -q get zte_iptv.main.mode 2>/dev/null || true)"
+	if [ "$mode" = "ipoe_bridge" ] && [ -d /sys/class/net/br-iptv ]; then
+		printf 'br-iptv'
+		return 0
+	fi
+	return 0
+}
+
+resolve_auto_ucast_dev() {
+	local dev=""
+	[ "$(uci -q get zte_iptv.main.enabled 2>/dev/null || echo 0)" = "1" ] || return 0
+	if uci -q get network.zte_iptv_wan >/dev/null 2>&1; then
+		dev="$(resolve_dev_from_token zte_iptv_wan || true)"
+		[ -n "$dev" ] && { printf '%s' "$dev"; return 0; }
+	fi
+	return 0
+}
+
+remove_fw4_input_hook() {
+	if [ -f "$NFT_HOOK_IN" ]; then
+		rm -f "$NFT_HOOK_IN"
+		[ -x /sbin/fw4 ] && /sbin/fw4 reload >/dev/null 2>&1 || true
+	fi
+}
+
+write_fw4_input_hook() {
+	local mdev="$1" udev="$2" en_fcc="${3:-1}" idev="${4:-}" allow_ucast=0 allow_igmp=0
+	if [ "$en_fcc" -eq 1 ] && [ -n "$udev" ]; then
+		if is_public_wan_dev "$udev"; then
+			logger -t zte-iptv-msd -p daemon.warn "Refusing to open inbound FCC UDP rule on public WAN device ($udev)"
+		else
+			allow_ucast=1
+		fi
+	fi
+	if [ -n "$idev" ] && [ "$idev" != "$mdev" ]; then
+		if is_public_wan_dev "$idev"; then
+			logger -t zte-iptv-msd -p daemon.warn "Refusing to open inbound IGMP rule on public WAN device ($idev)"
+		else
+			allow_igmp=1
+		fi
+	fi
+
+	if [ -z "$mdev" ] && [ "$allow_ucast" -ne 1 ] && [ "$allow_igmp" -ne 1 ]; then
+		remove_fw4_input_hook
+		return 0
+	fi
+
+	mkdir -p /usr/share/nftables.d/chain-prepend/input
+	cat > "$NFT_HOOK_IN" <<-EOF
+	# Managed by zte-iptv-msd (pure fw4)
+	EOF
+	if [ -n "$mdev" ]; then
+		cat >> "$NFT_HOOK_IN" <<-EOF
+		iifname "$mdev" meta l4proto igmp counter accept comment "!zte-iptv-msd: allow IGMP"
+		iifname "$mdev" meta nfproto ipv4 meta l4proto udp ip daddr 224.0.0.0/4 counter accept comment "!zte-iptv-msd: allow multicast UDP"
+		EOF
+	fi
+	if [ "$allow_igmp" -eq 1 ]; then
+		cat >> "$NFT_HOOK_IN" <<-EOF
+		iifname "$idev" meta l4proto igmp counter accept comment "!zte-iptv-msd: allow IGMP upstream"
+		EOF
+	fi
+	if [ "$allow_ucast" -eq 1 ]; then
+		cat >> "$NFT_HOOK_IN" <<-EOF
+		iifname "$udev" meta nfproto ipv4 meta l4proto udp udp dport $FCC_UDP_PORT_RANGE counter accept comment "!zte-iptv-msd: allow FCC/RTP unicast burst"
+		EOF
+	fi
+}
+
+service_triggers() {
+	local enabled
+	procd_add_reload_trigger "zte_msd" "network"
+
+	config_load zte_msd
+	config_get_bool enabled main enabled 0
+	[ "$enabled" -eq 1 ] || return 0
+
+	for net in zte_iptv_mcast zte_iptv_wan zte_iptv_lan; do
+		procd_add_interface_trigger "interface.*" "$net" /etc/init.d/zte-iptv-msd reload
+	done
+}
+
+start_service() {
+	local enabled port bind_scope mcast_tok igmp_tok ucast_tok mcast_dev="" igmp_dev="" ucast_dev=""
+	local auto_mcast=0 auto_ucast=0 igmp_ver="0" eff_igmp_dev=""
+	local profile ring_kb precache_kb rcvbuf_kb max_cli drop_slow rejoin
+	local en_fcc def_fcc fcc_tmo en_rtsp rtsp_ua token bind_cpu
+	local bind_addr="0.0.0.0" lan_ip iptv_ip rmem_need cur_rmem d
+
+	config_load zte_msd
+	config_get_bool enabled main enabled 0
+	if [ "$enabled" -ne 1 ]; then
+		remove_fw4_input_hook
+		rm -rf "$STATE_DIR"
+		return 0
+	fi
+
+	config_get port main port "4022"
+	config_get bind_scope main bind_scope "all"
+	config_get mcast_tok main mcast_iface "auto"
+	config_get igmp_tok main igmp_iface "auto"
+	config_get igmp_ver main igmp_version "0"
+	config_get ucast_tok main ucast_iface "auto"
+	config_get profile main profile "4k_stable"
+	config_get ring_kb main ring_buffer_kb "2048"
+	config_get precache_kb main precache_kb "512"
+	config_get rcvbuf_kb main rcvbuf_kb "1024"
+	config_get max_cli main max_clients "16"
+	config_get_bool drop_slow main drop_slow_clients 1
+	config_get rejoin main rejoin_time "0"
+	config_get_bool en_fcc main enable_fcc 1
+	config_get def_fcc main default_fcc ""
+	config_get fcc_tmo main fcc_timeout_ms "4000"
+	config_get_bool en_rtsp main enable_rtsp 1
+	config_get rtsp_ua main rtsp_user_agent "Lavf/60.16.100"
+	config_get token main token ""
+	config_get bind_cpu main bind_cpu "0"
+
+	if [ "$profile" = "4k_stable" ]; then
+		ring_kb=4096
+		precache_kb=512
+		rcvbuf_kb=1024
+	elif [ "$profile" = "fast_zap" ]; then
+		ring_kb=2048
+		precache_kb=128
+		rcvbuf_kb=1024
+	fi
+
+	if [ "$mcast_tok" = "auto" ] || [ -z "$mcast_tok" ]; then
+		auto_mcast=1
+		mcast_dev="$(resolve_auto_mcast_dev || true)"
+	else
+		mcast_dev="$(resolve_dev_from_token "$mcast_tok" || true)"
+	fi
+
+	if [ "$ucast_tok" = "auto" ] || [ -z "$ucast_tok" ]; then
+		auto_ucast=1
+		ucast_dev="$(resolve_auto_ucast_dev || true)"
+	else
+		ucast_dev="$(resolve_dev_from_token "$ucast_tok" || true)"
+	fi
+	if [ -z "$ucast_dev" ] && [ "$auto_ucast" -eq 0 ] && [ -n "$mcast_dev" ]; then
+		ucast_dev="$mcast_dev"
+	fi
+
+	if [ -n "$igmp_tok" ] && [ "$igmp_tok" != "auto" ]; then
+		case "$igmp_tok" in
+			wan|wan6)
+				logger -t zte-iptv-msd -p daemon.warn "Refusing to bind IGMP upstream to public WAN interface ($igmp_tok)"
+				igmp_dev=""
+				;;
+			*)
+				igmp_dev="$(resolve_dev_from_token "$igmp_tok" || true)"
+				if [ -n "$igmp_dev" ] && is_public_wan_dev "$igmp_dev"; then
+					logger -t zte-iptv-msd -p daemon.warn "Refusing to bind IGMP upstream to public WAN device ($igmp_dev)"
+					igmp_dev=""
+				elif [ -z "$igmp_dev" ]; then
+					logger -t zte-iptv-msd -p daemon.warn "Configured IGMP interface ($igmp_tok) not ready; using multicast interface"
+				fi
+				;;
+		esac
+	fi
+
+	if [ -z "$mcast_dev" ] && [ -z "$ucast_dev" ]; then
+		remove_fw4_input_hook
+		rm -rf "$STATE_DIR"
+		if [ "$auto_mcast" -eq 1 ] && [ "$auto_ucast" -eq 1 ]; then
+			logger -t zte-iptv-msd -p daemon.notice "IPTV channel inactive or upstream interface not ready; zte-iptv-msd standing by"
+		else
+			logger -t zte-iptv-msd -p daemon.warn "Configured IPTV interface ($mcast_tok / $ucast_tok) not ready; zte-iptv-msd standing by"
+		fi
+		return 0
+	fi
+
+	lan_ip="$(uci -q get network.lan.ipaddr 2>/dev/null || echo 192.168.1.1)"
+	lan_ip="${lan_ip%%/*}"
+	iptv_ip="$(uci -q get zte_iptv.main.lan_ipaddr 2>/dev/null || echo 192.168.88.1)"
+	case "$bind_scope" in
+		lan) bind_addr="$lan_ip" ;;
+		iptv) bind_addr="$iptv_ip" ;;
+		*) bind_addr="0.0.0.0" ;;
+	esac
+
+	mkdir -p "$STATE_DIR"
+	[ -w /proc/sys/net/ipv4/igmp_max_memberships ] && echo 256 > /proc/sys/net/ipv4/igmp_max_memberships 2>/dev/null || true
+	rmem_need=$((rcvbuf_kb * 1024 * 2))
+	if [ -w /proc/sys/net/core/rmem_max ]; then
+		cur_rmem="$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)"
+		[ "$cur_rmem" -lt "$rmem_need" ] && echo "$rmem_need" > /proc/sys/net/core/rmem_max 2>/dev/null || true
+	fi
+	for d in default "$mcast_dev" "$igmp_dev" "$ucast_dev"; do
+		[ -n "$d" ] && [ -w "/proc/sys/net/ipv4/conf/$d/rp_filter" ] && \
+			echo 0 > "/proc/sys/net/ipv4/conf/$d/rp_filter" 2>/dev/null || true
+	done
+
+	eff_igmp_dev="${igmp_dev:-$mcast_dev}"
+	case "$igmp_ver" in
+		2|3)
+			if [ -n "$eff_igmp_dev" ] && [ -w "/proc/sys/net/ipv4/conf/$eff_igmp_dev/force_igmp_version" ]; then
+				echo "$igmp_ver" > "/proc/sys/net/ipv4/conf/$eff_igmp_dev/force_igmp_version" 2>/dev/null || true
+			fi
+			;;
+		0|"")
+			;;
+		*)
+			logger -t zte-iptv-msd -p daemon.warn "Ignoring invalid igmp_version ($igmp_ver); expected 0, 2, or 3"
+			;;
+	esac
+
+	write_fw4_input_hook "$mcast_dev" "$ucast_dev" "$en_fcc" "$igmp_dev"
+
+	procd_open_instance "main"
+	procd_set_param command "$PROG" \
+		-b "$bind_addr" \
+		-p "$port" \
+		-R "$ring_kb" \
+		-P "$precache_kb" \
+		-B "$rcvbuf_kb" \
+		-c "$max_cli" \
+		-j "$rejoin" \
+		-T "$fcc_tmo" \
+		-s "$STATE_DIR/status.json"
+
+	[ -n "$mcast_dev" ] && procd_append_param command -m "$mcast_dev"
+	[ -n "$igmp_dev" ] && procd_append_param command -g "$igmp_dev"
+	[ -n "$ucast_dev" ] && procd_append_param command -u "$ucast_dev"
+	[ "$drop_slow" -eq 1 ] && procd_append_param command -D
+	[ "$en_fcc" -eq 0 ] && procd_append_param command -N
+	[ -n "$def_fcc" ] && procd_append_param command -F "$def_fcc"
+	[ "$en_rtsp" -eq 0 ] && procd_append_param command -X
+	[ -n "$rtsp_ua" ] && procd_append_param command -U "$rtsp_ua"
+	[ -n "$token" ] && procd_append_param command -k "$token"
+	[ "$bind_cpu" != "0" ] && [ -n "$bind_cpu" ] && procd_append_param command -C "$bind_cpu"
+
+	procd_set_param limits nofile="65535 65535"
+	procd_set_param respawn 3600 3 5
+	procd_close_instance
+}
+
+service_started() {
+	[ -x /sbin/fw4 ] && /sbin/fw4 reload >/dev/null 2>&1 || true
+}
+
+stop_service() {
+	remove_fw4_input_hook
+	rm -rf "$STATE_DIR"
+}

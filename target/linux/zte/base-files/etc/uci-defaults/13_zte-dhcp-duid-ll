@@ -1,0 +1,112 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Use RFC 8415 Type 3 DUID-LL (00030001 + hardware Ethernet MAC) for
+# network.globals.dhcp_default_duid instead of OpenWrt 25.12's Type 4
+# DUID-UUID (0004...). Many ISP BRAS servers (e.g. China Mobile) ignore or
+# fail to delegate IPv6 IA_PD prefixes when presented with DUID-UUID,
+# including on dynamic PPPoE wan_6 interfaces where per-interface
+# sendclientid cannot be configured directly.
+#
+# Runs before 14_network-generate-duid so fresh boots and upgrades with an
+# unset/auto DUID never fall back to 0004..., and performs a one-time
+# migration for existing auto-generated 0004<32-hex> DUID-UUIDs while
+# preserving any user-customized DUID.
+
+is_valid_unicast_mac() {
+	case "$1" in
+	[0-9a-fA-F][02468aceACE]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F])
+		case "$1" in
+		00:00:00:00:00:00) return 1 ;;
+		*) return 0 ;;
+		esac
+		;;
+	*) return 1 ;;
+	esac
+}
+
+is_auto_duid_uuid() {
+	case "$1" in
+	0004????????????????????????????????)
+		case "${1#0004}" in
+		*[!0-9a-fA-F]*) return 1 ;;
+		*) return 0 ;;
+		esac
+		;;
+	*) return 1 ;;
+	esac
+}
+
+read_netdev_mac() {
+	local dev="$1"
+	local type mac
+
+	[ -r "/sys/class/net/$dev/type" ] && [ -r "/sys/class/net/$dev/address" ] || return 1
+	read -r type < "/sys/class/net/$dev/type" 2>/dev/null || return 1
+	[ "$type" = "1" ] || return 1
+	read -r mac < "/sys/class/net/$dev/address" 2>/dev/null || return 1
+	is_valid_unicast_mac "$mac" || return 1
+	printf '%s' "$mac"
+}
+
+discover_hw_mac() {
+	local dev mac p
+
+	for dev in wan pon eth0 lan1 lan2 lan3 lan4; do
+		mac="$(read_netdev_mac "$dev")" && { printf '%s' "$mac"; return 0; }
+	done
+
+	for p in /sys/class/net/*; do
+		[ -d "$p/device" ] || continue
+		dev="${p##*/}"
+		mac="$(read_netdev_mac "$dev")" && { printf '%s' "$mac"; return 0; }
+	done
+
+	for p in /sys/class/net/*; do
+		dev="${p##*/}"
+		[ "$dev" = "lo" ] && continue
+		mac="$(read_netdev_mac "$dev")" && { printf '%s' "$mac"; return 0; }
+	done
+
+	if [ -r /etc/board.json ] && command -v jsonfilter >/dev/null 2>&1; then
+		for p in '@.network.wan.macaddr' '@.network.lan.macaddr'; do
+			mac="$(jsonfilter -i /etc/board.json -e "$p" 2>/dev/null)"
+			is_valid_unicast_mac "$mac" && { printf '%s' "$mac"; return 0; }
+		done
+	fi
+
+	return 1
+}
+
+mark_migrated() {
+	if uci -q get system.@system[0] >/dev/null 2>&1; then
+		uci -q set system.@system[0].zte_duid_ll_migrated='1'
+		uci -q commit system
+	fi
+}
+
+cur="$(uci -q get network.globals.dhcp_default_duid)"
+migrated="$(uci -q get system.@system[0].zte_duid_ll_migrated)"
+
+need_set=0
+case "$cur" in
+""|auto)
+	need_set=1
+	;;
+*)
+	if [ "$migrated" != "1" ] && is_auto_duid_uuid "$cur"; then
+		need_set=1
+	fi
+	;;
+esac
+
+if [ "$need_set" = "1" ]; then
+	hw_mac="$(discover_hw_mac)" || exit 0
+	mac_hex="$(printf '%s' "$hw_mac" | tr -d ':' | tr 'A-F' 'a-f')"
+	uci -q get network.globals >/dev/null 2>&1 || uci -q set network.globals='globals'
+	uci -q set network.globals.dhcp_default_duid="00030001${mac_hex}"
+	uci -q commit network
+fi
+
+mark_migrated
+exit 0

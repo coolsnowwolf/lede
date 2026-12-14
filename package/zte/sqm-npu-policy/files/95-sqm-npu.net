@@ -1,0 +1,54 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Sync NPU WAN port topology & SQM shaper across USB NIC / tethering plug-unplug and PON netdev events.
+
+case "${ACTION:-}" in
+add|remove) ;;
+*) return 0 2>/dev/null || exit 0 ;;
+esac
+
+DEV="${DEVICENAME:-${INTERFACE:-}}"
+[ -n "$DEV" ] || { return 0 2>/dev/null || exit 0; }
+
+case "$DEV" in
+lo|br-*|wlan*|phy*|apcli*|ra*|wds*|mon*)
+	return 0 2>/dev/null || exit 0
+	;;
+esac
+
+if [ "$ACTION" = "add" ]; then
+	drv_link="$(readlink "/sys/class/net/$DEV/device/driver" 2>/dev/null || true)"
+	drv="${drv_link##*/}"
+	case "$drv" in
+	zx279133-pon|cdc_ncm|cdc_mbim|cdc_ether|rndis_host|huawei_cdc_ncm|cdc_eem|cdc_subset|r8152|ax88179_178a|asix|aqc111|ipheth)
+		;;
+	*)
+		return 0 2>/dev/null || exit 0
+		;;
+	esac
+else
+	case "${DEVPATH:-}" in
+	*/usb[0-9]*/*|*.usb/*|*pon*)
+		;;
+	*)
+		return 0 2>/dev/null || exit 0
+		;;
+	esac
+fi
+
+[ -x /usr/libexec/zx279133-wan-ports ] && /usr/libexec/zx279133-wan-ports >/dev/null 2>&1 || true
+
+[ "$(uci -q get sqm-npu.wan.enabled 2>/dev/null)" = "1" ] || { return 0 2>/dev/null || exit 0; }
+[ -x /etc/init.d/sqm-npu ] || { return 0 2>/dev/null || exit 0; }
+
+touch /var/run/sqm-npu-hotplug.pending 2>/dev/null || true
+(
+	mkdir /var/run/sqm-npu-hotplug.lock 2>/dev/null || exit 0
+	trap 'rmdir /var/run/sqm-npu-hotplug.lock 2>/dev/null' EXIT INT TERM
+	while [ -f /var/run/sqm-npu-hotplug.pending ]; do
+		rm -f /var/run/sqm-npu-hotplug.pending 2>/dev/null
+		sleep 1
+		/etc/init.d/sqm-npu enabled 2>/dev/null && \
+			/etc/init.d/sqm-npu reload >/dev/null 2>&1 || true
+	done
+) >/dev/null 2>&1 &

@@ -1,0 +1,645 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Native in-process rpcd/ucode plugin for luci-app-zte-iptv.
+// Replaces ~180-240 subprocess forks in `zte-iptv-ctl status` (~720ms) with direct
+// uci/sysfs/procfs/netifd-ubus reads while preserving 100% JSON schema parity.
+'use strict';
+
+import { access, basename, glob, lsdir, open, popen, readfile, stat } from 'fs';
+import { cursor } from 'uci';
+import { connect } from 'ubus';
+
+const STATE_DIR = '/var/run/zte-iptv';
+const OMC_STATUS_FILE = '/var/run/zte-iptv-omcproxy/status.json';
+const MSD_STATUS_FILE = '/var/run/zte-iptv-msd/status.json';
+const PONCTL = '/usr/sbin/zte-ponctl';
+const IPTVCTL = '/usr/sbin/zte-iptv-ctl';
+
+let _ubus = null;
+let _dsa_vids_cache = null;
+let _pon_cache = null;
+let _pon_cache_ts = 0;
+
+function mono_sec() {
+	const s = readfile('/proc/uptime');
+	if (!s)
+		return 0;
+	const p = split(trim(s), /[ \t]+/)[0];
+	return p ? +p : 0;
+}
+
+function read_trim(path) {
+	const s = readfile(path);
+	return (s != null) ? trim(s) : '';
+}
+
+function to_tokens(val) {
+	let out = [];
+	if (type(val) == 'array') {
+		for (let item in val) {
+			if (item == null)
+				continue;
+			for (let tok in split(trim('' + item), /[ \t]+/)) {
+				if (length(tok))
+					push(out, tok);
+			}
+		}
+	} else if (val != null) {
+		for (let tok in split(trim('' + val), /[ \t]+/)) {
+			if (length(tok))
+				push(out, tok);
+		}
+	}
+	return out;
+}
+
+function push_unique(arr, val) {
+	if (val == null || val === '')
+		return;
+	for (let x in arr) {
+		if (x == val)
+			return;
+	}
+	push(arr, val);
+}
+
+function arr_contains(arr, val) {
+	for (let x in arr) {
+		if (x == val)
+			return true;
+	}
+	return false;
+}
+
+function to_int(val, def) {
+	if (val == null)
+		return def;
+	const s = trim('' + val);
+	return match(s, /^[0-9]+$/) ? +s : def;
+}
+
+function to_signed_int(val, def) {
+	if (val == null)
+		return def;
+	const s = trim('' + val);
+	return match(s, /^-?[0-9]+$/) ? +s : def;
+}
+
+function ascii_to_hex(str) {
+	let out = [];
+	const n = length(str);
+	for (let i = 0; i < n; i++)
+		push(out, sprintf('%02x', ord(str, i)));
+	return join('', out);
+}
+
+function normalize_hex_str(raw) {
+	let s = trim('' + (raw || ''));
+	if (substr(s, 0, 5) == '0x3c:' || substr(s, 0, 5) == '0x3C:')
+		s = substr(s, 5);
+	else if (substr(s, 0, 3) == '3c:' || substr(s, 0, 3) == '3C:' || substr(s, 0, 3) == '60:')
+		s = substr(s, 3);
+	if (substr(s, 0, 2) == '0x' || substr(s, 0, 2) == '0X')
+		s = substr(s, 2);
+	s = lc(replace(s, /[ \t:_-]+/g, ''));
+	if (!length(s) || (length(s) % 2) != 0 || !match(s, /^[0-9a-f]+$/))
+		return '';
+	return s;
+}
+
+function find_pon_netdev(c) {
+	for (let p in (glob('/sys/bus/platform/drivers/zx279133-pon/*/net/*') || [])) {
+		const st = stat(p);
+		if (st && st.type == 'directory') {
+			const dev = basename(p);
+			if (length(dev))
+				return dev;
+		}
+	}
+	const dev = c.get('pon', 'main', 'device') || '';
+	if (length(dev)) {
+		const dst = stat(`/sys/class/net/${dev}`);
+		if (dst && dst.type == 'directory')
+			return dev;
+	}
+	const pst = stat('/sys/class/net/pon');
+	if (pst && pst.type == 'directory')
+		return 'pon';
+	return '';
+}
+
+function detect_dsa_reserved_vids() {
+	if (_dsa_vids_cache != null)
+		return _dsa_vids_cache;
+
+	for (let d in (glob('/sys/bus/mdio_bus/drivers/rtl8372n/*:*') || [])) {
+		if (stat(d)) {
+			_dsa_vids_cache = [ 59, 60, 61, 62 ];
+			return _dsa_vids_cache;
+		}
+	}
+
+	for (let pat in [
+		'/sys/firmware/devicetree/base/*/compatible',
+		'/sys/firmware/devicetree/base/*/*/compatible',
+		'/sys/firmware/devicetree/base/*/*/*/compatible'
+	]) {
+		for (let p in (glob(pat) || [])) {
+			const raw = readfile(p);
+			if (raw && index(raw, 'zte,zx279133-rtl8372n') >= 0) {
+				_dsa_vids_cache = [ 59, 60, 61, 62 ];
+				return _dsa_vids_cache;
+			}
+		}
+	}
+
+	_dsa_vids_cache = [];
+	return _dsa_vids_cache;
+}
+
+function is_procd_running(svc_name) {
+	// Queries PID 1 procd directly (external daemon, never rpcd-hosted).
+	try {
+		if (!_ubus)
+			_ubus = connect(null, 2);
+		if (!_ubus)
+			return null;
+		const res = _ubus.call('service', 'list', { name: svc_name });
+		if (type(res) != 'object')
+			return false;
+		const svc = res[svc_name];
+		if (type(svc) != 'object' || type(svc.instances) != 'object')
+			return false;
+		for (let k, inst in svc.instances) {
+			if (type(inst) == 'object' && inst.running)
+				return true;
+		}
+		return false;
+	} catch (e) {
+		_ubus = null;
+		return null;
+	}
+}
+
+function check_daemon_running(svc_name, bin_substr, status_file) {
+	const pr = is_procd_running(svc_name);
+	if (pr === true)
+		return true;
+	if (pr === false && !stat(status_file))
+		return false;
+	for (let ent in (lsdir('/proc') || [])) {
+		if (!match(ent, /^[0-9]+$/))
+			continue;
+		const cmd = readfile(`/proc/${ent}/cmdline`);
+		if (cmd && index(cmd, bin_substr) >= 0)
+			return true;
+	}
+	return false;
+}
+
+function read_json_file_or_null(path) {
+	const raw = readfile(path);
+	if (!raw)
+		return null;
+	try {
+		const obj = json(raw);
+		return (type(obj) == 'object') ? obj : null;
+	} catch (e) {
+		return null;
+	}
+}
+
+function read_kv_file(path) {
+	let map = {};
+	const raw = readfile(path);
+	if (!raw)
+		return map;
+	for (let line in split(raw, '\n')) {
+		const eq = index(line, '=');
+		if (eq > 0) {
+			const k = substr(line, 0, eq);
+			if (map[k] == null)
+				map[k] = trim(substr(line, eq + 1));
+		}
+	}
+	return map;
+}
+
+function read_port_info(p, in_iptv) {
+	const dir = `/sys/class/net/${p}`;
+	const st = stat(dir);
+	let present = false, carrier = 0, speed = 0, duplex = '', oper = 'down';
+	if (st && st.type == 'directory') {
+		present = true;
+		oper = read_trim(`${dir}/operstate`) || 'down';
+		const car_v = to_signed_int(read_trim(`${dir}/carrier`), 0);
+		carrier = (car_v > 0) ? car_v : 0;
+		if (carrier == 1) {
+			const spd_v = to_signed_int(read_trim(`${dir}/speed`), 0);
+			speed = (spd_v > 0) ? spd_v : 0;
+			duplex = read_trim(`${dir}/duplex`);
+		}
+	}
+	return {
+		name: p,
+		present: present,
+		in_iptv: !!in_iptv,
+		operstate: oper,
+		carrier: carrier,
+		speed: speed,
+		duplex: duplex
+	};
+}
+
+function call_netifd_wan_status() {
+	// Only queries external netifd daemon (NEVER rpcd-hosted objects) to avoid uloop deadlock.
+	try {
+		if (!_ubus)
+			_ubus = connect(null, 2);
+		if (!_ubus)
+			return null;
+		const res = _ubus.call('network.interface.zte_iptv_wan', 'status', {});
+		return (type(res) == 'object') ? res : null;
+	} catch (e) {
+		_ubus = null;
+		return null;
+	}
+}
+
+function get_pon_snapshot() {
+	if (!access(PONCTL, 'x'))
+		return { available: false, datapath: { service_ready: false, count: 0, candidates: [] }, status: null };
+
+	const now = mono_sec();
+	if (_pon_cache && (now - _pon_cache_ts) >= 0 && (now - _pon_cache_ts) < 2)
+		return _pon_cache;
+
+	let pon_st = null;
+	let dp = { service_ready: false, count: 0, candidates: [] };
+	const fd = popen(`${PONCTL} status-json 2>/dev/null`, 'r');
+	if (fd) {
+		const raw = trim(fd.read('all') || '');
+		fd.close();
+		if (substr(raw, 0, 1) == '{') {
+			try {
+				const parsed = json(raw);
+				if (type(parsed) == 'object') {
+					pon_st = parsed;
+					if (type(parsed.datapath) == 'object')
+						dp = parsed.datapath;
+				}
+			} catch (e) {}
+		}
+	}
+
+	_pon_cache = { available: true, datapath: dp, status: pon_st };
+	_pon_cache_ts = now;
+	return _pon_cache;
+}
+
+function emit_status() {
+	const c = cursor();
+	c.load('zte_iptv');
+	c.load('network');
+	c.load('pon');
+	c.load('zte_omcproxy');
+	c.load('zte_msd');
+
+	const im = c.get_all('zte_iptv', 'main') || {};
+	const enabled = ('' + (im.enabled ?? '0')) == '1';
+	const mode = (im.mode != null && length('' + im.mode)) ? ('' + im.mode) : 'ipoe_wan_only';
+	const auth_type = (im.auth_type != null && length('' + im.auth_type)) ? ('' + im.auth_type) : 'none';
+	const bridge_ipoe = ('' + (im.bridge_router_ipoe ?? '0')) == '1';
+	const bridge_snoop = ('' + (im.bridge_igmp_snooping ?? '0')) == '1';
+	const vlan_id = (im.vlan_id != null && length('' + im.vlan_id)) ? ('' + im.vlan_id) : '45';
+	const mcast_vlan = (im.mcast_vlan != null) ? ('' + im.mcast_vlan) : '';
+	const table_id = to_int(im.ip4table, 108);
+	const lan_ip = (im.lan_ipaddr != null && length('' + im.lan_ipaddr)) ? ('' + im.lan_ipaddr) : '192.168.88.1';
+
+	const lan_if = c.get_all('network', 'lan') || {};
+	const raw_main_ip = (type(lan_if.ipaddr) == 'array') ? (lan_if.ipaddr[0] || '192.168.1.1') : (lan_if.ipaddr || '192.168.1.1');
+	const main_lan_ip = split('' + raw_main_ip, '/')[0];
+
+	// Single-pass network device scan
+	const target_br = (lan_if.device && length('' + lan_if.device)) ? ('' + lan_if.device) : 'br-lan';
+	let br_sec = '';
+	let br_obj = null;
+	let dev_anon_idx = 0;
+	let zte_iptv_br_obj = null;
+
+	c.foreach('network', 'device', (s) => {
+		const sec = s['.anonymous'] ? `@device[${dev_anon_idx}]` : s['.name'];
+		if (s['.anonymous'])
+			dev_anon_idx++;
+		if (s['.name'] == 'zte_iptv_br')
+			zte_iptv_br_obj = s;
+		if (!length(br_sec) && s.type == 'bridge' && s.name == target_br) {
+			br_sec = sec;
+			br_obj = s;
+		}
+	});
+
+	let cur_br_ports = [];
+	if (br_obj) {
+		let raw_p = to_tokens(br_obj.ports);
+		if (!length(raw_p))
+			raw_p = to_tokens(br_obj.ifname);
+		for (let tok in raw_p)
+			push_unique(cur_br_ports, tok);
+	}
+
+	let pulled_ports = [];
+	for (let tok in to_tokens(im._pulled_ports))
+		push_unique(pulled_ports, split(tok, ':')[0]);
+
+	let full_pool = [];
+	for (let p in cur_br_ports)
+		push_unique(full_pool, p);
+	for (let p in pulled_ports)
+		push_unique(full_pool, p);
+
+	// WAN device & candidates
+	const pon_dev = find_pon_netdev(c);
+	const wan_if = c.get_all('network', 'wan') || {};
+	let wan_u = wan_if.device || wan_if.ifname || '';
+	if (length(wan_u))
+		wan_u = split('' + wan_u, '.')[0];
+	const wan_u_valid = length(wan_u) && substr(wan_u, 0, 3) != 'br-' && substr(wan_u, 0, 1) != '@';
+
+	let wan_dev = '';
+	const cfg_dev = (im.wan_dev != null) ? ('' + im.wan_dev) : '';
+	if (length(cfg_dev) && cfg_dev != 'auto')
+		wan_dev = split(cfg_dev, '.')[0];
+	else if (length(pon_dev))
+		wan_dev = pon_dev;
+	else if (wan_u_valid)
+		wan_dev = wan_u;
+	else
+		wan_dev = 'pon';
+
+	let wan_cands = [];
+	if (length(pon_dev))
+		push_unique(wan_cands, pon_dev);
+	if (wan_u_valid)
+		push_unique(wan_cands, wan_u);
+	for (let cand in [ 'pon', 'wan', 'eth0', 'eth1' ]) {
+		const cst = stat(`/sys/class/net/${cand}`);
+		if (cst && cst.type == 'directory')
+			push_unique(wan_cands, cand);
+	}
+
+	const reserved_vids = detect_dsa_reserved_vids();
+	const iptv_wan_if = c.get_all('network', 'zte_iptv_wan');
+	const active = !!(zte_iptv_br_obj || iptv_wan_if);
+
+	// br-iptv status
+	let briptv_present = false, briptv_up = false, briptv_snooping = 0, briptv_querier = 0;
+	let briptv_members = [];
+	const briptv_dir = '/sys/class/net/br-iptv';
+	const bst = stat(briptv_dir);
+	if (bst && bst.type == 'directory') {
+		briptv_present = true;
+		if (read_trim(`${briptv_dir}/operstate`) == 'up' || read_trim(`${briptv_dir}/carrier`) == '1')
+			briptv_up = true;
+		briptv_snooping = to_int(read_trim(`${briptv_dir}/bridge/multicast_snooping`), 0);
+		briptv_querier = to_int(read_trim(`${briptv_dir}/bridge/multicast_querier`), 0);
+		for (let ent in (lsdir(`${briptv_dir}/brif`) || []))
+			push_unique(briptv_members, ent);
+	}
+	if (!length(briptv_members) && zte_iptv_br_obj) {
+		for (let tok in to_tokens(zte_iptv_br_obj.ports))
+			push_unique(briptv_members, tok);
+	}
+
+	// IPoE status & Option 60
+	let opt60_prev = '', opt60_act = '';
+	let ipoe_up = false, ipoe_pending = false, ipoe_dev = '', ipoe_ip = '', ipoe_mask = '', ipoe_gw = '';
+	let ipoe_dns = [];
+	let ipoe_uptime = 0, ipoe_lease = 0, opt121_cnt = 0, tbl_route_cnt = 0;
+
+	if (mode != 'ipoe_bridge' || bridge_ipoe) {
+		if (auth_type == 'ascii') {
+			const vid = (im.vendorid != null) ? ('' + im.vendorid) : '';
+			if (length(vid))
+				opt60_prev = ascii_to_hex(vid);
+		} else if (auth_type == 'hex') {
+			opt60_prev = normalize_hex_str(im.opt60_hex || '');
+		} else if (auth_type == 'auth' && access(IPTVCTL, 'x')) {
+			const fd = popen(`${IPTVCTL} preview-opt60 2>/dev/null`, 'r');
+			if (fd) {
+				const raw = trim(fd.read('all') || '');
+				fd.close();
+				try {
+					const obj = json(raw);
+					if (type(obj) == 'object' && obj.opt60_hex)
+						opt60_prev = '' + obj.opt60_hex;
+				} catch (e) {}
+			}
+		}
+
+		if (iptv_wan_if) {
+			if (auth_type == 'ascii' && iptv_wan_if.vendorid) {
+				opt60_act = ascii_to_hex('' + iptv_wan_if.vendorid);
+			} else {
+				for (let sopt in to_tokens(iptv_wan_if.sendopts)) {
+					if (substr(sopt, 0, 5) == '0x3c:' || substr(sopt, 0, 5) == '0x3C:' ||
+					    substr(sopt, 0, 3) == '3c:' || substr(sopt, 0, 3) == '3C:' || substr(sopt, 0, 3) == '60:') {
+						const nh = normalize_hex_str(sopt);
+						if (length(nh)) {
+							opt60_act = nh;
+							break;
+						}
+					}
+				}
+			}
+		}
+		if (!length(opt60_act))
+			opt60_act = opt60_prev;
+
+		if (iptv_wan_if) {
+			const ust = call_netifd_wan_status();
+			if (ust) {
+				ipoe_up = !!ust.up;
+				ipoe_pending = !!ust.pending;
+				ipoe_dev = ust.l3_device || ust.device || '';
+				ipoe_uptime = to_int(ust.uptime, 0);
+				if (type(ust['ipv4-address']) == 'array' && length(ust['ipv4-address']) > 0) {
+					const a0 = ust['ipv4-address'][0];
+					if (type(a0) == 'object') {
+						ipoe_ip = '' + (a0.address ?? '');
+						ipoe_mask = '' + (a0.mask ?? '');
+					}
+				}
+			}
+		}
+
+		if (auth_type == 'static_unauth' && mode != 'ipoe_bridge') {
+			if (!length(ipoe_ip))
+				ipoe_ip = (im.static_ipaddr != null && length('' + im.static_ipaddr)) ? ('' + im.static_ipaddr) : '10.254.253.2';
+			if (!length(ipoe_mask))
+				ipoe_mask = '30';
+			if (!length(ipoe_gw))
+				ipoe_gw = (im.static_gateway != null) ? ('' + im.static_gateway) : '';
+			const dst = stat(`/sys/class/net/${wan_dev}.${vlan_id}`);
+			if (dst && dst.type == 'directory')
+				ipoe_up = true;
+		} else if (stat(`${STATE_DIR}/lease.env`)) {
+			const kv = read_kv_file(`${STATE_DIR}/lease.env`);
+			if (!length(ipoe_dev) && kv.l3_device) ipoe_dev = kv.l3_device;
+			if (!length(ipoe_ip) && kv.ip) ipoe_ip = kv.ip;
+			if (!length(ipoe_mask) && kv.mask) ipoe_mask = kv.mask;
+			if (kv.router) ipoe_gw = split(trim(kv.router), /[ \t]+/)[0] || '';
+			if (kv.dns) ipoe_dns = to_tokens(kv.dns);
+			if (kv.lease) ipoe_lease = to_int(kv.lease, 0);
+			if (length(ipoe_ip)) ipoe_up = true;
+		}
+
+		// Single `ip -4 route show table` call only when active or lease exists
+		if (active || ipoe_up || stat(`${STATE_DIR}/lease.env`)) {
+			const fd = popen(`ip -4 route show table ${table_id} 2>/dev/null`, 'r');
+			if (fd) {
+				for (let line = fd.read('line'); length(line); line = fd.read('line')) {
+					const cols = split(trim(line), /[ \t]+/);
+					if (!length(cols) || !length(cols[0]))
+						continue;
+					if (cols[0] != 'unreachable')
+						tbl_route_cnt++;
+					if (!length(ipoe_gw) && cols[0] == 'default' && cols[1] == 'via' && cols[2])
+						ipoe_gw = cols[2];
+				}
+				fd.close();
+			}
+		}
+
+		if (!length(ipoe_dev))
+			ipoe_dev = `${wan_dev}.${vlan_id}`;
+
+		const opt121 = readfile(`${STATE_DIR}/opt121.routes`);
+		if (opt121) {
+			for (let line in split(opt121, '\n')) {
+				if (length(line))
+					opt121_cnt++;
+			}
+		}
+	} else {
+		ipoe_dev = `${wan_dev}.${vlan_id}`;
+		const dst = stat(`/sys/class/net/${ipoe_dev}`);
+		if (dst && dst.type == 'directory' && read_trim(`/sys/class/net/${ipoe_dev}/carrier`) == '1')
+			ipoe_up = true;
+	}
+
+	let briptv_ip_disp = '';
+	if (mode == 'ipoe_route')
+		briptv_ip_disp = lan_ip;
+	else if (mode == 'ipoe_bridge' && bridge_ipoe)
+		briptv_ip_disp = ipoe_ip;
+
+	// Companion Daemon 1: zte-iptv-omcproxy
+	const omc_s = c.get_all('zte_omcproxy', 'main') || {};
+	const omc_inst = !!access('/usr/sbin/zte-iptv-omcproxy', 'x');
+	const omc_en = ('' + (omc_s.enabled ?? '0')) == '1';
+	const omc_run = omc_inst && check_daemon_running('zte-iptv-omcproxy', '/usr/sbin/zte-iptv-omcproxy', OMC_STATUS_FILE);
+	const omc_up_cfg = (omc_s.uplink != null && length('' + omc_s.uplink)) ? ('' + omc_s.uplink) : 'auto';
+	let omc_dl_cfg = to_tokens(omc_s.downlink);
+	if (!length(omc_dl_cfg))
+		omc_dl_cfg = [ 'lan' ];
+	const omc_daemon = omc_run ? read_json_file_or_null(OMC_STATUS_FILE) : null;
+
+	// Companion Daemon 2: zte-iptv-msd
+	const msd_s = c.get_all('zte_msd', 'main') || {};
+	const msd_inst = !!access('/usr/sbin/zte-iptv-msd', 'x');
+	const msd_en = ('' + (msd_s.enabled ?? '0')) == '1';
+	const msd_run = msd_inst && check_daemon_running('zte-iptv-msd', '/usr/sbin/zte-iptv-msd', MSD_STATUS_FILE);
+	const msd_port = to_int(msd_s.port, 4022);
+	const msd_scope = (msd_s.bind_scope != null && length('' + msd_s.bind_scope)) ? ('' + msd_s.bind_scope) : 'all';
+	const msd_prof = (msd_s.profile != null && length('' + msd_s.profile)) ? ('' + msd_s.profile) : '4k_stable';
+	const msd_fcc = ('' + (msd_s.enable_fcc ?? '1')) == '1';
+	const msd_def_fcc = (msd_s.default_fcc != null) ? ('' + msd_s.default_fcc) : '';
+	const msd_rtsp = ('' + (msd_s.enable_rtsp ?? '1')) == '1';
+	const msd_has_tok = length('' + (msd_s.token ?? '')) > 0;
+	const msd_daemon = msd_run ? read_json_file_or_null(MSD_STATUS_FILE) : null;
+
+	let all_ports = [];
+	for (let p in full_pool)
+		push(all_ports, read_port_info(p, arr_contains(pulled_ports, p)));
+
+	return {
+		ok: true,
+		enabled: enabled,
+		active: active,
+		mode: mode,
+		auth_type: auth_type,
+		bridge_router_ipoe: bridge_ipoe,
+		bridge_igmp_snooping: bridge_snoop,
+		wan_dev: wan_dev,
+		wan_candidates: wan_cands,
+		reserved_vids: reserved_vids,
+		vlan_id: vlan_id,
+		mcast_vlan: mcast_vlan,
+		ip4table: table_id,
+		main_lan_ip: main_lan_ip,
+		lan_ipaddr: lan_ip,
+		br_lan: {
+			section: br_sec,
+			current_ports: cur_br_ports,
+			pulled_ports: pulled_ports,
+			all_ports: all_ports
+		},
+		br_iptv: {
+			present: briptv_present,
+			up: briptv_up,
+			igmp_snooping: briptv_snooping,
+			multicast_querier: briptv_querier,
+			ipaddr: briptv_ip_disp,
+			ports: briptv_members
+		},
+		ipoe: {
+			up: ipoe_up,
+			pending: ipoe_pending,
+			device: ipoe_dev,
+			ipaddr: ipoe_ip,
+			mask: ipoe_mask,
+			gateway: ipoe_gw,
+			dns: ipoe_dns,
+			uptime: ipoe_uptime,
+			lease: ipoe_lease,
+			opt121_count: opt121_cnt,
+			table_routes: tbl_route_cnt,
+			opt60_hex: opt60_prev,
+			opt60_active_hex: opt60_act
+		},
+		omcproxy: {
+			installed: omc_inst,
+			enabled: omc_en,
+			running: omc_run,
+			uplink_cfg: omc_up_cfg,
+			downlink_cfg: omc_dl_cfg,
+			daemon: omc_daemon
+		},
+		msd: {
+			installed: msd_inst,
+			enabled: msd_en,
+			running: msd_run,
+			port: msd_port,
+			bind_scope: msd_scope,
+			profile: msd_prof,
+			enable_fcc: msd_fcc,
+			default_fcc: msd_def_fcc,
+			enable_rtsp: msd_rtsp,
+			has_token: msd_has_tok,
+			url_lan: `http://${main_lan_ip}:${msd_port}`,
+			url_iptv: `http://${lan_ip}:${msd_port}`,
+			daemon: msd_daemon
+		},
+		pon: get_pon_snapshot()
+	};
+}
+
+const methods = {
+	status: {
+		call: function() {
+			return emit_status();
+		}
+	}
+};
+
+return { 'luci.zte-iptv': methods };

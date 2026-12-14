@@ -1,19 +1,74 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Board-level LED definitions (ZTE SR1010 isolated from direct-GE/PON ONUs).
 
 . /lib/functions/uci-defaults.sh
+. /lib/functions/system.sh
+
+dt_read_label() {
+	local node="$1"
+	local fallback="$2"
+	local lbl=""
+
+	[ -r "$node/label" ] && lbl="$(tr -d '\0\r\n' < "$node/label" 2>/dev/null)"
+	[ -n "$lbl" ] && printf '%s' "$lbl" || printf '%s' "$fallback"
+}
 
 board_config_update
 
 case "$(board_name)" in
-zte,zx279133-sr1010)
-	# The socket lights are SoC GPIOs. They follow the link of their port only:
-	# for the LAN ports, counting traffic means reading the switch statistics
-	# over MDIO at every blink.
-	ucidef_set_led_netdev "wan" "WAN" "sr1010:wan" "eth0" "link"
-	ucidef_set_led_netdev "lan1" "LAN1" "sr1010:lan1" "lan1" "link"
-	ucidef_set_led_netdev "lan2" "LAN2" "sr1010:lan2" "lan2" "link"
-	ucidef_set_led_netdev "lan3" "LAN3" "sr1010:lan3" "lan3" "link"
-	ucidef_set_led_netdev "lan4" "LAN4" "sr1010:lan4" "lan4" "link"
+zte,zx279133-sr1010|zte,zx279133-sr1010-max)
+	# The body light (sr1010:white / sr1010:red) is driven by sr1010-netled: white
+	# while the WAN has working internet, red otherwise.
+	# The socket lights are SoC GPIOs following their port link state, resolving
+	# optional DT `label` overrides dynamically.
+	wan_dev="$(dt_read_label /proc/device-tree/soc/ethernet@19000000 eth0)"
+	sw_ports=""
+	for cand in \
+		/proc/device-tree/soc/ethernet@19000000/switch/ports \
+		/proc/device-tree/soc/ethernet@19000000/switch/ethernet-ports \
+		/proc/device-tree/soc/mdio@*/switch@*/ports \
+		/proc/device-tree/soc/mdio@*/switch@*/ethernet-ports; do
+		[ -d "$cand" ] && { sw_ports="$cand"; break; }
+	done
+	lan1_dev="$(dt_read_label "${sw_ports}/port@4" lan1)"
+	lan2_dev="$(dt_read_label "${sw_ports}/port@5" lan2)"
+	lan3_dev="$(dt_read_label "${sw_ports}/port@6" lan3)"
+	lan4_dev="$(dt_read_label "${sw_ports}/port@7" lan4)"
+
+	ucidef_set_led_netdev "wan" "WAN" "sr1010:wan" "$wan_dev" "link"
+	ucidef_set_led_netdev "lan1" "LAN1" "sr1010:lan1" "$lan1_dev" "link"
+	ucidef_set_led_netdev "lan2" "LAN2" "sr1010:lan2" "$lan2_dev" "link"
+	ucidef_set_led_netdev "lan3" "LAN3" "sr1010:lan3" "$lan3_dev" "link"
+	ucidef_set_led_netdev "lan4" "LAN4" "sr1010:lan4" "$lan4_dev" "link"
+	;;
+*)
+	# Board-agnostic Ethernet socket LED discovery for direct-GE / PON ONUs:
+	# discover any DT-declared LED classdev whose function is lan1..lan4
+	# (either a SoC gpio-leds node like "green:lan2" or a PHY-attached LED
+	# like "14f02000.mdio:05:green:lan1").
+	for idx in 1 2 3 4; do
+		port="lan$idx"
+		led_path=""
+		for cand in /sys/class/leds/*:"$port"; do
+			[ -e "$cand" ] || continue
+			led_path="$cand"
+			break
+		done
+		[ -n "$led_path" ] || continue
+		led_sysfs="${led_path##*/}"
+		if [ -e "$led_path/device/phy_id" ]; then
+			# PHY-offloaded LEDs (e.g. RTL8221B/RTL8226): request the
+			# explicit per-speed set because Realtek PHYs latch
+			# LINK_10|LINK_100 after reset, causing plain "link" to fail
+			# with -EINVAL.
+			ucidef_set_led_netdev "$port" "LAN$idx" "$led_sysfs" "$port" \
+				"link_10 link_100 link_1000 link_2500 tx rx"
+		else
+			ucidef_set_led_netdev "$port" "LAN$idx" "$led_sysfs" "$port" \
+				"link tx rx"
+		fi
+	done
 	;;
 esac
 

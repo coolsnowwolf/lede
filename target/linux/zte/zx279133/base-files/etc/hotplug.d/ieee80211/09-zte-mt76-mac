@@ -1,0 +1,183 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Board-agnostic dual-MAC seeding (macaddr_base), initial 2.4G HE40 / 5G HE160
+# promotion, and legacy mtwifi / HIF2-slave UCI cleanup for MediaTek MT7916 /
+# MT7915 PCIe radios on ZTE ZX279133 / ZX279132 platforms.
+# Runs at 09-* before 10-wifi-detect so first-boot wireless bring-up sees
+# finalized MACs and 802.11ax channel widths without extra restarts.
+
+[ "$ACTION" = "add" ] && [ -n "$DEVPATH" ] || exit 0
+[ -r "/sys/$DEVPATH/device/vendor" ] && [ -r "/sys/$DEVPATH/device/device" ] || exit 0
+
+read -r pci_vendor < "/sys/$DEVPATH/device/vendor" 2>/dev/null || exit 0
+read -r pci_device < "/sys/$DEVPATH/device/device" 2>/dev/null || exit 0
+[ "$pci_vendor" = "0x14c3" ] || exit 0
+case "$pci_device" in
+0x7906|0x7915) ;;
+*) exit 0 ;;
+esac
+
+lock_dir="/tmp/zte-mt76-mac.lock"
+tries=0
+while ! mkdir "$lock_dir" 2>/dev/null; do
+	tries=$((tries + 1))
+	[ "$tries" -ge 30 ] && exit 0
+	sleep 1
+done
+trap 'rmdir "$lock_dir" 2>/dev/null' EXIT INT TERM
+
+. /lib/functions.sh
+. /lib/functions/system.sh
+
+# Clean up any legacy out-of-tree mtwifi sections or phantom HIF2-slave (0x790a)
+# sections preserved across sysupgrade before running /sbin/wifi config.
+if [ -f /etc/config/wireless ]; then
+	purge_devs=""
+	clean_changed=0
+
+	check_stale_dev() {
+		local sec="$1" wtype wpath sysdev svendor sdev
+
+		config_get wtype "$sec" type
+		if [ "$wtype" = "mtwifi" ]; then
+			purge_devs="$purge_devs $sec"
+			return 0
+		fi
+
+		config_get wpath "$sec" path
+		[ -n "$wpath" ] || return 0
+		wpath="${wpath%+*}"
+		for sysdev in "/sys/devices/$wpath" "/sys/devices/platform/$wpath" "/sys/devices/platform/soc/$wpath"; do
+			[ -r "$sysdev/vendor" ] && [ -r "$sysdev/device" ] || continue
+			read -r svendor < "$sysdev/vendor" 2>/dev/null || continue
+			read -r sdev < "$sysdev/device" 2>/dev/null || continue
+			if [ "$svendor" = "0x14c3" ] && [ "$sdev" = "0x790a" ] && \
+			   [ ! -d "$sysdev/ieee80211" ]; then
+				purge_devs="$purge_devs $sec"
+			fi
+			break
+		done
+	}
+
+	purge_stale_iface() {
+		local sec="$1" dev p
+		config_get dev "$sec" device
+		for p in $purge_devs; do
+			if [ "$dev" = "$p" ]; then
+				uci -q delete "wireless.$sec" && clean_changed=1
+				break
+			fi
+		done
+	}
+
+	config_load wireless
+	config_foreach check_stale_dev wifi-device
+	if [ -n "$purge_devs" ]; then
+		config_foreach purge_stale_iface wifi-iface
+		for p in $purge_devs; do
+			uci -q delete "wireless.$p" && clean_changed=1
+		done
+		[ "$clean_changed" = "0" ] || uci -q commit wireless
+	fi
+fi
+
+[ -f /etc/board.json ] && /sbin/wifi config
+
+dev_real="$(readlink -f "/sys/$DEVPATH/device" 2>/dev/null)"
+[ -n "$dev_real" ] || exit 0
+bdf="${dev_real##*/}"
+
+factory_mac=""
+if [ -x /usr/sbin/zte-ponctl ]; then
+	factory_mac="$(/usr/sbin/zte-ponctl factory 2>/dev/null | sed -n 's/^mac=//p')"
+fi
+if [ -z "$factory_mac" ] || [ "$factory_mac" = "00:00:00:00:00:00" ]; then
+	for mac_src in /sys/class/net/br-lan/address /sys/class/net/pon/address /sys/class/net/lan1/address; do
+		[ -r "$mac_src" ] || continue
+		read -r factory_mac < "$mac_src" 2>/dev/null || continue
+		[ -n "$factory_mac" ] && [ "$factory_mac" != "00:00:00:00:00:00" ] && break
+	done
+fi
+case "$factory_mac" in
+00:00:00:00:00:00|'') factory_mac="" ;;
+esac
+
+phy_supports_160=0
+if [ -f /etc/board.json ] && command -v jsonfilter >/dev/null 2>&1; then
+	jsonfilter -i /etc/board.json -e '@.wlan.*.info.bands["5G"].max_width' 2>/dev/null | \
+		grep -qx '160' && phy_supports_160=1
+fi
+if [ "$phy_supports_160" = "0" ] && [ -n "$DEVICENAME" ] && command -v iw >/dev/null 2>&1; then
+	iw phy "$DEVICENAME" info 2>/dev/null | grep -q '160 MHz' && phy_supports_160=1
+fi
+
+changed=0
+
+seed_mt76_radio() {
+	local sec="$1" path phy rpath band existing htmode chan country seeded offset mac
+
+	config_get path "$sec" path
+	if [ -n "$path" ]; then
+		case "$path" in
+		*"$bdf"|*"$bdf+"[0-9]*) ;;
+		*) return 0 ;;
+		esac
+	else
+		config_get phy "$sec" phy
+		[ -n "$phy" ] || return 0
+		rpath="$(readlink -f "/sys/class/ieee80211/$phy/device" 2>/dev/null)"
+		[ "$rpath" = "$dev_real" ] || return 0
+	fi
+
+	config_get band "$sec" band
+	config_get existing "$sec" macaddr_base
+	if [ -z "$existing" ] && [ -n "$factory_mac" ]; then
+		case "$band" in
+		2g) offset=16 ;;
+		5g) offset=32 ;;
+		6g) offset=48 ;;
+		*) offset="" ;;
+		esac
+		if [ -n "$offset" ]; then
+			mac="$(macaddr_setbit_la "$(macaddr_add "$factory_mac" "$offset")")"
+			if [ -n "$mac" ] && uci -q set "wireless.$sec.macaddr_base=$mac"; then
+				changed=1
+			fi
+		fi
+	fi
+
+	config_get seeded "$sec" zte_defaults_seeded
+	if [ "$seeded" != "1" ]; then
+		config_get country "$sec" country
+		if [ -z "$country" ] || [ "$country" = "00" ]; then
+			uci -q set "wireless.$sec.country=CN" && changed=1
+		fi
+
+		config_get htmode "$sec" htmode
+		config_get chan "$sec" channel
+		if [ "$band" = "2g" ]; then
+			if [ -z "$htmode" ] || [ "$htmode" = "HE20" ]; then
+				uci -q set "wireless.$sec.htmode=HE40" && changed=1
+			fi
+			if [ -z "$chan" ] || [ "$chan" = "auto" ]; then
+				uci -q set "wireless.$sec.channel=6" && changed=1
+			fi
+			uci -q set "wireless.$sec.disabled=0" && changed=1
+		elif [ "$band" = "5g" ]; then
+			if [ "$phy_supports_160" = "1" ] && \
+			   { [ -z "$htmode" ] || [ "$htmode" = "HE80" ]; }; then
+				uci -q set "wireless.$sec.htmode=HE160" && changed=1
+			fi
+			if [ -z "$chan" ] || [ "$chan" = "auto" ]; then
+				uci -q set "wireless.$sec.channel=36" && changed=1
+			fi
+			uci -q set "wireless.$sec.disabled=0" && changed=1
+		fi
+
+		uci -q set "wireless.$sec.zte_defaults_seeded=1" && changed=1
+	fi
+}
+
+config_load wireless && config_foreach seed_mt76_radio wifi-device
+[ "$changed" = "0" ] || uci -q commit wireless
+exit 0

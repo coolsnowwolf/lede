@@ -1,0 +1,655 @@
+Subject: [PATCH] hwmon: add Titan Micro TMI7604 PoE PSE monitor
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/Documentation/devicetree/bindings/hwmon/titanmicro,tmi7604.yaml
++++ b/Documentation/devicetree/bindings/hwmon/titanmicro,tmi7604.yaml
+@@ -0,0 +1,52 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/hwmon/titanmicro,tmi7604.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Titan Micro TMI7604 4-Port IEEE 802.3af/at PoE PSE monitor
++
++maintainers:
++  - cnjn <1779895255@qq.com>
++
++description:
++  Read-only hardware monitoring binding for the Titan Micro TMI7604 4-port
++  PoE+ Power Sourcing Equipment controller accessed over I2C.
++
++properties:
++  compatible:
++    const: titanmicro,tmi7604
++
++  reg:
++    maxItems: 1
++
++  titanmicro,port-mapping:
++    $ref: /schemas/types.yaml#/definitions/uint32-array
++    minItems: 4
++    maxItems: 4
++    items:
++      minimum: 0
++      maximum: 3
++    description:
++      Mapping from logical chassis ports (lan1..lan4) to physical TMI7604
++      channels 0..3. Defaults to <3 2 0 1> when omitted.
++
++required:
++  - compatible
++  - reg
++
++additionalProperties: false
++
++examples:
++  - |
++    i2c {
++        #address-cells = <1>;
++        #size-cells = <0>;
++
++        pse@50 {
++            compatible = "titanmicro,tmi7604";
++            reg = <0x50>;
++            titanmicro,port-mapping = <3 2 0 1>;
++        };
++    };
++...
+--- a/drivers/hwmon/Kconfig
++++ b/drivers/hwmon/Kconfig
+@@ -1480,6 +1480,16 @@
+ 	  This driver can also be built as a module. If so, the module
+ 	  will be called tps23861.
+ 
++config SENSORS_TMI7604_PSE
++	tristate "Titan Micro TMI7604 PoE PSE"
++	depends on I2C
++	help
++	  If you say yes here you get read-only hardware monitoring support for
++	  Titan Micro TMI7604 4-port IEEE 802.3af/at PoE PSE controllers.
++
++	  This driver can also be built as a module. If so, the module will be
++	  called tmi7604-pse.
++
+ config SENSORS_MENF21BMC_HWMON
+ 	tristate "MEN 14F021P00 BMC Hardware Monitoring"
+ 	depends on MFD_MENF21BMC
+--- a/drivers/hwmon/Makefile
++++ b/drivers/hwmon/Makefile
+@@ -177,6 +177,7 @@
+ obj-$(CONFIG_SENSORS_MCP3021)	+= mcp3021.o
+ obj-$(CONFIG_SENSORS_MCP9982)	+= mcp9982.o
+ obj-$(CONFIG_SENSORS_TC654)	+= tc654.o
++obj-$(CONFIG_SENSORS_TMI7604_PSE)	+= tmi7604-pse.o
+ obj-$(CONFIG_SENSORS_TPS23861)	+= tps23861.o
+ obj-$(CONFIG_SENSORS_MLXREG_FAN) += mlxreg-fan.o
+ obj-$(CONFIG_SENSORS_MENF21BMC_HWMON) += menf21bmc_hwmon.o
+--- a/drivers/hwmon/tmi7604-pse.c
++++ b/drivers/hwmon/tmi7604-pse.c
+@@ -0,0 +1,564 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Read-only hardware monitoring driver for Titan Micro TMI7604 4-port PoE PSE
++ *
++ * Register layout and scaling verified from ZTE SR1010 OEM TMI7604.ko and
++ * psetest binaries:
++ *   - Logical port 0..3 (lan1..lan4) -> physical channel remap { 3, 2, 0, 1 }
++ *   - Port status/class register: 0x14 + ch
++ *       bits [2:0]: detection status (4 = resistance_ok, 6 = open_circuit, ...)
++ *       bits [6:4]: PD class code (1..4 = Class 1..4, 5 = Class 4+,
++ *                                  6 = Class 0, 7 = overcurrent)
++ *   - Port measurement block: 0x33 + 4 * ch
++ *       +0, +1: 16-bit little-endian current ADC (raw_i * 489 / 4000 mA)
++ *       +2, +3: 16-bit little-endian voltage ADC (raw_v * 249 / 64 mV)
++ */
++
++#include <linux/device.h>
++#include <linux/err.h>
++#include <linux/hwmon-sysfs.h>
++#include <linux/hwmon.h>
++#include <linux/i2c.h>
++#include <linux/jiffies.h>
++#include <linux/kernel.h>
++#include <linux/math64.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/property.h>
++#include <linux/sysfs.h>
++
++#define TMI7604_NUM_PORTS		4
++#define TMI7604_REG_STATUS(ch)		(0x14U + (ch))
++#define TMI7604_REG_MEAS_BASE(ch)	(0x33U + 4U * (ch))
++
++#define TMI7604_DETECT_MASK		0x07U
++#define TMI7604_DETECT_SHORT		1U
++#define TMI7604_DETECT_RLOW		3U
++#define TMI7604_DETECT_ROK		4U
++#define TMI7604_DETECT_RHIGH		5U
++#define TMI7604_DETECT_OPEN		6U
++#define TMI7604_DETECT_FAULT		7U
++
++#define TMI7604_CLASS_SHIFT		4U
++#define TMI7604_CLASS_MASK		0x07U
++#define TMI7604_CLASS_OVERCURRENT	7U
++
++/* Active PoE IEEE 802.3af/at output rail threshold (36.0 V). */
++#define TMI7604_DELIVERING_MIN_MV	36000U
++#define TMI7604_CACHE_INTERVAL		HZ
++
++struct tmi7604_port_sample {
++	u8 raw_status;
++	u32 in_mv;
++	u32 curr_ma;
++	u64 power_uw;
++};
++
++struct tmi7604_data {
++	struct i2c_client *client;
++	struct mutex lock; /* Serializes I2C reads and sample cache updates. */
++	u32 port_map[TMI7604_NUM_PORTS];
++	bool valid;
++	unsigned long last_updated;
++	struct tmi7604_port_sample ports[TMI7604_NUM_PORTS];
++};
++
++static const char * const tmi7604_port_labels[TMI7604_NUM_PORTS] = {
++	"lan1", "lan2", "lan3", "lan4",
++};
++
++static const u32 tmi7604_default_port_map[TMI7604_NUM_PORTS] = {
++	3, 2, 0, 1,
++};
++
++static int tmi7604_read_reg(struct i2c_client *client, u8 reg, u8 *val)
++{
++	struct i2c_msg msgs[2] = {
++		{
++			.addr = client->addr,
++			.flags = client->flags & I2C_M_TEN,
++			.len = 1,
++			.buf = &reg,
++		},
++		{
++			.addr = client->addr,
++			.flags = (client->flags & I2C_M_TEN) | I2C_M_RD,
++			.len = 1,
++			.buf = val,
++		},
++	};
++	int ret;
++
++	ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
++	if (ret < 0)
++		return ret;
++	if (ret != ARRAY_SIZE(msgs))
++		return -EIO;
++
++	return 0;
++}
++
++static int tmi7604_update_locked(struct tmi7604_data *data)
++{
++	unsigned int p;
++	int ret;
++
++	if (data->valid &&
++	    time_before(jiffies, data->last_updated + TMI7604_CACHE_INTERVAL))
++		return 0;
++
++	for (p = 0; p < TMI7604_NUM_PORTS; p++) {
++		u32 ch = data->port_map[p];
++		u8 base = TMI7604_REG_MEAS_BASE(ch);
++		u8 status, b[4];
++		u16 raw_i, raw_v;
++		u32 mv, ma;
++		u64 uw;
++		unsigned int i;
++
++		ret = tmi7604_read_reg(data->client, TMI7604_REG_STATUS(ch),
++				       &status);
++		if (ret)
++			return ret;
++
++		for (i = 0; i < 4; i++) {
++			ret = tmi7604_read_reg(data->client, base + i, &b[i]);
++			if (ret)
++				return ret;
++		}
++
++		raw_i = (u16)b[0] | ((u16)b[1] << 8);
++		raw_v = (u16)b[2] | ((u16)b[3] << 8);
++
++		mv = DIV_ROUND_CLOSEST((u32)raw_v * 249U, 64U);
++		if (mv >= TMI7604_DELIVERING_MIN_MV) {
++			ma = DIV_ROUND_CLOSEST((u32)raw_i * 489U, 4000U);
++			/*
++			 * Exact integer form of:
++			 *   (raw_v * 249 / 64000 V) * (raw_i * 489 / 4000 mA)
++			 * expressed in microwatts.
++			 */
++			uw = DIV_ROUND_CLOSEST_ULL((u64)raw_v * (u64)raw_i *
++						   121761ULL, 256000ULL);
++		} else {
++			ma = 0;
++			uw = 0;
++		}
++
++		data->ports[p].raw_status = status;
++		data->ports[p].in_mv = mv;
++		data->ports[p].curr_ma = ma;
++		data->ports[p].power_uw = uw;
++	}
++
++	data->last_updated = jiffies;
++	data->valid = true;
++	return 0;
++}
++
++static const char *tmi7604_port_status_str(const struct tmi7604_port_sample *s)
++{
++	u8 cls = (s->raw_status >> TMI7604_CLASS_SHIFT) & TMI7604_CLASS_MASK;
++
++	if (s->in_mv >= TMI7604_DELIVERING_MIN_MV)
++		return "delivering";
++	/*
++	 * Non-PoE Ethernet NICs present low DC termination (detect == SHORT or
++	 * RLOW) during idle probing, which is normal non-PD presence rather
++	 * than a PoE fault. Report fault only on classification overcurrent.
++	 */
++	if (cls == TMI7604_CLASS_OVERCURRENT)
++		return "fault";
++	return "searching";
++}
++
++static const char *tmi7604_port_class_str(const struct tmi7604_port_sample *s)
++{
++	u8 detect = s->raw_status & TMI7604_DETECT_MASK;
++	u8 cls = (s->raw_status >> TMI7604_CLASS_SHIFT) & TMI7604_CLASS_MASK;
++
++	if (detect == TMI7604_DETECT_OPEN && s->in_mv < TMI7604_DELIVERING_MIN_MV)
++		return "none";
++
++	switch (cls) {
++	case 1:
++		return "Class 1";
++	case 2:
++		return "Class 2";
++	case 3:
++		return "Class 3";
++	case 4:
++		return "Class 4";
++	case 5:
++		return "Class 4+";
++	case 6:
++		return "Class 0";
++	case 7:
++		return "overcurrent";
++	default:
++		return "none";
++	}
++}
++
++static const char *tmi7604_port_detect_str(const struct tmi7604_port_sample *s)
++{
++	switch (s->raw_status & TMI7604_DETECT_MASK) {
++	case TMI7604_DETECT_SHORT:
++		return "short";
++	case TMI7604_DETECT_RLOW:
++		return "resistance_low";
++	case TMI7604_DETECT_ROK:
++		return "resistance_ok";
++	case TMI7604_DETECT_RHIGH:
++		return "resistance_high";
++	case TMI7604_DETECT_OPEN:
++		return "open_circuit";
++	case TMI7604_DETECT_FAULT:
++		return "fault";
++	default:
++		return "unknown";
++	}
++}
++
++static umode_t tmi7604_is_visible(const void *drvdata,
++				  enum hwmon_sensor_types type,
++				  u32 attr, int channel)
++{
++	if (channel < 0 || channel >= TMI7604_NUM_PORTS)
++		return 0;
++
++	switch (type) {
++	case hwmon_in:
++		if (attr == hwmon_in_input || attr == hwmon_in_label)
++			return 0444;
++		break;
++	case hwmon_curr:
++		if (attr == hwmon_curr_input || attr == hwmon_curr_label)
++			return 0444;
++		break;
++	case hwmon_power:
++		if (attr == hwmon_power_input || attr == hwmon_power_label)
++			return 0444;
++		break;
++	default:
++		break;
++	}
++
++	return 0;
++}
++
++static int tmi7604_read(struct device *dev, enum hwmon_sensor_types type,
++			u32 attr, int channel, long *val)
++{
++	struct tmi7604_data *data = dev_get_drvdata(dev);
++	int ret;
++
++	if (channel < 0 || channel >= TMI7604_NUM_PORTS)
++		return -EINVAL;
++
++	mutex_lock(&data->lock);
++	ret = tmi7604_update_locked(data);
++	if (ret) {
++		mutex_unlock(&data->lock);
++		return ret;
++	}
++
++	switch (type) {
++	case hwmon_in:
++		*val = data->ports[channel].in_mv;
++		break;
++	case hwmon_curr:
++		*val = data->ports[channel].curr_ma;
++		break;
++	case hwmon_power:
++		*val = (long)min_t(u64, data->ports[channel].power_uw, LONG_MAX);
++		break;
++	default:
++		ret = -EOPNOTSUPP;
++		break;
++	}
++	mutex_unlock(&data->lock);
++
++	return ret;
++}
++
++static int tmi7604_read_string(struct device *dev, enum hwmon_sensor_types type,
++			       u32 attr, int channel, const char **str)
++{
++	if (channel < 0 || channel >= TMI7604_NUM_PORTS)
++		return -EINVAL;
++
++	switch (type) {
++	case hwmon_in:
++	case hwmon_curr:
++	case hwmon_power:
++		*str = tmi7604_port_labels[channel];
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static ssize_t tmi7604_port_status_show(struct device *dev,
++					struct device_attribute *da, char *buf)
++{
++	struct tmi7604_data *data = dev_get_drvdata(dev);
++	int idx = to_sensor_dev_attr(da)->index;
++	const char *s;
++	int ret;
++
++	mutex_lock(&data->lock);
++	ret = tmi7604_update_locked(data);
++	if (ret) {
++		mutex_unlock(&data->lock);
++		return ret;
++	}
++	s = tmi7604_port_status_str(&data->ports[idx]);
++	mutex_unlock(&data->lock);
++
++	return sysfs_emit(buf, "%s\n", s);
++}
++
++static ssize_t tmi7604_port_class_show(struct device *dev,
++				       struct device_attribute *da, char *buf)
++{
++	struct tmi7604_data *data = dev_get_drvdata(dev);
++	int idx = to_sensor_dev_attr(da)->index;
++	const char *s;
++	int ret;
++
++	mutex_lock(&data->lock);
++	ret = tmi7604_update_locked(data);
++	if (ret) {
++		mutex_unlock(&data->lock);
++		return ret;
++	}
++	s = tmi7604_port_class_str(&data->ports[idx]);
++	mutex_unlock(&data->lock);
++
++	return sysfs_emit(buf, "%s\n", s);
++}
++
++static ssize_t tmi7604_port_detect_show(struct device *dev,
++					struct device_attribute *da, char *buf)
++{
++	struct tmi7604_data *data = dev_get_drvdata(dev);
++	int idx = to_sensor_dev_attr(da)->index;
++	const char *s;
++	int ret;
++
++	mutex_lock(&data->lock);
++	ret = tmi7604_update_locked(data);
++	if (ret) {
++		mutex_unlock(&data->lock);
++		return ret;
++	}
++	s = tmi7604_port_detect_str(&data->ports[idx]);
++	mutex_unlock(&data->lock);
++
++	return sysfs_emit(buf, "%s\n", s);
++}
++
++static ssize_t total_power_uw_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	struct tmi7604_data *data = dev_get_drvdata(dev);
++	u64 total = 0;
++	unsigned int p;
++	int ret;
++
++	mutex_lock(&data->lock);
++	ret = tmi7604_update_locked(data);
++	if (ret) {
++		mutex_unlock(&data->lock);
++		return ret;
++	}
++	for (p = 0; p < TMI7604_NUM_PORTS; p++)
++		total += data->ports[p].power_uw;
++	mutex_unlock(&data->lock);
++
++	return sysfs_emit(buf, "%llu\n", total);
++}
++
++static SENSOR_DEVICE_ATTR_RO(port1_status, tmi7604_port_status, 0);
++static SENSOR_DEVICE_ATTR_RO(port2_status, tmi7604_port_status, 1);
++static SENSOR_DEVICE_ATTR_RO(port3_status, tmi7604_port_status, 2);
++static SENSOR_DEVICE_ATTR_RO(port4_status, tmi7604_port_status, 3);
++
++static SENSOR_DEVICE_ATTR_RO(port1_class, tmi7604_port_class, 0);
++static SENSOR_DEVICE_ATTR_RO(port2_class, tmi7604_port_class, 1);
++static SENSOR_DEVICE_ATTR_RO(port3_class, tmi7604_port_class, 2);
++static SENSOR_DEVICE_ATTR_RO(port4_class, tmi7604_port_class, 3);
++
++static SENSOR_DEVICE_ATTR_RO(port1_detect, tmi7604_port_detect, 0);
++static SENSOR_DEVICE_ATTR_RO(port2_detect, tmi7604_port_detect, 1);
++static SENSOR_DEVICE_ATTR_RO(port3_detect, tmi7604_port_detect, 2);
++static SENSOR_DEVICE_ATTR_RO(port4_detect, tmi7604_port_detect, 3);
++
++static DEVICE_ATTR_RO(total_power_uw);
++
++static struct attribute *tmi7604_extra_attrs[] = {
++	&sensor_dev_attr_port1_status.dev_attr.attr,
++	&sensor_dev_attr_port2_status.dev_attr.attr,
++	&sensor_dev_attr_port3_status.dev_attr.attr,
++	&sensor_dev_attr_port4_status.dev_attr.attr,
++	&sensor_dev_attr_port1_class.dev_attr.attr,
++	&sensor_dev_attr_port2_class.dev_attr.attr,
++	&sensor_dev_attr_port3_class.dev_attr.attr,
++	&sensor_dev_attr_port4_class.dev_attr.attr,
++	&sensor_dev_attr_port1_detect.dev_attr.attr,
++	&sensor_dev_attr_port2_detect.dev_attr.attr,
++	&sensor_dev_attr_port3_detect.dev_attr.attr,
++	&sensor_dev_attr_port4_detect.dev_attr.attr,
++	&dev_attr_total_power_uw.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(tmi7604_extra);
++
++static const struct hwmon_channel_info * const tmi7604_info[] = {
++	HWMON_CHANNEL_INFO(in,
++			   HWMON_I_INPUT | HWMON_I_LABEL,
++			   HWMON_I_INPUT | HWMON_I_LABEL,
++			   HWMON_I_INPUT | HWMON_I_LABEL,
++			   HWMON_I_INPUT | HWMON_I_LABEL),
++	HWMON_CHANNEL_INFO(curr,
++			   HWMON_C_INPUT | HWMON_C_LABEL,
++			   HWMON_C_INPUT | HWMON_C_LABEL,
++			   HWMON_C_INPUT | HWMON_C_LABEL,
++			   HWMON_C_INPUT | HWMON_C_LABEL),
++	HWMON_CHANNEL_INFO(power,
++			   HWMON_P_INPUT | HWMON_P_LABEL,
++			   HWMON_P_INPUT | HWMON_P_LABEL,
++			   HWMON_P_INPUT | HWMON_P_LABEL,
++			   HWMON_P_INPUT | HWMON_P_LABEL),
++	NULL
++};
++
++static const struct hwmon_ops tmi7604_hwmon_ops = {
++	.is_visible = tmi7604_is_visible,
++	.read = tmi7604_read,
++	.read_string = tmi7604_read_string,
++};
++
++static const struct hwmon_chip_info tmi7604_chip_info = {
++	.ops = &tmi7604_hwmon_ops,
++	.info = tmi7604_info,
++};
++
++static int tmi7604_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct tmi7604_data *data;
++	struct device *hwmon_dev;
++	unsigned int ff_cnt = 0;
++	u8 probe_status;
++	unsigned int i;
++	int ret;
++
++	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
++		return -EOPNOTSUPP;
++
++	/*
++	 * Non-PoE SR1010 boards share the same base DTS without populating the
++	 * TMI7604 PSE IC at 0x50. Exit quietly with -ENODEV on NACK.
++	 */
++	ret = tmi7604_read_reg(client, TMI7604_REG_STATUS(0), &probe_status);
++	if (ret) {
++		dev_info(dev, "TMI7604 PoE PSE not detected at 0x%02x (%d)\n",
++			 client->addr, ret);
++		return -ENODEV;
++	}
++
++	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
++	if (!data)
++		return -ENOMEM;
++
++	data->client = client;
++	mutex_init(&data->lock);
++	memcpy(data->port_map, tmi7604_default_port_map, sizeof(data->port_map));
++
++	ret = device_property_read_u32_array(dev, "titanmicro,port-mapping",
++					     data->port_map, TMI7604_NUM_PORTS);
++	if (!ret) {
++		u8 seen = 0;
++
++		for (i = 0; i < TMI7604_NUM_PORTS; i++) {
++			u32 ch = data->port_map[i];
++
++			if (ch >= TMI7604_NUM_PORTS || (seen & BIT(ch)))
++				return dev_err_probe(dev, -EINVAL,
++					"invalid or duplicate channel %u in port-mapping\n",
++					ch);
++			seen |= BIT(ch);
++		}
++	} else if (ret != -EINVAL) {
++		return dev_err_probe(dev, ret,
++				     "malformed titanmicro,port-mapping\n");
++	}
++
++	ret = tmi7604_update_locked(data);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "initial PSE telemetry read failed\n");
++
++	/*
++	 * Reject floating 0xff I2C reads or out-of-range rail values (> 65 V)
++	 * so non-PoE boards never expose a phantom hwmon PSE device.
++	 */
++	for (i = 0; i < TMI7604_NUM_PORTS; i++) {
++		if (data->ports[i].raw_status == 0xff)
++			ff_cnt++;
++		if (data->ports[i].in_mv > 65000U) {
++			dev_info(dev,
++				 "invalid TMI7604 rail (%u mV) at 0x%02x, disabling PoE PSE\n",
++				 data->ports[i].in_mv, client->addr);
++			return -ENODEV;
++		}
++	}
++
++	if (ff_cnt == TMI7604_NUM_PORTS) {
++		dev_info(dev,
++			 "invalid TMI7604 status signature (0xff) at 0x%02x, disabling PoE PSE\n",
++			 client->addr);
++		return -ENODEV;
++	}
++
++	hwmon_dev = devm_hwmon_device_register_with_info(dev, "tmi7604", data,
++							 &tmi7604_chip_info,
++							 tmi7604_extra_groups);
++	if (IS_ERR(hwmon_dev))
++		return dev_err_probe(dev, PTR_ERR(hwmon_dev),
++				     "failed to register hwmon device\n");
++
++	dev_info(dev,
++		 "Titan Micro TMI7604 PoE PSE ready at 0x%02x (map %u,%u,%u,%u)\n",
++		 client->addr, data->port_map[0], data->port_map[1],
++		 data->port_map[2], data->port_map[3]);
++	return 0;
++}
++
++static const struct of_device_id tmi7604_of_match[] = {
++	{ .compatible = "titanmicro,tmi7604" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, tmi7604_of_match);
++
++static const struct i2c_device_id tmi7604_id[] = {
++	{ "tmi7604", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, tmi7604_id);
++
++static struct i2c_driver tmi7604_driver = {
++	.driver = {
++		.name = "tmi7604-pse",
++		.of_match_table = tmi7604_of_match,
++	},
++	.probe = tmi7604_probe,
++	.id_table = tmi7604_id,
++};
++module_i2c_driver(tmi7604_driver);
++
++MODULE_DESCRIPTION("Titan Micro TMI7604 4-port PoE PSE hwmon driver");
++MODULE_LICENSE("GPL");

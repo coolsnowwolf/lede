@@ -1,0 +1,105 @@
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -4589,23 +4589,32 @@
+ 		0x0000000000000000ULL, /* 6855: pad */
+ 	};
+ 	/*
+-	 * D-14 @ PC 7024..7031 (hook PC 606 no_pc: 607 -> 7024):
+-	 * Multi-port LAN ingress SMAC upload PLCR (CALL 2450, buckets 0x414+slot).
+-	 * On PC 561, SPR[12][17]==iswanport skips PC 598..606 on WAN ports; LAN
+-	 * frames already verified SDT 9 SMAC HIT + port match at PC 598..606 with
+-	 * RES[4..7] live. Restores SPR[8][0]=0 at PC 7028 before PC 609 (CALL 1873
+-	 * -> PC 1882) and keeps PC 607 & PC 6896..7023 free for D-13 v2 L2BR.
+-	 * Zero 0x533/0x30..0x33 -> native on both ZX279133 and ZX279132 (G7615).
++	 * D-14 v2 @ PC 8192..8207 (hook PC 612 My-MAC==1: 622 -> 8192,
++	 * releasing legacy D-14 v1 PC 7024..7031 back to the <8192 IDLE pool):
++	 * Direct multi-port L3/PPPoE-only LAN ingress SMAC upload PLCR
++	 * (CALL 2450, buckets 0x414+slot). By hooking PC 612 yes_pc (My-MAC==1)
++	 * instead of PC 606 no_pc, pure L2 bridged LAN<->LAN traffic (My-MAC==0)
++	 * never touches CALL 2450 (fixing Issue #39), while L3/PPPoE WAN-bound
++	 * traffic re-queries SDT 9 after PC 609 (SDT 4) overwrote RES[4..7].
++	 * Zero CBR and zero 0x533/0x30..0x33 -> native on ZX279133 & ZX279132.
+ 	 */
+-	static const u64 sg351_mac_up_plcr_tramp[8] = {
+-		0x01080db8812fdf40ULL, /* 7024: if !mac_global (SPR[23][26]==0) -> PC 607 */
+-		0x0502012fc0000520ULL, /* 7025: SPR[8][0] <- RES[5][31] (upload_limit BIT(5)) */
+-		0x0000000000000000ULL, /* 7026: NOP (1-cycle RAW guard; OEM PC 83) */
+-		0x0110000004c91800ULL, /* 7027: CALL 2450 if SPR[8][0]==1 (SMAC PLCR) */
+-		0x0102000000000520ULL, /* 7028: MOVI SPR[8][0] <- 0 (clean for PC 609->1882) */
+-		0x01080dbb012f8520ULL, /* 7029: JMP -> PC 607 (preserves RES[4..7]) */
+-		0x0000000000000000ULL, /* 7030: pad */
+-		0x0000000000000000ULL, /* 7031: pad */
++	static const u64 sg351_mac_up_plcr_v2_tramp[16] = {
++		0x0108100081375f40ULL, /* 8192: if !mac_global (SPR[23][26]==0) -> PC 622 */
++		0x0108100101373220ULL, /* 8193: if iswanport  (SPR[12][17]==1)  -> PC 622 */
++		0x0010c0000000001fULL, /* 8194: MOVI SPR[3] <- 0 (OEM PC 598) */
++		0x0500c09c00005a0bULL, /* 8195: copy SPR[3][11:0] <- SPR[19] VID if vid_en (PC 599) */
++		0x0000000000000000ULL, /* 8196: NOP (1-cycle RAW guard; OEM PC 600) */
++		0x0550001800000521ULL, /* 8197: copy KEY[0..1] <- SPR[3][15:0] (OEM PC 601) */
++		0x07502000080c0525ULL, /* 8198: LD KEY[2..7] <- PKT[L2+6] SA MAC (OEM PC 602) */
++		0x0018000120800004ULL, /* 8199: ZCAM SDT 9 lookup -> RES[4..7] (OEM PC 603) */
++		0x0108100481374be0ULL, /* 8200: if SDT 9 miss (!RES[4][31]) -> PC 622 */
++		0x0502012fc0000520ULL, /* 8201: SPR[8][0] <- RES[5][31] (upload_limit; OEM PC 82) */
++		0x0000000000000000ULL, /* 8202: NOP (1-cycle RAW guard; OEM PC 83) */
++		0x0110000004c91800ULL, /* 8203: CALL 2450 if SPR[8][0]==1 (SMAC PLCR 0x414+slot) */
++		0x0102000000000520ULL, /* 8204: MOVI SPR[8][0] <- 0 (clean state) */
++		0x0108100701370520ULL, /* 8205: JMP -> PC 622 (L3/PPPoE entry) */
++		0x0000000000000000ULL, /* 8206: pad */
++		0x0000000000000000ULL, /* 8207: pad */
+ 	};
+ 	u64 block[4];
+ 	unsigned int i;
+@@ -4621,6 +4630,8 @@
+ 		    0x0108012f88114bc0ULL ||
+ 	    get_unaligned_be64(fw->data + 16 + 607 * 8) !=
+ 		    0x0290128c00144127ULL ||
++	    get_unaligned_be64(fw->data + 16 + 612 * 8) !=
++		    0x0108013281372840ULL ||
+ 	    get_unaligned_be64(fw->data + 16 + 668 * 8) !=
+ 		    0x0503c13000000525ULL ||
+ 	    get_unaligned_be64(fw->data + 16 + 807 * 8) !=
+@@ -4688,21 +4699,34 @@
+ 	ret = zx279133_ppu_hash_write(eth, 6860, &sg351_pppoe_tramp[4]);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_ppu_hash_write(eth, 7024, &sg351_mac_up_plcr_tramp[0]);
+-	if (ret)
+-		return ret;
+-	ret = zx279133_ppu_hash_write(eth, 7028, &sg351_mac_up_plcr_tramp[4]);
+-	if (ret)
+-		return ret;
++	for (i = 0; i < ARRAY_SIZE(sg351_mac_up_plcr_v2_tramp); i++) {
++		if (get_unaligned_be64(fw->data + 16 + (8192U + i) * 8) !=
++		    0x0018000000000040ULL)
++			return -ESTALE;
++	}
++	for (i = 0; i < ARRAY_SIZE(sg351_mac_up_plcr_v2_tramp); i += 4) {
++		ret = zx279133_ppu_hash_write(eth, 8192U + i,
++					      &sg351_mac_up_plcr_v2_tramp[i]);
++		if (ret)
++			return ret;
++	}
+ 
+ 	for (i = 0; i < 4; i++)
+ 		block[i] = get_unaligned_be64(fw->data + 16 + (604 + i) * 8);
+-	/* PC 606: no_pc -> 7024 (D-14), yes_pc -> 1145 (RES[4][30] sa_drop; PC 605 punts roam) */
+-	block[2] = 0x01080db8023ccbc0ULL;
++	/* PC 606: no_pc -> 607, yes_pc -> 1145 (RES[4][30] sa_drop; PC 605 punts roam) */
++	block[2] = 0x0108012f823ccbc0ULL;
+ 	ret = zx279133_ppu_hash_write(eth, 604, block);
+ 	if (ret)
+ 		return ret;
+ 
++	for (i = 0; i < 4; i++)
++		block[i] = get_unaligned_be64(fw->data + 16 + (612 + i) * 8);
++	/* PC 612: My-MAC==1 -> 8192 (D-14 v2 L3/PPPoE upload PLCR), no -> 613 */
++	block[0] = 0x0108013290002840ULL;
++	ret = zx279133_ppu_hash_write(eth, 612, block);
++	if (ret)
++		return ret;
++
+ 	for (i = 0; i < 4; i++)
+ 		block[i] = get_unaligned_be64(fw->data + 16 + (804 + i) * 8);
+ 	block[3] = 0x010801940d640520ULL;

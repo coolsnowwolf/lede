@@ -1,7 +1,58 @@
 Subject: [PATCH] mtd: support SR1010 SPI NAND layout and bad blocks
 
-Carry the SPI NAND, bad-block and partition support used by the board.
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 
+--- a/Documentation/devicetree/bindings/mtd/spi-nand.yaml
++++ b/Documentation/devicetree/bindings/mtd/spi-nand.yaml
+@@ -12,6 +12,21 @@
+ allOf:
+   - $ref: nand-chip.yaml#
+   - $ref: /schemas/spi/spi-peripheral-props.yaml#
++  - if:
++      anyOf:
++        - required:
++            - read-only
++        - required:
++            - partitions-only
++    then:
++      required:
++        - partitions
++      properties:
++        partitions:
++          properties:
++            compatible:
++              contains:
++                const: fixed-partitions
+ 
+ properties:
+   compatible:
+@@ -21,6 +36,26 @@
+     description: Encode the chip-select line on the SPI bus
+     maxItems: 1
+ 
++  read-only:
++    type: boolean
++    description:
++      Operate the chip in strict read-only mode. Reset and commands needed to
++      identify and read the device are permitted, but commands that alter
++      feature registers, protection state, OTP data, or the main NAND array
++      are not. Probe succeeds only if the post-reset feature state already
++      permits reliable on-die-ECC-protected main-array and bad block marker
++      reads. Raw reads that would require disabling on-die ECC are not
++      supported. A fixed partition map is required and only its partitions are
++      registered, so parser failure cannot expose the whole chip.
++
++  partitions-only:
++    type: boolean
++    description:
++      The firmware requires that only explicitly described fixed partitions
++      are exposed. Initialization fails if the map is missing or cannot be
++      parsed, instead of exposing the whole flash device. This permits a
++      writable chip to expose only explicitly described partitions.
++
+ required:
+   - compatible
+   - reg
 --- a/drivers/mtd/mtdcore.c
 +++ b/drivers/mtd/mtdcore.c
 @@ -1102,8 +1102,8 @@
@@ -15,19 +66,18 @@ Carry the SPI NAND, bad-block and partition support used by the board.
   *
   * @mtd: the MTD device to register
   * @types: the list of MTD partition probes to try, see
-@@ -1128,14 +1128,24 @@
+@@ -1128,15 +1128,25 @@
   * * If no partitions were found this function just registers the MTD device
   *   @mtd and exits.
   *
 - * Returns zero in case of success and a negative error code in case of failure.
-- */
++ * If partitions_only is true, do not use fallback partitions or register
++ * the whole master when parsing finds no partitions.
+  */
 -int mtd_device_parse_register(struct mtd_info *mtd, const char * const *types,
 -			      struct mtd_part_parser_data *parser_data,
 -			      const struct mtd_partition *parts,
 -			      int nr_parts)
-+ * If partitions_only is true, do not use fallback partitions or register
-+ * the whole master when parsing finds no partitions.
-+ */
 +static int __mtd_device_parse_register(struct mtd_info *mtd,
 +				       const char * const *types,
 +				       struct mtd_part_parser_data *parser_data,
@@ -35,7 +85,7 @@ Carry the SPI NAND, bad-block and partition support used by the board.
 +				       int nr_parts, bool partitions_only)
  {
  	int ret, err;
-+
+ 
 +	/*
 +	 * A required partition map must never expose the master, not even
 +	 * temporarily.  Supporting that with MTD_PARTITIONED_MASTER would need
@@ -43,9 +93,10 @@ Carry the SPI NAND, bad-block and partition support used by the board.
 +	 */
 +	if (partitions_only && IS_ENABLED(CONFIG_MTD_PARTITIONED_MASTER))
 +		return -EOPNOTSUPP;
- 
++
  	mtd_set_dev_defaults(mtd);
  
+ 	ret = mtd_otp_nvmem_add(mtd);
 @@ -1160,14 +1170,18 @@
  	if (ret == -EPROBE_DEFER)
  		goto out;
@@ -69,7 +120,7 @@ Carry the SPI NAND, bad-block and partition support used by the board.
  
  	if (ret)
  		goto out;
-@@ -1208,7 +1222,48 @@
+@@ -1208,9 +1222,50 @@
  
  	return ret;
  }
@@ -93,8 +144,8 @@ Carry the SPI NAND, bad-block and partition support used by the board.
 +					   nr_parts, false);
 +}
  EXPORT_SYMBOL_GPL(mtd_device_parse_register);
-+
-+/**
+ 
+ /**
 + * mtd_device_parse_register_partitions_only - register parsed partitions only
 + * @mtd: the MTD device whose partitions must be registered
 + * @types: partition parsers to try, or %NULL for the default list
@@ -115,9 +166,11 @@ Carry the SPI NAND, bad-block and partition support used by the board.
 +					   true);
 +}
 +EXPORT_SYMBOL_GPL(mtd_device_parse_register_partitions_only);
- 
- /**
++
++/**
   * mtd_device_unregister - unregister an existing MTD device.
+  *
+  * @master: the MTD device to unregister.  This will unregister both the master
 --- a/drivers/mtd/mtdpart.c
 +++ b/drivers/mtd/mtdpart.c
 @@ -78,6 +78,7 @@
@@ -157,16 +210,16 @@ Carry the SPI NAND, bad-block and partition support used by the board.
  #include <linux/slab.h>
  #include <linux/string.h>
  #include <linux/spi/spi.h>
-@@ -139,6 +140,9 @@
- {
+@@ -140,6 +141,9 @@
  	struct spi_mem_op op = SPINAND_OP(spinand, set_feature,
  					  reg, spinand->scratchbuf);
-+
+ 
 +	if (spinand->strict_read_only)
 +		return -EROFS;
- 
++
  	*spinand->scratchbuf = val;
  	return spi_mem_exec_op(spinand->spimem, &op);
+ }
 @@ -409,6 +413,17 @@
  
  	memset(spinand->oobbuf, 0xff, nanddev_per_page_oobsize(nand));
@@ -185,24 +238,23 @@ Carry the SPI NAND, bad-block and partition support used by the board.
  	/* Only enable or disable the engine */
  	return spinand_ecc_enable(spinand, enable);
  }
-@@ -473,6 +488,9 @@
- int spinand_write_enable_op(struct spinand_device *spinand)
+@@ -474,6 +489,9 @@
  {
  	struct spi_mem_op op = SPINAND_OP(spinand, wr_en);
-+
+ 
 +	if (spinand->strict_read_only)
 +		return -EROFS;
- 
++
  	return spi_mem_exec_op(spinand->spimem, &op);
  }
-@@ -727,7 +745,18 @@
+ 
+@@ -727,8 +745,19 @@
  static int spinand_reset_op(struct spinand_device *spinand)
  {
  	struct spi_mem_op op = SPINAND_OP(spinand, reset);
--	int ret;
 +	u8 status;
-+	int ret;
-+
+ 	int ret;
+ 
 +	if (spinand->strict_read_only) {
 +		ret = spinand_read_status(spinand, &status);
 +		if (ret)
@@ -212,9 +264,10 @@ Carry the SPI NAND, bad-block and partition support used by the board.
 +		if (status & STATUS_WEL)
 +			return -EROFS;
 +	}
- 
++
  	ret = spi_mem_exec_op(spinand->spimem, &op);
  	if (ret)
+ 		return ret;
 @@ -759,6 +788,9 @@
  	u8 status;
  	int ret;
@@ -265,25 +318,32 @@ Carry the SPI NAND, bad-block and partition support used by the board.
  		/* Retry with ECC in case raw access is not supported */
  		req.mode = MTD_OPS_PLACE_OOB;
 -		spinand_read_page(spinand, &req);
--	}
 +		ret = spinand_read_page(spinand, &req);
-+	}
+ 	}
 +	if (ret < 0 && spinand->strict_read_only)
 +		return true;
  
  	if (marker[0] != 0xff || marker[1] != 0xff)
  		return true;
-@@ -1183,6 +1224,9 @@
- 	struct spinand_device *spinand = nand_to_spinand(nand);
+@@ -1184,6 +1225,9 @@
  	u8 status;
  	int ret;
-+
+ 
 +	if (spinand->strict_read_only)
 +		return -EROFS;
- 
++
  	ret = spinand_select_target(spinand, pos->target);
  	if (ret)
-@@ -1648,6 +1692,8 @@
+ 		return ret;
+@@ -1382,6 +1426,7 @@
+ 	&paragon_spinand_manufacturer,
+ 	&skyhigh_spinand_manufacturer,
+ 	&toshiba_spinand_manufacturer,
++	&unim_spinand_manufacturer,
+ 	&winbond_spinand_manufacturer,
+ 	&xtx_spinand_manufacturer,
+ };
+@@ -1648,6 +1693,8 @@
  		spinand->id.len = 1 + table[i].devid.len;
  		spinand->select_target = table[i].select_target;
  		spinand->configure_chip = table[i].configure_chip;
@@ -292,7 +352,7 @@ Carry the SPI NAND, bad-block and partition support used by the board.
  		spinand->set_cont_read = table[i].set_cont_read;
  		spinand->fact_otp = &table[i].fact_otp;
  		spinand->user_otp = &table[i].user_otp;
-@@ -1829,11 +1875,44 @@
+@@ -1829,12 +1876,45 @@
  	return 0;
  }
  
@@ -324,7 +384,7 @@ Carry the SPI NAND, bad-block and partition support used by the board.
  	struct device *dev = &spinand->spimem->spi->dev;
  	struct nand_device *nand = spinand_to_nand(spinand);
  	int ret, i;
-+
+ 
 +	if (spinand->strict_read_only && !spinand->check_read_only) {
 +		dev_err(dev, "chip does not support strict read-only probing\n");
 +		return -EOPNOTSUPP;
@@ -334,10 +394,11 @@ Carry the SPI NAND, bad-block and partition support used by the board.
 +		if (ret)
 +			return ret;
 +	}
- 
++
  	ret = spinand_read_cfg(spinand);
  	if (ret)
-@@ -1855,6 +1934,18 @@
+ 		return ret;
+@@ -1855,6 +1935,18 @@
  	if (ret)
  		goto manuf_cleanup;
  
@@ -356,7 +417,7 @@ Carry the SPI NAND, bad-block and partition support used by the board.
  	/* After power up, all blocks are locked, so unlock them here. */
  	for (i = 0; i < nand->memorg.ntargets; i++) {
  		ret = spinand_select_target(spinand, i);
-@@ -1879,16 +1970,31 @@
+@@ -1879,17 +1971,32 @@
  	struct spinand_device *spinand = mtd_to_spinand(mtd);
  	int ret;
  
@@ -372,11 +433,9 @@ Carry the SPI NAND, bad-block and partition support used by the board.
  	ret = spinand_init_flash(spinand);
  	if (ret)
 -		return;
--
--	spinand_ecc_enable(spinand, false);
--}
 +		goto out;
-+
+ 
+-	spinand_ecc_enable(spinand, false);
 +	if (spinand->strict_read_only) {
 +		spinand->read_ready = true;
 +		goto out;
@@ -388,12 +447,13 @@ Carry the SPI NAND, bad-block and partition support used by the board.
 +	if (ret)
 +		dev_err(&mtd->dev, "failed to restore chip state: %d\n", ret);
 +	mutex_unlock(&spinand->lock);
-+}
-+
+ }
  
++
  static int spinand_mtd_suspend(struct mtd_info *mtd)
  {
-@@ -1963,14 +2069,28 @@
+ 	struct spinand_device *spinand = mtd_to_spinand(mtd);
+@@ -1963,14 +2070,28 @@
  	if (ret)
  		goto err_manuf_cleanup;
  
@@ -423,7 +483,7 @@ Carry the SPI NAND, bad-block and partition support used by the board.
  
  	/*
  	 * Continuous read can only be enabled with an on-die ECC engine, so the
-@@ -1991,7 +2111,8 @@
+@@ -1991,7 +2112,8 @@
  	mtd->_suspend = spinand_mtd_suspend;
  	mtd->_resume = spinand_mtd_resume;
  
@@ -433,17 +493,17 @@ Carry the SPI NAND, bad-block and partition support used by the board.
  		ret = spinand_set_mtd_otp_ops(spinand);
  		if (ret)
  			goto err_cleanup_ecc_engine;
-@@ -2014,6 +2135,9 @@
- 	mtd->ecc_strength = nanddev_get_ecc_conf(nand)->strength;
+@@ -2015,6 +2137,9 @@
  	mtd->ecc_step_size = nanddev_get_ecc_conf(nand)->step_size;
  	mtd->bitflip_threshold = DIV_ROUND_UP(mtd->ecc_strength * 3, 4);
-+
+ 
 +	/* The on-die ECC is generated again at every program of a page. */
 +	mtd->program_once = nand->ecc.engine == nand->ecc.ondie_engine;
- 
++
  	ret = spinand_create_dirmaps(spinand);
  	if (ret) {
-@@ -2023,6 +2147,9 @@
+ 		dev_err(dev,
+@@ -2023,6 +2148,9 @@
  		goto err_cleanup_ecc_engine;
  	}
  
@@ -453,7 +513,7 @@ Carry the SPI NAND, bad-block and partition support used by the board.
  	return 0;
  
  err_cleanup_ecc_engine:
-@@ -2053,8 +2180,12 @@
+@@ -2053,8 +2181,12 @@
  
  static int spinand_probe(struct spi_mem *mem)
  {
@@ -466,7 +526,7 @@ Carry the SPI NAND, bad-block and partition support used by the board.
  	int ret;
  
  	spinand = devm_kzalloc(&mem->spi->dev, sizeof(*spinand),
-@@ -2063,6 +2194,10 @@
+@@ -2063,6 +2195,10 @@
  		return -ENOMEM;
  
  	spinand->spimem = mem;
@@ -477,7 +537,7 @@ Carry the SPI NAND, bad-block and partition support used by the board.
  	spi_mem_set_drvdata(mem, spinand);
  	spinand_set_of_node(spinand, mem->spi->dev.of_node);
  	mutex_init(&spinand->lock);
-@@ -2073,7 +2208,24 @@
+@@ -2073,7 +2209,24 @@
  	if (ret)
  		return ret;
  
@@ -505,11 +565,10 @@ Carry the SPI NAND, bad-block and partition support used by the board.
  
 --- a/drivers/mtd/nand/spi/winbond.c
 +++ b/drivers/mtd/nand/spi/winbond.c
-@@ -20,6 +20,16 @@
- 
+@@ -21,6 +21,16 @@
  #define W25N04KV_STATUS_ECC_5_8_BITFLIPS	(3 << 4)
  #define W25W35NXXJW_STATUS_ECC_MULT_UNCOR	(3 << 4)
-+
+ 
 +#define W25N01KV_CFG_HOLD_DISABLE	BIT(0)
 +#define W25N01KV_CFG_READ_MASK		(CFG_OTP_ENABLE | CFG_ECC_ENABLE | \
 +					 WINBOND_CFG_BUF_READ | \
@@ -519,14 +578,14 @@ Carry the SPI NAND, bad-block and partition support used by the board.
 +					 W25N01KV_CFG_HOLD_DISABLE)
 +#define W25N01KV_PROTECTION_RESET	GENMASK(6, 2)
 +
- 
++
  #define W25N0XJW_SR4			0xD0
  #define W25N0XJW_SR4_HS			BIT(2)
-@@ -344,6 +354,81 @@
- 	.ecc = w25n02kv_ooblayout_ecc,
+ 
+@@ -345,6 +355,81 @@
  	.free = w25n02kv_ooblayout_free,
  };
-+
+ 
 +static int w25n01kv_prepare_read_only(struct spinand_device *spinand)
 +{
 +	struct spi_mem_op enable_reset =
@@ -601,9 +660,10 @@ Carry the SPI NAND, bad-block and partition support used by the board.
 +
 +	return 0;
 +}
- 
++
  static int w25n01jw_ooblayout_ecc(struct mtd_info *mtd, int section,
  				  struct mtd_oob_region *region)
+ {
 @@ -680,7 +765,9 @@
  					      &write_cache_variants,
  					      &update_cache_variants),
@@ -675,7 +735,15 @@ Carry the SPI NAND, bad-block and partition support used by the board.
  #define STATUS_ERASE_FAILED	BIT(2)
  #define STATUS_PROG_FAILED	BIT(3)
  #define STATUS_ECC_MASK		GENMASK(5, 4)
-@@ -590,6 +591,8 @@
+@@ -444,6 +445,7 @@
+ extern const struct spinand_manufacturer paragon_spinand_manufacturer;
+ extern const struct spinand_manufacturer skyhigh_spinand_manufacturer;
+ extern const struct spinand_manufacturer toshiba_spinand_manufacturer;
++extern const struct spinand_manufacturer unim_spinand_manufacturer;
+ extern const struct spinand_manufacturer winbond_spinand_manufacturer;
+ extern const struct spinand_manufacturer xtx_spinand_manufacturer;
+ 
+@@ -590,6 +592,8 @@
   * @select_target: function used to select a target/die. Required only for
   *		   multi-die chips
   * @configure_chip: Align the chip configuration with the core settings
@@ -684,7 +752,7 @@ Carry the SPI NAND, bad-block and partition support used by the board.
   * @set_cont_read: enable/disable continuous cached reads
   * @fact_otp: SPI NAND factory OTP info.
   * @user_otp: SPI NAND user OTP info.
-@@ -618,6 +621,8 @@
+@@ -618,6 +622,8 @@
  			     unsigned int target);
  	int (*configure_chip)(struct spinand_device *spinand,
  			      enum spinand_bus_interface iface);
@@ -693,20 +761,20 @@ Carry the SPI NAND, bad-block and partition support used by the board.
  	int (*set_cont_read)(struct spinand_device *spinand,
  			     bool enable);
  	struct spinand_fact_otp fact_otp;
-@@ -665,6 +670,12 @@
- 
+@@ -666,6 +672,12 @@
  #define SPINAND_CONFIGURE_CHIP(__configure_chip)			\
  	.configure_chip = __configure_chip
-+
+ 
 +#define SPINAND_PREPARE_READ_ONLY(__prepare_read_only)			\
 +	.prepare_read_only = __prepare_read_only
 +
 +#define SPINAND_CHECK_READ_ONLY(__check_read_only)			\
 +	.check_read_only = __check_read_only
- 
++
  #define SPINAND_CONT_READ(__set_cont_read)				\
  	.set_cont_read = __set_cont_read
-@@ -768,6 +779,8 @@
+ 
+@@ -768,6 +780,8 @@
   *		the stack
   * @manufacturer: SPI NAND manufacturer information
   * @configure_chip: Align the chip configuration with the core settings
@@ -715,7 +783,7 @@ Carry the SPI NAND, bad-block and partition support used by the board.
   * @cont_read_possible: Field filled by the core once the whole system
   *		configuration is known to tell whether continuous reads are
   *		suitable to use or not in general with this chip/configuration.
-@@ -779,10 +792,14 @@
+@@ -779,10 +793,14 @@
   * @user_otp: SPI NAND user OTP info.
   * @read_retries: the number of read retry modes supported
   * @set_read_retry: Enable/disable the read retry feature
@@ -730,7 +798,7 @@ Carry the SPI NAND, bad-block and partition support used by the board.
  	struct spi_mem *spimem;
  	struct mutex lock;
  	struct spinand_id id;
-@@ -810,6 +827,8 @@
+@@ -810,6 +828,8 @@
  
  	int (*configure_chip)(struct spinand_device *spinand,
  			      enum spinand_bus_interface iface);
@@ -739,54 +807,497 @@ Carry the SPI NAND, bad-block and partition support used by the board.
  	bool cont_read_possible;
  	int (*set_cont_read)(struct spinand_device *spinand,
  			     bool enable);
---- a/Documentation/devicetree/bindings/mtd/spi-nand.yaml
-+++ b/Documentation/devicetree/bindings/mtd/spi-nand.yaml
-@@ -12,6 +12,21 @@
- allOf:
-   - $ref: nand-chip.yaml#
-   - $ref: /schemas/spi/spi-peripheral-props.yaml#
-+  - if:
-+      anyOf:
-+        - required:
-+            - read-only
-+        - required:
-+            - partitions-only
-+    then:
-+      required:
-+        - partitions
-+      properties:
-+        partitions:
-+          properties:
-+            compatible:
-+              contains:
-+                const: fixed-partitions
+--- a/drivers/mtd/nand/spi/dosilicon.c
++++ b/drivers/mtd/nand/spi/dosilicon.c
+@@ -58,6 +58,53 @@
+ 	.free = ds35xx_ooblayout_free,
+ };
  
- properties:
-   compatible:
-@@ -21,6 +36,26 @@
-     description: Encode the chip-select line on the SPI bus
-     maxItems: 1
++static int ds35q2gb_ooblayout_ecc(struct mtd_info *mtd, int section,
++				  struct mtd_oob_region *region)
++{
++	if (section)
++		return -ERANGE;
++
++	region->offset = 64;
++	region->length = 64;
++
++	return 0;
++}
++
++static int ds35q2gb_ooblayout_free(struct mtd_info *mtd, int section,
++				   struct mtd_oob_region *region)
++{
++	if (section)
++		return -ERANGE;
++
++	region->offset = 2;
++	region->length = 62;
++
++	return 0;
++}
++
++static const struct mtd_ooblayout_ops ds35q2gb_ooblayout = {
++	.ecc = ds35q2gb_ooblayout_ecc,
++	.free = ds35q2gb_ooblayout_free,
++};
++
++static int ds35q2gbs_ecc_get_status(struct spinand_device *spinand, u8 status)
++{
++	switch (status & 0x70) {
++	case 0x00:
++		return 0;
++	case 0x10:
++		return 3;
++	case 0x20:
++		return -EBADMSG;
++	case 0x30:
++		return 6;
++	case 0x50:
++		return 8;
++	default:
++		return -EINVAL;
++	}
++}
++
+ static const struct spinand_info dosilicon_spinand_table[] = {
+ 	SPINAND_INFO("DS35Q1GA",
+ 		SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x71),
+@@ -77,6 +124,33 @@
+ 					 &update_cache_variants),
+ 		SPINAND_HAS_QE_BIT,
+ 		SPINAND_ECCINFO(&ds35xx_ooblayout, NULL)),
++	SPINAND_INFO("DS35Q2GA",
++		SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x72),
++		NAND_MEMORG(1, 2048, 64, 64, 2048, 40, 2, 1, 1),
++		NAND_ECCREQ(4, 512),
++		SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					 &write_cache_variants,
++					 &update_cache_variants),
++		SPINAND_HAS_QE_BIT,
++		SPINAND_ECCINFO(&ds35xx_ooblayout, NULL)),
++	SPINAND_INFO("DS35Q2GB",
++		SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0xf2),
++		NAND_MEMORG(1, 2048, 128, 64, 2048, 40, 1, 1, 1),
++		NAND_ECCREQ(8, 512),
++		SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					 &write_cache_variants,
++					 &update_cache_variants),
++		SPINAND_HAS_QE_BIT,
++		SPINAND_ECCINFO(&ds35q2gb_ooblayout, NULL)),
++	SPINAND_INFO("DS35Q2GBS",
++		SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0xb2),
++		NAND_MEMORG(1, 2048, 128, 64, 2048, 40, 1, 1, 1),
++		NAND_ECCREQ(8, 512),
++		SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					 &write_cache_variants,
++					 &update_cache_variants),
++		SPINAND_HAS_QE_BIT,
++		SPINAND_ECCINFO(&ds35q2gb_ooblayout, ds35q2gbs_ecc_get_status)),
+ };
  
-+  read-only:
-+    type: boolean
-+    description:
-+      Operate the chip in strict read-only mode. Reset and commands needed to
-+      identify and read the device are permitted, but commands that alter
-+      feature registers, protection state, OTP data, or the main NAND array
-+      are not. Probe succeeds only if the post-reset feature state already
-+      permits reliable on-die-ECC-protected main-array and bad block marker
-+      reads. Raw reads that would require disabling on-die ECC are not
-+      supported. A fixed partition map is required and only its partitions are
-+      registered, so parser failure cannot expose the whole chip.
+ static const struct spinand_manufacturer_ops dosilicon_spinand_manuf_ops = {
+--- a/drivers/mtd/nand/spi/foresee.c
++++ b/drivers/mtd/nand/spi/foresee.c
+@@ -54,6 +54,35 @@
+ 	.free = f35sqa002g_ooblayout_free,
+ };
+ 
++static int f35sqb004g_ooblayout_ecc(struct mtd_info *mtd, int section,
++				    struct mtd_oob_region *region)
++{
++	if (section > 7)
++		return -ERANGE;
 +
-+  partitions-only:
-+    type: boolean
-+    description:
-+      The firmware requires that only explicitly described fixed partitions
-+      are exposed. Initialization fails if the map is missing or cannot be
-+      parsed, instead of exposing the whole flash device. This permits a
-+      writable chip to expose only explicitly described partitions.
++	region->offset = 16 * section + 8;
++	region->length = 8;
 +
- required:
-   - compatible
-   - reg
++	return 0;
++}
++
++static int f35sqb004g_ooblayout_free(struct mtd_info *mtd, int section,
++				     struct mtd_oob_region *region)
++{
++	if (section > 7)
++		return -ERANGE;
++
++	region->offset = 16 * section + 2;
++	region->length = 6;
++
++	return 0;
++}
++
++static const struct mtd_ooblayout_ops f35sqb004g_ooblayout = {
++	.ecc = f35sqb004g_ooblayout_ecc,
++	.free = f35sqb004g_ooblayout_free,
++};
++
+ static int f35sqa002g_ecc_get_status(struct spinand_device *spinand, u8 status)
+ {
+ 	struct nand_device *nand = spinand_to_nand(spinand);
+@@ -125,6 +154,34 @@
+ 		     SPINAND_HAS_QE_BIT,
+ 		     SPINAND_ECCINFO(&f35sqa002g_ooblayout,
+ 				     f35sqb002g_ecc_get_status)),
++	SPINAND_INFO("FS35ND02G-S2F1",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0xa2),
++		     NAND_MEMORG(1, 2048, 64, 64, 2048, 40, 1, 1, 1),
++		     NAND_ECCREQ(4, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     0,
++		     SPINAND_ECCINFO(&f35sqa002g_ooblayout, NULL)),
++	SPINAND_INFO("FS35ND02G-S3Y2",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0xeb),
++		     NAND_MEMORG(1, 2048, 64, 64, 2048, 40, 1, 1, 1),
++		     NAND_ECCREQ(4, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&f35sqa002g_ooblayout, NULL)),
++	SPINAND_INFO("F35SQB004G",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x53),
++		     NAND_MEMORG(1, 4096, 256, 64, 2048, 40, 1, 1, 1),
++		     NAND_ECCREQ(8, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&f35sqb004g_ooblayout,
++				     f35sqb002g_ecc_get_status)),
+ };
+ 
+ static const struct spinand_manufacturer_ops foresee_spinand_manuf_ops = {
+--- a/drivers/mtd/nand/spi/heyangtek.c
++++ b/drivers/mtd/nand/spi/heyangtek.c
+@@ -73,6 +73,69 @@
+ 	.free = hyf1gq4_ooblayout_free,
+ };
+ 
++static int hyf2gq4uaacae_ooblayout_ecc(struct mtd_info *mtd, int section,
++				       struct mtd_oob_region *region)
++{
++	if (section)
++		return -ERANGE;
++
++	region->offset = 128;
++	region->length = 128;
++
++	return 0;
++}
++
++static int hyf2gq4uaacae_ooblayout_free(struct mtd_info *mtd, int section,
++					struct mtd_oob_region *region)
++{
++	if (section)
++		return -ERANGE;
++
++	region->offset = 2;
++	region->length = 126;
++
++	return 0;
++}
++
++static const struct mtd_ooblayout_ops hyf2gq4uaacae_ooblayout = {
++	.ecc = hyf2gq4uaacae_ooblayout_ecc,
++	.free = hyf2gq4uaacae_ooblayout_free,
++};
++
++static int hyf4gq4uaacbe_ooblayout_ecc(struct mtd_info *mtd, int section,
++				       struct mtd_oob_region *region)
++{
++	if (section < 0 || section >= mtd->oobsize / 32)
++		return -ERANGE;
++
++	region->offset = 32 * section + 8;
++	region->length = 24;
++
++	return 0;
++}
++
++static int hyf4gq4uaacbe_ooblayout_free(struct mtd_info *mtd, int section,
++					struct mtd_oob_region *region)
++{
++	if (section < 0 || section >= mtd->oobsize / 32)
++		return -ERANGE;
++
++	if (section == 0) {
++		region->offset = 2;
++		region->length = 6;
++	} else {
++		region->offset = 32 * section;
++		region->length = 8;
++	}
++
++	return 0;
++}
++
++static const struct mtd_ooblayout_ops hyf4gq4uaacbe_ooblayout = {
++	.ecc = hyf4gq4uaacbe_ooblayout_ecc,
++	.free = hyf4gq4uaacbe_ooblayout_free,
++};
++
+ static int hyf1gq4_ecc_get_status(struct spinand_device *spinand, u8 status)
+ {
+ 	struct nand_device *nand = spinand_to_nand(spinand);
+@@ -118,6 +181,56 @@
+ 		     SPINAND_HAS_QE_BIT,
+ 		     SPINAND_ECCINFO(&hyf1gq4_ooblayout,
+ 				     hyf1gq4_ecc_get_status)),
++	SPINAND_INFO("HYF2GQ4UDACAE",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x22),
++		     NAND_MEMORG(1, 2048, 64, 64, 2048, 40, 1, 1, 1),
++		     NAND_ECCREQ(4, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&hyf1gq4_ooblayout,
++				     hyf1gq4_ecc_get_status)),
++	SPINAND_INFO("HYF2GQ4UAACAE",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x52),
++		     NAND_MEMORG(1, 2048, 256, 64, 2048, 40, 2, 1, 1),
++		     NAND_ECCREQ(14, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&hyf2gq4uaacae_ooblayout,
++				     hyf1gq4_ecc_get_status)),
++	SPINAND_INFO("HYF1GQ4UTDCAE",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x15),
++		     NAND_MEMORG(1, 2048, 64, 64, 1024, 20, 1, 1, 1),
++		     NAND_ECCREQ(6, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&hyf1gq4_ooblayout,
++				     hyf1gq4_ecc_get_status)),
++	SPINAND_INFO("HYF4GQ4UAACBE",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0xd4),
++		     NAND_MEMORG(1, 4096, 256, 64, 2048, 40, 2, 1, 1),
++		     NAND_ECCREQ(14, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&hyf4gq4uaacbe_ooblayout,
++				     hyf1gq4_ecc_get_status)),
++	SPINAND_INFO("HYF8GQ4UACCAE",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x58),
++		     NAND_MEMORG(1, 2048, 128, 64, 8192, 160, 2, 1, 1),
++		     NAND_ECCREQ(14, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&hyf4gq4uaacbe_ooblayout,
++				     hyf1gq4_ecc_get_status)),
+ };
+ 
+ static const struct spinand_manufacturer_ops heyangtek_spinand_manuf_ops = {
+--- a/drivers/mtd/nand/spi/esmt.c
++++ b/drivers/mtd/nand/spi/esmt.c
+@@ -235,6 +235,15 @@
+ 					      &update_cache_variants),
+ 		     0,
+ 		     SPINAND_ECCINFO(&f50l1g41lb_ooblayout, NULL)),
++	SPINAND_INFO("F50L2G41LB",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x0a),
++		     NAND_MEMORG(1, 2048, 64, 64, 2048, 40, 1, 1, 1),
++		     NAND_ECCREQ(1, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     0,
++		     SPINAND_ECCINFO(&f50l1g41lb_ooblayout, NULL)),
+ };
+ 
+ static const struct spinand_manufacturer_ops esmt_spinand_manuf_ops = {
+--- a/drivers/mtd/nand/spi/fmsh.c
++++ b/drivers/mtd/nand/spi/fmsh.c
+@@ -235,6 +235,15 @@
+ 		     SPINAND_HAS_QE_BIT,
+ 		     SPINAND_ECCINFO(&fm25s01bi3_ooblayout,
+ 				      fm25s01bi3_ecc_get_status)),
++	SPINAND_INFO("FM25S02A",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0xe5),
++		     NAND_MEMORG(1, 2048, 64, 64, 2048, 40, 2, 1, 1),
++		     NAND_ECCREQ(1, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&fm25s01a_ooblayout, NULL)),
+ };
+ 
+ static const struct spinand_manufacturer_ops fmsh_spinand_manuf_ops = {
+--- a/drivers/mtd/nand/spi/xtx.c
++++ b/drivers/mtd/nand/spi/xtx.c
+@@ -138,6 +138,18 @@
+ 
+ 	return -EINVAL;
+ }
++static int xt26g0xc_ecc_get_status(struct spinand_device *spinand, u8 status)
++{
++	unsigned int ecc = FIELD_GET(GENMASK(7, 4), status);
++
++	if (ecc == 0x0f)
++		return -EBADMSG;
++	if (ecc <= 8)
++		return ecc;
++
++	return -EINVAL;
++}
++
+ static const struct spinand_info xtx_spinand_table[] = {
+ 	SPINAND_INFO("XT26G01A",
+ 		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0xE1),
+@@ -249,6 +261,36 @@
+ 		     0,
+ 		     SPINAND_ECCINFO(&xt26xxxd_ooblayout,
+ 				     xt26xxxd_ecc_get_status)),
++	SPINAND_INFO("XT26G01C",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x11),
++		     NAND_MEMORG(1, 2048, 128, 64, 1024, 20, 1, 1, 1),
++		     NAND_ECCREQ(8, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&xt26xxxd_ooblayout,
++				     xt26g0xc_ecc_get_status)),
++	SPINAND_INFO("XT26G02C",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x12),
++		     NAND_MEMORG(1, 2048, 128, 64, 2048, 40, 1, 1, 1),
++		     NAND_ECCREQ(8, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&xt26xxxd_ooblayout,
++				     xt26g0xc_ecc_get_status)),
++	SPINAND_INFO("XT26G04C",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x13),
++		     NAND_MEMORG(1, 4096, 256, 64, 2048, 40, 1, 1, 1),
++		     NAND_ECCREQ(8, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&xt26xxxd_ooblayout,
++				     xt26g0xc_ecc_get_status)),
+ };
+ 
+ static const struct spinand_manufacturer_ops xtx_spinand_manuf_ops = {
+--- a/drivers/mtd/nand/spi/unim.c
++++ b/drivers/mtd/nand/spi/unim.c
+@@ -0,0 +1,96 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * UNIM (0xB0) SPI-NAND support recovered from ZTE ZX279133 OEM kernel.
++ */
++
++#include <linux/device.h>
++#include <linux/kernel.h>
++#include <linux/mtd/spinand.h>
++
++#define SPINAND_MFR_UNIM		0xB0
++
++static SPINAND_OP_VARIANTS(read_cache_variants,
++		SPINAND_PAGE_READ_FROM_CACHE_1S_4S_4S_OP(0, 1, NULL, 0, 0),
++		SPINAND_PAGE_READ_FROM_CACHE_1S_1S_4S_OP(0, 1, NULL, 0, 0),
++		SPINAND_PAGE_READ_FROM_CACHE_1S_2S_2S_OP(0, 1, NULL, 0, 0),
++		SPINAND_PAGE_READ_FROM_CACHE_1S_1S_2S_OP(0, 1, NULL, 0, 0),
++		SPINAND_PAGE_READ_FROM_CACHE_FAST_1S_1S_1S_OP(0, 1, NULL, 0, 0),
++		SPINAND_PAGE_READ_FROM_CACHE_1S_1S_1S_OP(0, 1, NULL, 0, 0));
++
++static SPINAND_OP_VARIANTS(write_cache_variants,
++		SPINAND_PROG_LOAD_1S_1S_4S_OP(true, 0, NULL, 0),
++		SPINAND_PROG_LOAD_1S_1S_1S_OP(true, 0, NULL, 0));
++
++static SPINAND_OP_VARIANTS(update_cache_variants,
++		SPINAND_PROG_LOAD_1S_1S_4S_OP(false, 0, NULL, 0),
++		SPINAND_PROG_LOAD_1S_1S_1S_OP(false, 0, NULL, 0));
++
++static int unim_ooblayout_ecc(struct mtd_info *mtd, int section,
++			      struct mtd_oob_region *region)
++{
++	if (section)
++		return -ERANGE;
++
++	region->offset = mtd->oobsize / 2;
++	region->length = mtd->oobsize / 2;
++
++	return 0;
++}
++
++static int unim_ooblayout_free(struct mtd_info *mtd, int section,
++			       struct mtd_oob_region *region)
++{
++	if (section)
++		return -ERANGE;
++
++	region->offset = 2;
++	region->length = mtd->oobsize / 2 - 2;
++
++	return 0;
++}
++
++static const struct mtd_ooblayout_ops unim_ooblayout = {
++	.ecc = unim_ooblayout_ecc,
++	.free = unim_ooblayout_free,
++};
++
++static int unim_ecc_get_status(struct spinand_device *spinand, u8 status)
++{
++	switch (status & 0x70) {
++	case 0x00:
++		return 0;
++	case 0x10:
++		return 3;
++	case 0x20:
++		return -EBADMSG;
++	case 0x30:
++		return 6;
++	case 0x50:
++		return 8;
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct spinand_info unim_spinand_table[] = {
++	SPINAND_INFO("UM19A1HISW",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x24),
++		     NAND_MEMORG(1, 2048, 128, 64, 2048, 40, 2, 1, 1),
++		     NAND_ECCREQ(8, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&unim_ooblayout, unim_ecc_get_status)),
++};
++
++static const struct spinand_manufacturer_ops unim_spinand_manuf_ops = {
++};
++
++const struct spinand_manufacturer unim_spinand_manufacturer = {
++	.id = SPINAND_MFR_UNIM,
++	.name = "UNIM",
++	.chips = unim_spinand_table,
++	.nchips = ARRAY_SIZE(unim_spinand_table),
++	.ops = &unim_spinand_manuf_ops,
++};
+--- a/drivers/mtd/nand/spi/Makefile
++++ b/drivers/mtd/nand/spi/Makefile
+@@ -1,5 +1,5 @@
+ # SPDX-License-Identifier: GPL-2.0
+ spinand-objs := core.o otp.o
+ spinand-objs += alliancememory.o ato.o dosilicon.o esmt.o etron.o fmsh.o foresee.o gigadevice.o heyangtek.o
+-spinand-objs += macronix.o micron.o paragon.o skyhigh.o toshiba.o winbond.o xtx.o
++spinand-objs += macronix.o micron.o paragon.o skyhigh.o toshiba.o unim.o winbond.o xtx.o
+ obj-$(CONFIG_MTD_SPI_NAND) += spinand.o

@@ -1,0 +1,303 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Pure-fw4 (nftables) init script for zte-iptv-omcproxy
+
+START=98
+STOP=14
+USE_PROCD=1
+
+PROG="/usr/sbin/zte-iptv-omcproxy"
+STATE_DIR="/var/run/zte-iptv-omcproxy"
+NFT_INC_DIR="/var/run/zte-iptv-omcproxy"
+NFT_HOOK="/usr/share/nftables.d/chain-prepend/forward/20-zte-iptv-omcproxy.nft"
+NFT_HOOK_IN="/usr/share/nftables.d/chain-prepend/input/20-zte-iptv-omcproxy.nft"
+
+. /lib/functions/network.sh
+
+resolve_fw4_zone() {
+	local net="$1" dev="$2" zone=""
+
+	if [ -x /sbin/fw4 ]; then
+		[ -n "$net" ] && zone="$(/sbin/fw4 -q network "$net" 2>/dev/null || true)"
+		[ -z "$zone" ] && [ -n "$dev" ] && zone="$(/sbin/fw4 -q device "$dev" 2>/dev/null || true)"
+	fi
+	if [ -z "$zone" ] && [ -n "$net" ]; then
+		zone="$(uci -q show firewall 2>/dev/null | awk -F'[.=]' -v target="$net" '
+			$3 == "zone" && NF == 3 { cur = $2; zname = "" }
+			$3 == "name" {
+				v = $0; sub(/^[^=]*=/, "", v); gsub(/^'\''|'\''$/, "", v)
+				if (cur != "") zname = v
+			}
+			$3 == "network" {
+				v = $0; sub(/^[^=]*=/, "", v); gsub(/'\''/, "", v)
+				n = split(v, arr, " ")
+				for (i = 1; i <= n; i++) {
+					if (arr[i] == target && zname != "") {
+						print zname
+						exit
+					}
+				}
+			}
+		')"
+	fi
+	printf '%s' "$zone"
+}
+
+resolve_auto_uplink_net() {
+	local mcast_v mode bridge_ipoe
+	[ "$(uci -q get zte_iptv.main.enabled 2>/dev/null || echo 0)" = "1" ] || return 0
+	mcast_v="$(uci -q get zte_iptv.main.mcast_vlan 2>/dev/null || true)"
+	if [ -n "$mcast_v" ] && uci -q get network.zte_iptv_mcast >/dev/null 2>&1; then
+		printf 'zte_iptv_mcast'
+		return 0
+	fi
+	if uci -q get network.zte_iptv_wan >/dev/null 2>&1; then
+		printf 'zte_iptv_wan'
+		return 0
+	fi
+	mode="$(uci -q get zte_iptv.main.mode 2>/dev/null || true)"
+	bridge_ipoe="$(uci -q get zte_iptv.main.bridge_router_ipoe 2>/dev/null || echo 0)"
+	if [ "$mode" = "ipoe_bridge" ] && [ "$bridge_ipoe" != "1" ] && uci -q get network.zte_iptv_lan >/dev/null 2>&1; then
+		printf 'zte_iptv_lan'
+		return 0
+	fi
+	return 0
+}
+
+resolve_net_or_dev() {
+	local token="$1" dev=""
+	[ -n "$token" ] || return 1
+	network_flush_cache
+	if network_get_device dev "$token" 2>/dev/null && [ -n "$dev" ]; then
+		printf '%s|%s' "$token" "$dev"
+		return 0
+	fi
+	dev="$(uci -q get "network.$token.device" 2>/dev/null || true)"
+	if [ -n "$dev" ] && [ -d "/sys/class/net/$dev" ]; then
+		printf '%s|%s' "$token" "$dev"
+		return 0
+	fi
+	if [ -d "/sys/class/net/$token" ]; then
+		printf '|%s' "$token"
+		return 0
+	fi
+	return 1
+}
+
+write_fw4_nft_hooks() {
+	local up_dev="$1" down_devs="$2" v6_scope="$3" d csv=""
+	mkdir -p /usr/share/nftables.d/chain-prepend/forward /usr/share/nftables.d/chain-prepend/input
+
+	for d in $down_devs; do
+		csv="${csv:+$csv, }\"$d\""
+	done
+
+	cat > "$NFT_HOOK_IN" <<-EOF
+	# Managed by zte-iptv-omcproxy (pure fw4)
+	iifname "$up_dev" meta l4proto igmp counter accept comment "!zte-iptv-omcproxy: allow upstream IGMP"
+	iifname { $csv } meta l4proto igmp counter accept comment "!zte-iptv-omcproxy: allow downstream IGMP"
+	EOF
+
+	cat > "$NFT_HOOK" <<-EOF
+	# Managed by zte-iptv-omcproxy (pure fw4)
+	iifname "$up_dev" oifname { $csv } meta nfproto ipv4 meta l4proto udp ip daddr 239.255.255.250 counter drop comment "!zte-iptv-omcproxy: block SSDP leak"
+	iifname "$up_dev" oifname { $csv } meta nfproto ipv4 meta l4proto udp ip daddr 224.0.0.0/4 counter accept comment "!zte-iptv-omcproxy: forward IPv4 multicast"
+	EOF
+
+	if [ -n "$v6_scope" ] && [ "$v6_scope" != "none" ]; then
+		cat >> "$NFT_HOOK_IN" <<-EOF
+		iifname "$up_dev" icmpv6 type { mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report } counter accept comment "!zte-iptv-omcproxy: allow upstream MLD"
+		iifname { $csv } icmpv6 type { mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report } counter accept comment "!zte-iptv-omcproxy: allow downstream MLD"
+		EOF
+		cat >> "$NFT_HOOK" <<-EOF
+		iifname "$up_dev" oifname { $csv } meta nfproto ipv6 meta l4proto udp ip6 daddr ff00::/8 counter accept comment "!zte-iptv-omcproxy: forward IPv6 multicast"
+		EOF
+	fi
+}
+
+remove_fw4_nft_hooks() {
+	local changed=0
+	if [ -f "$NFT_HOOK" ] || [ -f "$NFT_HOOK_IN" ]; then
+		rm -f "$NFT_HOOK" "$NFT_HOOK_IN"
+		changed=1
+	fi
+	if [ "$changed" -eq 1 ] && [ -x /sbin/fw4 ]; then
+		/sbin/fw4 reload >/dev/null 2>&1 || true
+	fi
+}
+
+service_triggers() {
+	local enabled uplink downlinks link
+	procd_add_reload_trigger "zte_omcproxy" "network"
+
+	config_load zte_omcproxy
+	config_get_bool enabled main enabled 0
+	[ "$enabled" -eq 1 ] || return 0
+
+	config_get uplink main uplink "auto"
+	if [ "$uplink" = "auto" ] || [ -z "$uplink" ]; then
+		for link in zte_iptv_mcast zte_iptv_wan zte_iptv_lan; do
+			procd_add_interface_trigger "interface.*" "$link" /etc/init.d/zte-iptv-omcproxy reload
+		done
+	else
+		procd_add_interface_trigger "interface.*" "$uplink" /etc/init.d/zte-iptv-omcproxy reload
+	fi
+
+	config_get downlinks main downlink "lan"
+	for link in $downlinks; do
+		procd_add_interface_trigger "interface.*" "$link" /etc/init.d/zte-iptv-omcproxy reload
+	done
+}
+
+start_service() {
+	local enabled uplink auto_up=0 up_pair up_net up_dev downlinks dl dl_pair dl_net dl_dev
+	local down_devs="" down_nets="" igmp_ver quickleave qint robust v6_scope snoop_guard
+	local up_zone dl_zone
+
+	config_load zte_omcproxy
+	config_get_bool enabled main enabled 0
+	if [ "$enabled" -ne 1 ]; then
+		remove_fw4_nft_hooks
+		rm -rf "$STATE_DIR"
+		return 0
+	fi
+
+	config_get uplink main uplink "auto"
+	if [ "$uplink" = "auto" ] || [ -z "$uplink" ]; then
+		auto_up=1
+		uplink="$(resolve_auto_uplink_net)"
+	fi
+
+	if [ -z "$uplink" ]; then
+		remove_fw4_nft_hooks
+		rm -rf "$STATE_DIR"
+		if [ "$auto_up" -eq 1 ]; then
+			logger -t zte-iptv-omcproxy -p daemon.notice "IPTV channel inactive; zte-iptv-omcproxy standing by"
+		fi
+		return 0
+	fi
+
+	up_pair="$(resolve_net_or_dev "$uplink" || true)"
+	up_net="${up_pair%%|*}"
+	up_dev="${up_pair#*|}"
+	if [ -z "$up_dev" ] || [ ! -d "/sys/class/net/$up_dev" ]; then
+		remove_fw4_nft_hooks
+		rm -rf "$STATE_DIR"
+		logger -t zte-iptv-omcproxy -p daemon.warn "Uplink $uplink is not ready yet; waiting for interface trigger"
+		return 0
+	fi
+
+	config_get downlinks main downlink "lan"
+	for dl in $downlinks; do
+		dl_pair="$(resolve_net_or_dev "$dl" || true)"
+		dl_net="${dl_pair%%|*}"
+		dl_dev="${dl_pair#*|}"
+		[ -n "$dl_dev" ] && [ -d "/sys/class/net/$dl_dev" ] || continue
+		[ "$dl_dev" = "$up_dev" ] && continue
+		case " $down_devs " in *" $dl_dev "*) ;; *) down_devs="${down_devs:+$down_devs }$dl_dev" ;; esac
+		[ -n "$dl_net" ] && case " $down_nets " in *" $dl_net "*) ;; *) down_nets="${down_nets:+$down_nets }$dl_net" ;; esac
+	done
+
+	if [ -z "$down_devs" ]; then
+		remove_fw4_nft_hooks
+		rm -rf "$STATE_DIR"
+		logger -t zte-iptv-omcproxy -p daemon.warn "No distinct ready downstream interfaces in ($downlinks) vs uplink ($up_dev)"
+		return 0
+	fi
+
+	config_get igmp_ver main igmp_version "3"
+	config_get_bool quickleave main quickleave 1
+	config_get qint main query_interval "60"
+	config_get robust main robustness "2"
+	config_get v6_scope main ipv6_scope "none"
+	config_get_bool snoop_guard main snooping_guard 1
+
+	mkdir -p "$STATE_DIR"
+	[ -w /proc/sys/net/ipv4/igmp_max_memberships ] && echo 256 > /proc/sys/net/ipv4/igmp_max_memberships 2>/dev/null || true
+	for dl_dev in default "$up_dev" $down_devs; do
+		[ -w "/proc/sys/net/ipv4/conf/$dl_dev/rp_filter" ] && \
+			echo 0 > "/proc/sys/net/ipv4/conf/$dl_dev/rp_filter" 2>/dev/null || true
+	done
+	if [ "$igmp_ver" = "2" ] && [ -w "/proc/sys/net/ipv4/conf/$up_dev/force_igmp_version" ]; then
+		echo 2 > "/proc/sys/net/ipv4/conf/$up_dev/force_igmp_version" 2>/dev/null || true
+	elif [ -w "/proc/sys/net/ipv4/conf/$up_dev/force_igmp_version" ]; then
+		echo 0 > "/proc/sys/net/ipv4/conf/$up_dev/force_igmp_version" 2>/dev/null || true
+	fi
+
+	for dl_dev in $down_devs; do
+		if [ "$snoop_guard" -eq 1 ] && [ -w "/sys/class/net/$dl_dev/bridge/multicast_snooping" ]; then
+			echo 1 > "/sys/class/net/$dl_dev/bridge/multicast_snooping" 2>/dev/null || true
+		fi
+		# Disable in-kernel dummy querier on bridge while zte-iptv-omcproxy sends real IGMP queries
+		if [ -w "/sys/class/net/$dl_dev/bridge/multicast_querier" ]; then
+			echo 0 > "/sys/class/net/$dl_dev/bridge/multicast_querier" 2>/dev/null || true
+		fi
+	done
+
+	write_fw4_nft_hooks "$up_dev" "$down_devs" "$v6_scope"
+
+	procd_open_instance "main"
+	procd_set_param command "$PROG" -u "$up_dev" -q "$qint" -r "$robust" -s "$STATE_DIR/status.json"
+	for dl_dev in $down_devs; do
+		procd_append_param command -d "$dl_dev"
+	done
+	[ "$quickleave" -eq 1 ] && procd_append_param command -L
+	[ "$igmp_ver" = "2" ] && procd_append_param command -2
+	[ -n "$v6_scope" ] && [ "$v6_scope" != "none" ] && procd_append_param command -6 "$v6_scope"
+
+	procd_set_param netdev "$up_dev" $down_devs
+	procd_set_param respawn 3600 3 5
+
+	up_zone="$(resolve_fw4_zone "$up_net" "$up_dev")"
+	if [ -n "$up_zone" ]; then
+		procd_open_data
+		json_add_array firewall
+			json_add_object ""
+			json_add_string type rule
+			json_add_string name "zte-omcproxy-igmp-in"
+			json_add_string src "$up_zone"
+			json_add_string family ipv4
+			json_add_string proto igmp
+			json_add_string target ACCEPT
+			json_close_object
+
+			for dl_net in $down_nets; do
+				dl_zone="$(resolve_fw4_zone "$dl_net" "")"
+				[ -n "$dl_zone" ] || continue
+				json_add_object ""
+				json_add_string type rule
+				json_add_string name "zte-omcproxy-ssdp-drop-$dl_zone"
+				json_add_string src "$up_zone"
+				json_add_string dest "$dl_zone"
+				json_add_string family ipv4
+				json_add_string proto udp
+				json_add_string dest_ip "239.255.255.250"
+				json_add_string target DROP
+				json_close_object
+
+				json_add_object ""
+				json_add_string type rule
+				json_add_string name "zte-omcproxy-mcast-$dl_zone"
+				json_add_string src "$up_zone"
+				json_add_string dest "$dl_zone"
+				json_add_string family ipv4
+				json_add_string proto udp
+				json_add_string dest_ip "224.0.0.0/4"
+				json_add_string target ACCEPT
+				json_close_object
+			done
+		json_close_array
+		procd_close_data
+	fi
+	procd_close_instance
+}
+
+service_started() {
+	[ -x /sbin/fw4 ] && /sbin/fw4 reload >/dev/null 2>&1 || procd_set_config_changed firewall
+}
+
+stop_service() {
+	remove_fw4_nft_hooks
+	rm -rf "$STATE_DIR"
+	procd_set_config_changed firewall
+}

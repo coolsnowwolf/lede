@@ -1,0 +1,807 @@
+From: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
+Subject: [PATCH] net: tun: support zero-copy ndo_xdp_xmit and L4 csum metadata on IFF_TUN | IFF_NO_PI
+
+Allow point-to-point L3 IFF_TUN | IFF_NO_PI devices (used by Mihomo and
+Sing-box Fake-IP TUN stacks) to accept batched XDP frames via ndo_xdp_xmit
+and propagate hardware-verified L4 checksum validity through optional XDP
+metadata into virtio_net_hdr (VIRTIO_NET_HDR_F_DATA_VALID).
+
+Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/include/uapi/linux/if_tun.h
++++ b/include/uapi/linux/if_tun.h
+@@ -108,6 +108,8 @@
+ 
+ /* Protocol info prepended to the packets (when IFF_NO_PI is not set) */
+ #define TUN_PKT_STRIP	0x0001
++/* Optional 32-bit XDP metadata magic marking L4 checksum verified by NPU */
++#define TUN_XDP_META_CSUM_VALID_MAGIC	0x5a585456U
+ struct tun_pi {
+ 	__u16  flags;
+ 	__be16 proto;
+--- a/drivers/net/tun.c
++++ b/drivers/net/tun.c
+@@ -81,7 +81,16 @@
+ #include <net/6lowpan.h>
+ #include <net/rps.h>
+ 
++#include <linux/ip.h>
++#include <linux/ipv6.h>
++#include <linux/tcp.h>
++#include <net/checksum.h>
++#include <net/ip.h>
++#include <net/ip6_checksum.h>
++#include <linux/bitops.h>
++#include <linux/jhash.h>
+ #include <linux/uaccess.h>
++#include <linux/unaligned.h>
+ #include <linux/proc_fs.h>
+ 
+ #include "tun_vnet.h"
+@@ -981,9 +990,10 @@
+ 	tun_flow_init(tun);
+ 
+ 	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
+-	dev->hw_features = NETIF_F_SG | NETIF_F_FRAGLIST |
+-			   TUN_USER_FEATURES | NETIF_F_HW_VLAN_CTAG_TX |
+-			   NETIF_F_HW_VLAN_STAG_TX;
++	dev->hw_features = NETIF_F_SG | NETIF_F_FRAGLIST | TUN_USER_FEATURES;
++	if ((tun->flags & TUN_TYPE_MASK) == IFF_TAP)
++		dev->hw_features |= NETIF_F_HW_VLAN_CTAG_TX |
++				    NETIF_F_HW_VLAN_STAG_TX;
+ 	dev->hw_enc_features = dev->hw_features;
+ 	dev->features = dev->hw_features;
+ 	dev->vlan_features = dev->features &
+@@ -993,6 +1003,8 @@
+ 
+ 	tun->flags = (tun->flags & ~TUN_FEATURES) |
+ 		      (ifr->ifr_flags & TUN_FEATURES);
++	if ((tun->flags & TUN_TYPE_MASK) == IFF_TUN)
++		dev->xdp_features = NETDEV_XDP_ACT_NDO_XMIT;
+ 
+ 	INIT_LIST_HEAD(&tun->disabled);
+ 	err = tun_attach(tun, tun->file, false, ifr->ifr_flags & IFF_NAPI,
+@@ -1284,6 +1296,9 @@
+ 	return 0;
+ }
+ 
++static int tun_xdp_xmit(struct net_device *dev, int n,
++			struct xdp_frame **frames, u32 flags);
++
+ static const struct net_device_ops tun_netdev_ops = {
+ 	.ndo_init		= tun_net_init,
+ 	.ndo_uninit		= tun_net_uninit,
+@@ -1294,6 +1309,7 @@
+ 	.ndo_select_queue	= tun_select_queue,
+ 	.ndo_set_rx_headroom	= tun_set_headroom,
+ 	.ndo_get_stats64	= tun_net_get_stats64,
++	.ndo_xdp_xmit		= tun_xdp_xmit,
+ 	.ndo_change_carrier	= tun_net_change_carrier,
+ };
+ 
+@@ -1305,19 +1321,88 @@
+ 	tfile->socket.sk->sk_data_ready(tfile->socket.sk);
+ }
+ 
++#define TUN_XDP_ORDER_BATCH_MAX	64
++
++static u32 tun_xdp_flow_hash(const struct xdp_frame *xdp, bool is_tap)
++{
++	const u8 *data = xdp->data;
++	unsigned int len = xdp->len;
++	u8 ver;
++	u32 h;
++
++	if (unlikely(is_tap)) {
++		u16 proto;
++
++		if (len < ETH_HLEN + sizeof(struct iphdr))
++			return 0;
++		proto = get_unaligned_be16(data + 12);
++		if (proto != ETH_P_IP && proto != ETH_P_IPV6)
++			return 0;
++		data += ETH_HLEN;
++		len -= ETH_HLEN;
++	} else if (unlikely(len < sizeof(struct iphdr))) {
++		return 0;
++	}
++
++	ver = data[0] >> 4;
++	if (ver == 4) {
++		unsigned int ihl = (data[0] & 0x0fU) << 2;
++		u8 l4 = data[9];
++		u32 ports = 0;
++
++		if (unlikely(ihl < sizeof(struct iphdr) || len < ihl))
++			return 0;
++		if ((l4 == IPPROTO_TCP || l4 == IPPROTO_UDP) &&
++		    likely(len >= ihl + 4U))
++			ports = get_unaligned((const u32 *)(data + ihl));
++		h = get_unaligned((const u32 *)(data + 12)) ^
++		    rol32(get_unaligned((const u32 *)(data + 16)), 7) ^
++		    rol32(ports, 13) ^ ((u32)l4 << 24);
++		return jhash_1word(h, 0x54554e34U) ?: 1U;
++	}
++#if IS_ENABLED(CONFIG_IPV6)
++	if (ver == 6) {
++		u8 nh;
++		u32 ports = 0;
++
++		if (unlikely(len < sizeof(struct ipv6hdr)))
++			return 0;
++		nh = data[6];
++		if ((nh == IPPROTO_TCP || nh == IPPROTO_UDP) &&
++		    likely(len >= sizeof(struct ipv6hdr) + 4U))
++			ports = get_unaligned((const u32 *)(data +
++					      sizeof(struct ipv6hdr)));
++		h = get_unaligned((const u32 *)(data + 8)) ^
++		    get_unaligned((const u32 *)(data + 20)) ^
++		    rol32(get_unaligned((const u32 *)(data + 24)), 5) ^
++		    rol32(get_unaligned((const u32 *)(data + 36)), 11) ^
++		    rol32(ports, 17) ^ ((u32)nh << 24);
++		return jhash_1word(h, 0x54554e36U) ?: 1U;
++	}
++#endif
++	return 0;
++}
++
+ static int tun_xdp_xmit(struct net_device *dev, int n,
+ 			struct xdp_frame **frames, u32 flags)
+ {
+ 	struct tun_struct *tun = netdev_priv(dev);
+-	struct tun_file *tfile;
++	bool is_tap;
+ 	u32 numqueues;
+ 	int nxmit = 0;
+ 	int i;
+ 
+ 	if (unlikely(flags & ~XDP_XMIT_FLAGS_MASK))
+ 		return -EINVAL;
++	if (unlikely(n <= 0))
++		return 0;
+ 
+ 	rcu_read_lock();
++	is_tap = (READ_ONCE(tun->flags) & TUN_TYPE_MASK) != IFF_TUN;
++	if (unlikely(!is_tap && rcu_access_pointer(tun->xdp_prog))) {
++		rcu_read_unlock();
++		return 0;
++	}
+ 
+ resample:
+ 	numqueues = READ_ONCE(tun->numqueues);
+@@ -1326,30 +1411,197 @@
+ 		return -ENXIO; /* Caller will free/return all frames */
+ 	}
+ 
+-	tfile = rcu_dereference(tun->tfiles[smp_processor_id() %
+-					    numqueues]);
+-	if (unlikely(!tfile))
+-		goto resample;
++	if (likely(numqueues == 1)) {
++		struct tun_file *tfile = rcu_dereference(tun->tfiles[0]);
+ 
+-	spin_lock(&tfile->tx_ring.producer_lock);
+-	for (i = 0; i < n; i++) {
+-		struct xdp_frame *xdp = frames[i];
+-		/* Encode the XDP flag into lowest bit for consumer to differ
+-		 * XDP buffer from sk_buff.
++		if (unlikely(!tfile))
++			goto resample;
++
++		/*
++		 * Stably group interleaved multi-flow bursts (n <= 64) so
++		 * tun_put_user_xdp_gso() coalesces full per-flow TCP runs
++		 * while strictly preserving intra-flow packet order.
+ 		 */
+-		void *frame = tun_xdp_to_ptr(xdp);
++		if (n >= 2 && likely(n <= TUN_XDP_ORDER_BATCH_MAX)) {
++			u32 hashes[TUN_XDP_ORDER_BATCH_MAX];
++			bool need_group = false;
++			u32 prev_h;
++
++			hashes[0] = tun_xdp_flow_hash(frames[0], is_tap);
++			prev_h = hashes[0];
++			for (i = 1; i < n; i++) {
++				u32 h = tun_xdp_flow_hash(frames[i], is_tap);
++
++				hashes[i] = h;
++				if (h != prev_h) {
++					int k;
++
++					for (k = 0; k < i - 1; k++) {
++						if (hashes[k] == h) {
++							need_group = true;
++							break;
++						}
++					}
++					prev_h = h;
++				}
++			}
++			if (need_group) {
++				struct xdp_frame *ord[TUN_XDP_ORDER_BATCH_MAX];
++				u64 picked = 0;
++				int out = 0;
++
++				for (i = 0; i < n; i++) {
++					u32 h;
++					int j;
++
++					if (picked & BIT_ULL(i))
++						continue;
++					h = hashes[i];
++					for (j = i; j < n; j++) {
++						if ((picked & BIT_ULL(j)) ||
++						    hashes[j] != h)
++							continue;
++						picked |= BIT_ULL(j);
++						ord[out++] = frames[j];
++					}
++				}
++				memcpy(frames, ord,
++				       (size_t)n * sizeof(frames[0]));
++			}
++		}
+ 
+-		if (__ptr_ring_produce(&tfile->tx_ring, frame)) {
+-			dev_core_stats_tx_dropped_inc(dev);
+-			break;
++		spin_lock(&tfile->tx_ring.producer_lock);
++		for (i = 0; i < n; i++) {
++			void *frame = tun_xdp_to_ptr(frames[i]);
++
++			if (__ptr_ring_produce(&tfile->tx_ring, frame)) {
++				dev_core_stats_tx_dropped_inc(dev);
++				break;
++			}
++			nxmit++;
+ 		}
+-		nxmit++;
++		spin_unlock(&tfile->tx_ring.producer_lock);
++
++		if (flags & XDP_XMIT_FLUSH)
++			__tun_xdp_flush_tfile(tfile);
++
++		rcu_read_unlock();
++		return nxmit;
++	}
++
++	/*
++	 * Multi-queue TUN/TAP: steer each flow deterministically by symmetric
++	 * L3/L4 hash (preserving intra-flow affinity and contiguous runs) and
++	 * compact any unconsumed frames into frames[nxmit..n-1] per the
++	 * ndo_xdp_xmit ownership contract.
++	 */
++	if (likely(n <= TUN_XDP_ORDER_BATCH_MAX)) {
++		struct xdp_frame *ord[TUN_XDP_ORDER_BATCH_MAX];
++		struct xdp_frame *dropped[TUN_XDP_ORDER_BATCH_MAX];
++		u32 hashes[TUN_XDP_ORDER_BATCH_MAX];
++		u16 qids[TUN_XDP_ORDER_BATCH_MAX];
++		u16 ord_q[TUN_XDP_ORDER_BATCH_MAX];
++		u64 picked = 0;
++		int out = 0, ndrop = 0, pos = 0;
++
++		for (i = 0; i < n; i++) {
++			u32 h = tun_xdp_flow_hash(frames[i], is_tap);
++
++			hashes[i] = h;
++			qids[i] = h ? (u16)(h % numqueues) :
++				      (u16)(smp_processor_id() % numqueues);
++		}
++		for (i = 0; i < n; i++) {
++			u16 target_q;
++			int k;
++
++			if (picked & BIT_ULL(i))
++				continue;
++			target_q = qids[i];
++			for (k = i; k < n; k++) {
++				u32 h;
++				int j;
++
++				if ((picked & BIT_ULL(k)) ||
++				    qids[k] != target_q)
++					continue;
++				h = hashes[k];
++				for (j = k; j < n; j++) {
++					if ((picked & BIT_ULL(j)) ||
++					    qids[j] != target_q ||
++					    hashes[j] != h)
++						continue;
++					picked |= BIT_ULL(j);
++					ord_q[out] = target_q;
++					ord[out++] = frames[j];
++				}
++			}
++		}
++
++		while (pos < n) {
++			u16 q = ord_q[pos];
++			int end = pos + 1;
++			struct tun_file *tfile;
++			bool queued = false;
++
++			while (end < n && ord_q[end] == q)
++				end++;
++			tfile = rcu_dereference(tun->tfiles[q]);
++			if (unlikely(!tfile)) {
++				if (!nxmit && !ndrop)
++					goto resample;
++				while (pos < end) {
++					dev_core_stats_tx_dropped_inc(dev);
++					dropped[ndrop++] = ord[pos++];
++				}
++				continue;
++			}
++			spin_lock(&tfile->tx_ring.producer_lock);
++			for (; pos < end; pos++) {
++				void *frame = tun_xdp_to_ptr(ord[pos]);
++
++				if (__ptr_ring_produce(&tfile->tx_ring, frame)) {
++					while (pos < end) {
++						dev_core_stats_tx_dropped_inc(dev);
++						dropped[ndrop++] = ord[pos++];
++					}
++					break;
++				}
++				frames[nxmit++] = ord[pos];
++				queued = true;
++			}
++			spin_unlock(&tfile->tx_ring.producer_lock);
++			if (queued && (flags & XDP_XMIT_FLUSH))
++				__tun_xdp_flush_tfile(tfile);
++		}
++		if (unlikely(ndrop))
++			memcpy(&frames[nxmit], dropped,
++			       (size_t)ndrop * sizeof(frames[0]));
++		rcu_read_unlock();
++		return nxmit;
+ 	}
+-	spin_unlock(&tfile->tx_ring.producer_lock);
+ 
+-	if (flags & XDP_XMIT_FLUSH)
+-		__tun_xdp_flush_tfile(tfile);
++	{
++		struct tun_file *tfile =
++			rcu_dereference(tun->tfiles[smp_processor_id() %
++						    numqueues]);
++
++		if (unlikely(!tfile))
++			goto resample;
++		spin_lock(&tfile->tx_ring.producer_lock);
++		for (i = 0; i < n; i++) {
++			void *frame = tun_xdp_to_ptr(frames[i]);
+ 
++			if (__ptr_ring_produce(&tfile->tx_ring, frame)) {
++				dev_core_stats_tx_dropped_inc(dev);
++				break;
++			}
++			nxmit++;
++		}
++		spin_unlock(&tfile->tx_ring.producer_lock);
++		if (flags & XDP_XMIT_FLUSH)
++			__tun_xdp_flush_tfile(tfile);
++	}
+ 	rcu_read_unlock();
+ 	return nxmit;
+ }
+@@ -2144,31 +2396,384 @@
+ 	return result;
+ }
+ 
++#define TUN_XDP_GSO_MAX_SEGS	32U
++#define TUN_XDP_GSO_MAX_HDR	(sizeof(struct ipv6hdr) + 60U)
++
++struct tun_xdp_tcp_meta {
++	bool is_v6;
++	bool psh;
++	bool ip4_df;
++	u8 l3_len;
++	u8 l4_len;
++	u8 tos_or_tc;
++	u8 ttl_or_hl;
++	u16 ip4_id;
++	u16 payload_len;
++	__be16 sport;
++	__be16 dport;
++	u32 seq;
++	u32 ack_seq;
++	__be16 window;
++	const u8 *saddr;
++	const u8 *daddr;
++	const u8 *opts;
++};
++
++static bool tun_xdp_parse_tcp(const struct xdp_frame *xdpf,
++			      struct tun_xdp_tcp_meta *m)
++{
++	const struct tcphdr *tcph;
++	const u8 *data;
++	u16 ip_plen;
++	u8 ver, l3_len, l4_len;
++
++	if (unlikely(!xdpf ||
++		     xdpf->len < sizeof(struct iphdr) + sizeof(struct tcphdr)))
++		return false;
++
++	data = xdpf->data;
++	ver = data[0] >> 4;
++	if (ver == 4) {
++		const struct iphdr *iph = (const struct iphdr *)data;
++		u16 tot_len;
++
++		if (iph->ihl != 5 || iph->protocol != IPPROTO_TCP)
++			return false;
++		if (iph->frag_off & htons(IP_MF | IP_OFFSET))
++			return false;
++		tot_len = ntohs(iph->tot_len);
++		if (tot_len > xdpf->len ||
++		    tot_len < sizeof(struct iphdr) + sizeof(struct tcphdr))
++			return false;
++
++		l3_len = sizeof(struct iphdr);
++		ip_plen = tot_len - l3_len;
++		m->is_v6 = false;
++		m->ip4_df = !!(iph->frag_off & htons(IP_DF));
++		m->ip4_id = ntohs(iph->id);
++		m->tos_or_tc = iph->tos;
++		m->ttl_or_hl = iph->ttl;
++		m->saddr = (const u8 *)&iph->saddr;
++		m->daddr = (const u8 *)&iph->daddr;
++	} else if (IS_ENABLED(CONFIG_IPV6) && ver == 6) {
++		const struct ipv6hdr *ip6h = (const struct ipv6hdr *)data;
++
++		if (xdpf->len < sizeof(struct ipv6hdr) + sizeof(struct tcphdr))
++			return false;
++		if (ip6h->nexthdr != IPPROTO_TCP)
++			return false;
++		ip_plen = ntohs(ip6h->payload_len);
++		if (ip_plen < sizeof(struct tcphdr) ||
++		    sizeof(struct ipv6hdr) + ip_plen > xdpf->len)
++			return false;
++
++		l3_len = sizeof(struct ipv6hdr);
++		m->is_v6 = true;
++		m->ip4_df = false;
++		m->ip4_id = 0;
++		m->tos_or_tc = (ip6h->priority << 4) | (ip6h->flow_lbl[0] >> 4);
++		m->ttl_or_hl = ip6h->hop_limit;
++		m->saddr = ip6h->saddr.s6_addr;
++		m->daddr = ip6h->daddr.s6_addr;
++	} else {
++		return false;
++	}
++
++	tcph = (const struct tcphdr *)(data + l3_len);
++	l4_len = tcph->doff * 4U;
++	if (l4_len < sizeof(struct tcphdr) || l4_len > ip_plen)
++		return false;
++	if (tcph->syn || tcph->fin || tcph->rst ||
++	    tcph->urg || tcph->cwr || tcph->ece)
++		return false;
++	if (ip_plen <= l4_len)
++		return false;
++
++	m->l3_len = l3_len;
++	m->l4_len = l4_len;
++	m->payload_len = ip_plen - l4_len;
++	m->psh = !!tcph->psh;
++	m->sport = tcph->source;
++	m->dport = tcph->dest;
++	m->seq = ntohl(tcph->seq);
++	m->ack_seq = ntohl(tcph->ack_seq);
++	m->window = tcph->window;
++	m->opts = (const u8 *)tcph + sizeof(struct tcphdr);
++	return true;
++}
++
++static bool tun_xdp_tcp_can_coalesce(const struct tun_xdp_tcp_meta *head,
++				     const struct tun_xdp_tcp_meta *next,
++				     u32 expected_seq, u16 last_ip4_id)
++{
++	if (head->is_v6 != next->is_v6 ||
++	    head->l3_len != next->l3_len ||
++	    head->l4_len != next->l4_len)
++		return false;
++	if (head->sport != next->sport || head->dport != next->dport)
++		return false;
++	if (head->tos_or_tc != next->tos_or_tc ||
++	    head->ttl_or_hl != next->ttl_or_hl)
++		return false;
++	if (head->ack_seq != next->ack_seq || head->window != next->window)
++		return false;
++	if (next->seq != expected_seq)
++		return false;
++	if (next->payload_len > head->payload_len)
++		return false;
++
++	if (!head->is_v6) {
++		if (head->ip4_df != next->ip4_df)
++			return false;
++		if (!head->ip4_df &&
++		    next->ip4_id != (u16)(last_ip4_id + 1U))
++			return false;
++		if (memcmp(head->saddr, next->saddr, 4) ||
++		    memcmp(head->daddr, next->daddr, 4))
++			return false;
++	} else {
++		if (memcmp(head->saddr, next->saddr, 16) ||
++		    memcmp(head->daddr, next->daddr, 16))
++			return false;
++	}
++
++	if (head->l4_len > sizeof(struct tcphdr) &&
++	    memcmp(head->opts, next->opts,
++		   head->l4_len - sizeof(struct tcphdr)))
++		return false;
++
++	return true;
++}
++
++static void __tun_wake_queue(struct tun_struct *tun,
++			     struct tun_file *tfile, int n);
++
++static ssize_t tun_put_user_xdp_gso(struct tun_struct *tun,
++				    struct tun_file *tfile,
++				    struct xdp_frame *xdp_frame,
++				    struct iov_iter *iter,
++				    unsigned int tun_flags, int vnet_hdr_sz,
++				    const struct tun_xdp_tcp_meta *head)
++{
++	struct xdp_frame *extra[TUN_XDP_GSO_MAX_SEGS - 1];
++	u16 extra_plen[TUN_XDP_GSO_MAX_SEGS - 1];
++	u8 hdr_buf[TUN_XDP_GSO_MAX_HDR];
++	struct virtio_net_hdr gso = { 0 };
++	u32 hdr_len = head->l3_len + head->l4_len;
++	u32 total_payload = head->payload_len;
++	u32 expected_seq = head->seq + head->payload_len;
++	u16 last_ip4_id = head->ip4_id;
++	size_t max_pkt_len;
++	int extra_cnt = 0;
++	bool saw_psh = false;
++	size_t copied = 0;
++	ssize_t ret;
++	int i;
++
++	max_pkt_len = min_t(size_t, iov_iter_count(iter) - vnet_hdr_sz,
++			    head->is_v6 ? (sizeof(struct ipv6hdr) + 65535U) :
++					  65535U);
++
++	spin_lock(&tfile->tx_ring.consumer_lock);
++	while (extra_cnt < (int)(TUN_XDP_GSO_MAX_SEGS - 1)) {
++		void *next_ptr = __ptr_ring_peek(&tfile->tx_ring);
++		struct tun_xdp_tcp_meta next;
++		struct xdp_frame *next_xdpf;
++
++		if (!next_ptr || !tun_is_xdp_frame(next_ptr))
++			break;
++		next_xdpf = tun_ptr_to_xdp(next_ptr);
++		if (!tun_xdp_parse_tcp(next_xdpf, &next))
++			break;
++		if (!tun_xdp_tcp_can_coalesce(head, &next,
++					      expected_seq, last_ip4_id))
++			break;
++		if (hdr_len + total_payload + next.payload_len > max_pkt_len)
++			break;
++
++		if (WARN_ON_ONCE(__ptr_ring_consume(&tfile->tx_ring) != next_ptr))
++			break;
++		extra[extra_cnt] = next_xdpf;
++		extra_plen[extra_cnt] = next.payload_len;
++		extra_cnt++;
++		total_payload += next.payload_len;
++		expected_seq += next.payload_len;
++		last_ip4_id = next.ip4_id;
++
++		if (next.psh || next.payload_len < head->payload_len) {
++			saw_psh = next.psh;
++			break;
++		}
++	}
++	if (extra_cnt > 0)
++		__tun_wake_queue(tun, tfile, extra_cnt);
++	spin_unlock(&tfile->tx_ring.consumer_lock);
++
++	if (!extra_cnt)
++		return 0;
++
++	memcpy(hdr_buf, xdp_frame->data, hdr_len);
++	if (!head->is_v6) {
++		struct iphdr *iph = (struct iphdr *)hdr_buf;
++		struct tcphdr *tcph = (struct tcphdr *)(hdr_buf + head->l3_len);
++
++		iph->tot_len = htons((u16)(hdr_len + total_payload));
++		iph->check = 0;
++		iph->check = ip_fast_csum((unsigned char *)iph, iph->ihl);
++		tcph->psh = saw_psh ? 1 : 0;
++		tcph->check = ~csum_tcpudp_magic(iph->saddr, iph->daddr,
++						 head->l4_len + total_payload,
++						 IPPROTO_TCP, 0);
++		gso.gso_type = VIRTIO_NET_HDR_GSO_TCPV4;
++	} else {
++#if IS_ENABLED(CONFIG_IPV6)
++		struct ipv6hdr *ip6h = (struct ipv6hdr *)hdr_buf;
++		struct tcphdr *tcph = (struct tcphdr *)(hdr_buf + head->l3_len);
++
++		ip6h->payload_len = htons((u16)(head->l4_len + total_payload));
++		tcph->psh = saw_psh ? 1 : 0;
++		tcph->check = ~csum_ipv6_magic(&ip6h->saddr, &ip6h->daddr,
++					       head->l4_len + total_payload,
++					       IPPROTO_TCP, 0);
++		gso.gso_type = VIRTIO_NET_HDR_GSO_TCPV6;
++#endif
++	}
++
++	gso.flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
++	gso.hdr_len = cpu_to_tun_vnet16(tun_flags, (u16)hdr_len);
++	gso.gso_size = cpu_to_tun_vnet16(tun_flags, head->payload_len);
++	gso.csum_start = cpu_to_tun_vnet16(tun_flags, head->l3_len);
++	gso.csum_offset = cpu_to_tun_vnet16(tun_flags,
++					    offsetof(struct tcphdr, check));
++
++	ret = tun_vnet_hdr_put(vnet_hdr_sz, iter, &gso);
++	if (ret)
++		goto out_free_extra;
++
++	if (copy_to_iter(hdr_buf, hdr_len, iter) != hdr_len) {
++		ret = -EFAULT;
++		goto out_free_extra;
++	}
++	copied += hdr_len;
++
++	if (copy_to_iter((const u8 *)xdp_frame->data + hdr_len,
++			 head->payload_len, iter) != head->payload_len) {
++		ret = -EFAULT;
++		goto out_free_extra;
++	}
++	copied += head->payload_len;
++
++	for (i = 0; i < extra_cnt; i++) {
++		if (copy_to_iter((const u8 *)extra[i]->data + hdr_len,
++				 extra_plen[i], iter) != extra_plen[i]) {
++			ret = -EFAULT;
++			goto out_free_extra;
++		}
++		copied += extra_plen[i];
++	}
++
++	preempt_disable();
++	dev_sw_netstats_tx_add(tun->dev, 1 + extra_cnt, copied);
++	preempt_enable();
++	ret = copied + vnet_hdr_sz;
++
++out_free_extra:
++	for (i = 0; i < extra_cnt; i++)
++		xdp_return_frame(extra[i]);
++	return ret;
++}
++
+ static ssize_t tun_put_user_xdp(struct tun_struct *tun,
+ 				struct tun_file *tfile,
+ 				struct xdp_frame *xdp_frame,
+ 				struct iov_iter *iter)
+ {
++	unsigned int tun_flags = READ_ONCE(tun->flags);
+ 	int vnet_hdr_sz = 0;
++	int pi_sz = 0;
+ 	size_t size = xdp_frame->len;
++	size_t copied;
+ 	ssize_t ret;
+ 
+-	if (tun->flags & IFF_VNET_HDR) {
++	if ((tun_flags & TUN_TYPE_MASK) == IFF_TUN && !(tun_flags & IFF_NO_PI)) {
++		struct tun_pi pi = { 0, 0 };
++		size_t total;
++		u8 ver;
++
++		if (unlikely(!size))
++			return -EINVAL;
++		ver = (*(const u8 *)xdp_frame->data) >> 4;
++		if (ver == 4)
++			pi.proto = htons(ETH_P_IP);
++		else if (ver == 6)
++			pi.proto = htons(ETH_P_IPV6);
++		else
++			return -EINVAL;
++
++		if (iov_iter_count(iter) < sizeof(pi))
++			return -EINVAL;
++		total = size + sizeof(pi) +
++			((tun_flags & IFF_VNET_HDR) ?
++			 READ_ONCE(tun->vnet_hdr_sz) : 0);
++		if (iov_iter_count(iter) < total)
++			pi.flags |= TUN_PKT_STRIP;
++		if (copy_to_iter(&pi, sizeof(pi), iter) != sizeof(pi))
++			return -EFAULT;
++		pi_sz = sizeof(pi);
++	}
++
++	if (tun_flags & IFF_VNET_HDR) {
+ 		struct virtio_net_hdr gso = { 0 };
+ 
+ 		vnet_hdr_sz = READ_ONCE(tun->vnet_hdr_sz);
++		if ((tun_flags & TUN_TYPE_MASK) == IFF_TUN &&
++		    (tun_flags & IFF_NO_PI)) {
++			netdev_features_t features = READ_ONCE(tun->dev->features);
++			bool gso_v4 = !!(features & NETIF_F_HW_CSUM) &&
++				      !!(features & NETIF_F_TSO);
++			bool gso_v6 = IS_ENABLED(CONFIG_IPV6) &&
++				      !!(features & NETIF_F_HW_CSUM) &&
++				      !!(features & NETIF_F_TSO6);
++			struct tun_xdp_tcp_meta head;
++
++			if ((gso_v4 || gso_v6) &&
++			    tun_xdp_parse_tcp(xdp_frame, &head) &&
++			    !head.psh &&
++			    (head.is_v6 ? gso_v6 : gso_v4) &&
++			    iov_iter_count(iter) >= (size_t)vnet_hdr_sz +
++				    head.l3_len + head.l4_len +
++				    (size_t)head.payload_len * 2U) {
++				ret = tun_put_user_xdp_gso(tun, tfile,
++							   xdp_frame, iter,
++							   tun_flags,
++							   vnet_hdr_sz, &head);
++				if (ret != 0)
++					return ret;
++			}
++		}
++
++		if ((tun_flags & TUN_TYPE_MASK) == IFF_TUN &&
++		    xdp_frame->metasize >= sizeof(u32) &&
++		    xdp_frame->metasize <= xdp_frame->headroom &&
++		    get_unaligned((const u32 *)(xdp_frame->data -
++						xdp_frame->metasize)) ==
++		    TUN_XDP_META_CSUM_VALID_MAGIC)
++			gso.flags = VIRTIO_NET_HDR_F_DATA_VALID;
++
+ 		ret = tun_vnet_hdr_put(vnet_hdr_sz, iter, &gso);
+ 		if (ret)
+ 			return ret;
+ 	}
+ 
+-	ret = copy_to_iter(xdp_frame->data, size, iter) + vnet_hdr_sz;
++	copied = copy_to_iter(xdp_frame->data, size, iter);
++	if (unlikely(size && !copied))
++		return -EFAULT;
+ 
+ 	preempt_disable();
+-	dev_sw_netstats_tx_add(tun->dev, 1, ret);
++	dev_sw_netstats_tx_add(tun->dev, 1, copied);
+ 	preempt_enable();
+ 
+-	return ret;
++	return copied + vnet_hdr_sz + pi_sz;
+ }
+ 
+ /* Put packet to the user space buffer */
+@@ -2184,7 +2789,8 @@
+ 	int vnet_hdr_sz = 0;
+ 	int ret;
+ 
+-	if (skb_vlan_tag_present(skb))
++	if ((tun->flags & TUN_TYPE_MASK) == IFF_TAP &&
++	    skb_vlan_tag_present(skb))
+ 		vlan_hlen = VLAN_HLEN;
+ 
+ 	if (tun->flags & IFF_VNET_HDR)
+@@ -2460,8 +3066,8 @@
+ 	dev->ethtool_ops = &tun_ethtool_ops;
+ 	dev->needs_free_netdev = true;
+ 	dev->priv_destructor = tun_free_netdev;
+-	/* We prefer our own queue length */
+-	dev->tx_queue_len = TUN_READQ_SIZE;
++	/* Raise default ring depth for NPU 64-frame bursts across GC pauses */
++	dev->tx_queue_len = max_t(unsigned int, TUN_READQ_SIZE, 2048U);
+ }
+ 
+ /* Trivial set of netlink ops to allow deleting tun or tap
+@@ -2968,6 +3574,9 @@
+ 
+ 		WRITE_ONCE(tun->flags, (tun->flags & ~TUN_FEATURES) |
+ 				       (ifr->ifr_flags & TUN_FEATURES));
++		if ((tun->flags & TUN_TYPE_MASK) == IFF_TUN)
++			xdp_set_features_flag_locked(dev,
++				NETDEV_XDP_ACT_NDO_XMIT);
+ 
+ 		netdev_state_change(dev);
+ 	} else {

@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Sourced by /sbin/hotplug-call button (/etc/hotplug.d/button/10-zte-mesh-wps)
+# Physical WPS button handler for ZWRT Mesh pairing & long-press Agent unbind:
+# - Hold >= 2s (while pressed): opens 120s WPS pairing window + fast-blinks WPS LED
+# - Hold >= 8s (on release, bound Agent only): unbinds Agent back to standalone 192.168.1.1
+
+if [ "$BUTTON" = "wps" ]; then
+	ZMESH_WPS_PIDFILE="/var/run/zte-mesh-wps.pid"
+	ZMESH_WPS_TOKFILE="/var/run/zte-mesh-wps.tok"
+
+	zmesh_cancel_hold_timer() {
+		rm -f "$ZMESH_WPS_TOKFILE"
+		if [ -f "$ZMESH_WPS_PIDFILE" ]; then
+			local pid
+			pid="$(cat "$ZMESH_WPS_PIDFILE" 2>/dev/null)"
+			rm -f "$ZMESH_WPS_PIDFILE"
+			[ -n "$pid" ] && kill "$pid" >/dev/null 2>&1 || true
+		fi
+	}
+
+	case "$ACTION" in
+		pressed)
+			zmesh_cancel_hold_timer
+			if ubus -S list zte.mesh >/dev/null 2>&1; then
+				ZMESH_WPS_TOKEN="$$.$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0)"
+				echo "$ZMESH_WPS_TOKEN" > "$ZMESH_WPS_TOKFILE"
+				(
+					sleep 2
+					[ "$(cat "$ZMESH_WPS_TOKFILE" 2>/dev/null)" = "$ZMESH_WPS_TOKEN" ] || exit 0
+					rm -f "$ZMESH_WPS_TOKFILE" "$ZMESH_WPS_PIDFILE"
+					ubus call zte.mesh wps_press '{"source":"button"}' >/dev/null 2>&1 || true
+				) </dev/null >/dev/null 2>&1 &
+				echo "$!" > "$ZMESH_WPS_PIDFILE"
+			fi
+			;;
+		released)
+			zmesh_cancel_hold_timer
+			if [ -n "$SEEN" ] && [ "$SEEN" -ge 8 ] 2>/dev/null; then
+				if ubus -S list zte.mesh >/dev/null 2>&1; then
+					ubus call zte.mesh wps_long_press '{"source":"button"}' >/dev/null 2>&1 || true
+				fi
+			fi
+			;;
+	esac
+fi

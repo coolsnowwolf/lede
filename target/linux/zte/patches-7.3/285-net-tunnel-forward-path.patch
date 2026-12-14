@@ -1,0 +1,589 @@
+From: Antigravity <noreply@zte-zx279133.local>
+Subject: [PATCH] net: tunnel: extend forward path resolution for 4in6, sit/6rd, xfrmi, gre and wireguard
+
+Extend DEV_PATH_TUN and net_device_path_ctx so IPv4-in-IPv6 (DS-Lite,
+IPIP6, NBMA/MAP-E), SIT (6in4, 6rd, 6to4), IPIP, stateless GREv4/GREv6,
+XFRM interfaces (xfrmi), and WireGuard expose complete outer header and
+nexthop metadata to nf_flow_table software/hardware offload.
+
+Signed-off-by: Antigravity <noreply@zte-zx279133.local>
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -892,6 +892,8 @@
+ 	DEV_PATH_IEEE80211,
+ };
+ 
++struct flowi;
++
+ struct net_device_path {
+ 	enum net_device_path_type	type;
+ 	const struct net_device		*dev;
+@@ -911,8 +913,15 @@
+ 				struct in_addr	dst_v4;
+ 				struct in6_addr	dst_v6;
+ 			};
+-
++			__be32	label;
++			__be32	gre_key;
++			__be32	in_gre_key;
++			__be16	gre_flags;
++			__be16	in_gre_flags;
++			u8	l3_proto;
+ 			u8	inner_proto;
++			u8	tos;
++			u8	ttl;
+ 		} tun;
+ 		struct {
+ 			enum {
+@@ -957,6 +966,8 @@
+ 		__be16		proto;
+ 	} vlan[NET_DEVICE_PATH_VLAN_MAX];
+ 
++	const struct dst_entry	*dst;
++	const struct flowi	*fl;
+ 	bool			ieee80211;
+ };
+ 
+--- a/net/ipv4/ipip.c
++++ b/net/ipv4/ipip.c
+@@ -358,31 +358,53 @@
+ {
+ 	struct ip_tunnel *tunnel = netdev_priv(ctx->dev);
+ 	const struct iphdr *tiph = &tunnel->parms.iph;
++	struct flowi4 fl4;
+ 	struct rtable *rt;
++	u8 ttl;
+ 
+-	if (ctx->ether_type != cpu_to_be16(ETH_P_IP))
++	if (ctx->ether_type != htons(ETH_P_IP))
+ 		return -EOPNOTSUPP;
+ 
+-	if (tunnel->collect_md)
++	if (tunnel->collect_md || tunnel->hlen != 0)
+ 		return -EOPNOTSUPP;
+ 
+-	if (tunnel->parms.iph.tos & 0x1)
++	if ((tiph->tos & 0x1) || !tiph->daddr ||
++	    ipv4_is_multicast(tiph->daddr) || ipv4_is_lbcast(tiph->daddr))
+ 		return -EOPNOTSUPP;
+ 
+-	rt = ip_route_output(dev_net(ctx->dev), tiph->daddr, tiph->saddr,
+-			     inet_dsfield_to_dscp(tiph->tos),
+-			     tunnel->parms.link, RT_SCOPE_UNIVERSE);
++	flowi4_init_output(&fl4, tunnel->parms.link, tunnel->fwmark,
++			   tiph->tos & INET_DSCP_MASK, RT_SCOPE_UNIVERSE,
++			   IPPROTO_IPIP, 0, tiph->daddr, tiph->saddr, 0, 0,
++			   sock_net_uid(dev_net(ctx->dev), NULL));
++	rt = ip_route_output_key(dev_net(ctx->dev), &fl4);
+ 	if (IS_ERR(rt))
+ 		return PTR_ERR(rt);
+ 
++	if (rt->dst.error || !fl4.saddr ||
++	    (rt->rt_type != RTN_UNICAST && rt->rt_type != RTN_LOCAL) ||
++	    rt->dst.dev == ctx->dev) {
++		int err = rt->dst.error ?: -EOPNOTSUPP;
++
++		ip_rt_put(rt);
++		return err;
++	}
++
++	ttl = tiph->ttl ?: ip4_dst_hoplimit(&rt->dst);
++	if (!ttl)
++		ttl = 64;
++
+ 	path->type = DEV_PATH_TUN;
+-	path->tun.src_v4.s_addr = tiph->saddr;
+-	path->tun.dst_v4.s_addr = tiph->daddr;
++	path->tun.src_v4.s_addr = fl4.saddr;
++	path->tun.dst_v4.s_addr = fl4.daddr;
++	path->tun.l3_proto = NFPROTO_IPV4;
+ 	path->tun.inner_proto = IPPROTO_IPIP;
++	path->tun.tos = tiph->tos;
++	path->tun.ttl = ttl;
+ 	path->tun.dst = &rt->dst;
+ 	path->dev = ctx->dev;
+ 
+-	ctx->dev = rt->dst.dev;
++	ctx->ether_type = htons(ETH_P_IP);
++	ctx->dev = NULL;
+ 
+ 	return 0;
+ }
+--- a/net/ipv6/ip6_tunnel.c
++++ b/net/ipv6/ip6_tunnel.c
+@@ -2012,42 +2012,88 @@
+ 	struct ip6_tnl *t = netdev_priv(ctx->dev);
+ 	struct dst_entry *dst;
+ 	struct flowi6 fl6;
++	u8 inner_proto;
++	u8 hoplimit;
+ 	int err;
+ 
+-	if (ctx->ether_type != cpu_to_be16(ETH_P_IPV6))
++	switch (ctx->ether_type) {
++	case htons(ETH_P_IP):
++		if (!(t->parms.flags & IP6_TNL_F_CAP_XMIT) ||
++		    (t->parms.proto != IPPROTO_IPIP && t->parms.proto != 0))
++			return -EOPNOTSUPP;
++		inner_proto = IPPROTO_IPIP;
++		break;
++	case htons(ETH_P_IPV6):
++		if (!(t->parms.flags & IP6_TNL_F_CAP_XMIT) ||
++		    (t->parms.proto != IPPROTO_IPV6 && t->parms.proto != 0))
++			return -EOPNOTSUPP;
++		inner_proto = IPPROTO_IPV6;
++		break;
++	default:
+ 		return -EOPNOTSUPP;
++	}
+ 
+ 	if (t->parms.flags & (IP6_TNL_F_USE_ORIG_TCLASS |
+ 			      IP6_TNL_F_USE_ORIG_FLOWLABEL |
+-			      IP6_TNL_F_USE_ORIG_FWMARK))
++			      IP6_TNL_F_USE_ORIG_FWMARK |
++			      IP6_TNL_F_RCV_DSCP_COPY))
+ 		return -EOPNOTSUPP;
+ 
+-	if (t->parms.collect_md)
++	if (t->parms.collect_md || t->encap_hlen || t->tun_hlen)
+ 		return -EOPNOTSUPP;
+ 
+-	if (!(t->parms.flags & IP6_TNL_F_IGN_ENCAP_LIMIT))
++	/* Only fixed 40B outer IPv6 header (no 8B Encap Limit DestOpt hdr). */
++	if (!(t->parms.flags & IP6_TNL_F_IGN_ENCAP_LIMIT) &&
++	    t->parms.encap_limit != 0)
+ 		return -EOPNOTSUPP;
+ 
+ 	memcpy(&fl6, &t->fl.u.ip6, sizeof(fl6));
+-	fl6.flowi6_mark = t->parms.fwmark;
+-	fl6.flowi6_proto = 0;
++	if (ipv6_addr_any(&fl6.daddr) && inner_proto == IPPROTO_IPIP &&
++	    ctx->dst && ctx->dst->ops->family == AF_INET) {
++		const struct rtable *rt = (const struct rtable *)ctx->dst;
+ 
+-	dst = ip6_route_output(dev_net(ctx->dev), NULL, &fl6);
+-	if (!dst->error) {
+-		path->type = DEV_PATH_TUN;
+-		path->tun.src_v6 = fl6.saddr;
+-		path->tun.dst_v6 = fl6.daddr;
+-		path->tun.inner_proto = IPPROTO_IPV6;
+-		path->tun.dst = dst;
+-		path->dev = ctx->dev;
+-		ctx->dev = dst->dev;
++		if (rt->rt_gw_family == AF_INET6)
++			fl6.daddr = rt->rt_gw6;
+ 	}
+ 
++	if (ipv6_addr_any(&fl6.saddr) || ipv6_addr_any(&fl6.daddr) ||
++	    ipv6_addr_is_multicast(&fl6.daddr))
++		return -EOPNOTSUPP;
++
++	fl6.flowi6_mark = t->parms.fwmark;
++	fl6.flowi6_proto = inner_proto;
++
++	dst = ip6_route_output(dev_net(ctx->dev), NULL, &fl6);
+ 	err = dst->error;
+-	if (err)
++	if (err || dst->dev == ctx->dev) {
+ 		dst_release(dst);
++		return err ?: -ELOOP;
++	}
++
++	hoplimit = t->parms.hop_limit;
++	if (!hoplimit) {
++		hoplimit = ip6_dst_hoplimit(dst);
++		if (!hoplimit)
++			hoplimit = dev_net(ctx->dev)->ipv6.devconf_all->hop_limit;
++		if (!hoplimit)
++			hoplimit = 64;
++	}
++
++	path->type = DEV_PATH_TUN;
++	path->tun.src_v6 = fl6.saddr;
++	path->tun.dst_v6 = fl6.daddr;
++	path->tun.l3_proto = NFPROTO_IPV6;
++	path->tun.inner_proto = inner_proto;
++	path->tun.tos = ip6_tclass(t->parms.flowinfo);
++	path->tun.ttl = hoplimit;
++	path->tun.label = t->parms.flowinfo & IPV6_FLOWLABEL_MASK;
++	path->tun.dst = dst;
++	path->dev = ctx->dev;
++
++	ctx->ether_type = htons(ETH_P_IPV6);
++	ctx->dev = NULL;
+ 
+-	return err;
++	return 0;
+ }
+ 
+ static const struct net_device_ops ip6_tnl_netdev_ops = {
+--- a/net/ipv6/sit.c
++++ b/net/ipv6/sit.c
+@@ -1394,6 +1394,82 @@
+ 	}
+ }
+ 
++static int sit_fill_forward_path(struct net_device_path_ctx *ctx,
++				 struct net_device_path *path)
++{
++	struct ip_tunnel *tunnel = netdev_priv(ctx->dev);
++	const struct iphdr *tiph = &tunnel->parms.iph;
++	struct flowi4 fl4;
++	struct rtable *rt;
++	__be32 daddr;
++	u8 ttl;
++
++	if (ctx->ether_type != htons(ETH_P_IPV6))
++		return -EOPNOTSUPP;
++
++	if ((ctx->dev->priv_flags & IFF_ISATAP) || tunnel->collect_md ||
++	    tunnel->hlen != 0 || (tiph->tos & 0x1))
++		return -EOPNOTSUPP;
++
++	daddr = tiph->daddr;
++	if (!daddr) {
++		if (!ctx->fl)
++			return -EOPNOTSUPP;
++
++		rcu_read_lock();
++		daddr = try_6rd(tunnel, &ctx->fl->u.ip6.daddr);
++		if (!daddr && ctx->dst && ctx->dst->ops->family == AF_INET6) {
++			const struct rt6_info *rt6 =
++				(const struct rt6_info *)ctx->dst;
++			const struct in6_addr *gw6 =
++				rt6_nexthop(rt6, &ctx->fl->u.ip6.daddr);
++
++			if (ipv6_addr_type(gw6) & IPV6_ADDR_COMPATv4)
++				daddr = gw6->s6_addr32[3];
++		}
++		rcu_read_unlock();
++	}
++
++	if (!daddr || ipv4_is_multicast(daddr) || ipv4_is_lbcast(daddr))
++		return -EOPNOTSUPP;
++
++	flowi4_init_output(&fl4, tunnel->parms.link, tunnel->fwmark,
++			   tiph->tos & INET_DSCP_MASK, RT_SCOPE_UNIVERSE,
++			   IPPROTO_IPV6, 0, daddr, tiph->saddr, 0, 0,
++			   sock_net_uid(dev_net(ctx->dev), NULL));
++	rt = ip_route_output_key(dev_net(ctx->dev), &fl4);
++	if (IS_ERR(rt))
++		return PTR_ERR(rt);
++
++	if (rt->dst.error || !fl4.saddr ||
++	    (rt->rt_type != RTN_UNICAST && rt->rt_type != RTN_LOCAL) ||
++	    rt->dst.dev == ctx->dev) {
++		int err = rt->dst.error ?: -EOPNOTSUPP;
++
++		ip_rt_put(rt);
++		return err;
++	}
++
++	ttl = tiph->ttl ?: ip4_dst_hoplimit(&rt->dst);
++	if (!ttl)
++		ttl = 64;
++
++	path->type = DEV_PATH_TUN;
++	path->tun.src_v4.s_addr = fl4.saddr;
++	path->tun.dst_v4.s_addr = fl4.daddr;
++	path->tun.l3_proto = NFPROTO_IPV4;
++	path->tun.inner_proto = IPPROTO_IPV6;
++	path->tun.tos = tiph->tos;
++	path->tun.ttl = ttl;
++	path->tun.dst = &rt->dst;
++	path->dev = ctx->dev;
++
++	ctx->ether_type = htons(ETH_P_IP);
++	ctx->dev = NULL;
++
++	return 0;
++}
++
+ static const struct net_device_ops ipip6_netdev_ops = {
+ 	.ndo_init	= ipip6_tunnel_init,
+ 	.ndo_uninit	= ipip6_tunnel_uninit,
+@@ -1401,6 +1477,7 @@
+ 	.ndo_siocdevprivate = ipip6_tunnel_siocdevprivate,
+ 	.ndo_get_iflink = ip_tunnel_get_iflink,
+ 	.ndo_tunnel_ctl = ipip6_tunnel_ctl,
++	.ndo_fill_forward_path = sit_fill_forward_path,
+ };
+ 
+ static void ipip6_dev_free(struct net_device *dev)
+--- a/net/xfrm/xfrm_interface_core.c
++++ b/net/xfrm/xfrm_interface_core.c
+@@ -744,12 +744,54 @@
+ 	return READ_ONCE(xi->p.link);
+ }
+ 
++static int xfrmi_fill_forward_path(struct net_device_path_ctx *ctx,
++				   struct net_device_path *path)
++{
++	struct xfrm_if *xi = netdev_priv(ctx->dev);
++	struct dst_entry *dst;
++	struct flowi fl;
++
++	if (xi->p.collect_md || !ctx->dst || !ctx->fl)
++		return -EOPNOTSUPP;
++
++	if (ctx->ether_type != htons(ETH_P_IP) &&
++	    ctx->ether_type != htons(ETH_P_IPV6))
++		return -EOPNOTSUPP;
++
++	fl = *ctx->fl;
++	fl.flowi_oif = xi->p.link;
++
++	if (!dst_hold_safe((struct dst_entry *)ctx->dst))
++		return -ENOENT;
++
++	dst = xfrm_lookup_with_ifid(xi->net, (struct dst_entry *)ctx->dst,
++				    &fl, NULL, 0, xi->p.if_id);
++	if (IS_ERR(dst))
++		return PTR_ERR(dst);
++
++	if (!dst->xfrm || dst->xfrm->if_id != xi->p.if_id ||
++	    dst->dev == ctx->dev) {
++		dst_release(dst);
++		return -EOPNOTSUPP;
++	}
++
++	path->type = DEV_PATH_TUN;
++	path->tun.dst = dst;
++	path->tun.l3_proto = NFPROTO_UNSPEC;
++	path->dev = ctx->dev;
++
++	ctx->dev = NULL;
++
++	return 0;
++}
++
+ static const struct net_device_ops xfrmi_netdev_ops = {
+ 	.ndo_init	= xfrmi_dev_init,
+ 	.ndo_uninit	= xfrmi_dev_uninit,
+ 	.ndo_start_xmit = xfrmi_xmit,
+ 	.ndo_get_stats64 = dev_get_tstats64,
+ 	.ndo_get_iflink = xfrmi_get_iflink,
++	.ndo_fill_forward_path = xfrmi_fill_forward_path,
+ };
+ 
+ static void xfrmi_dev_setup(struct net_device *dev)
+--- a/net/ipv4/ip_gre.c
++++ b/net/ipv4/ip_gre.c
+@@ -981,6 +981,80 @@
+ }
+ #endif
+ 
++static int ipgre_fill_forward_path(struct net_device_path_ctx *ctx,
++				   struct net_device_path *path)
++{
++	struct ip_tunnel *tunnel = netdev_priv(ctx->dev);
++	const struct iphdr *tiph = &tunnel->parms.iph;
++	__be16 o_flags, i_flags;
++	struct flowi4 fl4;
++	struct rtable *rt;
++	u8 ttl;
++
++	if (ctx->ether_type != htons(ETH_P_IP) &&
++	    ctx->ether_type != htons(ETH_P_IPV6))
++		return -EOPNOTSUPP;
++
++	if (tunnel->collect_md || ctx->dev->header_ops ||
++	    tunnel->encap.type != TUNNEL_ENCAP_NONE || (tiph->tos & 0x1))
++		return -EOPNOTSUPP;
++
++	if (!tiph->daddr || ipv4_is_multicast(tiph->daddr) ||
++	    ipv4_is_lbcast(tiph->daddr))
++		return -EOPNOTSUPP;
++
++	if (!ip_tunnel_flags_is_be16_compat(tunnel->parms.o_flags) ||
++	    !ip_tunnel_flags_is_be16_compat(tunnel->parms.i_flags))
++		return -EOPNOTSUPP;
++
++	o_flags = gre_tnl_flags_to_gre_flags(tunnel->parms.o_flags);
++	i_flags = gre_tnl_flags_to_gre_flags(tunnel->parms.i_flags);
++	if ((o_flags & ~GRE_KEY) || (i_flags & ~GRE_KEY))
++		return -EOPNOTSUPP;
++
++	flowi4_init_output(&fl4, tunnel->parms.link, tunnel->fwmark,
++			   ip4h_dscp(tiph), RT_SCOPE_UNIVERSE,
++			   IPPROTO_GRE, 0, tiph->daddr, tiph->saddr, 0, 0,
++			   sock_net_uid(dev_net(ctx->dev), NULL));
++	fl4.fl4_gre_key = tunnel->parms.o_key;
++
++	rt = ip_route_output_key(dev_net(ctx->dev), &fl4);
++	if (IS_ERR(rt))
++		return PTR_ERR(rt);
++
++	if (rt->dst.error || !fl4.saddr ||
++	    (rt->rt_type != RTN_UNICAST && rt->rt_type != RTN_LOCAL) ||
++	    rt->dst.dev == ctx->dev) {
++		int err = rt->dst.error ?: -EOPNOTSUPP;
++
++		ip_rt_put(rt);
++		return err;
++	}
++
++	ttl = tiph->ttl ?: ip4_dst_hoplimit(&rt->dst);
++	if (!ttl)
++		ttl = 64;
++
++	path->type = DEV_PATH_TUN;
++	path->tun.src_v4.s_addr = fl4.saddr;
++	path->tun.dst_v4.s_addr = fl4.daddr;
++	path->tun.l3_proto = NFPROTO_IPV4;
++	path->tun.inner_proto = IPPROTO_GRE;
++	path->tun.tos = tiph->tos;
++	path->tun.ttl = ttl;
++	path->tun.gre_flags = o_flags;
++	path->tun.in_gre_flags = i_flags;
++	path->tun.gre_key = (o_flags & GRE_KEY) ? tunnel->parms.o_key : 0;
++	path->tun.in_gre_key = (i_flags & GRE_KEY) ? tunnel->parms.i_key : 0;
++	path->tun.dst = &rt->dst;
++	path->dev = ctx->dev;
++
++	ctx->ether_type = htons(ETH_P_IP);
++	ctx->dev = NULL;
++
++	return 0;
++}
++
+ static const struct net_device_ops ipgre_netdev_ops = {
+ 	.ndo_init		= ipgre_tunnel_init,
+ 	.ndo_uninit		= ip_tunnel_uninit,
+@@ -994,6 +1068,7 @@
+ 	.ndo_get_stats64	= dev_get_tstats64,
+ 	.ndo_get_iflink		= ip_tunnel_get_iflink,
+ 	.ndo_tunnel_ctl		= ipgre_tunnel_ctl,
++	.ndo_fill_forward_path	= ipgre_fill_forward_path,
+ };
+ 
+ #define GRE_FEATURES (NETIF_F_SG |		\
+--- a/net/ipv6/ip6_gre.c
++++ b/net/ipv6/ip6_gre.c
+@@ -1403,6 +1403,88 @@
+ 	.create	= ip6gre_header,
+ };
+ 
++static int ip6gre_fill_forward_path(struct net_device_path_ctx *ctx,
++				    struct net_device_path *path)
++{
++	struct ip6_tnl *t = netdev_priv(ctx->dev);
++	__be16 o_flags, i_flags;
++	struct dst_entry *dst;
++	struct flowi6 fl6;
++	u8 hoplimit;
++	int err;
++
++	if (ctx->ether_type != htons(ETH_P_IP) &&
++	    ctx->ether_type != htons(ETH_P_IPV6))
++		return -EOPNOTSUPP;
++
++	if (!(t->parms.flags & IP6_TNL_F_CAP_XMIT) ||
++	    t->parms.collect_md || ctx->dev->header_ops || t->encap_hlen)
++		return -EOPNOTSUPP;
++
++	if (t->parms.flags & (IP6_TNL_F_USE_ORIG_TCLASS |
++			      IP6_TNL_F_USE_ORIG_FLOWLABEL |
++			      IP6_TNL_F_USE_ORIG_FWMARK |
++			      IP6_TNL_F_RCV_DSCP_COPY))
++		return -EOPNOTSUPP;
++
++	if (!(t->parms.flags & IP6_TNL_F_IGN_ENCAP_LIMIT) &&
++	    t->parms.encap_limit != 0)
++		return -EOPNOTSUPP;
++
++	if (!ip_tunnel_flags_is_be16_compat(t->parms.o_flags) ||
++	    !ip_tunnel_flags_is_be16_compat(t->parms.i_flags))
++		return -EOPNOTSUPP;
++
++	o_flags = gre_tnl_flags_to_gre_flags(t->parms.o_flags);
++	i_flags = gre_tnl_flags_to_gre_flags(t->parms.i_flags);
++	if ((o_flags & ~GRE_KEY) || (i_flags & ~GRE_KEY))
++		return -EOPNOTSUPP;
++
++	memcpy(&fl6, &t->fl.u.ip6, sizeof(fl6));
++	if (ipv6_addr_any(&fl6.saddr) || ipv6_addr_any(&fl6.daddr) ||
++	    ipv6_addr_is_multicast(&fl6.daddr))
++		return -EOPNOTSUPP;
++
++	fl6.flowi6_mark = t->parms.fwmark;
++	fl6.flowi6_proto = IPPROTO_GRE;
++
++	dst = ip6_route_output(dev_net(ctx->dev), NULL, &fl6);
++	err = dst->error;
++	if (err || dst->dev == ctx->dev) {
++		dst_release(dst);
++		return err ?: -ELOOP;
++	}
++
++	hoplimit = t->parms.hop_limit;
++	if (!hoplimit) {
++		hoplimit = ip6_dst_hoplimit(dst);
++		if (!hoplimit)
++			hoplimit = dev_net(ctx->dev)->ipv6.devconf_all->hop_limit;
++		if (!hoplimit)
++			hoplimit = 64;
++	}
++
++	path->type = DEV_PATH_TUN;
++	path->tun.src_v6 = fl6.saddr;
++	path->tun.dst_v6 = fl6.daddr;
++	path->tun.l3_proto = NFPROTO_IPV6;
++	path->tun.inner_proto = IPPROTO_GRE;
++	path->tun.tos = ip6_tclass(t->parms.flowinfo);
++	path->tun.ttl = hoplimit;
++	path->tun.label = t->parms.flowinfo & IPV6_FLOWLABEL_MASK;
++	path->tun.gre_flags = o_flags;
++	path->tun.in_gre_flags = i_flags;
++	path->tun.gre_key = (o_flags & GRE_KEY) ? t->parms.o_key : 0;
++	path->tun.in_gre_key = (i_flags & GRE_KEY) ? t->parms.i_key : 0;
++	path->tun.dst = dst;
++	path->dev = ctx->dev;
++
++	ctx->ether_type = htons(ETH_P_IPV6);
++	ctx->dev = NULL;
++
++	return 0;
++}
++
+ static const struct net_device_ops ip6gre_netdev_ops = {
+ 	.ndo_init		= ip6gre_tunnel_init,
+ 	.ndo_uninit		= ip6gre_tunnel_uninit,
+@@ -1410,6 +1492,7 @@
+ 	.ndo_siocdevprivate	= ip6gre_tunnel_siocdevprivate,
+ 	.ndo_change_mtu		= ip6_tnl_change_mtu,
+ 	.ndo_get_iflink		= ip6_tnl_get_iflink,
++	.ndo_fill_forward_path	= ip6gre_fill_forward_path,
+ };
+ 
+ static void ip6gre_dev_free(struct net_device *dev)
+--- a/drivers/net/wireguard/device.c
++++ b/drivers/net/wireguard/device.c
+@@ -233,10 +233,25 @@
+ 	return ret;
+ }
+ 
++static int wg_fill_forward_path(struct net_device_path_ctx *ctx,
++				struct net_device_path *path)
++{
++	if (ctx->ether_type != htons(ETH_P_IP) &&
++	    ctx->ether_type != htons(ETH_P_IPV6))
++		return -EOPNOTSUPP;
++
++	path->type = DEV_PATH_ETHERNET;
++	path->dev = ctx->dev;
++	ctx->dev = NULL;
++
++	return 0;
++}
++
+ static const struct net_device_ops netdev_ops = {
+ 	.ndo_open		= wg_open,
+ 	.ndo_stop		= wg_stop,
+ 	.ndo_start_xmit		= wg_xmit,
++	.ndo_fill_forward_path	= wg_fill_forward_path,
+ };
+ 
+ static void wg_destruct(struct net_device *dev)

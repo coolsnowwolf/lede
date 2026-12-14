@@ -1,0 +1,76 @@
+From: Fall Fall <fallfx@outlook.com>
+Subject: [PATCH] net: phy: fallback-detect ZTE ZX279051 on C45 MDIO nodes
+
+Several ZX279133 PON gateways (including ZTE ZXHN F7615UV3b, F7015UV3b, and
+G7615V2) ship mixed 2.5GbE PHY BOM batches at MDIO0 address 1: some units
+populate a standard Clause 45 Realtek RTL8221B/RTL8226B while others populate
+a ZTE ZX279051.
+
+Because ZX279051 does not implement IEEE 802.3 Clause 45 Devices-In-Package
+registers and instead exposes its 0x84b9 identifier at MMD 7 (AN) MDIO_DEVID1,
+a DT node using compatible = "ethernet-phy-ieee802.3-c45" fails get_phy_c45_ids()
+with -ENODEV on ZX279051 units, whereas forcing "ethernet-phy-id0000.84b9" in
+the DTS breaks RTL8221B/RTL8226B units.
+
+When CONFIG_ZX279051_PHY is enabled and standard C45 enumeration in
+get_phy_device() finds no standard C45 PHY (-ENODEV or mmds_present == 0),
+probe (MDIO_MMD_AN, MDIO_DEVID1) twice for 0x84b9 (matching zx279051_probe())
+and create the 0x000084b9 phy_device so a single firmware image automatically
+binds both RTL8221B/RTL8226B and ZX279051 hardware batches.
+
+Co-authored-by: oyy321 <152361201+oyy321@users.noreply.github.com>
+Signed-off-by: Fall Fall <fallfx@outlook.com>
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/phy/phy_device.c
++++ b/drivers/net/phy/phy_device.c
+@@ -1132,6 +1132,31 @@
+  * Returns an allocated &struct phy_device on success, %-ENODEV if there is
+  * no PHY present, or %-EIO on bus access error.
+  */
++#define ZX279051_PHY_ID		0x000084b9
++
++/*
++ * ZTE ZX279051 2.5G PHYs appear on alternate hardware BOMs of boards that also
++ * ship Clause 45 Realtek RTL8221B/RTL8226B PHYs at the same MDIO address.
++ * The ZX279051 does not populate standard IEEE 802.3 C45 Devices-In-Package
++ * registers, exposing its 0x84b9 identifier only at MMD 7 (AN) MDIO_DEVID1.
++ * Fall back to probing that register when standard C45 enumeration finds no
++ * PHY so a single C45 DT node automatically binds either PHY BOM.
++ */
++static bool phy_c45_is_zx279051(struct mii_bus *bus, int addr)
++{
++	int id1, id2;
++
++	if (!IS_ENABLED(CONFIG_ZX279051_PHY) || !bus->read_c45)
++		return false;
++
++	id1 = mdiobus_c45_read(bus, addr, MDIO_MMD_AN, MDIO_DEVID1);
++	if (id1 != ZX279051_PHY_ID)
++		return false;
++
++	id2 = mdiobus_c45_read(bus, addr, MDIO_MMD_AN, MDIO_DEVID1);
++	return id2 == ZX279051_PHY_ID;
++}
++
+ struct phy_device *get_phy_device(struct mii_bus *bus, int addr, bool is_c45)
+ {
+ 	struct phy_c45_device_ids c45_ids;
+@@ -1142,10 +1167,15 @@
+ 	c45_ids.mmds_present = 0;
+ 	memset(c45_ids.device_ids, 0xff, sizeof(c45_ids.device_ids));
+ 
+-	if (is_c45)
++	if (is_c45) {
+ 		r = get_phy_c45_ids(bus, addr, &c45_ids);
+-	else
++		if ((r == -ENODEV || (!r && !c45_ids.mmds_present)) &&
++		    phy_c45_is_zx279051(bus, addr))
++			return phy_device_create(bus, addr, ZX279051_PHY_ID,
++						 false, NULL);
++	} else {
+ 		r = get_phy_c22_id(bus, addr, &phy_id);
++	}
+ 
+ 	if (r)
+ 		return ERR_PTR(r);

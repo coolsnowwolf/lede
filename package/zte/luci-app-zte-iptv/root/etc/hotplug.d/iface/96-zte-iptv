@@ -1,0 +1,115 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Hotplug sync for zte_iptv interfaces (rp_filter=0 + table 108 leak-guard/connected/static routes + daemon reload)
+
+[ "${ACTION:-}" = "ifup" ] || exit 0
+
+case "${INTERFACE:-}" in
+	zte_iptv_lan|zte_iptv_wan|zte_iptv_mcast) ;;
+	*) exit 0 ;;
+esac
+
+[ "$(uci -q get zte_iptv.main.enabled 2>/dev/null)" = "1" ] || exit 0
+
+for d in default "${DEVICE:-}" br-iptv; do
+	[ -n "$d" ] && [ -w "/proc/sys/net/ipv4/conf/$d/rp_filter" ] && \
+		echo 0 > "/proc/sys/net/ipv4/conf/$d/rp_filter" 2>/dev/null || true
+done
+
+MODE="$(uci -q get zte_iptv.main.mode 2>/dev/null || echo ipoe_wan_only)"
+BRIDGE_IPOE="$(uci -q get zte_iptv.main.bridge_router_ipoe 2>/dev/null || echo 0)"
+AUTH_TYPE="$(uci -q get zte_iptv.main.auth_type 2>/dev/null || echo none)"
+
+if [ "$MODE" = "ipoe_bridge" ]; then
+	BRIDGE_SNOOP="$(uci -q get zte_iptv.main.bridge_igmp_snooping 2>/dev/null || echo 0)"
+	[ "$BRIDGE_SNOOP" = "1" ] || BRIDGE_SNOOP=0
+	MCAST_VLAN="$(uci -q get zte_iptv.main.mcast_vlan 2>/dev/null || true)"
+	VLAN_ID="$(uci -q get zte_iptv.main.vlan_id 2>/dev/null || true)"
+	WAN_DEV="$(uci -q get network.zte_iptv_wan_dev.name 2>/dev/null || true)"
+	MCAST_DEV="$(uci -q get network.zte_iptv_mcast_dev.name 2>/dev/null || true)"
+	if [ -d /sys/class/net/br-iptv/bridge ]; then
+		[ -w /sys/class/net/br-iptv/bridge/multicast_snooping ] && \
+			echo "$BRIDGE_SNOOP" > /sys/class/net/br-iptv/bridge/multicast_snooping 2>/dev/null || true
+		[ -w /sys/class/net/br-iptv/bridge/multicast_querier ] && \
+			echo 0 > /sys/class/net/br-iptv/bridge/multicast_querier 2>/dev/null || true
+	fi
+	if [ "$BRIDGE_SNOOP" = "1" ]; then
+		for up_dev in "$WAN_DEV" "$MCAST_DEV"; do
+			[ -n "$up_dev" ] && [ -w "/sys/class/net/br-iptv/brif/$up_dev/multicast_router" ] && \
+				echo 2 > "/sys/class/net/br-iptv/brif/$up_dev/multicast_router" 2>/dev/null || true
+		done
+	fi
+	if [ -n "$MCAST_VLAN" ] && [ "$MCAST_VLAN" != "$VLAN_ID" ] && [ -n "$MCAST_DEV" ] && \
+	   [ -d "/sys/class/net/br-iptv/brif/$MCAST_DEV" ]; then
+		[ -w "/sys/class/net/br-iptv/brif/$MCAST_DEV/unicast_flood" ] && \
+			echo 0 > "/sys/class/net/br-iptv/brif/$MCAST_DEV/unicast_flood" 2>/dev/null || true
+		[ -w "/sys/class/net/br-iptv/brif/$MCAST_DEV/learning" ] && \
+			echo 0 > "/sys/class/net/br-iptv/brif/$MCAST_DEV/learning" 2>/dev/null || true
+		command -v bridge >/dev/null 2>&1 && \
+			bridge link set dev "$MCAST_DEV" learning off flood off 2>/dev/null || true
+	fi
+fi
+
+if [ "$MODE" = "ipoe_route" ] || [ "$MODE" = "ipoe_wan_only" ] || [ "$BRIDGE_IPOE" = "1" ]; then
+	TABLE_ID="$(uci -q get zte_iptv.main.ip4table 2>/dev/null || echo 108)"
+	case "$TABLE_ID" in
+		''|*[!0-9]*) TABLE_ID=108 ;;
+	esac
+	[ "$TABLE_ID" -ge 1 ] && [ "$TABLE_ID" -le 252 ] || TABLE_ID=108
+
+	# Keep table leak-proof even before DHCP bound or on static_unauth interfaces
+	ip -4 route replace unreachable default metric 65535 table "$TABLE_ID" 2>/dev/null || true
+
+	if [ "$MODE" = "ipoe_route" ] && [ -d /sys/class/net/br-iptv ]; then
+		LAN_IP="$(uci -q get zte_iptv.main.lan_ipaddr 2>/dev/null || echo 192.168.88.1)"
+		LAN_MASK="$(uci -q get zte_iptv.main.lan_netmask 2>/dev/null || echo 255.255.255.0)"
+		if [ -n "$LAN_IP" ] && [ -n "$LAN_MASK" ]; then
+			NETWORK=""
+			PREFIX=""
+			eval "$(ipcalc.sh "$LAN_IP" "$LAN_MASK" 2>/dev/null || true)"
+			if [ -n "${NETWORK:-}" ] && [ -n "${PREFIX:-}" ]; then
+				ip -4 route replace "$NETWORK/$PREFIX" dev br-iptv scope link src "$LAN_IP" table "$TABLE_ID" 2>/dev/null || true
+			fi
+		fi
+	fi
+
+	if [ "$INTERFACE" = "zte_iptv_wan" ] && [ "$AUTH_TYPE" = "static_unauth" ] && [ -n "${DEVICE:-}" ]; then
+		ST_IP="$(uci -q get network.zte_iptv_wan.ipaddr 2>/dev/null || echo 10.254.253.2)"
+		ST_MASK="$(uci -q get network.zte_iptv_wan.netmask 2>/dev/null || echo 255.255.255.252)"
+		ST_GW="$(uci -q get network.zte_iptv_wan.gateway 2>/dev/null || true)"
+		NETWORK=""
+		PREFIX=""
+		eval "$(ipcalc.sh "$ST_IP" "$ST_MASK" 2>/dev/null || true)"
+		if [ -n "${NETWORK:-}" ] && [ -n "${PREFIX:-}" ]; then
+			ip -4 route replace "$NETWORK/$PREFIX" dev "$DEVICE" scope link src "$ST_IP" table "$TABLE_ID" 2>/dev/null || true
+		fi
+		if [ -n "$ST_GW" ]; then
+			ip -4 route replace "$ST_GW/32" dev "$DEVICE" scope link src "$ST_IP" table "$TABLE_ID" 2>/dev/null || true
+			ip -4 route replace default via "$ST_GW" dev "$DEVICE" src "$ST_IP" table "$TABLE_ID" 2>/dev/null || true
+		fi
+	fi
+
+	if [ "$INTERFACE" = "zte_iptv_mcast" ] && [ -n "${DEVICE:-}" ]; then
+		MC_IP="$(uci -q get network.zte_iptv_mcast.ipaddr 2>/dev/null || true)"
+		MC_MASK="$(uci -q get network.zte_iptv_mcast.netmask 2>/dev/null || echo 255.255.255.252)"
+		if [ -n "$MC_IP" ]; then
+			NETWORK=""
+			PREFIX=""
+			eval "$(ipcalc.sh "$MC_IP" "$MC_MASK" 2>/dev/null || true)"
+			if [ -n "${NETWORK:-}" ] && [ -n "${PREFIX:-}" ]; then
+				ip -4 route replace "$NETWORK/$PREFIX" dev "$DEVICE" scope link src "$MC_IP" table "$TABLE_ID" 2>/dev/null || true
+			fi
+		fi
+	fi
+
+	if [ "$INTERFACE" = "zte_iptv_mcast" ] || { [ "$INTERFACE" = "zte_iptv_wan" ] && [ "$AUTH_TYPE" = "static_unauth" ]; }; then
+		if [ "$(uci -q get zte_omcproxy.main.enabled 2>/dev/null || echo 0)" = "1" ] && [ -x /etc/init.d/zte-iptv-omcproxy ]; then
+			/etc/init.d/zte-iptv-omcproxy reload >/dev/null 2>&1 || true
+		fi
+		if [ "$(uci -q get zte_msd.main.enabled 2>/dev/null || echo 0)" = "1" ] && [ -x /etc/init.d/zte-iptv-msd ]; then
+			/etc/init.d/zte-iptv-msd reload >/dev/null 2>&1 || true
+		fi
+	fi
+fi
+
+exit 0

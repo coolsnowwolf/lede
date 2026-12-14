@@ -1,0 +1,257 @@
+From: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
+Subject: [PATCH] net: core: add static-key WiFi ingress and USB egress NPU hooks
+
+Provide a zero-overhead static-key hook in __netif_receive_skb_core() and a
+1-bit sk_buff punt marker (zte_wifi_punted) inside the existing bitfield byte
+so NPU drivers can steer unicast data frames from third-party WLAN/USB netdevs
+directly into hardware offload while returning slow missed frames to the Linux
+bridge/conntrack path without loops. Add a matching static-key RCU/BH USB TX
+shaping hook in __dev_queue_xmit() (after egress priority classification) and
+a 1-bit shaped marker (zte_usb_shaped) in the same sk_buff bitfield byte.
+
+Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/include/linux/skbuff.h
++++ b/include/linux/skbuff.h
+@@ -1036,6 +1036,8 @@
+ #ifdef CONFIG_SHORTCUT_FE
+ 	__u8			fast_forwarded:1;
+ #endif
++	__u8			zte_wifi_punted:1;
++	__u8			zte_usb_shaped:1;
+ #if defined(CONFIG_NET_SCHED) || defined(CONFIG_NET_XGRESS)
+ 	__u16			tc_index;	/* traffic control index */
+ #endif
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -5815,4 +5815,14 @@
+ 		atomic_long_add((VAL), &(DEV)->stats.__##FIELD)
+ #define DEV_STATS_READ(DEV, FIELD) atomic_long_read(&(DEV)->stats.__##FIELD)
+ 
++DECLARE_STATIC_KEY_FALSE(zte_wifi_offload_needed_key);
++typedef bool (*zte_wifi_offload_rx_hook_t)(struct sk_buff *skb);
++int zte_wifi_offload_set_rx_hook(zte_wifi_offload_rx_hook_t hook);
++void zte_wifi_offload_clear_rx_hook(zte_wifi_offload_rx_hook_t hook);
++
++DECLARE_STATIC_KEY_FALSE(zte_usb_offload_needed_key);
++typedef bool (*zte_usb_offload_tx_hook_t)(struct sk_buff *skb);
++int zte_usb_offload_set_tx_hook(zte_usb_offload_tx_hook_t hook);
++void zte_usb_offload_clear_tx_hook(zte_usb_offload_tx_hook_t hook);
++
+ #endif	/* _LINUX_NETDEVICE_H */
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -4872,6 +4872,39 @@
+ 	return netdev_get_tx_queue(dev, queue_index);
+ }
+ 
++DEFINE_STATIC_KEY_FALSE(zte_usb_offload_needed_key);
++EXPORT_SYMBOL_GPL(zte_usb_offload_needed_key);
++
++static zte_usb_offload_tx_hook_t __rcu zte_usb_offload_tx_hook __read_mostly;
++static DEFINE_MUTEX(zte_usb_offload_hook_lock);
++
++int zte_usb_offload_set_tx_hook(zte_usb_offload_tx_hook_t hook)
++{
++	int ret = 0;
++
++	if (!hook)
++		return -EINVAL;
++	mutex_lock(&zte_usb_offload_hook_lock);
++	if (rcu_access_pointer(zte_usb_offload_tx_hook) &&
++	    rcu_access_pointer(zte_usb_offload_tx_hook) != hook)
++		ret = -EBUSY;
++	else
++		rcu_assign_pointer(zte_usb_offload_tx_hook, hook);
++	mutex_unlock(&zte_usb_offload_hook_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zte_usb_offload_set_tx_hook);
++
++void zte_usb_offload_clear_tx_hook(zte_usb_offload_tx_hook_t hook)
++{
++	mutex_lock(&zte_usb_offload_hook_lock);
++	if (rcu_access_pointer(zte_usb_offload_tx_hook) == hook)
++		RCU_INIT_POINTER(zte_usb_offload_tx_hook, NULL);
++	mutex_unlock(&zte_usb_offload_hook_lock);
++	synchronize_rcu();
++}
++EXPORT_SYMBOL_GPL(zte_usb_offload_clear_tx_hook);
++
+ /**
+  * __dev_queue_xmit() - transmit a buffer
+  * @skb:	buffer to transmit
+@@ -4947,6 +4980,17 @@
+ 			txq = netdev_tx_queue_mapping(dev, skb);
+ 	}
+ #endif
++	if (static_branch_unlikely(&zte_usb_offload_needed_key) &&
++	    !skb->zte_usb_shaped) {
++		zte_usb_offload_tx_hook_t usb_hook =
++			rcu_dereference_bh(zte_usb_offload_tx_hook);
++
++		if (usb_hook && usb_hook(skb)) {
++			rc = NET_XMIT_SUCCESS;
++			goto out;
++		}
++	}
++
+ 	/* If device/qdisc don't need skb->dst, release it right now while
+ 	 * its hot in this cpu cache.
+ 	 */
+@@ -6118,6 +6162,39 @@
+ 	return 0;
+ }
+ 
++DEFINE_STATIC_KEY_FALSE(zte_wifi_offload_needed_key);
++EXPORT_SYMBOL_GPL(zte_wifi_offload_needed_key);
++
++static zte_wifi_offload_rx_hook_t __rcu zte_wifi_offload_rx_hook __read_mostly;
++static DEFINE_MUTEX(zte_wifi_offload_hook_lock);
++
++int zte_wifi_offload_set_rx_hook(zte_wifi_offload_rx_hook_t hook)
++{
++	int ret = 0;
++
++	if (!hook)
++		return -EINVAL;
++	mutex_lock(&zte_wifi_offload_hook_lock);
++	if (rcu_access_pointer(zte_wifi_offload_rx_hook) &&
++	    rcu_access_pointer(zte_wifi_offload_rx_hook) != hook)
++		ret = -EBUSY;
++	else
++		rcu_assign_pointer(zte_wifi_offload_rx_hook, hook);
++	mutex_unlock(&zte_wifi_offload_hook_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zte_wifi_offload_set_rx_hook);
++
++void zte_wifi_offload_clear_rx_hook(zte_wifi_offload_rx_hook_t hook)
++{
++	mutex_lock(&zte_wifi_offload_hook_lock);
++	if (rcu_access_pointer(zte_wifi_offload_rx_hook) == hook)
++		RCU_INIT_POINTER(zte_wifi_offload_rx_hook, NULL);
++	mutex_unlock(&zte_wifi_offload_hook_lock);
++	synchronize_rcu();
++}
++EXPORT_SYMBOL_GPL(zte_wifi_offload_clear_rx_hook);
++
+ static int __netif_receive_skb_core(struct sk_buff **pskb, bool pfmemalloc,
+ 				    struct packet_type **ppt_prev)
+ {
+@@ -6155,6 +6232,17 @@
+ #endif
+ 	skb_reset_mac_len(skb);
+ 
++	if (static_branch_unlikely(&zte_wifi_offload_needed_key) &&
++	    !skb->zte_wifi_punted) {
++		zte_wifi_offload_rx_hook_t wifi_hook =
++			rcu_dereference(zte_wifi_offload_rx_hook);
++
++		if (wifi_hook && wifi_hook(skb)) {
++			ret = NET_RX_SUCCESS;
++			goto out;
++		}
++	}
++
+ 	pt_prev = NULL;
+ 
+ another_round:
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -2132,12 +2132,22 @@
+ 	 */
+ 	if (cmd == FLOW_BLOCK_UNBIND)
+ 		nf_flow_table_gc_cleanup(flowtable, NULL);
+-	if (dev->netdev_ops->ndo_setup_tc)
++	if (dev->netdev_ops->ndo_setup_tc) {
+ 		err = nf_flow_table_offload_cmd(&bo, flowtable, dev, cmd,
+ 						&extack);
+-	else
++		/*
++		 * Allow indirect hardware flowtable offload (e.g. ZTE NPU WiFi
++		 * fastpath) to bind cfg80211/mac80211/mt76 netdevs whose
++		 * ndo_setup_tc returns -EOPNOTSUPP when no WED/TC driver is
++		 * attached.
++		 */
++		if (err == -EOPNOTSUPP)
++			err = nf_flow_table_indr_offload_cmd(&bo, flowtable,
++							     dev, cmd, &extack);
++	} else {
+ 		err = nf_flow_table_indr_offload_cmd(&bo, flowtable, dev, cmd,
+ 						     &extack);
++	}
+ 	if (err < 0)
+ 		return err;
+ 
+--- a/net/core/flow_offload.c
++++ b/net/core/flow_offload.c
+@@ -548,12 +548,13 @@
+ }
+ EXPORT_SYMBOL(flow_indr_block_cb_alloc);
+ 
+-static struct flow_indir_dev_info *find_indir_dev(void *data)
++static struct flow_indir_dev_info *find_indir_dev(void *data,
++						  struct net_device *dev)
+ {
+ 	struct flow_indir_dev_info *cur;
+ 
+ 	list_for_each_entry(cur, &flow_indir_dev_list, list) {
+-		if (cur->data == data)
++		if (cur->data == data && cur->dev == dev)
+ 			return cur;
+ 	}
+ 	return NULL;
+@@ -565,7 +566,7 @@
+ {
+ 	struct flow_indir_dev_info *info;
+ 
+-	info = find_indir_dev(data);
++	info = find_indir_dev(data, dev);
+ 	if (info)
+ 		return -EEXIST;
+ 
+@@ -586,11 +587,11 @@
+ 	return 0;
+ }
+ 
+-static int indir_dev_remove(void *data)
++static int indir_dev_remove(void *data, struct net_device *dev)
+ {
+ 	struct flow_indir_dev_info *info;
+ 
+-	info = find_indir_dev(data);
++	info = find_indir_dev(data, dev);
+ 	if (!info)
+ 		return -ENOENT;
+ 
+@@ -606,15 +607,16 @@
+ 				void (*cleanup)(struct flow_block_cb *block_cb))
+ {
+ 	struct flow_indr_dev *this;
++	bool added = false;
+ 	u32 count = 0;
+ 	int err;
+ 
+ 	mutex_lock(&flow_indr_block_lock);
+ 	if (bo) {
+ 		if (bo->command == FLOW_BLOCK_BIND)
+-			indir_dev_add(data, dev, sch, type, cleanup, bo);
++			added = (indir_dev_add(data, dev, sch, type, cleanup, bo) == 0);
+ 		else if (bo->command == FLOW_BLOCK_UNBIND)
+-			indir_dev_remove(data);
++			indir_dev_remove(data, dev);
+ 	}
+ 
+ 	list_for_each_entry(this, &flow_block_indr_dev_list, list) {
+@@ -623,6 +625,9 @@
+ 			count++;
+ 	}
+ 
++	if (added && bo && list_empty(&bo->cb_list) && type == TC_SETUP_FT)
++		indir_dev_remove(data, dev);
++
+ 	mutex_unlock(&flow_indr_block_lock);
+ 
+ 	return (bo && list_empty(&bo->cb_list)) ? -EOPNOTSUPP : count;

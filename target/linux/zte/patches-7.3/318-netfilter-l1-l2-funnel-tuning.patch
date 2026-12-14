@@ -1,0 +1,146 @@
+From: developer <developer@zte.local>
+Subject: [PATCH] netfilter: size conntrack hash for 512M boards and gate mice-flow offload
+
+Size nf_conntrack_htable_size to 16384 buckets on >256 MiB boards so both
+nf_conntrack_hash and nf_nat_bysource scale together at cold load, skip
+redundant allocation/locking on no-op nf_conntrack_hash_resize(), and add a
+zero-ABI-drift post-SQM packet/reply admission gate in nft_flow_offload to keep
+unreplied UDP probes, DNS/NTP queries, and tiny mice flows out of nf_flow_table.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/include/net/netfilter/nf_conntrack.h
++++ b/include/net/netfilter/nf_conntrack.h
+@@ -116,6 +116,10 @@
+ #if defined(CONFIG_NF_CONNTRACK_MARK)
+ 	u_int32_t mark;
+ #endif
++	u8 ft_admit_pkts;
++	u8 sqm_mac_slot;
++	u8 sqm_cat_id;
++	u8 zte_audit_state;
+ 
+ #ifdef CONFIG_NF_CONNTRACK_SECMARK
+ 	u_int32_t secmark;
+@@ -126,6 +130,10 @@
+ 
+ 	/* Storage reserved for other modules, must be the last member */
+ 	union nf_conntrack_proto proto;
++
++	/* Zero-ABI-drift inline SQM L7/MAC tag in 256B SLAB trailing pad */
++	u16 sqm_app_id;
++	u16 sqm_mac_gen;
+ };
+ 
+ static inline struct nf_conn *
+--- a/net/netfilter/nf_conntrack_core.c
++++ b/net/netfilter/nf_conntrack_core.c
+@@ -2572,6 +2572,11 @@
+ 	if (!hashsize)
+ 		return -EINVAL;
+ 
++	if (hashsize <= (INT_MAX / sizeof(struct hlist_nulls_head)) &&
++	    roundup(hashsize, PAGE_SIZE / sizeof(struct hlist_nulls_head)) ==
++	    READ_ONCE(nf_conntrack_htable_size))
++		return 0;
++
+ 	hash = nf_ct_alloc_hashtable(&hashsize, 1);
+ 	if (!hash)
+ 		return -ENOMEM;
+@@ -2666,6 +2671,8 @@
+ 			nf_conntrack_htable_size = 262144;
+ 		else if (nr_pages > (1024 * 1024 * 1024 / PAGE_SIZE))
+ 			nf_conntrack_htable_size = 65536;
++		else if (nr_pages > (256UL * (1024 * 1024 / PAGE_SIZE)))
++			nf_conntrack_htable_size = 16384;
+ 
+ 		if (nf_conntrack_htable_size < 1024)
+ 			nf_conntrack_htable_size = 1024;
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -1,7 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-only
++#include <linux/build_bug.h>
+ #include <linux/etherdevice.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/moduleparam.h>
+ #include <linux/init.h>
+ #include <linux/netlink.h>
+ #include <linux/netfilter.h>
+@@ -17,6 +19,15 @@
+ #include <net/netfilter/nf_conntrack_extend.h>
+ #include <net/netfilter/nf_flow_table.h>
+ 
++#if defined(CONFIG_NF_CONNTRACK_MARK) && !defined(CONFIG_NF_CONNTRACK_SECMARK) && BITS_PER_LONG == 64
++static_assert(offsetof(struct nf_conn, ext) ==
++	      offsetof(struct nf_conn, master) + 16);
++#endif
++
++static u8 admit_pkts __read_mostly = 0;
++module_param(admit_pkts, byte, 0644);
++MODULE_PARM_DESC(admit_pkts, "Minimum post-handshake packets before flowtable offload (0 disables)");
++
+ struct nft_flow_offload {
+ 	struct nft_flowtable	*flowtable;
+ };
+@@ -59,6 +70,7 @@
+ 	struct flow_offload *flow;
+ 	enum ip_conntrack_dir dir;
+ 	struct nf_conn *ct;
++	u8 l4proto, admit_min, pkts;
+ 	int ret;
+ 
+ 	if (nft_flow_offload_skip(pkt->skb, nft_pf(pkt)))
+@@ -68,7 +80,11 @@
+ 	if (!ct)
+ 		goto out;
+ 
+-	switch (ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.protonum) {
++	if (unlikely(test_bit(IPS_OFFLOAD_BIT, &ct->status)))
++		goto out;
++
++	l4proto = ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.protonum;
++	switch (l4proto) {
+ 	case IPPROTO_TCP:
+ 		tcph = skb_header_pointer(pkt->skb, nft_thoff(pkt),
+ 					  sizeof(_tcph), &_tcph);
+@@ -77,6 +93,8 @@
+ 			goto out;
+ 		break;
+ 	case IPPROTO_UDP:
++		if (!test_bit(IPS_SEEN_REPLY_BIT, &ct->status))
++			goto out;
+ 		break;
+ #ifdef CONFIG_NF_CT_PROTO_GRE
+ 	case IPPROTO_GRE: {
+@@ -102,11 +120,29 @@
+ 	if (!nf_ct_is_confirmed(ct))
+ 		goto out;
+ 
++	admit_min = READ_ONCE(admit_pkts);
++	pkts = READ_ONCE(ct->ft_admit_pkts);
++	if (pkts < admit_min) {
++		pkts++;
++		WRITE_ONCE(ct->ft_admit_pkts, pkts);
++	}
++
+ 	dir = CTINFO2DIR(ctinfo);
+ 	if (!nf_flow_sqm_observe(nft_net(pkt), pkt->skb, ct, dir,
+ 				 nft_in(pkt), nft_out(pkt), nft_thoff(pkt)))
+ 		goto out;
+ 
++	if (pkts < admit_min) {
++#ifdef CONFIG_NF_CONNTRACK_MARK
++		if (pkts >= 3 && nf_flow_sqm_mark_is_fast(READ_ONCE(ct->mark)))
++			WRITE_ONCE(ct->ft_admit_pkts, admit_min);
++		else
++			goto out;
++#else
++		goto out;
++#endif
++	}
++
+ 	if (test_and_set_bit(IPS_OFFLOAD_BIT, &ct->status))
+ 		goto out;
+ 	if (nft_flow_route(pkt, ct, &route, dir, priv->flowtable) < 0)

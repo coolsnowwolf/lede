@@ -1,0 +1,130 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+START=92
+STOP=12
+USE_PROCD=1
+
+LOCK_DIR="/var/lock/zte-fttr.lock"
+
+fttr_lock() {
+	local i=0
+	mkdir -p /var/lock 2>/dev/null || true
+	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+		i=$((i + 1))
+		[ "$i" -ge 50 ] && break
+		sleep 0.1 2>/dev/null || sleep 1
+	done
+}
+
+fttr_unlock() {
+	rmdir "$LOCK_DIR" 2>/dev/null || true
+}
+
+fttr_hw_present() {
+	[ -e /sys/firmware/devicetree/base/soc/ethernet@19000000/zte,companion-fttr ] && return 0
+	[ -e /proc/device-tree/soc/ethernet@19000000/zte,companion-fttr ] && return 0
+	[ -d /sys/class/net/fttr0 ] && return 0
+	return 1
+}
+
+fttr_miniolt_power_path() {
+	local p
+	for p in /sys/bus/spi/devices/*/miniolt_power; do
+		[ -e "$p" ] && { printf '%s\n' "$p"; return 0; }
+	done
+	return 1
+}
+
+fttr_set_miniolt_power() {
+	local want="$1"
+	local p cur
+	p="$(fttr_miniolt_power_path)" || return 0
+	cur="$(cat "$p" 2>/dev/null || echo 0)"
+	[ "$cur" = "$want" ] && return 0
+	printf '%s\n' "$want" > "$p" 2>/dev/null || return 1
+	return 0
+}
+
+fttr_set_kdat_enable() {
+	local want="$1"
+	local p="/sys/class/net/fttr0/device/fttr_enable"
+	[ -w "$p" ] && printf '%s\n' "$want" > "$p" 2>/dev/null || true
+}
+
+fttr_quiesce_hw() {
+	local p cur
+	p="$(fttr_miniolt_power_path || true)"
+	cur="0"
+	[ -n "$p" ] && cur="$(cat "$p" 2>/dev/null || echo 0)"
+
+	if [ "$cur" = "1" ] && [ -x /usr/sbin/zte-fttrd ]; then
+		/usr/sbin/zte-fttrd --stop-hw >/dev/null 2>&1 || true
+	fi
+	fttr_set_kdat_enable 0
+	[ -w /sys/class/net/fttr0/device/fttr_onu_mask ] && printf '0x00000000\n' > /sys/class/net/fttr0/device/fttr_onu_mask 2>/dev/null || true
+	[ -d /sys/class/net/fttr0 ] && ip link set dev fttr0 down >/dev/null 2>&1 || true
+	[ -d /sys/class/net/mini-olt ] && ip link set dev mini-olt down >/dev/null 2>&1 || true
+	fttr_set_miniolt_power 0 || true
+	[ -w /sys/class/leds/green:fttr/brightness ] && printf '0' > /sys/class/leds/green:fttr/brightness 2>/dev/null || true
+}
+
+start_service() {
+	local enabled
+
+	[ -d /proc/device-tree ] || return 0
+	fttr_hw_present || return 0
+
+	enabled="$(uci -q get zte_fttr.global.enabled || echo 0)"
+	if [ "$enabled" != "1" ]; then
+		fttr_lock
+		fttr_quiesce_hw
+		fttr_unlock
+		return 0
+	fi
+
+	fttr_lock
+	if ! fttr_set_miniolt_power 1; then
+		logger -t zte-fttrd -p daemon.err "miniolt_power=1 failed; aborting FTTR start"
+		fttr_unlock
+		return 1
+	fi
+	fttr_set_kdat_enable 1
+	[ -d /sys/class/net/mini-olt ] && ip link set dev mini-olt up >/dev/null 2>&1 || true
+	[ -d /sys/class/net/fttr0 ] && ip link set dev fttr0 up >/dev/null 2>&1 || true
+	fttr_unlock
+
+	procd_open_instance
+	procd_set_param command /usr/sbin/zte-fttrd
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() {
+	fttr_hw_present || return 0
+	fttr_lock
+	fttr_quiesce_hw
+	fttr_unlock
+}
+
+service_triggers() {
+	procd_add_reload_trigger "zte_fttr"
+}
+
+reload_service() {
+	local enabled
+
+	fttr_hw_present || return 0
+	enabled="$(uci -q get zte_fttr.global.enabled || echo 0)"
+	if [ "$enabled" != "1" ]; then
+		stop
+		return 0
+	fi
+	if ubus list zte.fttr >/dev/null 2>&1; then
+		ubus call zte.fttr reload >/dev/null 2>&1 || restart
+	else
+		start
+	fi
+}

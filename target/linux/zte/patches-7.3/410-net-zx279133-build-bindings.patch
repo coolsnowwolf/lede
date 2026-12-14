@@ -1,90 +1,10 @@
-Subject: [PATCH] net: zte: register the NP and companion modules
+Subject: [PATCH] net: zte: wire up ZX279133 Kconfig, Makefile and DT bindings
 
-Wire the NP provider, fnoffload translator, conduit and switch into
-Kconfig/Kbuild after their source and shared interfaces are present.
-Describe the NP and shared hardware resources in device-tree bindings.
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 
---- a/drivers/net/ethernet/zte/Kconfig
-+++ b/drivers/net/ethernet/zte/Kconfig
-@@ -17,4 +17,54 @@
- 
- source "drivers/net/ethernet/zte/dinghai/Kconfig"
- 
-+config ZTE_ZX279133_ETH
-+	tristate "ZTE ZX279133 NPPT Ethernet support"
-+	depends on OF && HAS_IOMEM && HAS_DMA
-+	depends on COMMON_CLK_ZX279133
-+	depends on PHY_ZX279133_PON_SERDES
-+	depends on PCS_XPCS
-+	select PAGE_POOL
-+	select CRC32
-+	help
-+	  Enable support for the NPPT Ethernet controller and IDM packet DMA
-+	  engine in the ZTE ZX279133 SoC. The driver provides phylink MAC/PCS
-+	  integration, TX completion, page-pool RX, and the SR1010 WAN path.
-+	  It also owns the shared packet-processing resources used by LAN.
-+
-+config ZTE_ZX279133_FNOFFLOAD
-+	tristate "ZTE ZX279133 flowtable hardware offload"
-+	depends on ZTE_ZX279133_ETH
-+	depends on NF_FLOW_TABLE
-+	default ZTE_ZX279133_ETH
-+	help
-+	  Optional rule translator for the NPPT npu driver. Without it the
-+	  Ethernet driver continues to provide normal software networking.
-+	  Reload nftables hardware flowtables after loading this module late.
-+	  Software flowtables can operate independently of this module.
-+
-+config ZTE_ZX279133_LAN_CONDUIT
-+	tristate "ZTE ZX279133 XMAC0 LAN conduit"
-+	depends on ZTE_ZX279133_ETH
-+	default y
-+	help
-+	  Build the XMAC0 LAN conduit netdev as a child of the ZX279133
-+	  NPPT controller. The conduit is used as a DSA CPU-facing netdev.
-+	  Shared DMA and datapath ownership remains in the parent driver,
-+	  which coordinates WAN and LAN lifecycle and queue accounting.
-+
-+config ZTE_ZX279133_RTL8372N
-+	tristate "ZTE ZX279133 RTL8372N DSA switch driver"
-+	depends on ZTE_ZX279133_ETH
-+	select ZTE_ZX279133_LAN_CONDUIT
-+	depends on PHY_ZX279133_UNI_SERDES
-+	depends on PCS_XPCS
-+	depends on NET_DSA
-+	select NET_DSA_TAG_ZX279133_RTL8372N
-+	help
-+	  Build the RTL8372N DSA switch driver for the SR1010 LAN path. The
-+	  driver owns the external switch reset, XMAC0/XPCS0/Uni-SerDes link,
-+	  physical ports 4 through 7, and CPU port 8. It registers four DSA
-+	  user ports through the dedicated ZX279133 LAN conduit.
-+
-+
- endif # NET_VENDOR_ZTE
---- a/drivers/net/ethernet/zte/Makefile
-+++ b/drivers/net/ethernet/zte/Makefile
-@@ -4,3 +4,18 @@
- #
- 
- obj-$(CONFIG_DINGHAI) += dinghai/
-+
-+# SPDX-License-Identifier: GPL-2.0
-+
-+obj-$(CONFIG_ZTE_ZX279133_ETH) += npu.o
-+npu-y := zx279133-main.o zx279133-tm.o zx279133-np.o zx279133-idm.o \
-+	       zx279133-mac.o zx279133-netdev.o zx279133-offload-api.o \
-+	       zx279133-ptp.o
-+
-+npu-y += zx279133-host.o zx279133-native.o zx279133-meter.o zx279133-qos.o
-+
-+obj-$(CONFIG_ZTE_ZX279133_LAN_CONDUIT) += zx279133-lan-conduit.o
-+obj-$(CONFIG_ZTE_ZX279133_RTL8372N) += zx279133-rtl8372n.o
-+
-+obj-$(CONFIG_ZTE_ZX279133_FNOFFLOAD) += fnoffload.o
-+fnoffload-y := zx279133-offload.o
---- /dev/null
+--- a/Documentation/devicetree/bindings/net/zte,zx279133-nppt.yaml
 +++ b/Documentation/devicetree/bindings/net/zte,zx279133-nppt.yaml
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,293 @@
 +# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +%YAML 1.2
 +---
@@ -121,7 +41,11 @@ Describe the NP and shared hardware resources in device-tree bindings.
 +    pattern: "^ethernet@[0-9a-f]+$"
 +
 +  compatible:
-+    const: zte,zx279133-nppt
++    oneOf:
++      - items:
++          - const: zte,zx279132-nppt
++          - const: zte,zx279133-nppt
++      - const: zte,zx279133-nppt
 +
 +  reg:
 +    items:
@@ -168,16 +92,20 @@ Describe the NP and shared hardware resources in device-tree bindings.
 +      - const: mac-wclk
 +
 +  memory-region:
++    minItems: 3
 +    items:
 +      - description: Reserved packet-buffer memory owned by the BMU
 +      - description: Reserved DDR hash-table memory owned by the search engine
 +      - description: Reserved descriptor memory owned by the IDM
++      - description: Optional 32 MiB reserved DDR region owned by SE SMMU1
 +
 +  memory-region-names:
++    minItems: 3
 +    items:
 +      - const: bmu
 +      - const: se-hash
 +      - const: idm
++      - const: se-ddr
 +
 +  pcs-handle:
 +    maxItems: 1
@@ -204,6 +132,18 @@ Describe the NP and shared hardware resources in device-tree bindings.
 +    $ref: /schemas/types.yaml#/definitions/phandle
 +    description: Syscon containing the two IDM CCI access-control words
 +
++  zte,woe-ext-desc-32b:
++    type: boolean
++    description: Configure QMG early partition for 32-byte extended WOE descriptors
++
++  zte,companion-port:
++    type: boolean
++    description: Primary XMAC0 connects to a 4-byte tagged companion switch (UNI57)
++
++  zte,companion-miniolt:
++    type: boolean
++    description: Expose companion 0x0701 OMCI management netdev (mini-olt)
++
 +  ethernet-lan-cpu:
 +    type: object
 +    description: Dedicated DSA conduit netdev for the XMAC0 LAN path
@@ -216,6 +156,47 @@ Describe the NP and shared hardware resources in device-tree bindings.
 +        const: mac-address
 +    required:
 +      - compatible
++    additionalProperties: false
++
++  pon:
++    type: object
++    description: ZX279133 optical PON interface sharing NPPT packet DMA
++    properties:
++      compatible:
++        oneOf:
++          - items:
++              - const: zte,zx279132-pon
++              - const: zte,zx279133-pon
++              - const: zte,zx279133-sg351-pon
++          - items:
++              - const: zte,zx279133-pon
++              - const: zte,zx279133-sg351-pon
++          - const: zte,zx279132-pon
++          - const: zte,zx279133-pon
++          - const: zte,zx279133-sg351-pon
++      interrupts:
++        maxItems: 1
++      pinctrl-0: true
++      pinctrl-names:
++        const: default
++      txp-gpios:
++        maxItems: 1
++        description: Optical transmitter power enable
++      opsd-gpios:
++        maxItems: 1
++        description: Optical module signal-detect input
++      zte,keep-txp-gpio-mux:
++        type: boolean
++        description: Preserve TX power pin as GPIO instead of switching to pon_ben mux
++      zte,defer-tx-until-configured:
++        type: boolean
++        description: Keep optical TX disabled until PON credentials are applied and link is up
++      zte,gpon-serdes-a0:
++        $ref: /schemas/types.yaml#/definitions/uint32
++        description: Optional override value for GPON SerDes profile register +0xa0
++    required:
++      - compatible
++      - txp-gpios
 +    additionalProperties: false
 +
 +  switch:
@@ -317,7 +298,7 @@ Describe the NP and shared hardware resources in device-tree bindings.
 +    };
 +
 +...
---- /dev/null
+--- a/Documentation/devicetree/bindings/soc/zte/zte,zx279133-idm-cci.yaml
 +++ b/Documentation/devicetree/bindings/soc/zte/zte,zx279133-idm-cci.yaml
 @@ -0,0 +1,39 @@
 +# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
@@ -359,7 +340,7 @@ Describe the NP and shared hardware resources in device-tree bindings.
 +    };
 +
 +...
---- /dev/null
+--- a/Documentation/devicetree/bindings/soc/zte/zte,zx279133-pon-route.yaml
 +++ b/Documentation/devicetree/bindings/soc/zte/zte,zx279133-pon-route.yaml
 @@ -0,0 +1,39 @@
 +# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
@@ -401,3 +382,103 @@ Describe the NP and shared hardware resources in device-tree bindings.
 +    };
 +
 +...
+--- a/drivers/net/ethernet/zte/Kconfig
++++ b/drivers/net/ethernet/zte/Kconfig
+@@ -17,4 +17,70 @@
+ 
+ source "drivers/net/ethernet/zte/dinghai/Kconfig"
+ 
++config ZTE_ZX279133_ETH
++	tristate "ZTE ZX279133 NPPT Ethernet support"
++	depends on OF && HAS_IOMEM && HAS_DMA
++	depends on BRIDGE || BRIDGE=n
++	depends on NET_SWITCHDEV
++	depends on COMMON_CLK_ZX279133
++	depends on PHY_ZX279133_PON_SERDES
++	depends on PCS_XPCS
++	select PAGE_POOL
++	select CRC32
++	help
++	  Enable support for the NPPT Ethernet controller and IDM packet DMA
++	  engine in the ZTE ZX279133 SoC. The driver provides phylink MAC/PCS
++	  integration, TX completion, page-pool RX, and the SR1010 WAN path.
++	  It also owns the shared packet-processing resources used by LAN.
++
++config ZTE_ZX279133_FNOFFLOAD
++	tristate "ZTE ZX279133 flowtable hardware offload"
++	depends on ZTE_ZX279133_ETH
++	depends on NF_FLOW_TABLE
++	default ZTE_ZX279133_ETH
++	help
++	  Optional rule translator for the NPPT npu driver. Without it the
++	  Ethernet driver continues to provide normal software networking.
++	  Reload nftables hardware flowtables after loading this module late.
++	  Software flowtables can operate independently of this module.
++
++config ZTE_ZX279133_LAN_CONDUIT
++	tristate "ZTE ZX279133 XMAC0 LAN conduit"
++	depends on ZTE_ZX279133_ETH
++	help
++	  Build the XMAC0 LAN conduit netdev as a child of the ZX279133
++	  NPPT controller. The conduit is used as a DSA CPU-facing netdev.
++	  Shared DMA and datapath ownership remains in the parent driver,
++	  which coordinates WAN and LAN lifecycle and queue accounting.
++
++config ZTE_ZX279133_RTL8372N
++	tristate "ZTE ZX279133 RTL8372N DSA switch driver"
++	depends on ZTE_ZX279133_ETH
++	select ZTE_ZX279133_LAN_CONDUIT
++	depends on PHY_ZX279133_UNI_SERDES
++	depends on PCS_XPCS
++	depends on NET_DSA
++	select NET_DSA_TAG_ZX279133_RTL8372N
++	help
++	  Build the RTL8372N DSA switch driver for the SR1010 LAN path. The
++	  driver owns the external switch reset, XMAC0/XPCS0/Uni-SerDes link,
++	  physical ports 4 through 7, and CPU port 8. It registers four DSA
++	  user ports through the dedicated ZX279133 LAN conduit.
++
++
++config ZTE_ZX279133_DIRECT_GE
++	tristate "ZTE SG351 Gigabit Ethernet port netdevs"
++	depends on OF && OF_MDIO && PHYLIB
++	help
++	  Driver for SG351 physical Gigabit Ethernet RJ45 ports (lan1, lan2, lan3)
++	  connected to internal SMAC controllers through the shared NPPT datapath.
++
++config ZTE_ZX279133_PON
++	tristate "ZTE ZX279133 native optical PON interface"
++	depends on ZTE_ZX279133_ETH && GPIOLIB
++	help
++	  Native ZX279133 optical PON netdev (pon), SerDes, GIC_SPI 6 PLOAM/PON_LP
++	  engine, and /dev/zte-pon UAPI character device.
++	  The NPPT parent supplies the shared Ethernet DMA datapath.
++
+ endif # NET_VENDOR_ZTE
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -4,3 +4,24 @@
+ #
+ 
+ obj-$(CONFIG_DINGHAI) += dinghai/
++
++# SPDX-License-Identifier: GPL-2.0
++
++obj-$(CONFIG_ZTE_ZX279133_ETH) += npu.o
++npu-y := zx279133-main.o zx279133-tm.o zx279133-np.o zx279133-idm.o \
++	       zx279133-mac.o zx279133-netdev.o zx279133-offload-api.o \
++	       zx279133-ptp.o
++
++npu-y += zx279133-host.o zx279133-native.o zx279133-meter.o zx279133-qos.o \
++	 zx279133-seddr.o
++
++obj-$(CONFIG_ZTE_ZX279133_LAN_CONDUIT) += zx279133-lan-conduit.o
++obj-$(CONFIG_ZTE_ZX279133_RTL8372N) += zx279133-rtl8372n.o
++
++obj-$(CONFIG_ZTE_ZX279133_FNOFFLOAD) += fnoffload.o
++fnoffload-y := zx279133-offload.o
++
++obj-$(CONFIG_ZTE_ZX279133_DIRECT_GE) += zx279133-ge.o
++
++obj-$(CONFIG_ZTE_ZX279133_PON) += npu-pon.o
++npu-pon-y := zx279133-pon.o

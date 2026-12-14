@@ -1,0 +1,193 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Reconcile Ethernet port LED UCI entries in /etc/config/system on every fresh
+# boot and sysupgrade (including when /etc/config/system is preserved).
+#
+# Why this is needed:
+# - /bin/config_generate skips LED generation whenever /etc/config/system is
+#   non-empty, leaving stale sysfs paths (e.g. green:lan* or PHY LEDs carried
+#   over from another board/older build) broken on boards with different LED
+#   classdevs (e.g. blue:lan1..4 on F7015TV3).
+# - Modular LED drivers (e.g. leds-zx279133-sr.ko) load during kmodloader in
+#   /etc/init.d/boot, after preinit 01_leds has already run.
+#
+# Runs once per install/sysupgrade after kmodloader and before /etc/init.d/led.
+
+[ -s /etc/config/system ] || exit 0
+
+. /lib/functions.sh
+. /usr/share/libubox/jshn.sh
+
+CHANGED=0
+STALE_SECS=""
+BOUND_SYSFS="
+"
+
+is_bound_sysfs() {
+	case "$BOUND_SYSFS" in
+	*"
+$1
+"*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+mark_bound_sysfs() {
+	[ -n "$1" ] || return 0
+	BOUND_SYSFS="${BOUND_SYSFS}$1
+"
+}
+
+has_mode_token() {
+	case " $1 " in
+	*" $2 "*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+has_speed_mode() {
+	case " $1 " in
+	*" link_"[0-9]*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+is_port_led_entry() {
+	local sysfs="$1"
+	local trigger="$2"
+	local dev="$3"
+
+	case "$sysfs" in
+	*:lan[1-4]|*:wan) return 0 ;;
+	esac
+
+	if [ "$trigger" = "netdev" ]; then
+		case "$dev" in
+		lan[1-4]) return 0 ;;
+		esac
+	fi
+
+	return 1
+}
+
+inspect_existing_led() {
+	local cfg="$1"
+	local sysfs trigger dev mode
+
+	config_get sysfs "$cfg" sysfs
+	config_get trigger "$cfg" trigger
+	config_get dev "$cfg" dev
+	config_get mode "$cfg" mode
+
+	[ -n "$sysfs" ] || return 0
+
+	if [ ! -e "/sys/class/leds/$sysfs" ]; then
+		if is_port_led_entry "$sysfs" "$trigger" "$dev"; then
+			STALE_SECS="$cfg ${STALE_SECS}"
+		fi
+		return 0
+	fi
+
+	mark_bound_sysfs "$sysfs"
+
+	# Repair mutually incompatible netdev mode combinations that kernel
+	# ledtrig-netdev rejects with -EINVAL.
+	if [ "$trigger" = "netdev" ]; then
+		if [ -e "/sys/class/leds/$sysfs/device/phy_id" ]; then
+			if has_mode_token "$mode" "link"; then
+				uci -q set "system.$cfg.mode=link_10 link_100 link_1000 link_2500 tx rx"
+				CHANGED=1
+			fi
+		elif has_mode_token "$mode" "link" && has_speed_mode "$mode"; then
+			uci -q set "system.$cfg.mode=link tx rx"
+			CHANGED=1
+		fi
+	fi
+}
+
+add_netdev_led() {
+	local key="$1"
+	local name="$2"
+	local sysfs="$3"
+	local dev="$4"
+	local mode="$5"
+	local sec="led_$key"
+
+	[ -n "$sysfs" ] && [ -e "/sys/class/leds/$sysfs" ] || return 0
+	is_bound_sysfs "$sysfs" && return 0
+
+	if [ -n "$(uci -q get "system.$sec")" ]; then
+		sec="$(uci -q add system led)" || return 0
+	else
+		uci -q set "system.$sec=led"
+	fi
+
+	uci -q batch <<-EOF
+		set system.$sec.name='$name'
+		set system.$sec.sysfs='$sysfs'
+		set system.$sec.trigger='netdev'
+		set system.$sec.dev='$dev'
+		set system.$sec.mode='$mode'
+	EOF
+
+	mark_bound_sysfs "$sysfs"
+	CHANGED=1
+}
+
+config_load system
+config_foreach inspect_existing_led led
+
+if [ -n "$STALE_SECS" ]; then
+	{
+		for sec in $STALE_SECS; do
+			printf 'delete system.%s\n' "$sec"
+		done
+	} | uci -q batch
+	CHANGED=1
+fi
+
+# 1. Reconcile authoritative netdev LEDs declared in /etc/board.json (01_leds).
+if [ -r /etc/board.json ]; then
+	json_init
+	if json_load_file /etc/board.json 2>/dev/null && json_is_a led object; then
+		json_get_keys led_keys led
+		json_select led
+		for key in $led_keys; do
+			json_select "$key"
+			type=""
+			name=""
+			sysfs=""
+			device=""
+			mode=""
+			json_get_vars type name sysfs device mode
+			json_select ..
+			[ "$type" = "netdev" ] || continue
+			[ -n "$mode" ] || mode="link tx rx"
+			[ -n "$name" ] || name="$key"
+			add_netdev_led "$key" "$name" "$sysfs" "$device" "$mode"
+		done
+		json_select ..
+	fi
+fi
+
+# 2. Discover any live *:lan1..4 LEDs probed after preinit (e.g. modular LED
+#    drivers loaded by kmodloader) that are not yet bound in /etc/config/system.
+for idx in 1 2 3 4; do
+	port="lan$idx"
+	for cand in /sys/class/leds/*:"$port"; do
+		[ -e "$cand" ] || continue
+		led_sysfs="${cand##*/}"
+		if [ -e "$cand/device/phy_id" ]; then
+			led_mode="link_10 link_100 link_1000 link_2500 tx rx"
+		else
+			led_mode="link tx rx"
+		fi
+		add_netdev_led "$port" "LAN$idx" "$led_sysfs" "$port" "$led_mode"
+		break
+	done
+done
+
+[ "$CHANGED" = "1" ] && uci -q commit system
+
+exit 0

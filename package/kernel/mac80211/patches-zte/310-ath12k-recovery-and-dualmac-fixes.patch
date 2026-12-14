@@ -1,0 +1,632 @@
+From: Fall Fall <fallfx@outlook.com>
+Subject: [PATCH] wifi: ath12k: Michael MIC, DT dual-MAC/CCA traits, RX DMA and recovery fixes
+
+Use the shared michael_mic(), support DT-gated dual-MAC AMSS fallback and
+2.4 GHz CCA threshold override, fix RX refill headroom/DMA direction, and
+harden WMI/MLO/AP-start state across firmware recovery.
+
+Signed-off-by: Fall Fall <fallfx@outlook.com>
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/wireless/ath/ath12k/Kconfig
++++ b/drivers/net/wireless/ath/ath12k/Kconfig
+@@ -3,7 +3,6 @@
+ 	tristate "Qualcomm Technologies Wi-Fi 7 support (ath12k)"
+ 	depends on m
+ 	depends on MAC80211 && HAS_DMA && PCI
+-	depends on CRYPTO_MICHAEL_MIC
+ 	select QCOM_QMI_HELPERS
+ 	select MHI_BUS
+ 	select QRTR
+--- a/drivers/net/wireless/ath/ath12k/ce.c
++++ b/drivers/net/wireless/ath/ath12k/ce.c
+@@ -734,6 +734,9 @@
+ 	u8 byte_swap_data = 0;
+ 	int num_used;
+ 
++	if (test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))
++		return -ESHUTDOWN;
++
+ 	/* Check if some entries could be regained by handling tx completion if
+ 	 * the CE has interrupts disabled and the used entries is more than the
+ 	 * defined usage threshold.
+@@ -756,9 +759,6 @@
+ 			ath12k_ce_poll_send_completed(ab, pipe->pipe_num);
+ 	}
+ 
+-	if (test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))
+-		return -ESHUTDOWN;
+-
+ 	spin_lock_bh(&ab->ce.ce_lock);
+ 
+ 	write_index = pipe->src_ring->write_index;
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -976,6 +976,7 @@
+ 		goto err_reo_cleanup;
+ 	}
+ 
++	set_bit(ATH12K_FLAG_WMI_READY, &ab->dev_flags);
+ 	/* put hardware to DBS mode */
+ 	if (ab->hw_params->single_pdev_only) {
+ 		ret = ath12k_wmi_set_hw_mode(ab, WMI_HOST_HW_MODE_DBS);
+@@ -1146,8 +1147,12 @@
+ 
+ 	lockdep_assert_held(&ag->mutex);
+ 
+-	if (test_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags))
++	if (test_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags)) {
++		ret = ath12k_core_mlo_setup(ag);
++		if (ret)
++			return ret;
+ 		goto core_pdev_create;
++	}
+ 
+ 	ret = ath12k_mac_allocate(ag);
+ 	if (WARN_ON(ret))
+@@ -1327,6 +1332,7 @@
+ 		goto err_firmware_stop;
+ 	}
+ 
++	clear_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+ 	mutex_lock(&ag->mutex);
+ 	mutex_lock(&ab->core_lock);
+ 
+@@ -1399,8 +1405,6 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	clear_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+-
+ 	ret = ath12k_core_qmi_firmware_ready(ab);
+ 	if (ret)
+ 		goto err_hal_srng_deinit;
+@@ -1482,6 +1486,7 @@
+ 	struct ath12k_hw *ah;
+ 	int i, j;
+ 
++	clear_bit(ATH12K_FLAG_WMI_READY, &ab->dev_flags);
+ 	spin_lock_bh(&ab->base_lock);
+ 	ab->stats.fw_crash_counter++;
+ 	spin_unlock_bh(&ab->base_lock);
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -135,6 +135,7 @@
+ 
+ struct ath12k_skb_rxcb {
+ 	dma_addr_t paddr;
++	bool reinjected;
+ 	bool is_first_msdu;
+ 	bool is_last_msdu;
+ 	bool is_continuation;
+@@ -279,6 +280,7 @@
+ 	ATH12K_FLAG_QMI_FW_READY_COMPLETE,
+ 	ATH12K_FLAG_FTM_SEGMENTED,
+ 	ATH12K_FLAG_FIXED_MEM_REGION,
++	ATH12K_FLAG_WMI_READY,
+ };
+ 
+ struct ath12k_tx_conf {
+--- a/drivers/net/wireless/ath/ath12k/debugfs.c
++++ b/drivers/net/wireless/ath/ath12k/debugfs.c
+@@ -9,6 +9,7 @@
+ #include "debug.h"
+ #include "debugfs.h"
+ #include "debugfs_htt_stats.h"
++#include "coredump.h"
+ 
+ static ssize_t ath12k_write_simulate_radar(struct file *file,
+ 					   const char __user *user_buf,
+@@ -39,7 +40,8 @@
+ {
+ 	const char buf[] =
+ 		"To simulate firmware crash write one of the keywords to this file:\n"
+-		"`assert` - send WMI_FORCE_FW_HANG_CMDID to firmware to cause assert.\n";
++		"`assert` - send WMI_FORCE_FW_HANG_CMDID to firmware to cause assert.\n"
++		"`dump` - collect the current firmware crash dump.\n";
+ 
+ 	return simple_read_from_buffer(user_buf, count, ppos, buf, strlen(buf));
+ }
+@@ -78,6 +80,13 @@
+ 	if (!ar)
+ 		return -ENETDOWN;
+ 
++	if (!strcmp(buf, "dump")) {
++		if (!IS_ENABLED(CPTCFG_ATH12K_COREDUMP))
++			return -EOPNOTSUPP;
++		flush_work(&ab->reset_work);
++		ath12k_coredump_collect(ab);
++		return count;
++	}
+ 	if (!strcmp(buf, "assert")) {
+ 		ath12k_info(ab, "simulating firmware assert crash\n");
+ 		ret = ath12k_wmi_force_fw_hang_cmd(ar,
+--- a/drivers/net/wireless/ath/ath12k/dp.c
++++ b/drivers/net/wireless/ath/ath12k/dp.c
+@@ -4,7 +4,6 @@
+  * Copyright (c) 2021-2025 Qualcomm Innovation Center, Inc. All rights reserved.
+  */
+ 
+-#include <crypto/hash.h>
+ #include "core.h"
+ #include "dp_tx.h"
+ #include "hal_tx.h"
+@@ -47,7 +46,6 @@
+ 	}
+ 
+ 	ath12k_dp_rx_peer_tid_cleanup(ar, peer);
+-	crypto_free_shash(peer->tfm_mmic);
+ 	peer->dp_setup_done = false;
+ 	spin_unlock_bh(&ab->base_lock);
+ }
+@@ -1176,14 +1174,10 @@
+ 					continue;
+ 				}
+ 
+-				skb = desc_info[j].skb;
++				skb = ath12k_dp_rx_take_buffer(ab, &desc_info[j]);
+ 				if (!skb)
+ 					continue;
+ 
+-				dma_unmap_single(ab->dev,
+-						 ATH12K_SKB_RXCB(skb)->paddr,
+-						 skb->len + skb_tailroom(skb),
+-						 DMA_FROM_DEVICE);
+ 				dev_kfree_skb_any(skb);
+ 			}
+ 
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -4,10 +4,10 @@
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ 
++#include <linux/fips.h>
+ #include <linux/ieee80211.h>
+ #include <linux/kernel.h>
+ #include <linux/skbuff.h>
+-#include <crypto/hash.h>
+ #include "core.h"
+ #include "debug.h"
+ #include "hal_desc.h"
+@@ -304,6 +304,20 @@
+ 	spin_unlock_bh(&dp->rx_desc_lock);
+ }
+ 
++struct sk_buff *ath12k_dp_rx_take_buffer(struct ath12k_base *ab,
++					struct ath12k_rx_desc_info *desc)
++{
++	struct sk_buff *skb = xchg(&desc->skb, NULL);
++	struct ath12k_skb_rxcb *rxcb;
++
++	if (!skb)
++		return NULL;
++	rxcb = ATH12K_SKB_RXCB(skb);
++	dma_unmap_single(ab->dev, rxcb->paddr, skb->len + skb_tailroom(skb),
++			 rxcb->reinjected ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
++	return skb;
++}
++
+ /* Returns number of Rx buffers replenished */
+ int ath12k_dp_rx_bufs_replenish(struct ath12k_base *ab,
+ 				struct dp_rxdma_ring *rx_ring,
+@@ -357,9 +371,9 @@
+ 
+ 		if (!IS_ALIGNED((unsigned long)skb->data,
+ 				DP_RX_BUFFER_ALIGN_SIZE)) {
+-			skb_pull(skb,
+-				 PTR_ALIGN(skb->data, DP_RX_BUFFER_ALIGN_SIZE) -
+-				 skb->data);
++			skb_reserve(skb,
++				    PTR_ALIGN(skb->data, DP_RX_BUFFER_ALIGN_SIZE) -
++				    skb->data);
+ 		}
+ 
+ 		paddr = dma_map_single(ab->dev, skb->data,
+@@ -374,7 +388,6 @@
+ 		if (!rx_desc)
+ 			goto fail_dma_unmap;
+ 
+-		rx_desc->skb = skb;
+ 		cookie = rx_desc->cookie;
+ 
+ 		desc = ath12k_hal_srng_src_get_next_entry(ab, srng);
+@@ -383,6 +396,8 @@
+ 
+ 		list_del(&rx_desc->list);
+ 		ATH12K_SKB_RXCB(skb)->paddr = paddr;
++		ATH12K_SKB_RXCB(skb)->reinjected = false;
++		rx_desc->skb = skb;
+ 
+ 		num_remain--;
+ 
+@@ -2977,14 +2992,9 @@
+ 
+ 		device_id = hw_links[hw_link_id].device_id;
+ 		partner_ab = ath12k_ag_to_ab(ag, device_id);
+-		if (unlikely(!partner_ab)) {
+-			if (desc_info->skb) {
+-				dev_kfree_skb_any(desc_info->skb);
+-				desc_info->skb = NULL;
+-			}
+-
++		/* A removed partner's pool is reclaimed by its own CC cleanup. */
++		if (unlikely(!partner_ab))
+ 			continue;
+-		}
+ 
+ 		/* retry manual desc retrieval */
+ 		if (!desc_info) {
+@@ -2999,15 +3009,13 @@
+ 		if (desc_info->magic != ATH12K_DP_RX_DESC_MAGIC)
+ 			ath12k_warn(ab, "Check HW CC implementation");
+ 
+-		msdu = desc_info->skb;
+-		desc_info->skb = NULL;
++		msdu = ath12k_dp_rx_take_buffer(partner_ab, desc_info);
++		if (unlikely(!msdu))
++			continue;
+ 
+ 		list_add_tail(&desc_info->list, &rx_desc_used_list[device_id]);
+ 
+ 		rxcb = ATH12K_SKB_RXCB(msdu);
+-		dma_unmap_single(partner_ab->dev, rxcb->paddr,
+-				 msdu->len + skb_tailroom(msdu),
+-				 DMA_FROM_DEVICE);
+ 
+ 		num_buffs_reaped[device_id]++;
+ 		ab->device_stats.reo_rx[ring_id][ab->device_id]++;
+@@ -3104,28 +3112,26 @@
+ int ath12k_dp_rx_peer_frag_setup(struct ath12k *ar, const u8 *peer_mac, int vdev_id)
+ {
+ 	struct ath12k_base *ab = ar->ab;
+-	struct crypto_shash *tfm;
+ 	struct ath12k_peer *peer;
+ 	struct ath12k_dp_rx_tid *rx_tid;
+ 	int i;
+ 
+-	tfm = crypto_alloc_shash("michael_mic", 0, 0);
+-	if (IS_ERR(tfm))
+-		return PTR_ERR(tfm);
++	if (fips_enabled) {
++		ath12k_warn(ab, "This driver is disabled due to FIPS\n");
++		return -ENOENT;
++	}
+ 
+ 	spin_lock_bh(&ab->base_lock);
+ 
+ 	peer = ath12k_peer_find(ab, vdev_id, peer_mac);
+ 	if (!peer) {
+ 		spin_unlock_bh(&ab->base_lock);
+-		crypto_free_shash(tfm);
+ 		ath12k_warn(ab, "failed to find the peer to set up fragment info\n");
+ 		return -ENOENT;
+ 	}
+ 
+ 	if (!peer->primary_link) {
+ 		spin_unlock_bh(&ab->base_lock);
+-		crypto_free_shash(tfm);
+ 		return 0;
+ 	}
+ 
+@@ -3136,54 +3142,12 @@
+ 		skb_queue_head_init(&rx_tid->rx_frags);
+ 	}
+ 
+-	peer->tfm_mmic = tfm;
+ 	peer->dp_setup_done = true;
+ 	spin_unlock_bh(&ab->base_lock);
+ 
+ 	return 0;
+ }
+ 
+-static int ath12k_dp_rx_h_michael_mic(struct crypto_shash *tfm, u8 *key,
+-				      struct ieee80211_hdr *hdr, u8 *data,
+-				      size_t data_len, u8 *mic)
+-{
+-	SHASH_DESC_ON_STACK(desc, tfm);
+-	u8 mic_hdr[16] = {};
+-	u8 tid = 0;
+-	int ret;
+-
+-	if (!tfm)
+-		return -EINVAL;
+-
+-	desc->tfm = tfm;
+-
+-	ret = crypto_shash_setkey(tfm, key, 8);
+-	if (ret)
+-		goto out;
+-
+-	ret = crypto_shash_init(desc);
+-	if (ret)
+-		goto out;
+-
+-	/* TKIP MIC header */
+-	memcpy(mic_hdr, ieee80211_get_DA(hdr), ETH_ALEN);
+-	memcpy(mic_hdr + ETH_ALEN, ieee80211_get_SA(hdr), ETH_ALEN);
+-	if (ieee80211_is_data_qos(hdr->frame_control))
+-		tid = ieee80211_get_tid(hdr);
+-	mic_hdr[12] = tid;
+-
+-	ret = crypto_shash_update(desc, mic_hdr, 16);
+-	if (ret)
+-		goto out;
+-	ret = crypto_shash_update(desc, data, data_len);
+-	if (ret)
+-		goto out;
+-	ret = crypto_shash_final(desc, mic);
+-out:
+-	shash_desc_zero(desc);
+-	return ret;
+-}
+-
+ static int ath12k_dp_rx_h_verify_tkip_mic(struct ath12k *ar, struct ath12k_peer *peer,
+ 					  struct sk_buff *msdu)
+ {
+@@ -3194,7 +3158,7 @@
+ 	struct ieee80211_hdr *hdr;
+ 	struct ath12k_dp_rx_info rx_info;
+ 	u8 mic[IEEE80211_CCMP_MIC_LEN];
+-	int head_len, tail_len, ret;
++	int head_len, tail_len;
+ 	size_t data_len;
+ 	u32 hdr_len, hal_rx_desc_sz = ar->ab->hal.hal_desc_sz;
+ 	u8 *key, *data;
+@@ -3222,8 +3186,8 @@
+ 	data_len = msdu->len - head_len - tail_len;
+ 	key = &key_conf->key[NL80211_TKIP_DATA_OFFSET_RX_MIC_KEY];
+ 
+-	ret = ath12k_dp_rx_h_michael_mic(peer->tfm_mmic, key, hdr, data, data_len, mic);
+-	if (ret || memcmp(mic, data + data_len, IEEE80211_CCMP_MIC_LEN))
++	michael_mic(key, hdr, data, data_len, mic);
++	if (memcmp(mic, data + data_len, IEEE80211_CCMP_MIC_LEN))
+ 		goto mic_fail;
+ 
+ 	return 0;
+@@ -3415,14 +3379,14 @@
+ 		goto err_unmap_dma;
+ 	}
+ 
++	ATH12K_SKB_RXCB(defrag_skb)->paddr = buf_paddr;
++	ATH12K_SKB_RXCB(defrag_skb)->reinjected = true;
+ 	desc_info->skb = defrag_skb;
+ 	desc_info->in_use = true;
+ 
+ 	list_del(&desc_info->list);
+ 	spin_unlock_bh(&dp->rx_desc_lock);
+ 
+-	ATH12K_SKB_RXCB(defrag_skb)->paddr = buf_paddr;
+-
+ 	ath12k_hal_rx_buf_addr_info_set(&msdu0->buf_addr_info, buf_paddr,
+ 					desc_info->cookie,
+ 					HAL_RX_BUF_RBM_SW3_BM);
+@@ -3709,7 +3673,6 @@
+ {
+ 	struct ath12k_base *ab = ar->ab;
+ 	struct sk_buff *msdu;
+-	struct ath12k_skb_rxcb *rxcb;
+ 	struct hal_rx_desc *rx_desc;
+ 	u16 msdu_len;
+ 	u32 hal_rx_desc_sz = ab->hal.hal_desc_sz;
+@@ -3733,16 +3696,12 @@
+ 	if (desc_info->magic != ATH12K_DP_RX_DESC_MAGIC)
+ 		ath12k_warn(ab, " RX Exception, Check HW CC implementation");
+ 
+-	msdu = desc_info->skb;
+-	desc_info->skb = NULL;
++	msdu = ath12k_dp_rx_take_buffer(ab, desc_info);
++	if (unlikely(!msdu))
++		return -ENOENT;
+ 
+ 	list_add_tail(&desc_info->list, used_list);
+ 
+-	rxcb = ATH12K_SKB_RXCB(msdu);
+-	dma_unmap_single(ar->ab->dev, rxcb->paddr,
+-			 msdu->len + skb_tailroom(msdu),
+-			 DMA_FROM_DEVICE);
+-
+ 	if (drop) {
+ 		dev_kfree_skb_any(msdu);
+ 		return 0;
+@@ -3786,7 +3745,6 @@
+ 					struct hal_reo_dest_ring *desc)
+ {
+ 	struct ath12k_rx_desc_info *desc_info;
+-	struct ath12k_skb_rxcb *rxcb;
+ 	struct sk_buff *msdu;
+ 	u64 desc_va;
+ 
+@@ -3812,12 +3770,10 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	msdu = desc_info->skb;
+-	desc_info->skb = NULL;
++	msdu = ath12k_dp_rx_take_buffer(ab, desc_info);
++	if (unlikely(!msdu))
++		return -ENOENT;
+ 	list_add_tail(&desc_info->list, list);
+-	rxcb = ATH12K_SKB_RXCB(msdu);
+-	dma_unmap_single(ab->dev, rxcb->paddr, msdu->len + skb_tailroom(msdu),
+-			 DMA_FROM_DEVICE);
+ 	dev_kfree_skb_any(msdu);
+ 
+ 	return 0;
+@@ -4267,14 +4223,9 @@
+ 		if (desc_info->magic != ATH12K_DP_RX_DESC_MAGIC)
+ 			ath12k_warn(ab, "WBM RX err, Check HW CC implementation");
+ 
+-		msdu = desc_info->skb;
+-		desc_info->skb = NULL;
+-
+ 		device_id = desc_info->device_id;
+ 		partner_ab = ath12k_ag_to_ab(ag, device_id);
+ 		if (unlikely(!partner_ab)) {
+-			dev_kfree_skb_any(msdu);
+-
+ 			/* In any case continuation bit is set
+ 			 * in the previous record, cleanup scatter_msdu_list
+ 			 */
+@@ -4282,12 +4233,11 @@
+ 			continue;
+ 		}
+ 
++		msdu = ath12k_dp_rx_take_buffer(partner_ab, desc_info);
++		if (unlikely(!msdu))
++			continue;
+ 		list_add_tail(&desc_info->list, &rx_desc_used_list[device_id]);
+-
+ 		rxcb = ATH12K_SKB_RXCB(msdu);
+-		dma_unmap_single(partner_ab->dev, rxcb->paddr,
+-				 msdu->len + skb_tailroom(msdu),
+-				 DMA_FROM_DEVICE);
+ 
+ 		num_buffs_reaped[device_id]++;
+ 		total_num_buffs_reaped++;
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.h
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.h
+@@ -12,6 +12,9 @@
+ 
+ #define DP_MAX_NWIFI_HDR_LEN	30
+ 
++struct sk_buff *ath12k_dp_rx_take_buffer(struct ath12k_base *ab,
++					struct ath12k_rx_desc_info *desc);
++
+ struct ath12k_dp_rx_tid {
+ 	u8 tid;
+ 	u32 ba_win_sz;
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -7,6 +7,7 @@
+ #include <net/mac80211.h>
+ #include <net/cfg80211.h>
+ #include <linux/etherdevice.h>
++#include <linux/of.h>
+ 
+ #include "mac.h"
+ #include "core.h"
+@@ -9100,6 +9101,28 @@
+ 		goto err;
+ 	}
+ 
++	if (pdev->cap.supported_bands == WMI_HOST_WLAN_2GHZ_CAP &&
++	    ab->fw_mode == ATH12K_FIRMWARE_MODE_NORMAL && ab->dev->of_node) {
++		s32 cca_threshold;
++
++		if (!of_property_read_s32(ab->dev->of_node,
++					  "qcom,ath12k-2ghz-cca-threshold",
++					  &cca_threshold)) {
++			ret = ath12k_wmi_pdev_set_param(ar,
++							WMI_PDEV_PARAM_CCA_THRESHOLD,
++							(u32)cca_threshold,
++							pdev->pdev_id);
++			if (ret)
++				ath12k_warn(ab,
++					    "pdev %u: failed to set DT 2.4 GHz CCA threshold %d: %d\n",
++					    pdev->pdev_id, cca_threshold, ret);
++			else
++				ath12k_info(ab,
++					    "pdev %u: applied DT 2.4 GHz CCA threshold %d\n",
++					    pdev->pdev_id, cca_threshold);
++		}
++	}
++
+ 	ar->num_started_vdevs = 0;
+ 	ar->num_created_vdevs = 0;
+ 	ar->num_peers = 0;
+@@ -10626,9 +10649,16 @@
+ 	}
+ 
+ 	if (ahvif->vdev_type == WMI_VDEV_TYPE_AP) {
+-		arg.ssid = ahvif->u.ap.ssid;
+-		arg.ssid_len = ahvif->u.ap.ssid_len;
+-		arg.hidden_ssid = ahvif->u.ap.hidden_ssid;
++		arg.dtim_period = link_conf->dtim_period;
++		arg.bcn_intval = link_conf->beacon_int;
++		arg.ssid = ahvif->vif->cfg.ssid;
++		arg.ssid_len = ahvif->vif->cfg.ssid_len;
++		arg.hidden_ssid = link_conf->hidden_ssid;
++		ath12k_dbg(ab, ATH12K_DBG_MAC,
++			   "mac AP start beacon %u dtim %u ssid_len %u cached %u/%u/%u\n",
++			   arg.bcn_intval, arg.dtim_period, arg.ssid_len,
++			   arvif->beacon_interval, arvif->dtim_period,
++			   ahvif->u.ap.ssid_len);
+ 
+ 		/* For now allow DFS for AP mode */
+ 		arg.chan_radar = !!(chandef->chan->flags & IEEE80211_CHAN_RADAR);
+@@ -14381,7 +14411,6 @@
+ 		if (!ab)
+ 			continue;
+ 
+-		ath12k_debugfs_pdev_create(ab);
+ 		ath12k_mac_set_device_defaults(ab);
+ 		total_radio += ab->num_radios;
+ 	}
+--- a/drivers/net/wireless/ath/ath12k/mhi.c
++++ b/drivers/net/wireless/ath/ath12k/mhi.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/msi.h>
++#include <linux/of.h>
+ #include <linux/pci.h>
+ #include <linux/firmware.h>
+ 
+@@ -337,6 +338,15 @@
+ 		if (!board_id || (board_id == OTP_INVALID_BOARD_ID)) {
+ 			ath12k_dbg(ab, ATH12K_DBG_BOOT,
+ 				   "failed to read board id\n");
++			if (of_property_read_bool(ab->dev->of_node,
++						  "qcom,ath12k-dualmac-fallback") ||
++			    of_property_read_bool(ab->dev->of_node,
++						  "qcom,dual-mac-fallback")) {
++				dualmac = true;
++				ath12k_info(ab,
++					    "invalid OTP board id 0x%x, using DT dual-MAC fallback\n",
++					    board_id);
++			}
+ 		} else if (board_id & OTP_VALID_DUALMAC_BOARD_ID_MASK) {
+ 			dualmac = true;
+ 			ath12k_dbg(ab, ATH12K_DBG_BOOT,
+@@ -633,6 +643,8 @@
+ 	 */
+ 	if (is_suspend)
+ 		ath12k_mhi_set_state(ab_pci, ATH12K_MHI_POWER_OFF_KEEP_DEV);
++	else if (test_bit(ATH12K_FLAG_QMI_FAIL, &ab_pci->ab->dev_flags))
++		ath12k_mhi_set_state(ab_pci, ATH12K_MHI_FORCE_POWER_OFF);
+ 	else
+ 		ath12k_mhi_set_state(ab_pci, ATH12K_MHI_POWER_OFF);
+ 
+--- a/drivers/net/wireless/ath/ath12k/peer.h
++++ b/drivers/net/wireless/ath/ath12k/peer.h
+@@ -38,7 +38,6 @@
+ 	/* Info used in MMIC verification of
+ 	 * RX fragments
+ 	 */
+-	struct crypto_shash *tfm_mmic;
+ 	u8 mcast_keyidx;
+ 	u8 ucast_keyidx;
+ 	u16 sec_type;
+--- a/drivers/net/wireless/ath/ath12k/wmi.c
++++ b/drivers/net/wireless/ath/ath12k/wmi.c
+@@ -410,6 +410,11 @@
+ 	struct wmi_cmd_hdr *cmd_hdr;
+ 	int ret;
+ 
++	if (test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) ||
++	    (cmd_id != WMI_INIT_CMDID &&
++	     !test_bit(ATH12K_FLAG_WMI_READY, &ab->dev_flags)))
++		return -ESHUTDOWN;
++
+ 	if (!skb_push(skb, sizeof(struct wmi_cmd_hdr)))
+ 		return -ENOMEM;
+ 
+@@ -10156,6 +10161,7 @@
+ {
+ 	int i;
+ 
++	clear_bit(ATH12K_FLAG_WMI_READY, &ab->dev_flags);
+ 	/* TODO: Deinit wmi resource specific to SOC as required */
+ 
+ 	for (i = 0; i < ab->htc.wmi_ep_count; i++)

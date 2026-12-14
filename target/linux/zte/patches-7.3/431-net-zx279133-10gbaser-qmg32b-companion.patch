@@ -1,0 +1,1481 @@
+From: ZWRT Maintainers <maintainers@zwrt.local>
+Subject: [PATCH] net: zte: add DT-gated 10GBASE-R, QMG 32B early partition, and UNI57 companion offload (D-19/D-20)
+
+Add clean DT-gated support on mcode_intel.bin for:
+- Primary XMAC0 10GBASE-R with explicit XPCS LPOWER toggle and UNI SerDes
+  restart around XMAC reset for companion ports.
+- QMG 32-byte extended WOE descriptor early partition gated by
+  `zte,woe-ext-desc-32b`.
+- Companion switch 4-byte 0x0703 tagging, SSCH port-4 2.2 Gb/s pacing,
+  SDT 0x34 tag map, SPA attr-13 TPID retention, UNI57 host/L2BR mapping,
+  and mcode_intel.bin D-19 (PC 7764..7767, hook PC 590) / D-20 (PC 7796..7843,
+  hooks PC 344 & 921, Stub C PC 7840) PPU trampolines gated by
+  `zte,companion-port`.
+- Optional companion 0x0701 OMCI management netdev (`mini-olt`) gated by
+  `zte,companion-miniolt` or `companion_miniolt_netdev=1`.
+
+Boards without these DT properties see zero behavioral or ERAM/PPU change.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -77,6 +77,11 @@
+ #define ZX279133_LAN_MAX_MTU		(ZX279133_MAX_MTU + VLAN_HLEN)
+ #define ZX279133_TX_RECLAIM_DELAY_MS	10
+ #define ZX279133_MAX_PHYS_PORTS		4
++#define ZX279133_ZX201_TAG_LEN		4
++#define ZX279133_ZX201_TAG_TPID		0x0703U
++#define ZX279133_ZX201_OMCI_TPID	0x0701U
++#define ZX279133_ZX201_UNI_PORT		57U
++#define ZX279133_ZX201_RJ45_RX_PORT	58U
+ #define ZX279133_DATAPATH_USER_WAN	BIT(0)
+ #define ZX279133_DATAPATH_USER_LAN	BIT(1)
+ #define ZX279133_DATAPATH_USER_PORT(p)	BIT(2 + (p))
+@@ -1006,6 +1011,10 @@
+ 	bool is_zx279132;
+ 	bool has_pon_port;
+ 	bool multi_port_mode;
++	bool woe_ext_desc_32b;
++	bool zx201_tagging;
++	bool companion_miniolt;
++	struct net_device __rcu *miniolt_ndev;
+ 	u8 primary_xmac_index;
+ 	u8 primary_hw_port;
+ 	struct zx279133_phys_port phys_ports[ZX279133_MAX_PHYS_PORTS];
+@@ -1340,6 +1349,17 @@
+ 	return eth->primary_hw_port == 6 ? 0U : 6U;
+ }
+ 
++static inline void zx279133_vlan_board_words(const struct zx279133_eth *eth,
++					     u32 words[ZX279133_SMMU0_WORDS])
++{
++	words[0] = 0xffc00000U;
++	words[1] = 0x0000ffffU;
++	words[2] = 0xffffffffU;
++	words[3] = 0x00003fffU;
++	if (eth && eth->zx201_tagging)
++		words[0] |= 0x000c0000U;
++}
++
+ static inline bool zx279133_is_pon_hw_port(const struct zx279133_eth *eth,
+ 					   u8 hw_port)
+ {
+@@ -1630,6 +1650,7 @@
+ 				    unsigned int smac_idx);
+ void zx279133_xmac_stats_work(struct work_struct *work);
+ 
++u32 zx279133_ssch_companion_fill(struct zx279133_eth *eth);
+ int zx279133_hardware_prepare(struct zx279133_eth *eth);
+ int zx279133_vlan_config_sync(struct zx279133_eth *eth,
+ 			      const unsigned long *vids);
+@@ -1638,6 +1659,8 @@
+ 			    u16 vid, bool add);
+ void zx279133_hardware_unprepare(struct zx279133_eth *eth);
+ void zx279133_shutdown(struct zx279133_eth *eth);
++void zx279133_miniolt_update_carrier(struct zx279133_eth *eth);
++int zx279133_miniolt_register(struct zx279133_eth *eth);
+ extern const struct ethtool_ops zx279133_ethtool_ops;
+ extern const struct net_device_ops zx279133_netdev_ops;
+ extern const struct zx279133_lan_service_ops zx279133_lan_service_ops;
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -1601,6 +1601,13 @@
+ 			eth->primary_hw_port = 6;
+ 		}
+ 	}
++	eth->woe_ext_desc_32b = !eth->is_zx279132 &&
++		of_property_read_bool(dev->of_node, "zte,woe-ext-desc-32b");
++	eth->zx201_tagging = !eth->is_zx279132 && eth->multi_port_mode &&
++		eth->primary_hw_port == 5 &&
++		of_property_read_bool(dev->of_node, "zte,companion-port");
++	eth->companion_miniolt = eth->zx201_tagging &&
++		of_property_read_bool(dev->of_node, "zte,companion-miniolt");
+ 	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++)
+ 		zx279133_netdev_stats_init(&eth->phys_ports[i].stats);
+ 	zx279133_netdev_stats_init(&eth->pon_stats);
+@@ -1931,6 +1938,11 @@
+ 	eth->phylink_config.mac_capabilities =
+ 		MAC_2500FD | MAC_1000FD |
+ 		MAC_100 | MAC_10;
++	if (eth->host_interface == PHY_INTERFACE_MODE_10GBASER) {
++		eth->phylink_config.mac_capabilities |= MAC_10000FD;
++		__set_bit(PHY_INTERFACE_MODE_10GBASER,
++			  eth->phylink_config.supported_interfaces);
++	}
+ 	__set_bit(PHY_INTERFACE_MODE_2500BASEX,
+ 		  eth->phylink_config.supported_interfaces);
+ 	__set_bit(PHY_INTERFACE_MODE_SGMII,
+@@ -2022,9 +2034,13 @@
+ 	ndev->vlan_features |= NETIF_F_RXCSUM;
+ 	ndev->hw_features |= NETIF_F_RXHASH;
+ 	ndev->features |= NETIF_F_RXHASH;
+-	ndev->xdp_features = NETDEV_XDP_ACT_BASIC | NETDEV_XDP_ACT_REDIRECT |
+-			     NETDEV_XDP_ACT_NDO_XMIT |
+-			     NETDEV_XDP_ACT_XSK_ZEROCOPY;
++	if (eth->zx201_tagging)
++		ndev->xdp_features = 0;
++	else
++		ndev->xdp_features = NETDEV_XDP_ACT_BASIC |
++				     NETDEV_XDP_ACT_REDIRECT |
++				     NETDEV_XDP_ACT_NDO_XMIT |
++				     NETDEV_XDP_ACT_XSK_ZEROCOPY;
+ 	ndev->min_mtu = ETH_MIN_MTU;
+ 	ndev->max_mtu = ZX279133_MAX_MTU;
+ 	ret = of_get_ethdev_address(dev->of_node, ndev);
+@@ -2189,6 +2205,11 @@
+ 		return dev_err_probe(dev, ret,
+ 				     "failed to populate LAN child devices\n");
+ 
++	ret = zx279133_miniolt_register(eth);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "failed to register companion mini-OLT netdev\n");
++
+ 	/* An active child datapath owns its own independent clock reference. */
+ 	devm_release_action(dev, zx279133_probe_clocks_disable, eth);
+ 	dev_info(dev, "WAN netdev and LAN child devices registered\n");
+--- a/drivers/net/ethernet/zte/zx279133-mac.c
++++ b/drivers/net/ethernet/zte/zx279133-mac.c
+@@ -45,7 +45,8 @@
+ 	struct zx279133_eth *eth = container_of(config, struct zx279133_eth,
+ 					       phylink_config);
+ 
+-	if (interface != PHY_INTERFACE_MODE_2500BASEX &&
++	if (interface != PHY_INTERFACE_MODE_10GBASER &&
++	    interface != PHY_INTERFACE_MODE_2500BASEX &&
+ 	    interface != PHY_INTERFACE_MODE_SGMII)
+ 		return ERR_PTR(-EOPNOTSUPP);
+ 
+@@ -377,7 +378,8 @@
+ 
+ 	if (!eth->hardware_prepared || eth->serdes_interface == interface)
+ 		return 0;
+-	if (interface != PHY_INTERFACE_MODE_2500BASEX &&
++	if (interface != PHY_INTERFACE_MODE_10GBASER &&
++	    interface != PHY_INTERFACE_MODE_2500BASEX &&
+ 	    interface != PHY_INTERFACE_MODE_SGMII)
+ 		return -EOPNOTSUPP;
+ 
+@@ -425,7 +427,8 @@
+ 			       const struct phylink_link_state *state)
+ {
+ 	/* XMAC1 is programmed by mac_link_up() once link parameters resolve. */
+-	if (state->interface != PHY_INTERFACE_MODE_2500BASEX &&
++	if (state->interface != PHY_INTERFACE_MODE_10GBASER &&
++	    state->interface != PHY_INTERFACE_MODE_2500BASEX &&
+ 	    state->interface != PHY_INTERFACE_MODE_SGMII)
+ 		return;
+ }
+@@ -528,27 +531,67 @@
+ 		zx279133_xmac_stats_start(eth);
+ }
+ 
+-static int zx279133_xmac_2500basex_init(struct zx279133_eth *eth)
++static int zx279133_xpcs_10gbaser_quirk(struct zx279133_eth *eth)
+ {
++	int control;
++	int ret;
++
++	ret = zx279133_xpcs_write(eth, MDIO_MMD_PCS, MDIO_CTRL2, 0);
++	if (ret)
++		return ret;
++	control = zx279133_xpcs_read(eth, MDIO_MMD_PCS, MDIO_CTRL1);
++	if (control < 0)
++		return control;
++	ret = zx279133_xpcs_write(eth, MDIO_MMD_PCS, MDIO_CTRL1,
++				   control | MDIO_CTRL1_LPOWER);
++	if (ret)
++		return ret;
++	usleep_range(1000, 1100);
++	return zx279133_xpcs_write(eth, MDIO_MMD_PCS, MDIO_CTRL1,
++				   control & ~MDIO_CTRL1_LPOWER);
++}
++
++static int zx279133_xmac_baser_init(struct zx279133_eth *eth,
++				    phy_interface_t interface)
++{
++	bool restart_uni = eth->zx201_tagging &&
++			   interface == PHY_INTERFACE_MODE_10GBASER;
+ 	u32 gate, value;
+ 	int ret;
+ 
+-	/* xmac_init_by_work_mode(4): reset/configure, then publish SOPC. */
++	/* xmac_init_by_work_mode(1/4): reset/configure, then publish SOPC. */
+ 	zx279133_xmac_set_enabled(eth, false);
+ 	writel(0, eth->base + zx279133_xmac_sopc_send_reg(eth));
+ 
+ 	ret = zx279133_xpcs_init(eth);
+ 	if (ret)
+ 		return ret;
++	if (restart_uni) {
++		ret = phy_power_off(eth->serdes);
++		if (ret)
++			return ret;
++		eth->serdes_powered = false;
++	}
+ 	zx279133_xmac_reset(eth);
+-	ret = zx279133_xpcs_2500basex_quirk(eth);
++	if (restart_uni) {
++		ret = phy_power_on(eth->serdes);
++		if (ret)
++			return ret;
++		eth->serdes_powered = true;
++		usleep_range(2000, 2500);
++	}
++	if (interface == PHY_INTERFACE_MODE_10GBASER)
++		ret = zx279133_xpcs_10gbaser_quirk(eth);
++	else
++		ret = zx279133_xpcs_2500basex_quirk(eth);
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_xpcs_set_bypass(eth, true);
+ 	if (ret)
+ 		return ret;
+ 
+-	zx279133_xmac_program(eth, 6, DUPLEX_FULL);
++	zx279133_xmac_program(eth,
++		interface == PHY_INTERFACE_MODE_10GBASER ? 0 : 6, DUPLEX_FULL);
+ 	gate = readl(eth->base + 0x00b8);
+ 	if (gate & BIT(4))
+ 		writel(gate & ~BIT(4), eth->base + 0x00b8);
+@@ -627,7 +670,8 @@
+ 	struct zx279133_eth *eth = container_of(config, struct zx279133_eth,
+ 					       phylink_config);
+ 
+-	if (interface != PHY_INTERFACE_MODE_2500BASEX &&
++	if (interface != PHY_INTERFACE_MODE_10GBASER &&
++	    interface != PHY_INTERFACE_MODE_2500BASEX &&
+ 	    interface != PHY_INTERFACE_MODE_SGMII)
+ 		return -EOPNOTSUPP;
+ 
+@@ -647,6 +691,7 @@
+ 	if (eth->hardware_prepared)
+ 		zx279133_xmac_set_enabled(eth, false);
+ 	mutex_unlock(&eth->xmac_lock);
++	zx279133_miniolt_update_carrier(eth);
+ 	zx279133_wan_port_schedule_sync(eth);
+ }
+ 
+@@ -688,17 +733,21 @@
+ 			goto out_unlock;
+ 		}
+ 	} else {
+-		if (speed != SPEED_2500) {
++		int expected = (interface == PHY_INTERFACE_MODE_10GBASER) ?
++			       SPEED_10000 : SPEED_2500;
++
++		if (speed != expected) {
+ 			dev_info(eth->dev,
+-				 "unsupported 2500BASE-X link speed %d, XMAC not enabled\n",
+-				 speed);
++				 "unsupported %s link speed %d, XMAC not enabled\n",
++				 phy_modes(interface), speed);
+ 			goto out_unlock;
+ 		}
+ 
+-		ret = zx279133_xmac_2500basex_init(eth);
++		ret = zx279133_xmac_baser_init(eth, interface);
+ 		if (ret) {
+ 			dev_err(eth->dev,
+-				"2.5GBASE-X XMAC initialization failed: %d\n", ret);
++				"%s XMAC initialization failed: %d\n",
++				phy_modes(interface), ret);
+ 			goto out_unlock;
+ 		}
+ 	}
+@@ -711,6 +760,7 @@
+ 
+ out_unlock:
+ 	mutex_unlock(&eth->xmac_lock);
++	zx279133_miniolt_update_carrier(eth);
+ 	zx279133_wan_port_schedule_sync(eth);
+ }
+ 
+--- a/drivers/net/ethernet/zte/zx279133-tm.c
++++ b/drivers/net/ethernet/zte/zx279133-tm.c
+@@ -1,7 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ 
+ #include <linux/bitfield.h>
++#include <linux/clk.h>
+ #include <linux/delay.h>
++#include <linux/math64.h>
+ #include <linux/device.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+@@ -262,11 +264,18 @@
+ {
+ 	u32 ram_mask = eth->is_zx279132 ?
+ 		       ZX279132_QMG_RAM_MASK : ZX279133_QMG_RAM_MASK;
+-	u32 woe_red_wm = eth->is_zx279132 ? 0x4e00 : 0x5e00;
+-	u32 wm_hi = eth->is_zx279132 ? 0x4800 : 0x2bb8;
+-	u32 wm_lo = eth->is_zx279132 ? 0x4e00 : 0x2fa0;
+-	u32 desc_out = eth->is_zx279132 ? 0x3000 : 0x4e00;
+-	u32 desc_in_lo = eth->is_zx279132 ? 0x5000 : 0x3000;
++	u32 woe_red_wm = eth->is_zx279132 ? 0x4e00 :
++			 (eth->woe_ext_desc_32b ? 0x3e00 : 0x5e00);
++	u32 wm_hi = eth->is_zx279132 ? 0x4800 :
++		    (eth->woe_ext_desc_32b ? 0x4bb8 : 0x2bb8);
++	u32 wm_lo = eth->is_zx279132 ? 0x4e00 :
++		    (eth->woe_ext_desc_32b ? 0x4fa0 : 0x2fa0);
++	u32 desc_out = eth->is_zx279132 ? 0x3000 :
++		       (eth->woe_ext_desc_32b ? 0x3e00 : 0x4e00);
++	u32 woe_out = eth->woe_ext_desc_32b ? 0 : 0x0fa0;
++	u32 desc_in_hi = eth->woe_ext_desc_32b ? 0x5000 : 0x4000;
++	u32 desc_in_lo = (eth->is_zx279132 || eth->woe_ext_desc_32b) ?
++			 0x5000 : 0x3000;
+ 	u32 value;
+ 	unsigned int i;
+ 	int ret;
+@@ -296,9 +305,9 @@
+ 		writel((eth->qmg_saved[3] &
+ 			~(ZX279133_QMG_ENABLE_BIT | ZX279133_QMG_LOW16_MASK)) |
+ 		       ZX279133_QMG_ENABLE_BIT |
+-		       FIELD_PREP(ZX279133_QMG_LOW16_MASK, 0x0fa0),
++		       FIELD_PREP(ZX279133_QMG_LOW16_MASK, woe_out),
+ 		       eth->base + ZX279133_QMG_WOE_OUT);
+-	writel(FIELD_PREP(ZX279133_QMG_HIGH16_MASK, 0x4000) |
++	writel(FIELD_PREP(ZX279133_QMG_HIGH16_MASK, desc_in_hi) |
+ 	       FIELD_PREP(ZX279133_QMG_LOW16_MASK, desc_in_lo),
+ 	       eth->base + ZX279133_QMG_DESC_IN);
+ 	writel(FIELD_PREP(ZX279133_QMG_VR_TOTAL_MASK, 70) |
+@@ -844,8 +853,28 @@
+ static_assert(ARRAY_SIZE(zx279133_ssch_offsets) ==
+ 	      ARRAY_SIZE(((struct zx279133_eth *)0)->ssch_saved));
+ 
++u32 zx279133_ssch_companion_fill(struct zx279133_eth *eth)
++{
++	u64 clock = 0;
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(eth->clocks); i++)
++		if (eth->clocks[i].id && !strcmp(eth->clocks[i].id, "woe1-wclk"))
++			clock = clk_get_rate(eth->clocks[i].clk);
++	if (!clock)
++		return 0x1fffffffU;
++	clock = div64_u64(clock * 768ULL, 1000ULL);
++	if (!clock)
++		return 0x1fffffffU;
++	/* Pace 10GBASE-R XMAC0 companion uplink to 2.2 Gb/s for 2.5G RJ45 PHY */
++	return (u32)min_t(u64, DIV_ROUND_UP_ULL(2200000ULL * 32000ULL * 1025ULL, clock),
++			  0x1fffffffULL);
++}
++
+ static int zx279133_ssch_prepare(struct zx279133_eth *eth)
+ {
++	u32 comp_fill = eth->zx201_tagging ?
++			zx279133_ssch_companion_fill(eth) : 0x1fffffffU;
+ 	unsigned int i;
+ 	u32 gate;
+ 	int ret = 0;
+@@ -888,10 +917,15 @@
+ 			goto out_gate;
+ 	}
+ 	for (i = 0; i < ZX279133_SSCH_PORT_COUNT; i++) {
+-		ret = zx279133_ssch_ind_write_locked(eth, 1, i, 0x1fffffffU);
++		bool pace_comp = eth->zx201_tagging && i == 4U &&
++				 comp_fill < 0x1fffffffU;
++
++		ret = zx279133_ssch_ind_write_locked(eth, 1, i,
++						     pace_comp ? comp_fill : 0x1fffffffU);
+ 		if (ret)
+ 			goto out_gate;
+-		ret = zx279133_ssch_ind_write_locked(eth, 2, i, 0x1fffffU);
++		ret = zx279133_ssch_ind_write_locked(eth, 2, i,
++						     pace_comp ? 2560U : 0x1fffffU);
+ 		if (ret)
+ 			goto out_gate;
+ 	}
+@@ -909,7 +943,8 @@
+ 	       eth->base + ZX279133_SSCH_FILL_TIME);
+ 	writel(250000000, eth->base + ZX279133_SSCH_AGING_TIME);
+ 	writel((eth->ssch_saved[0] & ~ZX279133_SSCH_FLAT_CFG_MASK) |
+-	       (zx279133_qos_enabled() ? 0x3003U : 0x3002U),
++	       (eth->zx201_tagging ? 0x3043U :
++		(zx279133_qos_enabled() ? 0x3003U : 0x3002U)),
+ 	       eth->base + ZX279133_SSCH_CFG);
+ 	return 0;
+ }
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -23,9 +23,16 @@
+ #include <net/xdp.h>
+ #include <net/xdp_sock_drv.h>
+ 
++#include <linux/unaligned.h>
++
+ #include "zx279133.h"
+ #include "zx279133-lan.h"
+ 
++static bool companion_miniolt_netdev;
++module_param(companion_miniolt_netdev, bool, 0444);
++MODULE_PARM_DESC(companion_miniolt_netdev,
++		 "Expose the companion 0x0701 mini-OLT management netdev");
++
+ u32 zx279133_tx_pon_control = 0x080003ff;
+ EXPORT_SYMBOL_GPL(zx279133_tx_pon_control);
+ module_param_named(tx_pon_control, zx279133_tx_pon_control, uint, 0644);
+@@ -151,6 +158,15 @@
+ 	if (eth->lan_ndev && netif_running(eth->lan_ndev))
+ 		netif_tx_disable(eth->lan_ndev);
+ 	{
++		struct net_device *miniolt;
++
++		rcu_read_lock();
++		miniolt = rcu_dereference(eth->miniolt_ndev);
++		if (miniolt && netif_running(miniolt))
++			netif_tx_disable(miniolt);
++		rcu_read_unlock();
++	}
++	{
+ 		struct net_device *pon = READ_ONCE(eth->pon_ndev);
+ 		int p;
+ 
+@@ -180,8 +196,16 @@
+ 		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
+ 				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
+ 	if ((eth->datapath_users & ZX279133_DATAPATH_USER_WAN) &&
+-	    netif_running(eth->ndev))
++	    netif_running(eth->ndev)) {
++		struct net_device *miniolt;
++
+ 		netif_tx_wake_all_queues(eth->ndev);
++		rcu_read_lock();
++		miniolt = rcu_dereference(eth->miniolt_ndev);
++		if (miniolt && netif_running(miniolt))
++			netif_tx_wake_all_queues(miniolt);
++		rcu_read_unlock();
++	}
+ 	if ((eth->datapath_users & ZX279133_DATAPATH_USER_LAN) &&
+ 	    eth->lan_datapath_ready && eth->lan_ndev &&
+ 	    netif_running(eth->lan_ndev))
+@@ -452,7 +476,11 @@
+ 	if (unlikely(READ_ONCE(eth->l2br_active_count) > 0))
+ 		zx279133_nppt_l2br_observe_skb(eth, ndev, skb);
+ 	if (skb->ip_summed == CHECKSUM_PARTIAL) {
+-		hw_csum = !is_pon_tx && zx279133_tx_hw_csum &&
++		bool zx201_sw_csum = eth->zx201_tagging &&
++			(ndev == eth->ndev ||
++			 ndev == rcu_access_pointer(eth->miniolt_ndev));
++
++		hw_csum = !is_pon_tx && !zx201_sw_csum && zx279133_tx_hw_csum &&
+ 			skb->len >= ETH_ZLEN &&
+ 			zx279133_tx_csum_supported(skb);
+ 		if (!hw_csum) {
+@@ -461,15 +489,30 @@
+ 			sw_csum = true;
+ 		}
+ 	}
+-	if (skb_put_padto(skb, ETH_ZLEN)) {
++	if (skb_put_padto(skb,
++			  (eth->zx201_tagging &&
++			   ndev == rcu_access_pointer(eth->miniolt_ndev)) ?
++			  ETH_ZLEN + ZX279133_ZX201_TAG_LEN : ETH_ZLEN)) {
+ 		spin_lock_bh(&eth->tx_lock);
+ 		zx279133_idm_tx_flush_queue_locked(eth, queue);
+ 		spin_unlock_bh(&eth->tx_lock);
+ 		zx279133_stats_tx_dropped(eth, ndev);
+ 		return NETDEV_TX_OK;
+ 	}
++	if (eth->zx201_tagging && ndev == eth->ndev) {
++		if (skb_cow_head(skb, ZX279133_ZX201_TAG_LEN))
++			goto drop;
++		skb_push(skb, ZX279133_ZX201_TAG_LEN);
++		memmove(skb->data, skb->data + ZX279133_ZX201_TAG_LEN,
++			2 * ETH_ALEN);
++		put_unaligned_be16(ZX279133_ZX201_TAG_TPID,
++				  skb->data + 2 * ETH_ALEN);
++		put_unaligned_be16(0, skb->data + 2 * ETH_ALEN + 2);
++	}
+ 	if (eth->multi_port_mode) {
+-		if (ndev == eth->ndev) {
++		if (ndev == eth->ndev ||
++		    (eth->zx201_tagging &&
++		     ndev == rcu_access_pointer(eth->miniolt_ndev))) {
+ 			tx_port = eth->primary_hw_port;
+ 		} else if (is_pon_tx) {
+ 			tx_port = 6;
+@@ -603,7 +646,13 @@
+ 					qid = 0U;
+ 			}
+ 		}
+-		desc->metadata[4] = cpu_to_le32(0x08000000U | ((u32)qid << 16));
++		if (eth->zx201_tagging &&
++		    (ndev == eth->ndev ||
++		     ndev == rcu_access_pointer(eth->miniolt_ndev)))
++			desc->metadata[4] = cpu_to_le32(0x08010000U);
++		else
++			desc->metadata[4] = cpu_to_le32(0x08000000U |
++							((u32)qid << 16));
+ 	}
+ 	slot->skb = skb;
+ 	slot->ndev = ndev;
+@@ -896,6 +945,8 @@
+ 	int nxmit = 0;
+ 	int ret = 0;
+ 
++	if (eth->zx201_tagging)
++		return -EOPNOTSUPP;
+ 	if (unlikely(flags & ~XDP_XMIT_FLAGS_MASK))
+ 		return -EINVAL;
+ 	if (unlikely(!netif_running(ndev)))
+@@ -1016,6 +1067,9 @@
+ 	struct zx279133_eth *eth = netdev_priv(ndev);
+ 	struct bpf_prog *old_prog;
+ 
++	if (eth->zx201_tagging)
++		return -EOPNOTSUPP;
++
+ 	switch (bpf->command) {
+ 	case XDP_SETUP_PROG:
+ 		break;
+@@ -2094,6 +2148,124 @@
+ 	return zx279133_wan_vlan_update(netdev_priv(ndev), proto, vid, false);
+ }
+ 
++void zx279133_miniolt_update_carrier(struct zx279133_eth *eth)
++{
++	struct net_device *miniolt;
++
++	rcu_read_lock();
++	miniolt = rcu_dereference(eth->miniolt_ndev);
++	if (miniolt) {
++		if (READ_ONCE(eth->primary_link_up) && netif_running(eth->ndev))
++			netif_carrier_on(miniolt);
++		else
++			netif_carrier_off(miniolt);
++	}
++	rcu_read_unlock();
++}
++
++static int zx279133_miniolt_open(struct net_device *ndev)
++{
++	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
++
++	if (!netif_running(eth->ndev))
++		return -ENETDOWN;
++	zx279133_miniolt_update_carrier(eth);
++	netif_tx_start_all_queues(ndev);
++	return 0;
++}
++
++static int zx279133_miniolt_stop(struct net_device *ndev)
++{
++	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
++	unsigned int queue, slot;
++
++	netif_tx_disable(ndev);
++	spin_lock_bh(&eth->tx_lock);
++	for (queue = 0; queue < ZX279133_CPU_TX_QUEUES; queue++) {
++		struct zx279133_tx_slot *slots = eth->tx[queue].slots;
++
++		if (slots)
++			for (slot = 0; slot < ZX279133_IDM_TX_DEPTH; slot++)
++				if (slots[slot].ndev == ndev)
++					slots[slot].ndev = NULL;
++		netdev_tx_reset_queue(netdev_get_tx_queue(ndev, queue));
++	}
++	spin_unlock_bh(&eth->tx_lock);
++	return 0;
++}
++
++static netdev_tx_t zx279133_miniolt_xmit(struct sk_buff *skb,
++					 struct net_device *ndev)
++{
++	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
++
++	if (!netif_running(eth->ndev) || skb->len < VLAN_ETH_HLEN ||
++	    get_unaligned_be16(skb->data + 2 * ETH_ALEN) !=
++	    ZX279133_ZX201_OMCI_TPID) {
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++	return zx279133_start_xmit_common(skb, eth->ndev, ndev);
++}
++
++static const struct net_device_ops zx279133_miniolt_ops = {
++	.ndo_open = zx279133_miniolt_open,
++	.ndo_stop = zx279133_miniolt_stop,
++	.ndo_start_xmit = zx279133_miniolt_xmit,
++	.ndo_set_mac_address = eth_mac_addr,
++	.ndo_validate_addr = eth_validate_addr,
++	.ndo_get_stats64 = dev_get_tstats64,
++};
++
++static void zx279133_miniolt_unregister(void *data)
++{
++	struct zx279133_eth *eth = data;
++	struct net_device *ndev = rcu_access_pointer(eth->miniolt_ndev);
++
++	if (!ndev)
++		return;
++	RCU_INIT_POINTER(eth->miniolt_ndev, NULL);
++	synchronize_net();
++	unregister_netdev(ndev);
++}
++
++int zx279133_miniolt_register(struct zx279133_eth *eth)
++{
++	struct net_device *ndev;
++	int ret;
++
++	if (!eth->zx201_tagging ||
++	    (!eth->companion_miniolt && !companion_miniolt_netdev))
++		return 0;
++
++	ndev = devm_alloc_etherdev_mqs(eth->dev, sizeof(eth),
++				       ZX279133_CPU_TX_QUEUES,
++				       ZX279133_CPU_RX_QUEUES);
++	if (!ndev)
++		return -ENOMEM;
++
++	*(struct zx279133_eth **)netdev_priv(ndev) = eth;
++	strscpy(ndev->name, "mini-olt", sizeof(ndev->name));
++	SET_NETDEV_DEV(ndev, eth->dev);
++	ndev->netdev_ops = &zx279133_miniolt_ops;
++	ndev->mtu = ETH_DATA_LEN + ZX279133_ZX201_TAG_LEN;
++	ndev->min_mtu = ETH_MIN_MTU;
++	ndev->max_mtu = ETH_DATA_LEN + ZX279133_ZX201_TAG_LEN;
++	ndev->tstats = devm_netdev_alloc_pcpu_stats(eth->dev,
++						    struct pcpu_sw_netstats);
++	if (!ndev->tstats)
++		return -ENOMEM;
++	eth_hw_addr_random(ndev);
++	netif_carrier_off(ndev);
++
++	ret = register_netdev(ndev);
++	if (ret)
++		return ret;
++	rcu_assign_pointer(eth->miniolt_ndev, ndev);
++	return devm_add_action_or_reset(eth->dev, zx279133_miniolt_unregister,
++					eth);
++}
++
+ const struct net_device_ops zx279133_netdev_ops = {
+ 	.ndo_open		= zx279133_open,
+ 	.ndo_stop		= zx279133_stop,
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -369,7 +369,8 @@
+ 	u16 port = (word1 >> 16) & 0x3f;
+ 
+ 	if (eth->multi_port_mode)
+-		return port == 0 || (port >= 1 && port <= 6);
++		return port == 0 || (port >= 1 && port <= 6) ||
++		       (eth->zx201_tagging && port == ZX279133_ZX201_UNI_PORT);
+ 
+ 	if (lan_source)
+ 		return port == ZX279133_LAN_TX_PORT ||
+@@ -797,6 +798,10 @@
+ 		u8 source_port = (word1 >> 16) & 0x3f;
+ 		u16 eth_proto;
+ 
++		if (eth->zx201_tagging &&
++		    (source_port == ZX279133_ZX201_UNI_PORT ||
++		     source_port == ZX279133_ZX201_RJ45_RX_PORT))
++			source_port = eth->primary_hw_port;
+ 		if ((source_port == 0) || source_port >= 32 ||
+ 		    !(ctx->lan_port_mask & BIT(source_port)) ||
+ 		    zx279133_is_pon_hw_port(eth, source_port) ||
+@@ -1269,7 +1274,8 @@
+ 				is_short_wifi_trap = true;
+ 		}
+ 		if ((!is_short_wifi_trap && len < ETH_HLEN) ||
+-		    len > ZX279133_IDM_RX_FRAME_LIMIT) {
++		    len > ZX279133_IDM_RX_FRAME_LIMIT +
++			  (eth->zx201_tagging ? ZX279133_ZX201_TAG_LEN : 0)) {
+ 			zx279133_stats_rx_error(eth, ndev);
+ 			zx279133_stats_rx_length_error(eth, ndev);
+ 			goto reuse_buffer;
+@@ -1633,6 +1639,8 @@
+ 				}
+ 			}
+ 
++			bool zx201_sw_stripped = false;
++
+ 			if (source_port >= ZX279133_WIFI_VPORT_BASE &&
+ 			    source_port <= ZX279133_WIFI_VPORT_MAX) {
+ 				rx_ndev = zx279133_wifi_vport_ndev_rcu(
+@@ -1644,8 +1652,43 @@
+ 				skb->zte_wifi_punted = 1;
+ 				zx279133_wifi_note_punt(eth, source_port);
+ 			} else if (eth->multi_port_mode) {
+-				if (source_port == eth->primary_hw_port) {
++				bool zx201_rx = eth->zx201_tagging &&
++					(source_port == eth->primary_hw_port ||
++					 source_port == ZX279133_ZX201_UNI_PORT ||
++					 source_port == ZX279133_ZX201_RJ45_RX_PORT);
++
++				if (zx201_rx &&
++				    rcu_access_pointer(eth->miniolt_ndev) &&
++				    skb->len >= VLAN_ETH_HLEN &&
++				    get_unaligned_be16(skb->data + 2 * ETH_ALEN) ==
++				    ZX279133_ZX201_OMCI_TPID) {
++					struct net_device *miniolt;
++
++					rcu_read_lock();
++					miniolt = rcu_dereference(eth->miniolt_ndev);
++					if (miniolt && netif_running(miniolt)) {
++						dev_sw_netstats_rx_add(miniolt,
++								       skb->len);
++						skb->protocol = eth_type_trans(skb,
++									       miniolt);
++						netif_receive_skb(skb);
++					} else {
++						dev_kfree_skb_any(skb);
++					}
++					rcu_read_unlock();
++					goto release_desc;
++				}
++				if (source_port == eth->primary_hw_port || zx201_rx) {
+ 					rx_ndev = eth->ndev;
++					if (zx201_rx && skb->len >= VLAN_ETH_HLEN &&
++					    get_unaligned_be16(skb->data + 2 * ETH_ALEN) ==
++					    ZX279133_ZX201_TAG_TPID) {
++						memmove(skb->data + ZX279133_ZX201_TAG_LEN,
++							skb->data, 2 * ETH_ALEN);
++						skb_pull(skb, ZX279133_ZX201_TAG_LEN);
++						len = skb->len;
++						zx201_sw_stripped = true;
++					}
+ 				} else if (source_port == 4) {
+ 					rx_ndev = eth->phys_ports[0].ndev;
+ 				} else if (source_port == 3) {
+@@ -1691,7 +1734,8 @@
+ 					zx279133_idm_rx_prepare_dsa(skb, word1);
+ 				}
+ 			}
+-			if (!xdp_ran && (rx_ndev->features & NETIF_F_RXCSUM) &&
++			if (!xdp_ran && !zx201_sw_stripped &&
++			    (rx_ndev->features & NETIF_F_RXCSUM) &&
+ 			    zx279133_idm_rx_parsed(eth, word1, lan_source) &&
+ 			    zx279133_idm_rx_l4_valid(skb)) {
+ 				skb->ip_summed = CHECKSUM_UNNECESSARY;
+@@ -1700,7 +1744,7 @@
+ 			/* The terminal PPU program marks only parsed transport tuples.
+ 			 * XDP may have changed that tuple before XDP_PASS delivery.
+ 			 */
+-			if (!xdp_ran && eth->rx_hash_active) {
++			if (!xdp_ran && !zx201_sw_stripped && eth->rx_hash_active) {
+ 				u32 meta3 = le32_to_cpu(READ_ONCE(desc->metadata[3]));
+ 				bool l4_valid = zx279133_idm_rx_l4_valid(skb);
+ 				bool esp_valid = !l4_valid &&
+@@ -2454,6 +2498,7 @@
+ 	if (!READ_ONCE(eth->tx_stopping) &&
+ 	    tx->pending < ZX279133_IDM_TX_DEPTH - 1) {
+ 		struct net_device *pon = READ_ONCE(eth->pon_ndev);
++		struct net_device *miniolt;
+ 		int p;
+ 
+ 		if (__netif_subqueue_stopped(eth->ndev, queue))
+@@ -2467,6 +2512,13 @@
+ 		if (pon && queue < pon->num_tx_queues && netif_running(pon) &&
+ 		    __netif_subqueue_stopped(pon, queue))
+ 			netif_wake_subqueue(pon, queue);
++		rcu_read_lock();
++		miniolt = rcu_dereference(eth->miniolt_ndev);
++		if (miniolt && queue < miniolt->num_tx_queues &&
++		    netif_running(miniolt) &&
++		    __netif_subqueue_stopped(miniolt, queue))
++			netif_wake_subqueue(miniolt, queue);
++		rcu_read_unlock();
+ 		for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
+ 			struct net_device *pdev = READ_ONCE(eth->phys_ports[p].ndev);
+ 
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -702,9 +702,7 @@
+ #define ZX279133_GLOBAL_ERAM_BASE_BLOCK	16384
+ #define ZX279133_WANID_BASE_BLOCK	16386
+ 
+-static const u32 zx279133_vlan0_entry[ZX279133_SMMU0_WORDS] = {
+-	0xffc00000, 0x0000ffff, 0xffffffff, 0x00003fff,
+-};
++/* Per-board SDT0 VLAN action row is computed by zx279133_vlan_board_words(). */
+ 
+ /*
+  * np_ppu_init() tail recovered from np.ko: the i-key response FIFO almost
+@@ -2065,23 +2063,28 @@
+ 	/* SDT0 is a 4096-entry, 128-bit VLAN action table. Apply the board-proven
+ 	 * port policy to VID 0 and, on DSA-switched boards, to VIDs 59..62.
+ 	 */
+-	ret = zx279133_smmu0_write(eth,
+-				  vlan_base << 7,
+-				  zx279133_vlan0_entry,
+-				  ARRAY_SIZE(zx279133_vlan0_entry),
+-				  ZX279133_SMMU0_CMD_WRITE);
+-	if (ret || eth->multi_port_mode)
+-		return ret;
++	{
++		u32 vlan0_entry[ZX279133_SMMU0_WORDS];
+ 
+-	for (vid = ZX279133_LAN_TRANSPORT_VID_MIN;
+-	     vid <= ZX279133_LAN_TRANSPORT_VID_MAX; vid++) {
++		zx279133_vlan_board_words(eth, vlan0_entry);
+ 		ret = zx279133_smmu0_write(eth,
+-					  (vlan_base << 7) + vid * 128,
+-					  zx279133_vlan0_entry,
+-					  ARRAY_SIZE(zx279133_vlan0_entry),
++					  vlan_base << 7,
++					  vlan0_entry,
++					  ARRAY_SIZE(vlan0_entry),
+ 					  ZX279133_SMMU0_CMD_WRITE);
+-		if (ret)
++		if (ret || eth->multi_port_mode)
+ 			return ret;
++
++		for (vid = ZX279133_LAN_TRANSPORT_VID_MIN;
++		     vid <= ZX279133_LAN_TRANSPORT_VID_MAX; vid++) {
++			ret = zx279133_smmu0_write(eth,
++						  (vlan_base << 7) + vid * 128,
++						  vlan0_entry,
++						  ARRAY_SIZE(vlan0_entry),
++						  ZX279133_SMMU0_CMD_WRITE);
++			if (ret)
++				return ret;
++		}
+ 	}
+ 
+ 	return 0;
+@@ -2111,9 +2114,14 @@
+ 			u8 sdt_wan = (active == ZX279133_WAN_PORT_NONE) ? 0x3fU :
+ 				     (zx279133_is_pon_hw_port(eth, active) ?
+ 				      (READ_ONCE(pon_sdt_wan_port) & 0x3fU) :
+-				      (active & 0x3fU));
++				      ((eth->zx201_tagging &&
++					active == eth->primary_hw_port) ?
++				       ZX279133_ZX201_UNI_PORT :
++				       (active & 0x3fU)));
+ 
+ 			data[0] = (u32)sdt_wan << 8;
++			if (eth->zx201_tagging)
++				data[0] |= (2U << 26) | ((u32)eth->primary_hw_port << 20);
+ 			if (!zx279133_qos_enabled())
+ 				data[3] &= ~BIT(26);
+ 		}
+@@ -2687,8 +2695,13 @@
+ 				  data, 4, ZX279133_SMMU0_CMD_READ);
+ 	if (ret)
+ 		return ret;
++	if (eth->zx201_tagging && !no_wan && !is_pon_wan &&
++	    hw_port == eth->primary_hw_port)
++		sdt_wan = ZX279133_ZX201_UNI_PORT;
+ 	data[0] &= ~(GENMASK(29, 20) | GENMASK(13, 8));
+ 	data[0] |= (u32)sdt_wan << 8;
++	if (eth->zx201_tagging)
++		data[0] |= (2U << 26) | ((u32)eth->primary_hw_port << 20);
+ 	data[1] &= ~GENMASK(5, 0);
+ 	{
+ 		u8 *bytes = (u8 *)data;
+@@ -2818,9 +2831,11 @@
+ 					   u32 hw_port, bool wan)
+ {
+ 	u32 table[ZX279133_PRO_BLOCKS_PER_PORT][ZX279133_SMMU0_WORDS];
++	bool comp_phys = eth->zx201_tagging && hw_port == eth->primary_hw_port;
+ 	u32 attr19 = wan ? 0x148e0000U : 0x148c0000U;
++	u32 attr19_phys = comp_phys ? (attr19 | BIT(13)) : attr19;
+ 	u32 mf_entry[ZX279133_SMMU0_WORDS] = {
+-		0, 0x0e014400, 0x000001f1, attr19,
++		0, 0x0e014400, 0x000001f1, attr19_phys,
+ 	};
+ 	u32 sdt6_entry[ZX279133_SMMU0_WORDS] = {
+ 		0x00000040, 0, 0, wan ? 0U : ZX279133_PORT_TYPE_LAN,
+@@ -2839,7 +2854,7 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = zx279133_spa_indirect_write(eth, hw_port, 19, attr19);
++	ret = zx279133_spa_indirect_write(eth, hw_port, 19, attr19_phys);
+ 	if (ret)
+ 		return ret;
+ 	if (hw_port == 5 || (hw_port == 6 && eth->primary_hw_port == 6)) {
+@@ -2870,13 +2885,16 @@
+ 		if (ret)
+ 			return ret;
+ 		for (k = 0; k < ARRAY_SIZE(comp_cfg); k++) {
++			u32 cval = comp_cfg[k].val;
++
++			if (comp_phys && comp_cfg[k].word == 13)
++				cval |= 6U << 6;
+ 			ret = zx279133_spa_indirect_write(eth, comp_mem,
+-							  comp_cfg[k].word,
+-							  comp_cfg[k].val);
++							  comp_cfg[k].word, cval);
+ 			if (ret)
+ 				return ret;
+ 		}
+-		ret = zx279133_spa_indirect_write(eth, comp_mem, 19, attr19);
++		ret = zx279133_spa_indirect_write(eth, comp_mem, 19, attr19_phys);
+ 		if (ret)
+ 			return ret;
+ 		ret = zx279133_mf_eram_entry_write(eth, comp_mem, mf_entry);
+@@ -2937,6 +2955,26 @@
+ 				    hw_port) << 7,
+ 				   sdt6_entry, ARRAY_SIZE(sdt6_entry),
+ 				   ZX279133_SMMU0_CMD_WRITE);
++	if (!ret && comp_phys) {
++		u32 uni_mf[ZX279133_SMMU0_WORDS] = {
++			0, 0x0e014400, 0x000001f1, attr19,
++		};
++
++		ret = zx279133_proto_table_write(eth, ZX279133_ZX201_UNI_PORT,
++						 table);
++		if (!ret)
++			ret = zx279133_spa_indirect_write(eth,
++				ZX279133_ZX201_UNI_PORT, 19, attr19);
++		if (!ret)
++			ret = zx279133_mf_eram_entry_write(eth,
++				ZX279133_ZX201_UNI_PORT, uni_mf);
++		if (!ret)
++			ret = zx279133_smmu0_write(eth,
++				(zx279133_eram_post_qmg_block(eth, ZX279133_PORT_TYPE_ERAM_BASE_BLOCK) +
++				 ZX279133_ZX201_UNI_PORT) << 7,
++				sdt6_entry, ARRAY_SIZE(sdt6_entry),
++				ZX279133_SMMU0_CMD_WRITE);
++	}
+ 	if (!ret && is_eth) {
+ 		if (wan)
+ 			eth->programmed_port_wan_mask |= BIT(hw_port);
+@@ -3163,7 +3201,8 @@
+ 	ret = zx279133_spa_indirect_write(eth, 10, 10, 0x01f4000c);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_spa_indirect_write(eth, 10, 13, 0x00008008);
++	ret = zx279133_spa_indirect_write(eth, 10, 13,
++		eth->zx201_tagging ? (0x00008008U | (6U << 6)) : 0x00008008U);
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_spa_indirect_write(eth, 10, 19, 0x00042000);
+@@ -3178,7 +3217,9 @@
+ 	ret = zx279133_spa_indirect_write(eth, 5, 10, 0x01f4000c);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_spa_indirect_write(eth, 5, 13, 0x00650650);
++	ret = zx279133_spa_indirect_write(eth, 5, 13,
++		eth->zx201_tagging ?
++		((0x00650650U & ~GENMASK(8, 6)) | (6U << 6)) : 0x00650650U);
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_spa_indirect_write(eth, 5, 14, 0x00650650);
+@@ -3227,7 +3268,9 @@
+ 	ret = zx279133_spa_indirect_write(eth, hw_port, 10, 0x01f4000c);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_spa_indirect_write(eth, hw_port, 13, 0x00008008);
++	ret = zx279133_spa_indirect_write(eth, hw_port, 13,
++		(eth->zx201_tagging && hw_port == eth->primary_hw_port) ?
++		(0x00008008U | (6U << 6)) : 0x00008008U);
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_spa_indirect_write(eth, hw_port, 17, 0x0e014400);
+@@ -3420,6 +3463,7 @@
+ 	{ 0x6e, 3, 0x6, 0x88 },    { 0x6b, 3, 0x4, 0x45 },
+ 	{ 0x6f, 3, 0x4, 0x44 },
+ 	{ 0x69, 4, 0xa0, 0x40000000 },
++	{ 0x34, 1, 0x7, 0x8 },
+ };
+ 
+ static const u32 zx279133_se_sdt_bit_len[8] = {
+@@ -3665,6 +3709,9 @@
+ 		u32 a = zx279133_core_sdt_info[i][2];
+ 		u32 b = zx279133_core_sdt_info[i][3];
+ 
++		if (sdt_no == 0x34 && !eth->zx201_tagging)
++			continue;
++
+ 		switch (type) {
+ 		case 1:
+ 		case 5:
+@@ -3677,6 +3724,20 @@
+ 				return dev_err_probe(eth->dev, ret,
+ 					"SE ERAM SDT %#x write failed\n",
+ 					sdt_no);
++			if (sdt_no == 0x34) {
++				u32 tag_map[ZX279133_SMMU0_WORDS] = {
++					0xc0450000U, 0x80398045U,
++					0x0000a045U, 0U,
++				};
++
++				ret = zx279133_smmu0_write(eth, base << 7,
++							   tag_map,
++							   ARRAY_SIZE(tag_map),
++							   ZX279133_SMMU0_CMD_WRITE);
++				if (ret)
++					return dev_err_probe(eth->dev, ret,
++						"SE SDT 0x34 companion tag map write failed\n");
++			}
+ 			if (type == 5) {
+ 				node[0] = depth << 2;
+ 				node[1] = (16 * (base & 0xffff)) |
+@@ -6056,7 +6117,7 @@
+ 		mutex_lock(&eth->np_ind_lock);
+ 		ssch = readl(eth->base + ZX279133_SSCH_CFG);
+ 		ssch_orig = ssch;
+-		if (enabled)
++		if (enabled || eth->zx201_tagging)
+ 			ssch |= BIT(0) | BIT(1);
+ 		else
+ 			ssch = (ssch & ~BIT(0)) | BIT(1);
+@@ -6445,6 +6506,144 @@
+ 	       ((u64)((width - 1U) & 0x1fU));
+ }
+ 
++#define ZX279133_PPU_COMP_D19_PC		7764U
++#define ZX279133_PPU_COMP_D20_PC		7796U
++#define ZX279133_PPU_COMP_D20_STUB_C_PC		7840U
++#define ZX279133_PPU_PC590_ORIG			0x0110000004db31e0ULL
++#define ZX279133_PPU_PC590_D19_HOOK		0x010801278f2a0520ULL
++#define ZX279133_PPU_PC344_ORIG			0x0298967800055607ULL
++#define ZX279133_PPU_PC344_D20_HOOK		0x010800ac8f3a0520ULL
++#define ZX279133_PPU_PC921_ORIG			0x0298967800055607ULL
++#define ZX279133_PPU_PC921_D20_HOOK		0x010801cd0f3e0520ULL
++
++static const u64 zx279133_ppu_comp_d19_prog[4] = {
++	0x0110000004db31e0ULL, /* 7764: replay PC 590: [r11.15] call 2486 */
++	0x011000000529b1a0ULL, /* 7765: [r11.13] call 2643 (OEM mode-2 strip -> UNI57) */
++	0x01080f2b8446a820ULL, /* 7766: [r10.1] br yes=2189 no=7767 (0x0701 OMCI -> CPU) */
++	0x01080f2c01278520ULL, /* 7767: jmp 591 (resume before SDT9/D-14/D-13) */
++};
++
++static const u64 zx279133_ppu_comp_d20_prog[48] = {
++	/* Stub A (PC 7796..7803): Hook PC 344 (LAN->LAN / LAN->SSCH-WAN) */
++	0x0290f278000f0327ULL, /* 7796: b.eq r15[7:0], 57 -> 7800 */
++	0x0298967800055607ULL, /* 7797: replay PC 344: b.ge r15[7:0], 16 -> 4842 */
++	0x01080f3b80ac8520ULL, /* 7798: jmp 345 */
++	0x0000000000000000ULL, /* 7799: nop */
++	0x011000000f420520ULL, /* 7800: call 7812 (d20_uni57_tx) */
++	0x01080f3d00ac8520ULL, /* 7801: jmp 345 */
++	0x0000000000000000ULL, /* 7802: nop */
++	0x0000000000000000ULL, /* 7803: nop */
++	/* Stub B (PC 7804..7811): Hook PC 921 (WAN->LAN / SSCH) */
++	0x0290f47800080327ULL, /* 7804: b.eq r15[7:0], 57 -> 7808 */
++	0x0298967800055607ULL, /* 7805: replay PC 921: b.ge r15[7:0], 16 -> 4842 */
++	0x01080f3f81cd0520ULL, /* 7806: jmp 922 */
++	0x0000000000000000ULL, /* 7807: nop */
++	0x011000000f420520ULL, /* 7808: call 7812 (d20_uni57_tx) */
++	0x01080f4101cd0520ULL, /* 7809: jmp 922 */
++	0x0000000000000000ULL, /* 7810: nop */
++	0x0000000000000000ULL, /* 7811: nop */
++	/* Shared d20_uni57_tx (PC 7812..7839): <60B zero-pad + 4B 0x0703 push + r15=5 */
++	0x0298f4a0000a978dULL, /* 7812: b.ge r20[13:0], 60 -> 7828 */
++	0x0500c0300000053fULL, /* 7813: mov r3 <- r6 */
++	0x050100a00000852dULL, /* 7814: mov.x r4[13:0] <- r20[13:0] */
++	0x050180a400008527ULL, /* 7815: mov.x r6[7:0] <- r20[23:16] (h1 = live L2_off) */
++	0x0000000000000000ULL, /* 7816: nop */
++	0x0601a030140001e8ULL, /* 7817: add r6[24:16] = r6[7:0] + r20[8:0] (h5 = L2+len) */
++	0x0000000000000000ULL, /* 7818: nop */
++	0x0300000000010008ULL, /* 7819: st_pkt8 [h5+0] <- 0x00 */
++	0x02010020000041efULL, /* 7820: add r4[15:0], 1 */
++	0x0201a03400004108ULL, /* 7821: add r6[24:16], 1 */
++	0x0000000000000000ULL, /* 7822: nop */
++	0x0298f42000097b8fULL, /* 7823: b.lt r4[15:0], 60 -> 7819 */
++	0x050180180000053fULL, /* 7824: mov r6 <- r3 */
++	0x010500007800052fULL, /* 7825: movi r20[15:0] <- 60 */
++	0x0000000000000000ULL, /* 7826: nop */
++	0x0000000000000000ULL, /* 7827: nop */
++	0x029884a4000fda87ULL, /* 7828: b.lt r20[23:16], 52 -> 4286 (headroom drop) */
++	0x021520a4000100e7ULL, /* 7829: sub r20[23:16], 4 (L2_off -= 4) */
++	0x020500a0000101efULL, /* 7830: add r20[13:0], 4 (pkt_len += 4) */
++	0x0103c0000a000525ULL, /* 7831: movi r15[5:0] <- 5 (XMAC0) */
++	0x050180a400008527ULL, /* 7832: mov.x r6[7:0] <- r20[23:16] (h1 = new L2_off) */
++	0x0501a0a400000527ULL, /* 7833: mov r6[23:16] <- r20[23:16] (h5 = new L2_off) */
++	0x0000000000000000ULL, /* 7834: nop */
++	0x040800002808000dULL, /* 7835: memmove 6B DA [h1+0] <- [h5+4] */
++	0x04080000281400cdULL, /* 7836: memmove 6B SA [h1+6] <- [h5+10] */
++	0x0300000038180189ULL, /* 7837: st_pkt16 [h1+12] <- 0x0703 */
++	0x03000000000001c9ULL, /* 7838: st_pkt16 [h1+14] <- 0x0000 */
++	0x0508000800000520ULL, /* 7839: ret */
++	/* Stub C (PC 7840..7843): D-13 v2 / D-21b companion egress -> PC 924 */
++	0x02901c78000b8727ULL, /* 7840: b.ne r15[7:0], 57 -> 924 */
++	0x011000000f420520ULL, /* 7841: call 7812 (d20_uni57_tx) */
++	0x01080f5181ce0520ULL, /* 7842: jmp 924 */
++	0x0000000000000000ULL, /* 7843: nop */
++};
++
++static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
++					  const struct firmware *fw)
++{
++	u64 blk[4];
++	unsigned int i;
++	int ret;
++
++	if (!eth->zx201_tagging || eth->is_zx279132 || fw->size != 103456)
++		return 0;
++
++	if (get_unaligned_be64(fw->data + 16 + 590 * 8) != ZX279133_PPU_PC590_ORIG ||
++	    get_unaligned_be64(fw->data + 16 + 344 * 8) != ZX279133_PPU_PC344_ORIG ||
++	    get_unaligned_be64(fw->data + 16 + 921 * 8) != ZX279133_PPU_PC921_ORIG)
++		return -ESTALE;
++
++	for (i = 0; i < ARRAY_SIZE(zx279133_ppu_comp_d19_prog); i++)
++		if (get_unaligned_be64(fw->data + 16 +
++				       (ZX279133_PPU_COMP_D19_PC + i) * 8) !=
++		    0x0018000000000040ULL)
++			return -ESTALE;
++	for (i = 0; i < ARRAY_SIZE(zx279133_ppu_comp_d20_prog); i++)
++		if (get_unaligned_be64(fw->data + 16 +
++				       (ZX279133_PPU_COMP_D20_PC + i) * 8) !=
++		    0x0018000000000040ULL)
++			return -ESTALE;
++
++	for (i = 0; i < ARRAY_SIZE(zx279133_ppu_comp_d19_prog); i += 4) {
++		ret = zx279133_ppu_hash_write(eth, ZX279133_PPU_COMP_D19_PC + i,
++					      &zx279133_ppu_comp_d19_prog[i]);
++		if (ret)
++			return ret;
++	}
++	for (i = 0; i < ARRAY_SIZE(zx279133_ppu_comp_d20_prog); i += 4) {
++		ret = zx279133_ppu_hash_write(eth, ZX279133_PPU_COMP_D20_PC + i,
++					      &zx279133_ppu_comp_d20_prog[i]);
++		if (ret)
++			return ret;
++	}
++
++	for (i = 0; i < 4; i++)
++		blk[i] = get_unaligned_be64(fw->data + 16 + (588 + i) * 8);
++	blk[2] = ZX279133_PPU_PC590_D19_HOOK;
++	ret = zx279133_ppu_hash_write(eth, 588, blk);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < 4; i++)
++		blk[i] = get_unaligned_be64(fw->data + 16 + (344 + i) * 8);
++	blk[0] = ZX279133_PPU_PC344_D20_HOOK;
++	ret = zx279133_ppu_hash_write(eth, 344, blk);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < 4; i++)
++		blk[i] = get_unaligned_be64(fw->data + 16 + (920 + i) * 8);
++	blk[1] = ZX279133_PPU_PC921_D20_HOOK;
++	ret = zx279133_ppu_hash_write(eth, 920, blk);
++	if (ret)
++		return ret;
++
++	dev_info(eth->dev,
++		 "PPU companion D-19/D-20 armed on mcode_intel (UNI%u)\n",
++		 ZX279133_ZX201_UNI_PORT);
++	return 0;
++}
++
+ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
+ 					 u64 *prog,
+ 					 u64 d21_prog[ZX279133_PPU_L2BR_D21_WORDS])
+@@ -6496,8 +6695,12 @@
+ 			    !(s->lan_untag_mask & BIT(p)))
+ 				continue;
+ 			if (ut_idx < 6U) {
++				u16 lp = (eth->zx201_tagging &&
++					  p == eth->primary_hw_port) ?
++					 ZX279133_ZX201_UNI_PORT : (u16)p;
++
+ 				ext_prog[2U + ut_idx] = zx279133_ppu_cbr_raw(
+-					ut_hit_pcs[k], 14U, 0U, 6U, (u16)p, false);
++					ut_hit_pcs[k], 14U, 0U, 6U, lp, false);
+ 				ut_idx++;
+ 			}
+ 			break;
+@@ -6546,8 +6749,10 @@
+ 				7022U, ZX279133_PPU_L2BR_D21_PC + 6U);
+ 			d21_prog[8] = zx279133_ppu_cbr_raw(924U, 15U, 4U, 2U,
+ 							   0U, false);
+-			d21_prog[9] = zx279133_ppu_cbr_raw(921U, 15U, 4U, 2U,
+-							   3U, false);
++			d21_prog[9] = zx279133_ppu_cbr_raw(
++				eth->zx201_tagging ?
++				ZX279133_PPU_COMP_D20_STUB_C_PC : 921U,
++				15U, 4U, 2U, 3U, false);
+ 			d21_prog[10] = zx279133_ppu_cbr_raw(1591U, 2U, 4U, 1U,
+ 							    0U, true);
+ 			d21_prog[11] = zx279133_ppu_jmp_raw(
+@@ -6564,6 +6769,19 @@
+ 			ext_prog[2U + ut_idx] = zx279133_ppu_jmp_raw(
+ 				7022U,
+ 				(u16)(ZX279133_PPU_L2BR_D13_EXT_PC + 2U + ut_idx));
++			if (eth->zx201_tagging)
++				prog[7012U - ZX279133_PPU_L2BR_D13_PC] =
++					zx279133_ppu_jmp_raw(
++						ZX279133_PPU_COMP_D20_STUB_C_PC,
++						7012U);
++		}
++		if (eth->zx201_tagging) {
++			ext_prog[7158U - ZX279133_PPU_L2BR_D13_EXT_PC] =
++				zx279133_ppu_jmp_raw(
++					ZX279133_PPU_COMP_D20_STUB_C_PC, 7158U);
++			ext_prog[7169U - ZX279133_PPU_L2BR_D13_EXT_PC] =
++				zx279133_ppu_jmp_raw(
++					ZX279133_PPU_COMP_D20_STUB_C_PC, 7169U);
+ 		}
+ 	}
+ 
+@@ -6609,10 +6827,14 @@
+ 			ext_prog[tcoff + 0U] = zx279133_ppu_cbr_raw(
+ 				tg_nxt_pcs[k], 19U, 16U, 12U, lan_vid, true);
+ 			for (p = 1U; p <= 6U; p++) {
++				u16 lp = (eth->zx201_tagging &&
++					  p == eth->primary_hw_port) ?
++					 ZX279133_ZX201_UNI_PORT : (u16)p;
++
+ 				if (!(s->lan_tag_mask & BIT(p)))
+ 					continue;
+ 				ext_prog[tcoff + idx] = zx279133_ppu_cbr_raw(
+-					tg_hit_pcs[k], 14U, 0U, 6U, (u16)p, false);
++					tg_hit_pcs[k], 14U, 0U, 6U, lp, false);
+ 				idx++;
+ 			}
+ 			if (idx <= 6U)
+@@ -6626,10 +6848,14 @@
+ 				3U, 0U, 16U, lan_tci);
+ 			idx = 1U;
+ 			for (p = 1U; p <= 6U; p++) {
++				u16 lp = (eth->zx201_tagging &&
++					  p == eth->primary_hw_port) ?
++					 ZX279133_ZX201_UNI_PORT : (u16)p;
++
+ 				if (!(s->lan_tag_mask & BIT(p)))
+ 					continue;
+ 				ext_prog[eloff + idx] = zx279133_ppu_cbr_raw(
+-					7146U, 0x24U, 22U, 6U, (u16)p, false);
++					7146U, 0x24U, 22U, 6U, lp, false);
+ 				idx++;
+ 			}
+ 			if (idx <= 6U)
+@@ -7319,6 +7545,11 @@
+ 		ret = zx279133_ppu_wifi_d15_prepare(eth, fw);
+ 		if (ret)
+ 			goto out_gate;
++		if (eth->zx201_tagging) {
++			ret = zx279133_ppu_companion_prepare(eth, fw);
++			if (ret)
++				goto out_gate;
++		}
+ 	}
+ 	p = fw->data + 8 * inst_num + 16;
+ 	end = fw->data + fw->size;
+@@ -7493,6 +7724,10 @@
+ 
+ 		if (!zx279133_spa_indirect_read(eth, mem_id, 13, &value)) {
+ 			value = (value & ~GENMASK(23, 0)) | 0x8008;
++			if (eth->zx201_tagging &&
++			    (mem_id == eth->primary_hw_port ||
++			     mem_id == ZX279133_LAN_COMPANION_PORT))
++				value |= 6U << 6;
+ 			zx279133_spa_indirect_write(eth, mem_id, 13, value);
+ 		}
+ 	}
+@@ -7923,6 +8158,8 @@
+ 		const u32 *entry = zx279133_core_sdt_info[i];
+ 		u32 bits, depth, sdt_base;
+ 
++		if (entry[0] == 0x34 && !eth->zx201_tagging)
++			continue;
+ 		if (entry[1] != 1 && entry[1] != 5)
+ 			continue;
+ 		bits = zx279133_se_sdt_bit_len[entry[2] & 7];
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -504,7 +504,8 @@
+ 		return np && np->eth != NULL;
+ 	if (np && np->eth && np->eth->multi_port_mode)
+ 		return (port >= 1 && port <= 5) ||
+-		       (port == 6 && np->eth->primary_hw_port == 6);
++		       (port == 6 && np->eth->primary_hw_port == 6) ||
++		       (np->eth->zx201_tagging && port == ZX279133_ZX201_UNI_PORT);
+ 	return port >= 59 && port <= 62;
+ }
+ 
+@@ -677,6 +678,8 @@
+ 			*gemport = 0;
+ 			return ZX279133_FLOW_PORT_NONE;
+ 		}
++		if (eth->zx201_tagging && base_dev == eth->ndev)
++			*gemport = ZX279133_ZX201_UNI_PORT;
+ 		/* All direct Ethernet WAN ports egress via SSCH (8 queues) */
+ 		if (role == ZX279133_FLOW_PORT_WAN && pon_tcont)
+ 			*pon_tcont = ZX279133_PON_TCONT_SSCH_WAN;
+@@ -1287,9 +1290,11 @@
+ EXPORT_SYMBOL_GPL(zte_nppt_vlan_status);
+ 
+ /* A configured VLAN must admit the first packet before any flow exists. */
+-static const struct zte_nppt_vlan_row zx279133_vlan_board = {
+-	.words = { 4290772992U, 65535, 4294967295U, 16383 },
+-};
++static void zx279133_vlan_board_row(const struct zx279133_eth *eth,
++				    struct zte_nppt_vlan_row *row)
++{
++	zx279133_vlan_board_words(eth, row->words);
++}
+ 
+ static int zx279133_vlan_write_checked(struct zx279133_eth *eth, u16 vid,
+ 				       const struct zte_nppt_vlan_row *row)
+@@ -1308,19 +1313,20 @@
+ 
+ static int zx279133_vlan_board_check(struct zx279133_eth *eth)
+ {
+-	struct zte_nppt_vlan_row row;
++	struct zte_nppt_vlan_row board, row;
+ 	int ret;
+ 
++	zx279133_vlan_board_row(eth, &board);
+ 	ret = zx279133_native_vlan_get(eth, 0, &row);
+ 	if (ret)
+ 		return ret;
+-	return memcmp(&row, &zx279133_vlan_board, sizeof(row)) ? -ESTALE : 0;
++	return memcmp(&row, &board, sizeof(row)) ? -ESTALE : 0;
+ }
+ 
+ int zx279133_vlan_config_replay(struct zx279133_eth *eth)
+ {
+ 	struct zte_nppt *np = eth->flow_offload;
+-	struct zte_nppt_vlan_row row;
++	struct zte_nppt_vlan_row board, row;
+ 	unsigned long vid;
+ 	int ret;
+ 
+@@ -1331,6 +1337,7 @@
+ 		return -EUCLEAN;
+ 	if (bitmap_empty(np->configured_vlans, VLAN_N_VID))
+ 		return 0;
++	zx279133_vlan_board_row(eth, &board);
+ 	ret = zx279133_vlan_board_check(eth);
+ 	if (ret)
+ 		return ret;
+@@ -1340,13 +1347,13 @@
+ 			return ret;
+ 		/* NP prepare cleared SDT0. Do not adopt another owner's row. */
+ 		if (memchr_inv(&row, 0, sizeof(row)) &&
+-		    memcmp(&row, &zx279133_vlan_board, sizeof(row)))
++		    memcmp(&row, &board, sizeof(row)))
+ 			return -EBUSY;
+-		ret = zx279133_vlan_write_checked(eth, vid, &zx279133_vlan_board);
++		ret = zx279133_vlan_write_checked(eth, vid, &board);
+ 		if (ret)
+ 			return ret;
+ 		/* An identical owned row can remain after a failed prepare. */
+-		if (!memcmp(&row, &zx279133_vlan_board, sizeof(row)))
++		if (!memcmp(&row, &board, sizeof(row)))
+ 			continue;
+ 		np->vlan_originals[vid] = row;
+ 	}
+@@ -1392,6 +1399,9 @@
+ 		bitmap_copy(np->configured_vlans, vids, VLAN_N_VID);
+ 		return 0;
+ 	}
++	struct zte_nppt_vlan_row board;
++
++	zx279133_vlan_board_row(eth, &board);
+ 	ret = zx279133_vlan_board_check(eth);
+ 	if (ret)
+ 		return ret;
+@@ -1416,13 +1426,12 @@
+ 				if (ret)
+ 					goto out;
+ 				if (memchr_inv(&c->before, 0, sizeof(c->before)) &&
+-				    memcmp(&c->before, &zx279133_vlan_board,
+-					   sizeof(c->before))) {
++				    memcmp(&c->before, &board, sizeof(c->before))) {
+ 					ret = -EBUSY;
+ 					goto out;
+ 				}
+ 			}
+-			c->after = zx279133_vlan_board;
++			c->after = board;
+ 		}
+ 		for (attempted = 0; attempted < count;) {
+ 			struct vlan_change *c = &changes[attempted++];
+@@ -1465,7 +1474,7 @@
+ 		if (ret)
+ 			goto resync;
+ 		if (test_bit(vid, np->configured_vlans)) {
+-			if (memcmp(&c->before, &zx279133_vlan_board, sizeof(c->before))) {
++			if (memcmp(&c->before, &board, sizeof(c->before))) {
+ 				ret = -ESTALE;
+ 				goto resync;
+ 			}
+@@ -1475,7 +1484,7 @@
+ 				ret = -EBUSY;
+ 				goto resync;
+ 			}
+-			c->after = zx279133_vlan_board;
++			c->after = board;
+ 		}
+ 	}
+ 	for (attempted = 0; attempted < count;) {
+@@ -2847,7 +2856,8 @@
+ 		   hw_port < ARRAY_SIZE(snap.lan_subif_idx) &&
+ 		   !snap.lan_subif_idx[hw_port] &&
+ 		   (snap.lan_port_mask & BIT(hw_port))) {
+-		*npu_port = hw_port;
++		*npu_port = (eth->zx201_tagging && base_dev == eth->ndev) ?
++			    ZX279133_ZX201_UNI_PORT : hw_port;
+ 		*br_bit = (u8)BIT(match_k);
+ 		ok = true;
+ 	} else if (is_vlan_dev(dev)) {
+@@ -2861,7 +2871,9 @@
+ 		    hw_port < ARRAY_SIZE(snap.lan_subif_idx) &&
+ 		    (snap.lan_tag_mask & BIT(hw_port)) &&
+ 		    snap.lan_subif_idx[hw_port] == port_ifindex) {
+-			*npu_port = hw_port;
++			*npu_port = (eth->zx201_tagging &&
++				     base_dev == eth->ndev) ?
++				    ZX279133_ZX201_UNI_PORT : hw_port;
+ 			*br_bit = (u8)BIT(match_k);
+ 			ok = true;
+ 		}
+@@ -3234,11 +3246,8 @@
+ 
+ struct zte_nppt_vlan *zte_nppt_vlan_get(struct zte_nppt *np, u16 vid)
+ {
+-	/* Board VID0 words observed and packet-tested in R12/R16. */
+-	static const struct zte_nppt_vlan_row board = {
+-		.words = { 4290772992U, 65535, 4294967295U, 16383 },
+-	};
+-	struct zte_nppt_vlan_row base, check;
++	/* Board VID0 words computed per-board by zx279133_vlan_board_row(). */
++	struct zte_nppt_vlan_row board, base, check;
+ 	struct zte_nppt_vlan *v;
+ 	int ret = zte_nppt_native_ready(np);
+ 
+@@ -3260,6 +3269,7 @@
+ 	if (!v)
+ 		return ERR_PTR(-ENOMEM);
+ 	v->vid = vid;
++	zx279133_vlan_board_row(np->eth, &board);
+ 	ret = zx279133_native_vlan_get(np->eth, 0, &base);
+ 	if (ret)
+ 		goto fail;
+--- a/drivers/net/ethernet/zte/zx279133-native.c
++++ b/drivers/net/ethernet/zte/zx279133-native.c
+@@ -565,10 +565,11 @@
+ 	return zx279133_native_sdt128_io(eth, 0, vid, data.words, true);
+ }
+ 
+-static bool zx279133_vlan_port_valid(u8 port)
++static bool zx279133_vlan_port_valid(const struct zx279133_eth *eth, u8 port)
+ {
+ 	return port <= 7 || (port >= 16 && port <= 39) ||
+-		(port >= 58 && port <= 63);
++		(port >= 58 && port <= 63) ||
++		(eth && eth->zx201_tagging && port == ZX279133_ZX201_UNI_PORT);
+ }
+ 
+ int zx279133_native_vlan_mode_get(struct zx279133_eth *eth, u16 vid, u8 port,
+@@ -577,7 +578,7 @@
+ 	struct zte_nppt_vlan_row row;
+ 	int ret;
+ 
+-	if (!mode || !zx279133_vlan_port_valid(port))
++	if (!mode || !zx279133_vlan_port_valid(eth, port))
+ 		return -EINVAL;
+ 	ret = zx279133_native_vlan_get(eth, vid, &row);
+ 	if (!ret)
+@@ -592,7 +593,7 @@
+ 	u32 shift;
+ 	int ret;
+ 
+-	if (mode > 3 || !zx279133_vlan_port_valid(port))
++	if (mode > 3 || !zx279133_vlan_port_valid(eth, port))
+ 		return -EINVAL;
+ 	ret = zx279133_native_vlan_get(eth, vid, &row);
+ 	if (ret)

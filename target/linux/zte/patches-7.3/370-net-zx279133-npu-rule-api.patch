@@ -1,8 +1,10 @@
-Subject: [PATCH] net: zte: add the NP hardware rule API
+Subject: [PATCH] net: zte: add ZX279133 NPPT hardware rule, VLAN and multi-port/PON resolution API
 
---- /dev/null
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
-@@ -0,0 +1,1807 @@
+@@ -0,0 +1,1923 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* NPPT supplier, optional client registration and hardware access boundary. */
 +#include <linux/iopoll.h>
@@ -21,7 +23,6 @@ Subject: [PATCH] net: zte: add the NP hardware rule API
 +#include "zx279133-host.h"
 +#include "zx279133-native.h"
 +#include "zx279133-meter.h"
-+#include "zx279133-native-debug.h"
 +
 +#define ZX279133_SE_ALG_WR_DONE 0x50000
 +#define ZX279133_SE_ALG_WR_CMD  0x50004
@@ -51,12 +52,12 @@ Subject: [PATCH] net: zte: add the NP hardware rule API
 +	void *client;
 +	struct zx279133_host_manager *hosts;
 +	struct zx279133_meter_pool *meters;
-+	struct dentry *native_debugfs;
 +	struct list_head vlans;
 +	/* Configuration admission survives flow retirement and hardware reset. */
 +	DECLARE_BITMAP(configured_vlans, VLAN_N_VID);
 +	DECLARE_BITMAP(lan_vlans, VLAN_N_VID);
 +	DECLARE_BITMAP(wan_vlans, VLAN_N_VID);
++	u16 wan_vlan_refs[VLAN_N_VID];
 +	struct zte_nppt_vlan_row *vlan_originals;
 +	bool vlan_config_uncertain;
 +	u32 vlan_rows, vlan_users, vlan_uncertain;
@@ -70,6 +71,7 @@ Subject: [PATCH] net: zte: add the NP hardware rule API
 +/* Failed hardware invalidation survives supplier unbind/reprobe. */
 +static LIST_HEAD(zte_nppt_quarantined);
 +static const struct zte_nppt_client_ops *zte_nppt_client;
++static int zte_nppt_native_ready(struct zte_nppt *np);
 +
 +static void zte_nppt_release(struct kref *ref)
 +{
@@ -150,7 +152,8 @@ Subject: [PATCH] net: zte: add the NP hardware rule API
 +		.capabilities = ZTE_NPPT_CAP_ZCAM | ZTE_NPPT_CAP_DDR |
 +				ZTE_NPPT_CAP_HOST_VID0 | ZTE_NPPT_CAP_WANID |
 +				ZTE_NPPT_CAP_STATS | ZTE_NPPT_CAP_AGE |
-+				ZTE_NPPT_CAP_PPU_MCODE |
++				ZTE_NPPT_CAP_PPU_MCODE | ZTE_NPPT_CAP_NAT66_PREFIX |
++				ZTE_NPPT_CAP_TUN_4IN6 |
 +				(np->eth && READ_ONCE(np->eth->vid_key_active) ?
 +				 ZTE_NPPT_CAP_LAN_VID_KEY |
 +				 ZTE_NPPT_CAP_WAN_VID_KEY : 0),
@@ -385,6 +388,7 @@ Subject: [PATCH] net: zte: add the NP hardware rule API
 +	if (zx279133_flow_offload_reset(eth))
 +		dev_warn(eth->dev, "flow invalidation incomplete before hardware shutdown\n");
 +}
++EXPORT_SYMBOL_GPL(zx279133_flow_offload_flush);
 +
 +static int zx279133_flow_lan_vid(struct zx279133_eth *eth,
 +				 struct net_device *dev, u16 *vid)
@@ -404,20 +408,90 @@ Subject: [PATCH] net: zte: add the NP hardware rule API
 +#endif
 +}
 +
++bool zx279133_nppt_host_port_valid(struct zte_nppt *np, u16 port)
++{
++	if (np && np->eth && np->eth->multi_port_mode)
++		return port >= 1 && port <= 5;
++	return port >= 59 && port <= 62;
++}
++
++bool zx279133_nppt_dev_owned(struct zte_nppt *np, struct net_device *dev)
++{
++	struct zx279133_eth *eth = np ? np->eth : NULL;
++	unsigned int i;
++
++	if (!eth || !dev)
++		return false;
++	if (is_vlan_dev(dev))
++		dev = vlan_dev_real_dev(dev);
++	if (dev == eth->ndev || dev == eth->lan_ndev ||
++	    dev == READ_ONCE(eth->pon_ndev))
++		return true;
++	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++)
++		if (eth->phys_ports[i].ndev == dev)
++			return true;
++	return false;
++}
++
 +/*
 + * Where a device is in the data path, and the port its frames leave by: the
 + * WAN port, or the transport VID of a LAN port. A LAN port switched to
 + * WAN-type, a second WAN, counts as WAN; 0 when a LAN device is not one port.
 + */
 +static enum zx279133_flow_port
-+zx279133_flow_dev_port(struct zx279133_eth *eth, struct net_device *dev,
-+		       u16 *gemport)
++zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
++			    u16 vlan_id, u8 pcp, u16 *gemport, u8 *pon_tcont)
 +{
-+	unsigned long wan_vports = READ_ONCE(eth->lan_wan_vports);
++	unsigned long wan_vports;
 +	u16 vid = 0;
 +
-+	if (!dev)
++	if (pon_tcont)
++		*pon_tcont = 0;
++	if (!eth || !dev || !gemport)
 +		return ZX279133_FLOW_PORT_NONE;
++	wan_vports = READ_ONCE(eth->lan_wan_vports);
++	if (eth->multi_port_mode) {
++		struct net_device *cur = is_vlan_dev(dev) ?
++					 vlan_dev_real_dev(dev) : dev;
++		struct net_device *pon = READ_ONCE(eth->pon_ndev);
++		unsigned int i;
++
++		if (cur == eth->ndev) {
++			*gemport = eth->primary_hw_port;
++			return ZX279133_FLOW_PORT_LAN;
++		}
++		for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
++			if (eth->phys_ports[i].ndev == cur) {
++				*gemport = eth->phys_ports[i].hw_port;
++				return ZX279133_FLOW_PORT_LAN;
++			}
++		}
++		if (pon && cur == pon) {
++			int (*gem_hook)(u16 vlan_id, u8 pcp, u16 *gem_id,
++					u8 *tcont_idx);
++			u16 lookup_vid = vlan_id ? vlan_id :
++				(is_vlan_dev(dev) ? vlan_dev_vlan_id(dev) : 0);
++			u16 pon_gem = 0;
++			u8 tcont_idx = 0;
++
++			*gemport = 0;
++			gem_hook = READ_ONCE(zx279133_pon_flow_gem_hook);
++			if (gem_hook) {
++				int hook_ret = gem_hook(lookup_vid, pcp & 7U,
++							&pon_gem, &tcont_idx);
++
++				if (hook_ret == -EOPNOTSUPP)
++					return ZX279133_FLOW_PORT_NONE;
++				if (!hook_ret && pon_gem) {
++					*gemport = pon_gem;
++					if (pon_tcont)
++						*pon_tcont = tcont_idx;
++				}
++			}
++			return ZX279133_FLOW_PORT_WAN;
++		}
++		return ZX279133_FLOW_PORT_NONE;
++	}
 +	if (dev == eth->ndev) {
 +		*gemport = zx279133_tx_port;
 +		return ZX279133_FLOW_PORT_WAN;
@@ -431,22 +505,42 @@ Subject: [PATCH] net: zte: add the NP hardware rule API
 +	*gemport = vid;
 +	if (vid && wan_vports & BIT(vid - ZX279133_LAN_TRANSPORT_VID_MIN))
 +		return ZX279133_FLOW_PORT_WAN;
++
 +	return ZX279133_FLOW_PORT_LAN;
 +}
 +
++static enum zx279133_flow_port
++zx279133_flow_dev_port(struct zx279133_eth *eth, struct net_device *dev,
++		       u16 *gemport)
++{
++	return zx279133_flow_dev_vlan_port(eth, dev, 0, 0, gemport, NULL);
++}
 +
 +enum zx279133_flow_port zte_nppt_dev_port(struct zte_nppt *np,
 +					struct net_device *dev, u16 *port)
 +{
-+	return zx279133_flow_dev_port(np->eth, dev, port);
++	return zx279133_flow_dev_port(np ? np->eth : NULL, dev, port);
 +}
-+EXPORT_SYMBOL_GPL(zte_nppt_dev_port);
 +
-+bool zte_nppt_is_wan(struct zte_nppt *np, struct net_device *dev)
++enum zx279133_flow_port zte_nppt_dev_vlan_port(struct zte_nppt *np,
++					       struct net_device *dev,
++					       u16 vid, u16 *port)
 +{
-+	return dev == np->eth->ndev;
++	return zx279133_flow_dev_vlan_port(np ? np->eth : NULL, dev, vid, 0,
++					   port, NULL);
 +}
-+EXPORT_SYMBOL_GPL(zte_nppt_is_wan);
++EXPORT_SYMBOL_GPL(zte_nppt_dev_vlan_port);
++
++enum zx279133_flow_port zte_nppt_dev_vlan_port_pon(struct zte_nppt *np,
++						   struct net_device *dev,
++						   u16 vid, u8 pcp, u16 *port,
++						   u8 *pon_tcont)
++{
++	return zx279133_flow_dev_vlan_port(np ? np->eth : NULL, dev, vid, pcp,
++					   port, pon_tcont);
++}
++EXPORT_SYMBOL_GPL(zte_nppt_dev_vlan_port_pon);
++EXPORT_SYMBOL_GPL(zte_nppt_dev_port);
 +
 +int zte_nppt_zcam_write(struct zte_nppt *np,
 +			       u8 zblock, u8 zcell, u8 zaddr,
@@ -475,6 +569,8 @@ Subject: [PATCH] net: zte: add the NP hardware rule API
 +	cmd = zaddr | (zblock >> 1) << 12 | (zblock & 1) << 11 |
 +		zcell << 8 | ((BIT(words / 4) - 1) & 0xf) << 16;
 +	writel(cmd, eth->pps_base + ZX279133_SE_ALG_WR_CMD);
++	ret = readl_poll_timeout_atomic(eth->pps_base + ZX279133_SE_ALG_WR_DONE,
++					status, status & BIT(0), 1, 1000);
 +
 +out_restore_clock:
 +	if (agclk & ZX279133_SE_HASH_AGCLK)
@@ -526,6 +622,18 @@ Subject: [PATCH] net: zte: add the NP hardware rule API
 +EXPORT_SYMBOL_GPL(zte_nppt_debug_ddr_read);
 +#endif
 +
++#ifdef CONFIG_DEBUG_FS
++int zte_nppt_debug_ikey_read(struct zte_nppt *np, u32 index, u32 *data)
++{
++	if (!np || !np->eth || !data || index >= 4096)
++		return -EINVAL;
++	/* Caller must hold both the NPU and datapath locks. */
++	lockdep_assert_held(&np->eth->datapath_lock);
++	return zx279133_fast_ikey_read(np->eth, index, data);
++}
++EXPORT_SYMBOL_GPL(zte_nppt_debug_ikey_read);
++#endif
++
 +int zte_nppt_ddr_clear(struct zte_nppt *np, u32 bucket)
 +{
 +	u8 __iomem *dst;
@@ -568,9 +676,9 @@ Subject: [PATCH] net: zte: add the NP hardware rule API
 +}
 +EXPORT_SYMBOL_GPL(zte_nppt_wanid_get);
 +
-+void zte_nppt_wanid_put(struct zte_nppt *np, u8 id, bool snat)
++void zte_nppt_wanid_put(struct zte_nppt *np, u8 id, u8 nat_users)
 +{
-+	zx279133_wanid_put(np->eth, id, snat);
++	zx279133_wanid_put(np->eth, id, nat_users);
 +}
 +EXPORT_SYMBOL_GPL(zte_nppt_wanid_put);
 +
@@ -640,6 +748,50 @@ Subject: [PATCH] net: zte: add the NP hardware rule API
 +}
 +EXPORT_SYMBOL_GPL(zte_nppt_frame_limits_get);
 +
++int zte_nppt_native_qos_gates_get(struct zte_nppt *np, bool *qosen,
++				 bool *cosdscp2qid)
++{
++	u32 entry[4] = {};
++	u8 *bytes = (u8 *)entry;
++	int ret = zte_nppt_native_ready(np);
++
++	if (ret)
++		return ret;
++	if (!qosen || !cosdscp2qid)
++		return -EINVAL;
++
++	ret = zx279133_native_sdt128_io(np->eth, 1, 0, entry, false);
++	if (ret)
++		return ret;
++	*qosen = !!(bytes[14] & 0x04);
++	*cosdscp2qid = !!(bytes[15] & 0x10);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zte_nppt_native_qos_gates_get);
++
++int zte_nppt_native_qos_gates_set(struct zte_nppt *np, bool qosen,
++					 bool cosdscp2qid)
++{
++	u32 entry[4] = {}, actual[4] = {};
++	u8 *bytes = (u8 *)entry;
++	int ret = zte_nppt_native_ready(np);
++
++	if (ret)
++		return ret;
++	ret = zx279133_native_sdt128_io(np->eth, 1, 0, entry, false);
++	if (ret)
++		return ret;
++	bytes[14] = (bytes[14] & ~0x04) | (qosen ? 0x04 : 0);
++	bytes[15] = (bytes[15] & ~0x10) | (cosdscp2qid ? 0x10 : 0);
++	ret = zx279133_native_sdt128_io(np->eth, 1, 0, entry, true);
++	if (!ret)
++		ret = zx279133_native_sdt128_io(np->eth, 1, 0, actual, false);
++	if (!ret && memcmp(entry, actual, sizeof(entry)))
++		ret = -EIO;
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zte_nppt_native_qos_gates_set);
++
 +int zte_nppt_ppu_me_diagnostics_get(struct zte_nppt *np,
 +				    struct zte_nppt_me_diagnostics *diagnostics)
 +{
@@ -671,24 +823,6 @@ Subject: [PATCH] net: zte: add the NP hardware rule API
 +	return 0;
 +}
 +EXPORT_SYMBOL_GPL(zte_nppt_ppu_me_diagnostics_get);
-+
-+int zte_nppt_ppu_me_stats_get(struct zte_nppt *np,
-+			      struct zte_nppt_me_stats *stats)
-+{
-+	struct zte_nppt_me_diagnostics diagnostics;
-+	int ret = zte_nppt_native_ready(np);
-+
-+	if (ret)
-+		return ret;
-+	if (!stats)
-+		return -EINVAL;
-+	/* Original callers and the extended debug view share this one cache. */
-+	ret = zte_nppt_ppu_me_diagnostics_get(np, &diagnostics);
-+	if (!ret)
-+		*stats = diagnostics.stats;
-+	return ret;
-+}
-+EXPORT_SYMBOL_GPL(zte_nppt_ppu_me_stats_get);
 +
 +int zte_nppt_native_plcr_profile_get(struct zte_nppt *np,
 +				     u8 id, struct zte_nppt_plcr_profile *profile)
@@ -774,17 +908,6 @@ Subject: [PATCH] net: zte: add the NP hardware rule API
 +}
 +EXPORT_SYMBOL_GPL(zte_nppt_native_red_buffer_set);
 +
-+int zte_nppt_native_red_usage_get(struct zte_nppt *np, u16 queue,
-+				  struct zte_nppt_red_usage *usage)
-+{
-+	int ret = zte_nppt_native_ready(np);
-+
-+	if (ret)
-+		return ret;
-+	return zx279133_native_red_usage_get(np->eth, queue, usage);
-+}
-+EXPORT_SYMBOL_GPL(zte_nppt_native_red_usage_get);
-+
 +int zte_nppt_native_red_usage_full_get(struct zte_nppt *np, u16 queue,
 +				       struct zte_nppt_red_usage_full *usage)
 +{
@@ -795,37 +918,6 @@ Subject: [PATCH] net: zte: add the NP hardware rule API
 +	return zx279133_native_red_usage_full_get(np->eth, queue, usage);
 +}
 +EXPORT_SYMBOL_GPL(zte_nppt_native_red_usage_full_get);
-+
-+int zte_nppt_shaper_set(struct zte_nppt *np, struct net_device *dev, u8 queue,
-+			u64 owner, const struct zte_nppt_shaper_request *request)
-+{
-+	int ret = zte_nppt_native_ready(np);
-+
-+	if (ret)
-+		return ret;
-+	return zx279133_qos_set(np->eth, dev, queue, owner, request);
-+}
-+EXPORT_SYMBOL_GPL(zte_nppt_shaper_set);
-+
-+int zte_nppt_shaper_clear(struct zte_nppt *np, struct net_device *dev, u8 queue,
-+			  u64 owner)
-+{
-+	if (!np->eth)
-+		return -ENODEV;
-+	lockdep_assert_held(&np->eth->datapath_lock);
-+	return zx279133_qos_clear(np->eth, dev, queue, owner);
-+}
-+EXPORT_SYMBOL_GPL(zte_nppt_shaper_clear);
-+
-+int zte_nppt_shaper_status(struct zte_nppt *np, struct net_device *dev, u8 queue,
-+			   struct zte_nppt_shaper_status *status)
-+{
-+	if (!np->eth)
-+		return -ENODEV;
-+	lockdep_assert_held(&np->eth->datapath_lock);
-+	return zx279133_qos_status(np->eth, dev, queue, status);
-+}
-+EXPORT_SYMBOL_GPL(zte_nppt_shaper_status);
 +
 +int zte_nppt_native_ssch_global_get(struct zte_nppt *np,
 +				    struct zte_nppt_ssch_global *config)
@@ -959,7 +1051,7 @@ Subject: [PATCH] net: zte: add the NP hardware rule API
 +
 +/* A configured VLAN must admit the first packet before any flow exists. */
 +static const struct zte_nppt_vlan_row zx279133_vlan_board = {
-+	.words = { 4290772992U, 65535, 4294967295U, 12291 },
++	.words = { 4290772992U, 65535, 4294967295U, 16383 },
 +};
 +
 +static int zx279133_vlan_write_checked(struct zx279133_eth *eth, u16 vid,
@@ -1041,10 +1133,12 @@ Subject: [PATCH] net: zte: add the NP hardware rule API
 +		return -EUCLEAN;
 +	if (test_bit(0, vids) || test_bit(4095, vids))
 +		return -EINVAL;
-+	for (vid = ZX279133_LAN_TRANSPORT_VID_MIN;
-+	     vid <= ZX279133_LAN_TRANSPORT_VID_MAX; vid++)
-+		if (test_bit(vid, vids))
-+			return -EBUSY;
++	if (!eth->multi_port_mode) {
++		for (vid = ZX279133_LAN_TRANSPORT_VID_MIN;
++		     vid <= ZX279133_LAN_TRANSPORT_VID_MAX; vid++)
++			if (test_bit(vid, vids))
++				return -EBUSY;
++	}
 +	bitmap_xor(changed, vids, np->configured_vlans, VLAN_N_VID);
 +	count = bitmap_weight(changed, VLAN_N_VID);
 +	if (!count)
@@ -1157,33 +1251,58 @@ Subject: [PATCH] net: zte: add the NP hardware rule API
 +int zx279133_wan_vlan_update(struct zx279133_eth *eth, __be16 proto,
 +			    u16 vid, bool add)
 +{
-+	struct zte_nppt *np = eth->flow_offload;
++	struct zte_nppt *np;
 +	DECLARE_BITMAP(wan, VLAN_N_VID);
 +	DECLARE_BITMAP(merged, VLAN_N_VID);
-+	int ret;
++	int ret = 0;
 +
 +	if (proto != htons(ETH_P_8021Q) || vid >= VLAN_VID_MASK)
 +		return -EOPNOTSUPP;
 +	/* The networking core adds VID0 for priority-tag reception. */
 +	if (!vid)
 +		return 0;
-+	if (!np)
++	if (!eth || !eth->flow_offload)
 +		return -ENODEV;
++	np = eth->flow_offload;
 +	mutex_lock(&np->access);
 +	mutex_lock(&eth->datapath_lock);
-+	bitmap_copy(wan, np->wan_vlans, VLAN_N_VID);
-+	if (add)
++	if (add) {
++		if (np->wan_vlan_refs[vid] > 0 &&
++		    test_bit(vid, np->wan_vlans)) {
++			if (np->wan_vlan_refs[vid] < U16_MAX)
++				np->wan_vlan_refs[vid]++;
++			goto out_unlock;
++		}
++		bitmap_copy(wan, np->wan_vlans, VLAN_N_VID);
 +		__set_bit(vid, wan);
-+	else
++		bitmap_or(merged, wan, np->lan_vlans, VLAN_N_VID);
++		ret = zx279133_vlan_config_apply(np, merged);
++		if (!ret) {
++			bitmap_copy(np->wan_vlans, wan, VLAN_N_VID);
++			np->wan_vlan_refs[vid] = 1;
++		}
++	} else {
++		if (np->wan_vlan_refs[vid] > 1) {
++			np->wan_vlan_refs[vid]--;
++			goto out_unlock;
++		}
++		if (!np->wan_vlan_refs[vid] && !test_bit(vid, np->wan_vlans))
++			goto out_unlock;
++		bitmap_copy(wan, np->wan_vlans, VLAN_N_VID);
 +		__clear_bit(vid, wan);
-+	bitmap_or(merged, wan, np->lan_vlans, VLAN_N_VID);
-+	ret = zx279133_vlan_config_apply(np, merged);
-+	if (!ret)
-+		bitmap_copy(np->wan_vlans, wan, VLAN_N_VID);
++		bitmap_or(merged, wan, np->lan_vlans, VLAN_N_VID);
++		ret = zx279133_vlan_config_apply(np, merged);
++		if (!ret) {
++			bitmap_copy(np->wan_vlans, wan, VLAN_N_VID);
++			np->wan_vlan_refs[vid] = 0;
++		}
++	}
++out_unlock:
 +	mutex_unlock(&eth->datapath_lock);
 +	mutex_unlock(&np->access);
 +	return ret;
 +}
++EXPORT_SYMBOL_GPL(zx279133_wan_vlan_update);
 +
 +/* SDT0 leases are supplier-owned. No FFE table or background worker. */
 +static struct zte_nppt_vlan *zte_nppt_vlan_find(struct zte_nppt *np, u16 vid)
@@ -1200,7 +1319,7 @@ Subject: [PATCH] net: zte: add the NP hardware rule API
 +{
 +	/* Board VID0 words observed and packet-tested in R12/R16. */
 +	static const struct zte_nppt_vlan_row board = {
-+		.words = { 4290772992U, 65535, 4294967295U, 12291 },
++		.words = { 4290772992U, 65535, 4294967295U, 16383 },
 +	};
 +	struct zte_nppt_vlan_row base, check;
 +	struct zte_nppt_vlan *v;
@@ -1555,8 +1674,6 @@ Subject: [PATCH] net: zte: add the NP hardware rule API
 +	struct zx279133_eth *eth = np->eth;
 +	int ret;
 +
-+	/* Remove before access/datapath locks; open fds hold their own NP ref. */
-+	debugfs_remove_recursive(np->native_debugfs);
 +	/* Stop event producers before taking locks needed by the event worker. */
 +	zx279133_hosts_quiesce(np->hosts);
 +	mutex_lock(&zte_nppt_devices_lock);
@@ -1630,7 +1747,6 @@ Subject: [PATCH] net: zte: add the NP hardware rule API
 +				       zx279133_nppt_endpoint_cleanup, np);
 +	if (ret)
 +		return ret;
-+	np->native_debugfs = zx279133_native_debug_create(np, dev_name(eth->dev));
 +	return devm_device_add_group(eth->dev, &zx279133_wan_ports_group);
 +fail:
 +	eth->flow_offload = NULL;
@@ -1771,21 +1887,23 @@ Subject: [PATCH] net: zte: add the NP hardware rule API
 +	struct net_device *bridge, *port;
 +	u16 logical = 0, candidate;
 +
-+	if (!IS_ERR(host) || PTR_ERR(host) != -ENOENT || !np->eth->lan_ndev)
++	if (!IS_ERR(host) || PTR_ERR(host) != -ENOENT ||
++	    (!np->eth->lan_ndev && !np->eth->multi_port_mode) ||
++	    !np->eth->ndev)
 +		return host;
 +	/* A MAC policy must also exist for clients whose connections never
 +	 * qualify for a fast flow. Resolve the authoritative VID0 bridge FDB,
 +	 * restricted to this supplier's live LAN ports; never guess a port.
 +	 */
 +	rcu_read_lock();
-+	for_each_netdev_rcu(dev_net(np->eth->lan_ndev), bridge) {
++	for_each_netdev_rcu(dev_net(np->eth->ndev), bridge) {
 +		if (!netif_is_bridge_master(bridge))
 +			continue;
 +		port = br_fdb_find_port(bridge, mac, 0);
 +		if (!port || !netif_running(port) || !netif_carrier_ok(port))
 +			continue;
 +		if (zte_nppt_dev_port(np, port, &candidate) != ZX279133_FLOW_PORT_LAN ||
-+		    candidate < 59 || candidate > 62)
++		    !zx279133_nppt_host_port_valid(np, candidate))
 +			continue;
 +		if (logical && logical != candidate) {
 +			logical = 0;

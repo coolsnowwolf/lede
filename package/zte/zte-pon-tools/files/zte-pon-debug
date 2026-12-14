@@ -1,0 +1,225 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# ZTE ZX279133 Native PON v2.0 Diagnostic & Redacted Support Bundle Tool
+
+set -eu
+
+DEBUGFS_DIR="${ZTE_PON_DEBUGFS_DIR:-/sys/kernel/debug/zx279133_pon}"
+find_pon_netdev() {
+	local p
+	for p in /sys/bus/platform/drivers/zx279133-pon/*/net/*; do
+		[ -d "$p" ] && { printf '%s\n' "${p##*/}"; return 0; }
+	done
+	printf 'pon\n'
+}
+PON_DEV="$(find_pon_netdev)"
+PON_SYSFS="/sys/class/net/${PON_DEV}/device"
+NPU_SDT_PARAM="/sys/module/npu/parameters/pon_sdt_wan"
+
+ensure_debugfs() {
+	if [ ! -e "$DEBUGFS_DIR/status" ] && [ -d /sys/kernel/debug ]; then
+		mountpoint -q /sys/kernel/debug 2>/dev/null || \
+			mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true
+	fi
+}
+
+find_wan_ports_sysfs() {
+	local f
+	for f in /sys/bus/platform/drivers/zx279133-eth/*/wan_ports \
+		 /sys/devices/platform/soc/*.ethernet/wan_ports \
+		 /sys/devices/platform/soc/*.nppt/wan_ports; do
+		if [ -e "$f" ]; then
+			printf '%s\n' "$f"
+			return 0
+		fi
+	done
+	return 1
+}
+
+restart_pond() {
+	if [ -x /etc/init.d/zte-pond ]; then
+		/etc/init.d/zte-pond reload 2>/dev/null || /etc/init.d/zte-pond restart
+	fi
+}
+
+mask_uci_secrets() {
+	sed -E "s/(option[[:space:]]+(loid_password|loid_passwd|password|enh_sec_psk|regid|registration_id)[[:space:]]+).*/\1'***REDACTED***'/" "$1" 2>/dev/null || true
+}
+
+mask_stream_secrets() {
+	sed -E \
+		-e 's/^((factory_loid_password|factory_regid|pon_regid|loid_passwd|enh_sec_psk)[[:space:]]*[:=][[:space:]]*).+/\1***REDACTED***/' \
+		-e 's/("regid":")[^"]+(")/\1***REDACTED***\2/g'
+}
+
+cmd_summary() {
+	local wp="" dev
+	ensure_debugfs
+	echo "=== [1] ZTE ZX279133 Native PON Status (/dev/zte-pon) ==="
+	if [ -x /usr/sbin/zte-ponctl ]; then
+		/usr/sbin/zte-ponctl status || true
+	elif [ -r "$PON_SYSFS/pon_status" ]; then
+		cat "$PON_SYSFS/pon_status"
+	fi
+
+	echo ""
+	echo "=== [2] Runtime & Security Switches ==="
+	printf "omci_tx_mode : %s\n" "$(uci -q get pon.main.omci_tx_mode || echo 5)"
+	printf "omci_ik_mode : %s\n" "$(uci -q get pon.main.omci_ik_mode || echo 1)"
+	printf "pon_sdt_wan  : %s\n" "$(cat "$NPU_SDT_PARAM" 2>/dev/null || echo n/a)"
+	printf "enh_sec_dis  : %s\n" "$(uci -q get pon.main.disable_enhanced_security || uci -q get pon.omci.disable_enhanced_security || echo 0)"
+	printf "enh_sec_mode : %s\n" "$(uci -q get pon.main.enh_sec_mode || uci -q get pon.omci.enh_sec_mode || echo auto)"
+	if [ -x /usr/libexec/zx279133-wan-ports ]; then
+		printf "wan_ports    : %s\n" "$(/usr/libexec/zx279133-wan-ports --status 2>/dev/null | tr '\n' ' ' || true)"
+	elif wp="$(find_wan_ports_sysfs)"; then
+		printf "wan_ports    : %s\n" "$(tr '\n' ' ' < "$wp" 2>/dev/null || true)"
+	fi
+
+	echo ""
+	echo "=== [3] PON & VLAN Netdev Counters ==="
+	for dev in "/sys/class/net/$PON_DEV" "/sys/class/net/${PON_DEV}."*; do
+		[ -d "$dev" ] || continue
+		dev="${dev##*/}"
+		printf "%-10s state=%-8s carrier=%s rx=%s tx=%s\n" \
+			"$dev" \
+			"$(cat "/sys/class/net/$dev/operstate" 2>/dev/null || echo '?')" \
+			"$(cat "/sys/class/net/$dev/carrier" 2>/dev/null || echo '?')" \
+			"$(cat "/sys/class/net/$dev/statistics/rx_packets" 2>/dev/null || echo 0)" \
+			"$(cat "/sys/class/net/$dev/statistics/tx_packets" 2>/dev/null || echo 0)"
+	done
+}
+
+cmd_regs() {
+	ensure_debugfs
+	if [ -r "$DEBUGFS_DIR/hw_regs" ]; then
+		cat "$DEBUGFS_DIR/hw_regs"
+	elif [ -r "$PON_SYSFS/pon_status" ]; then
+		cat "$PON_SYSFS/pon_status"
+	else
+		/usr/sbin/zte-ponctl status
+	fi
+}
+
+cmd_capture_once() {
+	/usr/sbin/zte-ponctl omci-dump "$@"
+}
+
+cmd_collect() {
+	local ts outdir archive
+	ts="$(date +%Y%m%d-%H%M%S 2>/dev/null || echo snapshot)"
+	outdir="/tmp/zte-pon-diag-$ts"
+	archive="/tmp/zte-pon-debug.tar.gz"
+
+	rm -rf "$outdir"
+	mkdir -p "$outdir"
+	ensure_debugfs
+
+	cmd_summary 2>&1 | mask_stream_secrets > "$outdir/01-summary.txt" || true
+	cmd_regs 2>&1 | mask_stream_secrets > "$outdir/02-hw-regs.txt" || true
+	/usr/sbin/zte-ponctl status-json 2>&1 | mask_stream_secrets > "$outdir/03-status.json" || true
+	/usr/sbin/zte-ponctl omci-dump > "$outdir/04-omci-ring.txt" 2>&1 || true
+	/usr/sbin/zte-ponctl omci-dump --json > "$outdir/05-omci-ring.json" 2>&1 || true
+	/usr/sbin/zte-ponctl mib-dump > "$outdir/05b-omci-mib.json" 2>&1 || true
+	/usr/bin/zte-pondctl events --after 0 > "$outdir/06-pond-events.json" 2>&1 || true
+	[ -f /etc/config/pon ] && mask_uci_secrets /etc/config/pon > "$outdir/07-uci-pon.txt"
+	[ -f /etc/config/zte-pon ] && mask_uci_secrets /etc/config/zte-pon > "$outdir/08-uci-zte-pon.txt"
+	[ -f /etc/config/network ] && sed -E "s/(option[[:space:]]+password[[:space:]]+).*/\1'***REDACTED***'/" /etc/config/network > "$outdir/09-uci-network.txt" || true
+	dmesg 2>/dev/null | grep -Ei 'pon|npu|serdes|omci|xgmac|gn28|i2c' | tail -n 300 > "$outdir/10-dmesg-pon.txt" || true
+	logread 2>/dev/null | grep -Ei 'zte-pon|pond|pppoe|wan' | tail -n 200 > "$outdir/11-logread-pon.txt" || true
+
+	tar -czf "$archive" -C /tmp "zte-pon-diag-$ts"
+	rm -rf "$outdir"
+	echo "$archive"
+}
+
+cmd_tx_mode() {
+	local val="${1:-}"
+	if [ -z "$val" ]; then
+		uci -q get pon.main.omci_tx_mode || echo 5
+		return 0
+	fi
+	uci set "pon.main.omci_tx_mode=$val"
+	uci commit pon
+	/usr/sbin/zte-ponctl apply
+}
+
+cmd_ik_mode() {
+	local val="${1:-}"
+	if [ -z "$val" ]; then
+		uci -q get pon.main.omci_ik_mode || echo 1
+		return 0
+	fi
+	uci set "pon.main.omci_ik_mode=$val"
+	uci commit pon
+	/usr/sbin/zte-ponctl apply
+}
+
+cmd_enh_sec() {
+	local val="${1:-}"
+	if [ -z "$val" ]; then
+		uci -q get pon.main.disable_enhanced_security || uci -q get pon.omci.disable_enhanced_security || echo 0
+		return 0
+	fi
+	case "$val" in
+		on|enable|1)  uci set pon.main.disable_enhanced_security='0' ;;
+		off|disable|0) uci set pon.main.disable_enhanced_security='1' ;;
+		*) echo "Usage: zte-pon-debug enh-sec <on|off>" >&2; return 1 ;;
+	esac
+	uci commit pon
+	restart_pond
+}
+
+cmd_enh_mode() {
+	local val="${1:-}"
+	if [ -z "$val" ]; then
+		uci -q get pon.main.enh_sec_mode || uci -q get pon.omci.enh_sec_mode || echo auto
+		return 0
+	fi
+	uci set "pon.main.enh_sec_mode=$val"
+	uci commit pon
+	restart_pond
+}
+
+cmd_enh_psk() {
+	local val="${1:-}"
+	if [ -z "$val" ]; then
+		echo "configured"
+		return 0
+	fi
+	uci set "pon.main.enh_sec_psk=$val"
+	uci commit pon
+	restart_pond
+}
+
+cmd_wan_sdt() {
+	local wp=""
+	if [ -z "${1:-}" ]; then
+		cat "$NPU_SDT_PARAM" 2>/dev/null || echo "n/a"
+		return 0
+	fi
+	printf '%s\n' "$1" > "$NPU_SDT_PARAM"
+	if wp="$(find_wan_ports_sysfs)"; then
+		cat "$wp" || true
+	fi
+}
+
+sub="${1:-summary}"
+shift || true
+
+case "$sub" in
+	summary|status)       cmd_summary "$@" ;;
+	regs|hw)              cmd_regs "$@" ;;
+	collect|bundle)       cmd_collect ;;
+	capture|capture-once) cmd_capture_once "$@" ;;
+	tx-mode)              cmd_tx_mode "$@" ;;
+	ik-mode)              cmd_ik_mode "$@" ;;
+	enh-sec)              cmd_enh_sec "$@" ;;
+	enh-mode)             cmd_enh_mode "$@" ;;
+	enh-psk)              cmd_enh_psk "$@" ;;
+	wan-sdt)              cmd_wan_sdt "$@" ;;
+	watch)                /usr/sbin/zte-ponctl watch "$@" ;;
+	*)
+		echo "Usage: zte-pon-debug <summary|regs|collect|capture|tx-mode|ik-mode|enh-sec|enh-mode|enh-psk|wan-sdt|watch>" >&2
+		exit 1
+		;;
+esac

@@ -1,0 +1,2395 @@
+From: ZWRT Team <dev@zwrt.org>
+Subject: [PATCH] net: zte: zx279133: expose ZX279201 UNI 56 as fttr0 with 4-Zone ZFP SDT 0x0c offload
+
+Implement the ZWRT Next v3.0 FTTR downlink datapath (fttr0 / UNI 56) on top of
+433/735/737:
+1. Allocate Zone E2A ZFP_FTTR_TX_PC (PC 11316..11327, 12 words = 3 blocks, 0
+   ZFP_GOLDEN_RESERVE_PC slots) for SDT 0x0c ZCAM DA->gemport lookup and
+   0x0702 encapsulation, sharing Zone G ZFP_X2G5_CORE_PC (5324..5351) <60B
+   zero-padding and DA/SA move via CALL-preserving explicit 14-bit fallthrough
+   branches (5d4a571454) and 100% IDLE scrub on non-FTTR / restore (#183).
+2. Expose fttr0 netdev with bounded 512-entry RCU FDB, np->access ->
+   datapath_lock ZCAM synchronization (#183), zero global flow flush on slave
+   ONU offline/LOS (#136), split-horizon per-ONU unicast GEM replication on
+   1:N GPON splitters, and synchronous SDT 0x0c roam eviction via 0x0b ioctl.
+3. Guard zx279133_wifi_bind_dev() against explicit MESH_POINT registration.
+
+Signed-off-by: ZWRT Team <dev@zwrt.org>
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -13,7 +13,8 @@
+ 	       zx279133-ptp.o zx279133-usb.o
+ 
+ npu-y += zx279133-host.o zx279133-native.o zx279133-meter.o zx279133-qos.o \
+-	 zx279133-seddr.o zx279133-wifi.o zx279133-woe.o zx279133-qca-woe.o
++	 zx279133-seddr.o zx279133-wifi.o zx279133-woe.o zx279133-qca-woe.o \
++	 zx279133-fttr.o
+ 
+ obj-$(CONFIG_ZTE_ZX279133_LAN_CONDUIT) += zx279133-lan-conduit.o
+ obj-$(CONFIG_ZTE_ZX279133_RTL8372N) += zx279133-rtl8372n.o
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -150,6 +150,8 @@
+ #define ZFP_TNL_RET_WORDS			4U
+ #define ZFP_TNL_RSS_BODY_PC			11200U
+ #define ZFP_TNL_RSS_BODY_WORDS			116U
++#define ZFP_FTTR_TX_PC				11316U
++#define ZFP_FTTR_TX_WORDS			12U
+ #define ZFP_TUN_PC				11800U
+ #define ZFP_TUN_WORDS				56U
+ #define ZFP_FRAG_PC				11856U
+@@ -287,6 +289,9 @@
+ #define ZX279133_ZX201_FTTR_UNI_PORT	56U
+ #define ZX279133_ZX201_UNI_PORT		57U
+ #define ZX279133_ZX201_RJ45_RX_PORT	58U
++#define ZX279133_ZX201_FTTR_BC_GEM	0x0ffeU
++#define ZX279133_ZX201_FTTR_MC_GEM	0x0ffdU
++#define ZX279133_L2BR_FTTR_SLOT_BIT	7U
+ #define ZX279133_DATAPATH_USER_WAN	BIT(0)
+ #define ZX279133_DATAPATH_USER_LAN	BIT(1)
+ #define ZX279133_DATAPATH_USER_PORT(p)	BIT(2 + (p))
+@@ -1110,7 +1115,7 @@
+ 	bool hl_saved;
+ };
+ 
+-#define ZX279133_L2BR_MAX_HW_PORT	7
++#define ZX279133_L2BR_MAX_HW_PORT	8
+ #define ZX279133_MAX_L2BR_DIAGS		8
+ 
+ enum zx279133_l2br_reject_reason {
+@@ -1235,8 +1240,30 @@
+ 	bool woe_ext_desc_32b;
+ 	bool zx201_tagging;
+ 	bool companion_miniolt;
++	bool companion_fttr;
++	bool fttr_enabled;
++	bool fttr_hairpin_en;
++	bool fttr_stopping;
++	bool zfp_fttr_active;
++	u8 miniolt_hash_table_id;
++	u16 fttr_fdb_count;
++	u16 fttr_evict_bkt;
++	u32 fttr_onu_reg_mask;
++	u32 fttr_onu_fdb_mask;
++	u16 fttr_onu_gem[32];
++	u64 zfp_x2g5_orig_588[4];
++	u64 zfp_x2g5_orig_344[4];
++	u64 zfp_x2g5_orig_920[4];
+ 	struct net_device __rcu *miniolt_ndev;
+ 	struct net_device __rcu *companion_lan_ndev;
++	struct net_device __rcu *companion_fttr_ndev;
++	spinlock_t fttr_fdb_lock;
++	struct work_struct fttr_zcam_work;
++	struct hlist_head fttr_fdb_ht[256];
++	struct list_head fttr_zcam_gc;
++#ifdef CONFIG_DEBUG_FS
++	struct dentry *fttr_debugfs;
++#endif
+ 	u8 primary_xmac_index;
+ 	u8 primary_hw_port;
+ 	struct zx279133_phys_port phys_ports[ZX279133_MAX_PHYS_PORTS];
+@@ -1436,6 +1463,14 @@
+ 		u64 key;
+ 		unsigned long stamp;
+ 	} tun_sta_cache[2][16];
++	struct {
++		u8 saddr[16];
++		u8 daddr[16];
++		const struct zx279133_tun_ctx *ctx;
++		struct net_device *dev;
++		int genid;
++		bool valid;
++	} tun_v6_rt_cache[2][16];
+ 	u32 rx_hash_loads;
+ 	u8 rx_rss_map[2]; /* WAN, LAN: each bit selects one Linux RX queue. */
+ 	u8 saved_rx_rss_map[2];
+@@ -1594,8 +1629,11 @@
+ 	words[1] = 0x0000ffffU;
+ 	words[2] = 0xffffffffU;
+ 	words[3] = 0x00003fffU;
+-	if (eth && eth->zx201_tagging)
++	if (eth && eth->zx201_tagging) {
+ 		words[0] |= 0x000c0000U;
++		if (eth->companion_fttr)
++			words[0] |= 0x00030000U;
++	}
+ }
+ 
+ static inline bool zx279133_is_pon_hw_port(const struct zx279133_eth *eth,
+@@ -1623,19 +1661,25 @@
+ 	}
+ 
+ 	primary_first = eth->ndev && !strcmp(eth->ndev->name, "lan1");
+-	for (step = 0; step <= ARRAY_SIZE(eth->phys_ports); step++) {
++	for (step = 0; step <= ARRAY_SIZE(eth->phys_ports) + 1; step++) {
+ 		struct net_device *pndev;
+ 		u8 hwp;
+ 
+-		if (primary_first) {
++		if (step == ARRAY_SIZE(eth->phys_ports) + 1) {
++			pndev = rcu_dereference(eth->companion_fttr_ndev);
++			hwp = ZX279133_L2BR_FTTR_SLOT_BIT;
++		} else if (primary_first) {
+ 			pndev = (step == 0) ? eth->ndev :
+ 				READ_ONCE(eth->phys_ports[step - 1].ndev);
+ 			hwp = (step == 0) ? eth->primary_hw_port :
+ 			      eth->phys_ports[step - 1].hw_port;
+ 		} else {
++			struct net_device *c_lan =
++				rcu_dereference(eth->companion_lan_ndev);
++
+ 			pndev = (step < ARRAY_SIZE(eth->phys_ports)) ?
+ 				READ_ONCE(eth->phys_ports[step].ndev) :
+-				eth->ndev;
++				(c_lan ?: eth->ndev);
+ 			hwp = (step < ARRAY_SIZE(eth->phys_ports)) ?
+ 			      eth->phys_ports[step].hw_port :
+ 			      eth->primary_hw_port;
+@@ -1904,6 +1948,20 @@
+ void zx279133_miniolt_update_carrier(struct zx279133_eth *eth);
+ int zx279133_miniolt_register(struct zx279133_eth *eth);
+ int zx279133_companion_lan_register(struct zx279133_eth *eth);
++netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
++				       struct net_device *hw_ndev,
++				       struct net_device *ndev);
++int zx279133_fttr_init(struct zx279133_eth *eth);
++int zx279133_companion_fttr_register(struct zx279133_eth *eth);
++void zx279133_fttr_learn_rx(struct zx279133_eth *eth, const u8 *sa,
++			    u16 vid, u16 gemport);
++u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid);
++void zx279133_fttr_flush_onu(struct zx279133_eth *eth, u8 onu_id);
++u32 zx279133_fttr_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
++				 u16 vid, bool all_backhaul);
++void zx279133_fttr_hw_sync_locked(struct zx279133_eth *eth);
++void zx279133_fttr_hw_clear_locked(struct zx279133_eth *eth);
++void zx279133_fttr_skb_mark_ingress(struct sk_buff *skb, u16 gemport);
+ extern const struct ethtool_ops zx279133_ethtool_ops;
+ extern const struct net_device_ops zx279133_netdev_ops;
+ extern const struct zx279133_lan_service_ops zx279133_lan_service_ops;
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -867,16 +867,19 @@
+ 
+ 				rcu_read_lock();
+ 				for (p = 0;
+-				     p <= ARRAY_SIZE(eth->phys_ports);
++				     p <= ARRAY_SIZE(eth->phys_ports) + 1;
+ 				     p++) {
+ 					struct net_device *c_lan =
+ 						rcu_dereference(eth->companion_lan_ndev);
+ 					struct net_device *pndev =
+-						(p == 0) ? (c_lan ?: eth->ndev) :
+-						READ_ONCE(eth->phys_ports[p - 1].ndev);
+-					u8 hwp = (p == 0) ?
+-						eth->primary_hw_port :
+-						eth->phys_ports[p - 1].hw_port;
++						(p == ARRAY_SIZE(eth->phys_ports) + 1) ?
++						rcu_dereference(eth->companion_fttr_ndev) :
++						((p == 0) ? (c_lan ?: eth->ndev) :
++						 READ_ONCE(eth->phys_ports[p - 1].ndev));
++					u8 hwp = (p == ARRAY_SIZE(eth->phys_ports) + 1) ?
++						ZX279133_L2BR_FTTR_SLOT_BIT :
++						((p == 0) ? eth->primary_hw_port :
++						 eth->phys_ports[p - 1].hw_port);
+ 
+ 					if (!pndev || pndev == dying_dev ||
+ 					    hwp >= 32 ||
+@@ -1031,6 +1034,7 @@
+ 		return true;
+ 	if (base == eth->ndev || base == eth->lan_ndev ||
+ 	    base == rcu_access_pointer(eth->companion_lan_ndev) ||
++	    base == rcu_access_pointer(eth->companion_fttr_ndev) ||
+ 	    base == READ_ONCE(eth->pon_ndev) ||
+ 	    zx279133_usb_dev_owned(eth, base))
+ 		return true;
+@@ -1657,6 +1661,8 @@
+ 		of_property_read_bool(dev->of_node, "zte,companion-port");
+ 	eth->companion_miniolt = eth->zx201_tagging &&
+ 		of_property_read_bool(dev->of_node, "zte,companion-miniolt");
++	eth->companion_fttr = eth->zx201_tagging &&
++		of_property_read_bool(dev->of_node, "zte,companion-fttr");
+ 	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++)
+ 		zx279133_netdev_stats_init(&eth->phys_ports[i].stats);
+ 	zx279133_netdev_stats_init(&eth->pon_stats);
+@@ -2266,15 +2272,25 @@
+ 		return dev_err_probe(dev, ret,
+ 				     "failed to register companion LAN netdev\n");
+ 
++	ret = zx279133_fttr_init(eth);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to initialize FTTR FDB\n");
++
+ 	ret = zx279133_miniolt_register(eth);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret,
+ 				     "failed to register companion mini-OLT netdev\n");
+ 
+-	/* The companion LAN netdev carries the user traffic; the SoC XMAC0
++	ret = zx279133_companion_fttr_register(eth);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "failed to register companion FTTR netdev\n");
++
++	/* The companion LAN/FTTR netdevs carry the user traffic; the SoC XMAC0
+ 	 * conduit must stay up to keep the shared datapath rings alive.
+ 	 */
+-	if (rcu_access_pointer(eth->companion_lan_ndev)) {
++	if (rcu_access_pointer(eth->companion_lan_ndev) ||
++	    rcu_access_pointer(eth->companion_fttr_ndev)) {
+ 		rtnl_lock();
+ 		if (dev_open(eth->ndev, NULL))
+ 			dev_warn(dev, "failed to bring up the LAN conduit\n");
+--- a/drivers/net/ethernet/zte/zx279133-tm.c
++++ b/drivers/net/ethernet/zte/zx279133-tm.c
+@@ -866,9 +866,16 @@
+ 	clock = div64_u64(clock * 768ULL, 1000ULL);
+ 	if (!clock)
+ 		return 0x1fffffffU;
+-	/* Pace 10GBASE-R XMAC0 companion uplink to 2.2 Gb/s for 2.5G RJ45 PHY */
+-	return (u32)min_t(u64, DIV_ROUND_UP_ULL(2200000ULL * 32000ULL * 1025ULL, clock),
+-			  0x1fffffffULL);
++	/* Pace 10GBASE-R XMAC0 companion uplink to 5.5 Gb/s when concurrent
++	 * 2.5G RJ45 (UNI57) + 2.488G FTTR GPON (UNI56) are active, else 2.2 Gb/s.
++	 */
++	{
++		u64 kbps = eth->companion_fttr ? 5500000ULL : 2200000ULL;
++
++		return (u32)min_t(u64,
++				  DIV_ROUND_UP_ULL(kbps * 32000ULL * 1025ULL, clock),
++				  0x1fffffffULL);
++	}
+ }
+ 
+ static int zx279133_ssch_prepare(struct zx279133_eth *eth)
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -3115,6 +3115,36 @@
+ 				 ZX279133_ZX201_UNI_PORT) << 7,
+ 				sdt6_entry, ARRAY_SIZE(sdt6_entry),
+ 				ZX279133_SMMU0_CMD_WRITE);
++		if (!ret && eth->companion_fttr) {
++			static const u32 fttr_lan_attr19 = 0x148c0000U;
++			u32 fttr_tbl[ZX279133_PRO_BLOCKS_PER_PORT][ZX279133_SMMU0_WORDS];
++			u32 fttr_mf[ZX279133_SMMU0_WORDS] = {
++				0, 0x0e014400, 0x000001f1, fttr_lan_attr19,
++			};
++			u32 fttr_sdt6[ZX279133_SMMU0_WORDS] = {
++				0x00000040, 0, 0, ZX279133_PORT_TYPE_LAN,
++			};
++
++			memcpy(fttr_tbl, zx279133_lan_proto_table, sizeof(fttr_tbl));
++			fttr_tbl[30 / 8][(30 % 8) / 2] |= BIT(1);
++			fttr_tbl[33 / 8][(33 % 8) / 2] |= BIT(17);
++			ret = zx279133_proto_table_write(eth,
++				ZX279133_ZX201_FTTR_UNI_PORT, fttr_tbl);
++			if (!ret)
++				ret = zx279133_spa_indirect_write(eth,
++					ZX279133_ZX201_FTTR_UNI_PORT, 19,
++					fttr_lan_attr19);
++			if (!ret)
++				ret = zx279133_mf_eram_entry_write(eth,
++					ZX279133_ZX201_FTTR_UNI_PORT, fttr_mf);
++			if (!ret)
++				ret = zx279133_smmu0_write(eth,
++					(zx279133_eram_post_qmg_block(eth,
++						ZX279133_PORT_TYPE_ERAM_BASE_BLOCK) +
++					 ZX279133_ZX201_FTTR_UNI_PORT) << 7,
++					fttr_sdt6, ARRAY_SIZE(fttr_sdt6),
++					ZX279133_SMMU0_CMD_WRITE);
++		}
+ 	}
+ 	if (!ret && is_eth) {
+ 		if (wan)
+@@ -3832,7 +3862,9 @@
+ 		return ret;
+ 
+ 	if (!multi) {
+-		if (sdt_no == 0x6bU)
++		if (sdt_no == 0x0cU)
++			eth->miniolt_hash_table_id = (u8)t;
++		else if (sdt_no == 0x6bU)
+ 			eth->woe_staid_v2_table_id = (u8)t;
+ 		else if (sdt_no == 0x6eU)
+ 			eth->woe_staid_mac_table_id = (u8)t;
+@@ -4649,7 +4681,10 @@
+ 	      ZFP_MESH_PC + ZFP_MESH_WORDS == ZFP_TNL_RET_PC &&
+ 	      ZFP_TNL_RET_PC + ZFP_TNL_RET_WORDS == ZFP_TNL_RSS_BODY_PC &&
+ 	      (ZFP_TNL_RSS_BODY_WORDS % 4U) == 0U &&
+-	      ZFP_TNL_RSS_BODY_PC + ZFP_TNL_RSS_BODY_WORDS <= ZFP_ZONE_E2A_END);
++	      ZFP_TNL_RSS_BODY_PC + ZFP_TNL_RSS_BODY_WORDS == ZFP_FTTR_TX_PC &&
++	      (ZFP_FTTR_TX_PC % 4U) == 0U &&
++	      (ZFP_FTTR_TX_WORDS % 4U) == 0U &&
++	      ZFP_FTTR_TX_PC + ZFP_FTTR_TX_WORDS <= ZFP_ZONE_E2A_END);
+ static_assert(ZFP_ZONE_E2A_END == ZFP_ZONE_E2B_START &&
+ 	      ZFP_TUN_PC == ZFP_ZONE_E2B_START &&
+ 	      ZFP_TUN_PC + ZFP_TUN_WORDS == ZFP_FRAG_PC &&
+@@ -7487,9 +7522,94 @@
+ 	/*  5352 */ 0x02901c78000b8727ULL, 0x011000000a660520ULL, 0x01080a7581ce0520ULL, 0x0000000000000000ULL,
+ };
+ 
++static const u64 zx279133_zfp_x2g5_in_fttr_prog[ZFP_X2G5_IN_WORDS] = {
++	/* 11124..11129: strip 0x0702/0x0703, punt 0x0701->2189, snapshot r3->meta[0x1858] on UNI 56 */
++	0x0110000004db31e0ULL, 0x011000000529b1a0ULL,
++	ZX279133_PPU_BR_INSN(2189U, ZFP_X2G5_IN_PC + 3U, 0x2820U),
++	ZFP_CBR_INSN(591U, 14U, 0U, 6U, ZX279133_ZX201_FTTR_UNI_PORT, 1U),
++	0x040000180000059bULL, /* ST_META [0x1858] <- r3 ([0x0702][gemport_id]) */
++	ZX279133_PPU_JMP_INSN(591U, ZFP_X2G5_IN_PC + 5U),
++	0x0000000000000000ULL, 0x0000000000000000ULL,
++	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
++	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
++};
++
++#define ZFP_X2G5_STUB_FTTR_V3(stub_pc, ret_pc, mesh_pc) \
++	ZFP_CBR_CMP_INSN((ret_pc), 15U, 0U, 8U, 16U, 6U), \
++	ZFP_CBR_CMP_INSN(4842U, 15U, 0U, 8U, ZX279133_ZX201_FTTR_UNI_PORT, 6U), \
++	ZFP_CBR_CMP_INSN(4842U, 15U, 0U, 8U, ZX279133_ZX201_UNI_PORT + 1U, 5U), \
++	0x0500807800008520ULL, /* copy SPR[2][0] <- SPR[15][0], clr=1 */ \
++	0x0000000000000000ULL, /* 1-cycle RAW guard */ \
++	ZX279133_PPU_BR_INSN((stub_pc) + 6U, (mesh_pc), 0x1000U), \
++	ZX279133_PPU_CALL_INSN(ZFP_X2G5_CORE_PC), \
++	ZX279133_PPU_JMP_INSN((ret_pc), (stub_pc) + 7U)
++
++static const u64 zx279133_zfp_x2g5_stubs_fttr_prog[ZFP_X2G5_STUB_WORDS] = {
++	ZFP_X2G5_STUB_FTTR_V3(ZFP_X2G5_STUB_A_PC, 345U, ZFP_MESH_PC + 0U),
++	ZFP_X2G5_STUB_FTTR_V3(ZFP_X2G5_STUB_B_PC, 922U, ZFP_MESH_PC + 4U),
++};
++
++static const u64 zx279133_zfp_mesh_fttr_prog[ZFP_MESH_WORDS] = {
++	/* 11180..11183: Stub A UNI 56 CALL entry -> return PC 345 */
++	ZX279133_PPU_CALL_INSN(ZFP_X2G5_CORE_PC),
++	ZX279133_PPU_JMP_INSN(345U, ZFP_MESH_PC + 1U),
++	0x0000000000000000ULL, 0x0000000000000000ULL,
++	/* 11184..11187: Stub B UNI 56 CALL entry -> return PC 922 */
++	ZX279133_PPU_CALL_INSN(ZFP_X2G5_CORE_PC),
++	ZX279133_PPU_JMP_INSN(922U, ZFP_MESH_PC + 5U),
++	0x0000000000000000ULL, 0x0000000000000000ULL,
++	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
++	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
++	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
++	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
++};
++
++/*
++ * zfp-fttr Zone E2A @ PC 11316..11327 (12 words, 0 CALL preserving SPR[1]):
++ * SDT 0x0c ZCAM DA->gemport lookup + [0x0702][gemport/0x0ffe] + Q4 QoS stamp.
++ * SE as_rsp=1 sets r56[31]=1 on MISS and r56[31]=0 on HIT (OEM PC 2727/2815).
++ */
++static const u64 zx279133_zfp_fttr_tx_prog[ZFP_FTTR_TX_WORDS] = {
++	0x0150000000000521ULL, /* 11316: KEY[0..1] <- 0 (VID 0) */
++	0x0750200008000525ULL, /* 11317: KEY[2..7] <- [h1+0] (6B DA) */
++	0x0018000183000004ULL, /* 11318: SDT 0x0c lookup -> r56..r59 */
++	0x050081c7c0008520ULL, /* 11319: copy r2[0] <- r56[31], clr=1 (1=MISS) */
++	0x0300000038100189ULL, /* 11320: st_pkt16 [h1+12] <- 0x0702 (RAW guard) */
++	ZX279133_PPU_BR_INSN(ZFP_FTTR_TX_PC + 9U, ZFP_FTTR_TX_PC + 6U, 0x1000U),
++	0x040001cc000001c9ULL, /* 11322: st_pkt16 [h1+14] <- r57[15:0] (HIT) */
++	0x050421c580000522ULL, /* 11323: copy r16[18:16] <- r56[24:22] (Q4) */
++	0x0508000800000520ULL, /* 11324: ret */
++	0x030000007ff001c9ULL, /* 11325: st_pkt16 [h1+14] <- 0x0ffe (MISS BC) */
++	0x0508000800000520ULL, /* 11326: ret */
++	0x0000000000000000ULL, /* 11327: pad */
++};
++
++static const u64 zx279133_zfp_x2g5_core_fttr_prog[ZFP_X2G5_CORE_WORDS +
++						  ZFP_X2G5_STUB_C_WORDS] = {
++	/*  5324 */ ZFP_CBR_CMP_INSN(5339U, 20U, 0U, 14U, 60U, 5U),
++	/*  5325 */ 0x0500c0300000053fULL, 0x050100a00000852dULL, 0x050180a400008527ULL,
++	/*  5328 */ 0x0000000000000000ULL, 0x0601a030140001e8ULL, 0x0000000000000000ULL, 0x0300000000010008ULL,
++	/*  5332 */ 0x02010020000041efULL, 0x0201a03400004108ULL, 0x0000000000000000ULL, 0x0298a620000a7b8fULL,
++	/*  5336 */ 0x050180180000053fULL, 0x010500007800052fULL, 0x0000000000000000ULL, 0x029884a4000fda87ULL,
++	/*  5340 */ 0x021520a4000100e7ULL, 0x020500a0000101efULL, 0x0500807800008520ULL, 0x050180a400008527ULL,
++	/*  5344 */ 0x0501a0a400000527ULL, 0x0103c0000a000525ULL, 0x040800002808000dULL, 0x04080000281400cdULL,
++	/*  5348 */ ZX279133_PPU_BR_INSN(5349U, ZFP_FTTR_TX_PC, 0x1000U),
++	/*  5349 */ 0x0300000038180189ULL, 0x03000000000001c9ULL, 0x0508000800000520ULL,
++	/*  5352 */ ZFP_CBR_INSN(924U, 15U, 1U, 7U, 28U, 1U),
++	/*  5353 */ 0x011000000a660520ULL, 0x01080a7581ce0520ULL, 0x0000000000000000ULL,
++};
++
+ static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
+ 					  const struct firmware *fw)
+ {
++	const u64 *core_img = eth->companion_fttr ?
++		zx279133_zfp_x2g5_core_fttr_prog : zx279133_ppu_comp_d20_core_prog;
++	const u64 *in_img = eth->companion_fttr ?
++		zx279133_zfp_x2g5_in_fttr_prog : zx279133_ppu_comp_ext_prog;
++	const u64 *mesh_img = eth->companion_fttr ?
++		zx279133_zfp_mesh_fttr_prog : zx279133_zfp_mesh_prog;
++	const u64 *stubs_img = eth->companion_fttr ?
++		zx279133_zfp_x2g5_stubs_fttr_prog : zx279133_zfp_x2g5_stubs_prog;
+ 	u64 blk[4];
+ 	unsigned int i;
+ 	int ret;
+@@ -7501,66 +7621,81 @@
+ 	    get_unaligned_be64(fw->data + 16 + 344 * 8) != ZX279133_PPU_PC344_ORIG ||
+ 	    get_unaligned_be64(fw->data + 16 + 921 * 8) != ZX279133_PPU_PC921_ORIG ||
+ 	    zx279133_ppu_check_idle_range(fw, ZFP_X2G5_IN_PC,
+-					  ARRAY_SIZE(zx279133_ppu_comp_ext_prog)) ||
++					  ZFP_X2G5_IN_WORDS) ||
+ 	    zx279133_ppu_check_idle_range(fw, ZFP_X2G5_STUB_A_PC,
+ 					  ZFP_X2G5_STUB_WORDS + ZFP_MESH_WORDS) ||
+ 	    zx279133_ppu_check_idle_range(fw, ZFP_X2G5_CORE_PC,
+-					  ARRAY_SIZE(zx279133_ppu_comp_d20_core_prog)))
++					  ZFP_X2G5_CORE_WORDS + ZFP_X2G5_STUB_C_WORDS) ||
++	    (eth->companion_fttr &&
++	     zx279133_ppu_check_idle_range(fw, ZFP_FTTR_TX_PC,
++					   ZFP_FTTR_TX_WORDS)))
+ 		return -ESTALE;
+ 
+-	for (i = 0; i < ARRAY_SIZE(zx279133_ppu_comp_d20_core_prog); i += 4) {
+-		ret = zx279133_ppu_hash_write(
+-			eth, ZFP_X2G5_CORE_PC + i,
+-			&zx279133_ppu_comp_d20_core_prog[i]);
++	if (eth->companion_fttr) {
++		for (i = 0; i < ZFP_FTTR_TX_WORDS; i += 4) {
++			ret = zx279133_ppu_hash_write(
++				eth, ZFP_FTTR_TX_PC + i,
++				&zx279133_zfp_fttr_tx_prog[i]);
++			if (ret)
++				return ret;
++		}
++	}
++	for (i = 0; i < ZFP_X2G5_CORE_WORDS + ZFP_X2G5_STUB_C_WORDS; i += 4) {
++		ret = zx279133_ppu_hash_write(eth, ZFP_X2G5_CORE_PC + i,
++					      &core_img[i]);
+ 		if (ret)
+ 			return ret;
+ 	}
+-	for (i = 0; i < ARRAY_SIZE(zx279133_ppu_comp_ext_prog); i += 4) {
+-		ret = zx279133_ppu_hash_write(
+-			eth, ZFP_X2G5_IN_PC + i,
+-			&zx279133_ppu_comp_ext_prog[i]);
++	for (i = 0; i < ZFP_X2G5_IN_WORDS; i += 4) {
++		ret = zx279133_ppu_hash_write(eth, ZFP_X2G5_IN_PC + i,
++					      &in_img[i]);
+ 		if (ret)
+ 			return ret;
+ 	}
+-	for (i = 0; i < ARRAY_SIZE(zx279133_zfp_mesh_prog); i += 4) {
+-		ret = zx279133_ppu_hash_write(
+-			eth, ZFP_MESH_PC + i,
+-			&zx279133_zfp_mesh_prog[i]);
++	for (i = 0; i < ZFP_MESH_WORDS; i += 4) {
++		ret = zx279133_ppu_hash_write(eth, ZFP_MESH_PC + i,
++					      &mesh_img[i]);
+ 		if (ret)
+ 			return ret;
+ 	}
+-	for (i = 0; i < ARRAY_SIZE(zx279133_zfp_x2g5_stubs_prog); i += 4) {
+-		ret = zx279133_ppu_hash_write(
+-			eth, ZFP_X2G5_STUB_A_PC + i,
+-			&zx279133_zfp_x2g5_stubs_prog[i]);
++	for (i = 0; i < ZFP_X2G5_STUB_WORDS; i += 4) {
++		ret = zx279133_ppu_hash_write(eth, ZFP_X2G5_STUB_A_PC + i,
++					      &stubs_img[i]);
+ 		if (ret)
+ 			return ret;
+ 	}
+-	WRITE_ONCE(eth->zfp_mesh_loaded, true);
+ 
+-	for (i = 0; i < 4; i++)
+-		blk[i] = get_unaligned_be64(fw->data + 16 + (588 + i) * 8);
++	for (i = 0; i < 4; i++) {
++		eth->zfp_x2g5_orig_588[i] =
++			get_unaligned_be64(fw->data + 16 + (588 + i) * 8);
++		eth->zfp_x2g5_orig_344[i] =
++			get_unaligned_be64(fw->data + 16 + (344 + i) * 8);
++		eth->zfp_x2g5_orig_920[i] =
++			get_unaligned_be64(fw->data + 16 + (920 + i) * 8);
++	}
++	memcpy(blk, eth->zfp_x2g5_orig_588, sizeof(blk));
+ 	blk[2] = ZX279133_PPU_PC590_D19_HOOK;
+ 	ret = zx279133_ppu_hash_write(eth, 588, blk);
+ 	if (ret)
+ 		return ret;
+ 
+-	for (i = 0; i < 4; i++)
+-		blk[i] = get_unaligned_be64(fw->data + 16 + (344 + i) * 8);
++	memcpy(blk, eth->zfp_x2g5_orig_344, sizeof(blk));
+ 	blk[0] = ZX279133_PPU_PC344_D20_HOOK;
+ 	ret = zx279133_ppu_hash_write(eth, 344, blk);
+ 	if (ret)
+ 		return ret;
+ 
+-	for (i = 0; i < 4; i++)
+-		blk[i] = get_unaligned_be64(fw->data + 16 + (920 + i) * 8);
++	memcpy(blk, eth->zfp_x2g5_orig_920, sizeof(blk));
+ 	blk[1] = ZX279133_PPU_PC921_D20_HOOK;
+ 	ret = zx279133_ppu_hash_write(eth, 920, blk);
+ 	if (ret)
+ 		return ret;
+ 
++	WRITE_ONCE(eth->zfp_mesh_loaded, true);
++	WRITE_ONCE(eth->zfp_fttr_active, eth->companion_fttr);
+ 	dev_info(eth->dev,
+-		 "PPU zfp-x2g5/zfp-mesh armed on mcode_intel (UNI%u + FTTR UNI%u)\n",
++		 "PPU zfp-x2g5/%s armed on mcode_intel (UNI%u + FTTR UNI%u)\n",
++		 eth->companion_fttr ? "zfp-fttr" : "zfp-mesh",
+ 		 ZX279133_ZX201_UNI_PORT, ZX279133_ZX201_FTTR_UNI_PORT);
+ 	return 0;
+ }
+@@ -7679,7 +7814,7 @@
+ 			break;
+ 		}
+ 	}
+-	for (p = 1U; p <= 6U; p++) {
++	for (p = 1U; p <= ZX279133_L2BR_FTTR_SLOT_BIT; p++) {
+ 		for (k = 0; k < ZX279133_MAX_L2_PON_BRIDGES; k++) {
+ 			const struct zx279133_l2br_slot *s = &eth->l2br_slots[k];
+ 
+@@ -7687,9 +7822,11 @@
+ 			    !(s->lan_untag_mask & BIT(p)))
+ 				continue;
+ 			if (ut_idx < 6U) {
+-				u16 lp = (eth->zx201_tagging &&
+-					  p == eth->primary_hw_port) ?
+-					 ZX279133_ZX201_UNI_PORT : (u16)p;
++				u16 lp = (p == ZX279133_L2BR_FTTR_SLOT_BIT) ?
++					 ZX279133_ZX201_FTTR_UNI_PORT :
++					 ((eth->zx201_tagging &&
++					   p == eth->primary_hw_port) ?
++					  ZX279133_ZX201_UNI_PORT : (u16)p);
+ 
+ 				ext_prog[2U + ut_idx] = zx279133_ppu_cbr_raw(
+ 					ut_hit_pcs[k], 14U, 0U, 6U, lp, false);
+@@ -7822,7 +7959,7 @@
+ 			prog[off + 1U] = 0ULL;
+ 			prog[off + 2U] = 0ULL;
+ 		}
+-		if (s->lan_tag_mask & 0x7eU) {
++		if (s->lan_tag_mask & 0xfeU) {
+ 			u8 tcoff = tg_chk_offs[k];
+ 			u8 eloff = eg_lan_offs[k];
+ 			u16 lan_vid = s->lan_vid & 0x0fffU;
+@@ -7831,12 +7968,14 @@
+ 
+ 			ext_prog[tcoff + 0U] = zx279133_ppu_cbr_raw(
+ 				tg_nxt_pcs[k], 19U, 16U, 12U, lan_vid, true);
+-			for (p = 1U; p <= 6U; p++) {
+-				u16 lp = (eth->zx201_tagging &&
+-					  p == eth->primary_hw_port) ?
+-					 ZX279133_ZX201_UNI_PORT : (u16)p;
++			for (p = 1U; p <= ZX279133_L2BR_FTTR_SLOT_BIT; p++) {
++				u16 lp = (p == ZX279133_L2BR_FTTR_SLOT_BIT) ?
++					 ZX279133_ZX201_FTTR_UNI_PORT :
++					 ((eth->zx201_tagging &&
++					   p == eth->primary_hw_port) ?
++					  ZX279133_ZX201_UNI_PORT : (u16)p);
+ 
+-				if (!(s->lan_tag_mask & BIT(p)))
++				if (!(s->lan_tag_mask & BIT(p)) || idx > 6U)
+ 					continue;
+ 				ext_prog[tcoff + idx] = zx279133_ppu_cbr_raw(
+ 					tg_hit_pcs[k], 14U, 0U, 6U, lp, false);
+@@ -7852,12 +7991,14 @@
+ 			ext_prog[eloff + 0U] = zx279133_ppu_movi_u16(
+ 				3U, 0U, 16U, lan_tci);
+ 			idx = 1U;
+-			for (p = 1U; p <= 6U; p++) {
+-				u16 lp = (eth->zx201_tagging &&
+-					  p == eth->primary_hw_port) ?
+-					 ZX279133_ZX201_UNI_PORT : (u16)p;
++			for (p = 1U; p <= ZX279133_L2BR_FTTR_SLOT_BIT; p++) {
++				u16 lp = (p == ZX279133_L2BR_FTTR_SLOT_BIT) ?
++					 ZX279133_ZX201_FTTR_UNI_PORT :
++					 ((eth->zx201_tagging &&
++					   p == eth->primary_hw_port) ?
++					  ZX279133_ZX201_UNI_PORT : (u16)p);
+ 
+-				if (!(s->lan_tag_mask & BIT(p)))
++				if (!(s->lan_tag_mask & BIT(p)) || idx > 6U)
+ 					continue;
+ 				ext_prog[eloff + idx] = zx279133_ppu_cbr_raw(
+ 					ZX279133_D13_EXT_EG_TAG_PC,
+@@ -8174,7 +8315,10 @@
+ 			return 0;
+ 		eth->saved_rx_rss_map[0] = eth->rx_rss_map[0];
+ 		eth->saved_rx_rss_map[1] = eth->rx_rss_map[1];
+-		/* N-15: WAN (port 0) -> CPU0 (Q12..15), LAN (port 1) -> CPU1 (Q4..7) */
++		/* N-15: IDM queue masks are anti-symmetric in BIT(28)^BIT(27):
++		 * BIT(27)=1 maps WAN (port 0, Q8..15) to Q12..15 (DIRECT_RX -> CPU0)
++		 * and LAN (port 1, Q0..7) to Q4..7 (LOCAL_MASK -> CPU1).
++		 */
+ 		target_map[0] = 0xffU;
+ 		target_map[1] = 0xffU;
+ 	} else {
+@@ -8238,7 +8382,7 @@
+ 	int ret = 0;
+ 
+ 	lockdep_assert_held(&eth->datapath_lock);
+-	if (!eth->ppu_mcode_prepared || eth->is_zx279132 ||
++	if (!eth->ppu_mcode_prepared ||
+ 	    !READ_ONCE(eth->rx_hash_ipv6_active)) {
+ 		WRITE_ONCE(eth->ppu_tun_ext_active, false);
+ 		memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
+@@ -8349,6 +8493,19 @@
+ 		if (ret)
+ 			goto out_gate;
+ 	} else {
++		static const u64 idle_blk[4] = {
++			ZX279133_PPU_IDLE_INSN,
++			ZX279133_PPU_IDLE_INSN,
++			ZX279133_PPU_IDLE_INSN,
++			ZX279133_PPU_IDLE_INSN,
++		};
++
++		for (i = 0; i < ZX279133_PPU_TUN_D04_WORDS; i += 4) {
++			ret = zx279133_ppu_hash_write(
++				eth, ZX279133_PPU_TUN_D04_PC + i, idle_blk);
++			if (ret)
++				goto out_gate;
++		}
+ 		ret = zx279133_np_tun_sync_rss_locked(eth, false);
+ 		if (ret)
+ 			goto out_gate;
+@@ -8601,6 +8758,7 @@
+ 	WRITE_ONCE(eth->zfp_tnl_4in6_active, false);
+ 	WRITE_ONCE(eth->zfp_tnl_rss_active, false);
+ 	WRITE_ONCE(eth->zfp_mesh_loaded, false);
++	WRITE_ONCE(eth->zfp_fttr_active, false);
+ 	WRITE_ONCE(eth->ppu_tun_ext_active, false);
+ 	memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
+ 	WRITE_ONCE(eth->ppu_l2br_ext_active, false);
+@@ -8886,6 +9044,32 @@
+ {
+ 	if (READ_ONCE(eth->ppu_sqm_ext_active))
+ 		(void)zx279133_ppu_sqm_hooks_set(eth, false);
++	if (READ_ONCE(eth->zfp_mesh_loaded) ||
++	    READ_ONCE(eth->zfp_fttr_active)) {
++		bool had_fttr = READ_ONCE(eth->zfp_fttr_active);
++
++		if (eth->zfp_x2g5_orig_588[2] == ZX279133_PPU_PC590_ORIG)
++			(void)zx279133_ppu_hash_write(eth, 588,
++						      eth->zfp_x2g5_orig_588);
++		if (eth->zfp_x2g5_orig_344[0] == ZX279133_PPU_PC344_ORIG)
++			(void)zx279133_ppu_hash_write(eth, 344,
++						      eth->zfp_x2g5_orig_344);
++		if (eth->zfp_x2g5_orig_920[1] == ZX279133_PPU_PC921_ORIG)
++			(void)zx279133_ppu_hash_write(eth, 920,
++						      eth->zfp_x2g5_orig_920);
++		usleep_range(10, 20);
++		(void)zx279133_ppu_scrub_idle_range(
++			eth, ZFP_X2G5_CORE_PC,
++			ZFP_X2G5_CORE_WORDS + ZFP_X2G5_STUB_C_WORDS);
++		(void)zx279133_ppu_scrub_idle_range(
++			eth, ZFP_X2G5_IN_PC, ZFP_X2G5_IN_WORDS);
++		(void)zx279133_ppu_scrub_idle_range(
++			eth, ZFP_X2G5_STUB_A_PC,
++			ZFP_X2G5_STUB_WORDS + ZFP_MESH_WORDS);
++		if (had_fttr)
++			(void)zx279133_ppu_scrub_idle_range(
++				eth, ZFP_FTTR_TX_PC, ZFP_FTTR_TX_WORDS);
++	}
+ 	eth->ppu_prolog_active = false;
+ 	eth->ppu_usb_d22_loaded = false;
+ 	eth->ppu_mcode_prepared = false;
+@@ -8911,6 +9095,7 @@
+ 	WRITE_ONCE(eth->zfp_tnl_4in6_active, false);
+ 	WRITE_ONCE(eth->zfp_tnl_rss_active, false);
+ 	WRITE_ONCE(eth->zfp_mesh_loaded, false);
++	WRITE_ONCE(eth->zfp_fttr_active, false);
+ }
+ 
+ static const u32 zx279133_spa_tpid_values[] = {
+@@ -9355,6 +9540,9 @@
+ 		(void)zx279133_ppu_sqm_hooks_set(eth, true);
+ 	(void)zx279133_np_l2br_runtime_sync(eth);
+ 	(void)zx279133_np_tun_runtime_sync(eth);
++	if (eth->companion_fttr && READ_ONCE(eth->fttr_enabled) &&
++	    !READ_ONCE(eth->fttr_stopping))
++		schedule_work(&eth->fttr_zcam_work);
+ 
+ 	return 0;
+ 
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -370,7 +370,9 @@
+ 
+ 	if (eth->multi_port_mode)
+ 		return port == 0 || (port >= 1 && port <= 6) ||
+-		       (eth->zx201_tagging && port == ZX279133_ZX201_UNI_PORT);
++		       (eth->zx201_tagging &&
++			(port == ZX279133_ZX201_UNI_PORT ||
++			 port == ZX279133_ZX201_FTTR_UNI_PORT));
+ 
+ 	if (lan_source)
+ 		return port == ZX279133_LAN_TX_PORT ||
+@@ -689,14 +691,29 @@
+ }
+ 
+ static struct net_device *
+-zx279133_idm_tun_lookup_v6(const struct zx279133_tun_ctx *ctx,
++zx279133_idm_tun_lookup_v6(struct zx279133_eth *eth,
++			   const struct zx279133_tun_ctx *ctx,
++			   bool secondary,
+ 			   const u8 *saddr_raw, const u8 *daddr_raw)
+ {
+ #if IS_ENABLED(CONFIG_IPV6)
++	u64 d_lo = get_unaligned((const u64 *)(daddr_raw + 8));
++	u64 s_lo = get_unaligned((const u64 *)(saddr_raw + 8));
++	unsigned int cslot = hash_64(d_lo ^ rol64(s_lo, 17), 4);
++	int genid = rt_genid_ipv6(&init_net);
+ 	struct flowi6 fl6 = {};
+ 	struct dst_entry *dst;
+ 	struct net_device *out_dev = NULL;
+ 
++	if (likely(eth->tun_v6_rt_cache[secondary][cslot].valid &&
++		   eth->tun_v6_rt_cache[secondary][cslot].ctx == ctx &&
++		   eth->tun_v6_rt_cache[secondary][cslot].genid == genid &&
++		   !memcmp(eth->tun_v6_rt_cache[secondary][cslot].daddr,
++			   daddr_raw, 16) &&
++		   !memcmp(eth->tun_v6_rt_cache[secondary][cslot].saddr,
++			   saddr_raw, 16)))
++		return eth->tun_v6_rt_cache[secondary][cslot].dev;
++
+ 	memcpy(fl6.saddr.s6_addr, saddr_raw, 16);
+ 	memcpy(fl6.daddr.s6_addr, daddr_raw, 16);
+ 	dst = ip6_route_output_flags(&init_net, NULL, &fl6, 0);
+@@ -705,6 +722,12 @@
+ 			out_dev = zx279133_idm_tun_match_dev(ctx, dst->dev);
+ 		dst_release(dst);
+ 	}
++	memcpy(eth->tun_v6_rt_cache[secondary][cslot].saddr, saddr_raw, 16);
++	memcpy(eth->tun_v6_rt_cache[secondary][cslot].daddr, daddr_raw, 16);
++	eth->tun_v6_rt_cache[secondary][cslot].ctx = ctx;
++	eth->tun_v6_rt_cache[secondary][cslot].dev = out_dev;
++	eth->tun_v6_rt_cache[secondary][cslot].genid = genid;
++	eth->tun_v6_rt_cache[secondary][cslot].valid = true;
+ 	return out_dev;
+ #else
+ 	return NULL;
+@@ -798,17 +821,26 @@
+ 		u8 source_port = (word1 >> 16) & 0x3f;
+ 		u16 eth_proto;
+ 
+-		if (eth->zx201_tagging &&
+-		    (source_port == ZX279133_ZX201_UNI_PORT ||
+-		     source_port == ZX279133_ZX201_RJ45_RX_PORT))
++		if (eth->zx201_tagging && eth->companion_fttr &&
++		    source_port == ZX279133_ZX201_FTTR_UNI_PORT)
++			source_port = ZX279133_L2BR_FTTR_SLOT_BIT;
++		else if (eth->zx201_tagging &&
++			 (source_port == ZX279133_ZX201_UNI_PORT ||
++			  source_port == ZX279133_ZX201_RJ45_RX_PORT))
+ 			source_port = eth->primary_hw_port;
++		else if (eth->zx201_tagging &&
++			 rcu_access_pointer(eth->companion_lan_ndev) &&
++			 source_port == eth->primary_hw_port)
++			return false;
+ 		if ((source_port == 0) || source_port >= 32 ||
+ 		    !(ctx->lan_port_mask & BIT(source_port)) ||
+ 		    zx279133_is_pon_hw_port(eth, source_port) ||
+ 		    (READ_ONCE(eth->multi_wan_ports) & BIT(source_port)))
+ 			return false;
+-		if (source_port == eth->primary_hw_port)
+-			rx_ndev = eth->ndev;
++		if (source_port == ZX279133_L2BR_FTTR_SLOT_BIT)
++			rx_ndev = rcu_dereference(eth->companion_fttr_ndev);
++		else if (source_port == eth->primary_hw_port)
++			rx_ndev = rcu_dereference(eth->companion_lan_ndev) ?: eth->ndev;
+ 		else if (source_port == 4)
+ 			rx_ndev = eth->phys_ports[0].ndev;
+ 		else if (source_port == 3)
+@@ -1047,7 +1079,9 @@
+ 		    ctx->fakeip6_net_hi_be) {
+ 			target_dev = ctx->devs[ctx->fakeip_idx];
+ 		} else if (ctx->route_fib) {
+-			target_dev = zx279133_idm_tun_lookup_v6(ctx, l3_tail + 6,
++			target_dev = zx279133_idm_tun_lookup_v6(eth, ctx,
++								secondary,
++								l3_tail + 6,
+ 								l3_tail + 22);
+ 			if (target_dev)
+ 				route_hit = true;
+@@ -1738,6 +1772,7 @@
+ 			} else if (eth->multi_port_mode) {
+ 				bool zx201_rx = eth->zx201_tagging &&
+ 					(source_port == eth->primary_hw_port ||
++					 source_port == ZX279133_ZX201_FTTR_UNI_PORT ||
+ 					 source_port == ZX279133_ZX201_UNI_PORT ||
+ 					 source_port == ZX279133_ZX201_RJ45_RX_PORT);
+ 
+@@ -1762,11 +1797,56 @@
+ 					rcu_read_unlock();
+ 					goto release_desc;
+ 				}
+-				/* 57 = vendor UNI7 (2.5G RJ45), plus pre-D19 SPA traps on
+-				 * primary_hw_port carrying 0x0703 VID 0. 58 is the 9132
++				/* 56 = vendor UNI6 (FTTR downlink mini-OLT, 0x0702 GEM tag),
++				 * 57 = vendor UNI7 (2.5G RJ45, 0x0703 VID 0). 58 is the 9132
+ 				 * peer-link port and must not be stolen here.
+ 				 */
+-				if ((source_port == ZX279133_ZX201_UNI_PORT ||
++				if ((source_port == ZX279133_ZX201_FTTR_UNI_PORT ||
++				     (eth->zx201_tagging && eth->companion_fttr &&
++				      source_port == eth->primary_hw_port &&
++				      skb->len >= VLAN_ETH_HLEN &&
++				      get_unaligned_be16(skb->data + 2 * ETH_ALEN) ==
++				      ZX279133_ZX201_FTTR_TPID)) &&
++				    rcu_access_pointer(eth->companion_fttr_ndev) &&
++				    !(skb->len >= VLAN_ETH_HLEN &&
++				      get_unaligned_be16(skb->data + 2 * ETH_ALEN) ==
++				      ZX279133_ZX201_OMCI_TPID)) {
++					struct net_device *fndev;
++					u16 in_gem = 0, fvid = 0;
++					u32 meta4 = le32_to_cpu(READ_ONCE(desc->metadata[4]));
++
++					rcu_read_lock();
++					fndev = rcu_dereference(eth->companion_fttr_ndev);
++					if (!fndev || !netif_running(fndev)) {
++						rcu_read_unlock();
++						dev_kfree_skb_any(skb);
++						goto release_desc;
++					}
++					if (skb->len >= VLAN_ETH_HLEN &&
++					    get_unaligned_be16(skb->data + 2 * ETH_ALEN) ==
++					    ZX279133_ZX201_FTTR_TPID) {
++						in_gem = get_unaligned_be16(skb->data + 2 * ETH_ALEN + 2) &
++							 0x0fffU;
++						memmove(skb->data + ZX279133_ZX201_TAG_LEN,
++							skb->data, 2 * ETH_ALEN);
++						skb_pull(skb, ZX279133_ZX201_TAG_LEN);
++						zx201_sw_stripped = true;
++					} else if ((meta4 >> 16) == ZX279133_ZX201_FTTR_TPID) {
++						in_gem = (u16)(meta4 & 0x0fffU);
++					}
++					if (skb->len >= VLAN_ETH_HLEN &&
++					    eth_type_vlan(htons(get_unaligned_be16(skb->data + 2 * ETH_ALEN))))
++						fvid = get_unaligned_be16(skb->data + 2 * ETH_ALEN + 2) &
++						       VLAN_VID_MASK;
++					if (in_gem) {
++						zx279133_fttr_skb_mark_ingress(skb, in_gem);
++						zx279133_fttr_learn_rx(eth, skb->data + ETH_ALEN,
++								       fvid, in_gem);
++					}
++					len = skb->len;
++					rx_ndev = fndev;
++					companion_rcu_held = true;
++				} else if ((source_port == ZX279133_ZX201_UNI_PORT ||
+ 				     (eth->zx201_tagging &&
+ 				      source_port == eth->primary_hw_port &&
+ 				      skb->len >= VLAN_ETH_HLEN &&
+@@ -1863,10 +1943,11 @@
+ 				skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 				u64_stats_inc(&stats->rx_hw_csum_packets);
+ 			}
+-			/* The terminal PPU program marks only parsed transport tuples.
++			/* The terminal PPU program marks only parsed transport tuples
++			 * (including behind SPA-configured 0x0702/0x0703 companion tags).
+ 			 * XDP may have changed that tuple before XDP_PASS delivery.
+ 			 */
+-			if (!xdp_ran && !zx201_sw_stripped && eth->rx_hash_active) {
++			if (!xdp_ran && eth->rx_hash_active) {
+ 				u32 meta3 = le32_to_cpu(READ_ONCE(desc->metadata[3]));
+ 				bool l4_valid = zx279133_idm_rx_l4_valid(skb);
+ 				bool esp_valid = !l4_valid &&
+@@ -2687,6 +2768,16 @@
+ 		    netif_running(miniolt) &&
+ 		    __netif_subqueue_stopped(miniolt, queue))
+ 			netif_wake_subqueue(miniolt, queue);
++		miniolt = rcu_dereference(eth->companion_lan_ndev);
++		if (miniolt && queue < miniolt->num_tx_queues &&
++		    netif_running(miniolt) &&
++		    __netif_subqueue_stopped(miniolt, queue))
++			netif_wake_subqueue(miniolt, queue);
++		miniolt = rcu_dereference(eth->companion_fttr_ndev);
++		if (miniolt && queue < miniolt->num_tx_queues &&
++		    netif_running(miniolt) &&
++		    __netif_subqueue_stopped(miniolt, queue))
++			netif_wake_subqueue(miniolt, queue);
+ 		rcu_read_unlock();
+ 		for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
+ 			struct net_device *pdev = READ_ONCE(eth->phys_ports[p].ndev);
+@@ -2935,6 +3026,8 @@
+ 		{
+ 			struct net_device *c_lan =
+ 				rcu_access_pointer(eth->companion_lan_ndev);
++			struct net_device *c_fttr =
++				rcu_access_pointer(eth->companion_fttr_ndev);
+ 			struct net_device *miniolt =
+ 				rcu_access_pointer(eth->miniolt_ndev);
+ 			struct net_device *pon = READ_ONCE(eth->pon_ndev);
+@@ -2942,6 +3035,8 @@
+ 
+ 			if (c_lan && i < c_lan->num_tx_queues)
+ 				netdev_tx_reset_queue(netdev_get_tx_queue(c_lan, i));
++			if (c_fttr && i < c_fttr->num_tx_queues)
++				netdev_tx_reset_queue(netdev_get_tx_queue(c_fttr, i));
+ 			if (miniolt && i < miniolt->num_tx_queues)
+ 				netdev_tx_reset_queue(netdev_get_tx_queue(miniolt, i));
+ 			if (pon && i < pon->num_tx_queues)
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -158,12 +158,18 @@
+ 	if (eth->lan_ndev && netif_running(eth->lan_ndev))
+ 		netif_tx_disable(eth->lan_ndev);
+ 	{
+-		struct net_device *miniolt;
++		struct net_device *cdev;
+ 
+ 		rcu_read_lock();
+-		miniolt = rcu_dereference(eth->miniolt_ndev);
+-		if (miniolt && netif_running(miniolt))
+-			netif_tx_disable(miniolt);
++		cdev = rcu_dereference(eth->miniolt_ndev);
++		if (cdev && netif_running(cdev))
++			netif_tx_disable(cdev);
++		cdev = rcu_dereference(eth->companion_lan_ndev);
++		if (cdev && netif_running(cdev))
++			netif_tx_disable(cdev);
++		cdev = rcu_dereference(eth->companion_fttr_ndev);
++		if (cdev && netif_running(cdev))
++			netif_tx_disable(cdev);
+ 		rcu_read_unlock();
+ 	}
+ 	{
+@@ -204,6 +210,12 @@
+ 		miniolt = rcu_dereference(eth->miniolt_ndev);
+ 		if (miniolt && netif_running(miniolt))
+ 			netif_tx_wake_all_queues(miniolt);
++		miniolt = rcu_dereference(eth->companion_lan_ndev);
++		if (miniolt && netif_running(miniolt))
++			netif_tx_wake_all_queues(miniolt);
++		miniolt = rcu_dereference(eth->companion_fttr_ndev);
++		if (miniolt && netif_running(miniolt))
++			netif_tx_wake_all_queues(miniolt);
+ 		rcu_read_unlock();
+ 	}
+ 	if ((eth->datapath_users & ZX279133_DATAPATH_USER_LAN) &&
+@@ -440,9 +452,9 @@
+ 		iph->protocol == IPPROTO_TCP;
+ }
+ 
+-static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+-					      struct net_device *hw_ndev,
+-					      struct net_device *ndev)
++netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
++				       struct net_device *hw_ndev,
++				       struct net_device *ndev)
+ {
+ 	struct zx279133_eth *eth = netdev_priv(hw_ndev);
+ 	unsigned int queue = skb_get_queue_mapping(skb);
+@@ -490,9 +502,11 @@
+ 			ndev == rcu_access_pointer(eth->miniolt_ndev);
+ 		bool is_comp_lan_tx = eth->zx201_tagging &&
+ 			ndev == rcu_access_pointer(eth->companion_lan_ndev);
++		bool is_comp_fttr_tx = eth->zx201_tagging &&
++			ndev == rcu_access_pointer(eth->companion_fttr_ndev);
+ 		unsigned int min_len = (eth->zx201_tagging &&
+ 					(ndev == eth->ndev || is_miniolt_tx ||
+-					 is_comp_lan_tx)) ?
++					 is_comp_lan_tx || is_comp_fttr_tx)) ?
+ 				       ETH_ZLEN + ZX279133_ZX201_TAG_LEN :
+ 				       ETH_ZLEN;
+ 
+@@ -538,7 +552,8 @@
+ 		if (ndev == eth->ndev ||
+ 		    (eth->zx201_tagging &&
+ 		     (ndev == rcu_access_pointer(eth->miniolt_ndev) ||
+-		      ndev == rcu_access_pointer(eth->companion_lan_ndev)))) {
++		      ndev == rcu_access_pointer(eth->companion_lan_ndev) ||
++		      ndev == rcu_access_pointer(eth->companion_fttr_ndev)))) {
+ 			tx_port = eth->primary_hw_port;
+ 		} else if (is_pon_tx) {
+ 			tx_port = 6;
+@@ -673,13 +688,20 @@
+ 			}
+ 		}
+ 		if (eth->zx201_tagging &&
+-		    (ndev == eth->ndev ||
+-		     ndev == rcu_access_pointer(eth->miniolt_ndev) ||
+-		     ndev == rcu_access_pointer(eth->companion_lan_ndev)))
++		    ndev == rcu_access_pointer(eth->miniolt_ndev))
++			desc->metadata[4] = cpu_to_le32(0x08010000U);
++		else if (eth->zx201_tagging &&
++			 (ndev == eth->ndev ||
++			  ndev == rcu_access_pointer(eth->companion_lan_ndev) ||
++			  ndev == rcu_access_pointer(eth->companion_fttr_ndev)) &&
++			 (!zx279133_qos_enabled() ||
++			  (READ_ONCE(skb->priority) &
++			   ZX279133_SQM_SKB_PRIO_MASK) !=
++			  ZX279133_SQM_SKB_PRIO_MAGIC))
+ 			desc->metadata[4] = cpu_to_le32(0x08010000U);
+ 		else
+ 			desc->metadata[4] = cpu_to_le32(0x08000000U |
+-							((u32)qid << 16));
++							((u32)(qid & 0x7U) << 16));
+ 	}
+ 	slot->skb = skb;
+ 	slot->ndev = ndev;
+@@ -2190,7 +2212,16 @@
+ 	rcu_read_lock();
+ 	miniolt = rcu_dereference(eth->miniolt_ndev);
+ 	if (miniolt) {
+-		if (READ_ONCE(eth->primary_link_up) && netif_running(eth->ndev))
++		if (READ_ONCE(eth->primary_link_up) &&
++		    netif_running(eth->ndev) && READ_ONCE(eth->fttr_enabled))
++			netif_carrier_on(miniolt);
++		else
++			netif_carrier_off(miniolt);
++	}
++	miniolt = rcu_dereference(eth->companion_fttr_ndev);
++	if (miniolt) {
++		if (READ_ONCE(eth->primary_link_up) &&
++		    netif_running(eth->ndev) && READ_ONCE(eth->fttr_enabled))
+ 			netif_carrier_on(miniolt);
+ 		else
+ 			netif_carrier_off(miniolt);
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -387,6 +387,8 @@
+ 		else
+ 			ret = np->ops->reset(np->client);
+ 	}
++	if (!eth->hardware_prepared && eth->companion_fttr)
++		zx279133_fttr_hw_clear_locked(eth);
+ 	host_ret = zx279133_hosts_reap(np->hosts, eth->hardware_prepared);
+ 	if (!ret)
+ 		ret = host_ret;
+@@ -548,6 +550,15 @@
+ 		return -ENODEV;
+ 	for (depth = 0; cur && is_vlan_dev(cur) && depth < 4; depth++)
+ 		cur = vlan_dev_real_dev(cur);
++	if (eth->companion_fttr &&
++	    cur == rcu_access_pointer(eth->companion_fttr_ndev)) {
++		if (!READ_ONCE(eth->fttr_enabled) || !netif_carrier_ok(cur))
++			return -ENETDOWN;
++		*hw_port = ZX279133_L2BR_FTTR_SLOT_BIT;
++		if (base_dev)
++			*base_dev = cur;
++		return 0;
++	}
+ 	if (cur == eth->ndev ||
+ 	    cur == rcu_access_pointer(eth->companion_lan_ndev)) {
+ 		*hw_port = eth->primary_hw_port;
+@@ -581,7 +592,10 @@
+ 	if (np && np->eth && np->eth->multi_port_mode)
+ 		return (port >= 1 && port <= 5) ||
+ 		       (port == 6 && np->eth->primary_hw_port == 6) ||
+-		       (np->eth->zx201_tagging && port == ZX279133_ZX201_UNI_PORT);
++		       (np->eth->zx201_tagging &&
++			(port == ZX279133_ZX201_UNI_PORT ||
++			 (np->eth->companion_fttr &&
++			  port == ZX279133_ZX201_FTTR_UNI_PORT)));
+ 	return port >= 59 && port <= 62;
+ }
+ 
+@@ -621,6 +635,7 @@
+ 	}
+ 	if (dev == eth->ndev ||
+ 	    dev == rcu_access_pointer(eth->companion_lan_ndev) ||
++	    dev == rcu_access_pointer(eth->companion_fttr_ndev) ||
+ 	    dev == eth->lan_ndev ||
+ 	    dev == READ_ONCE(eth->pon_ndev))
+ 		return true;
+@@ -808,8 +823,11 @@
+ 			return ZX279133_FLOW_PORT_NONE;
+ 		}
+ 		if (eth->zx201_tagging &&
+-		    (base_dev == eth->ndev ||
+-		     base_dev == rcu_access_pointer(eth->companion_lan_ndev)))
++		    base_dev == rcu_access_pointer(eth->companion_fttr_ndev))
++			*gemport = ZX279133_ZX201_FTTR_UNI_PORT;
++		else if (eth->zx201_tagging &&
++			 (base_dev == eth->ndev ||
++			  base_dev == rcu_access_pointer(eth->companion_lan_ndev)))
+ 			*gemport = ZX279133_ZX201_UNI_PORT;
+ 		/* All direct Ethernet WAN ports egress via SSCH (8 queues) */
+ 		if (role == ZX279133_FLOW_PORT_WAN && pon_tcont)
+@@ -1946,7 +1964,7 @@
+ 							&base_dev) &&
+ 			    sl == base_dev &&
+ 			    !zx279133_is_pon_hw_port(eth, hw_port) &&
+-			    hw_port >= 1 && hw_port <= 6 &&
++			    hw_port >= 1 && hw_port <= ZX279133_L2BR_FTTR_SLOT_BIT &&
+ 			    !(wan_mask & BIT(hw_port))) {
+ 				if (cand.lan_port_mask & BIT(hw_port)) {
+ 					rej = ZX279133_L2BR_REJ_LAN_VLAN_INVALID;
+@@ -1976,7 +1994,7 @@
+ 						&base_dev) &&
+ 		    real_dev == base_dev &&
+ 		    !zx279133_is_pon_hw_port(eth, hw_port) &&
+-		    hw_port >= 1 && hw_port <= 6 &&
++		    hw_port >= 1 && hw_port <= ZX279133_L2BR_FTTR_SLOT_BIT &&
+ 		    !(wan_mask & BIT(hw_port))) {
+ 			u16 lv = vlan_dev_vlan_id(sl);
+ 			u8 lpcp = (vlan_dev_get_egress_qos_mask(sl, 0) &
+@@ -2250,7 +2268,7 @@
+ 							&base_dev) &&
+ 			    sl == base_dev &&
+ 			    !zx279133_is_pon_hw_port(eth, hw_port) &&
+-			    hw_port >= 1 && hw_port <= 6 &&
++			    hw_port >= 1 && hw_port <= ZX279133_L2BR_FTTR_SLOT_BIT &&
+ 			    !(wan_mask & BIT(hw_port))) {
+ 				if (cand.lan_port_mask & BIT(hw_port)) {
+ 					rej = ZX279133_L2BR_REJ_LAN_VLAN_INVALID;
+@@ -2310,7 +2328,7 @@
+ 							&base_dev) &&
+ 			    real_dev == base_dev &&
+ 			    !zx279133_is_pon_hw_port(eth, hw_port) &&
+-			    hw_port >= 1 && hw_port <= 6 &&
++			    hw_port >= 1 && hw_port <= ZX279133_L2BR_FTTR_SLOT_BIT &&
+ 			    !(wan_mask & BIT(hw_port))) {
+ 				u16 lv = vlan_dev_vlan_id(sl);
+ 				u8 lpcp = (vlan_dev_get_egress_qos_mask(sl, 0) &
+@@ -2413,7 +2431,7 @@
+ 							&base_dev) &&
+ 			    sl == base_dev &&
+ 			    !zx279133_is_pon_hw_port(eth, hw_port) &&
+-			    hw_port >= 1 && hw_port <= 6 &&
++			    hw_port >= 1 && hw_port <= ZX279133_L2BR_FTTR_SLOT_BIT &&
+ 			    !(wan_mask & BIT(hw_port))) {
+ 				if (cand.lan_port_mask & BIT(hw_port))
+ 					return;
+@@ -2440,7 +2458,7 @@
+ 						&base_dev) &&
+ 		    real_dev == base_dev &&
+ 		    !zx279133_is_pon_hw_port(eth, hw_port) &&
+-		    hw_port >= 1 && hw_port <= 6 &&
++		    hw_port >= 1 && hw_port <= ZX279133_L2BR_FTTR_SLOT_BIT &&
+ 		    !(wan_mask & BIT(hw_port))) {
+ 			u16 lv = vlan_dev_vlan_id(sl);
+ 			u8 lpcp = (vlan_dev_get_egress_qos_mask(sl, 0) &
+@@ -2509,7 +2527,7 @@
+ 						&base_dev) &&
+ 		    chk_dev == base_dev &&
+ 		    !zx279133_is_pon_hw_port(eth, hw_port) &&
+-		    hw_port >= 1 && hw_port <= 6 &&
++		    hw_port >= 1 && hw_port <= ZX279133_L2BR_FTTR_SLOT_BIT &&
+ 		    !(wan_mask & BIT(hw_port)))
+ 			is_lan = true;
+ 		else if (!is_vlan_dev(sl) &&
+@@ -2576,7 +2594,7 @@
+ 							&base_dev) &&
+ 			    sl == base_dev &&
+ 			    !zx279133_is_pon_hw_port(eth, hw_port) &&
+-			    hw_port >= 1 && hw_port <= 6 &&
++			    hw_port >= 1 && hw_port <= ZX279133_L2BR_FTTR_SLOT_BIT &&
+ 			    !(wan_mask & BIT(hw_port))) {
+ 				if (cand.lan_port_mask & BIT(hw_port)) {
+ 					invalid = true;
+@@ -2636,7 +2654,7 @@
+ 							&base_dev) &&
+ 			    real_dev == base_dev &&
+ 			    !zx279133_is_pon_hw_port(eth, hw_port) &&
+-			    hw_port >= 1 && hw_port <= 6 &&
++			    hw_port >= 1 && hw_port <= ZX279133_L2BR_FTTR_SLOT_BIT &&
+ 			    !(wan_mask & BIT(hw_port))) {
+ 				u16 lv = vlan_dev_vlan_id(sl);
+ 				u8 lpcp = (vlan_dev_get_egress_qos_mask(sl, 0) &
+@@ -3018,10 +3036,12 @@
+ 		   hw_port < ARRAY_SIZE(snap.lan_subif_idx) &&
+ 		   !snap.lan_subif_idx[hw_port] &&
+ 		   (snap.lan_port_mask & BIT(hw_port))) {
+-		*npu_port = (eth->zx201_tagging &&
+-			     (base_dev == eth->ndev ||
+-			      base_dev == rcu_access_pointer(eth->companion_lan_ndev))) ?
+-			    ZX279133_ZX201_UNI_PORT : hw_port;
++		*npu_port = (hw_port == ZX279133_L2BR_FTTR_SLOT_BIT) ?
++			    ZX279133_ZX201_FTTR_UNI_PORT :
++			    ((eth->zx201_tagging &&
++			      (base_dev == eth->ndev ||
++			       base_dev == rcu_access_pointer(eth->companion_lan_ndev))) ?
++			     ZX279133_ZX201_UNI_PORT : hw_port);
+ 		*br_bit = (u8)BIT(match_k);
+ 		ok = true;
+ 	} else if (is_vlan_dev(dev)) {
+@@ -3035,10 +3055,12 @@
+ 		    hw_port < ARRAY_SIZE(snap.lan_subif_idx) &&
+ 		    (snap.lan_tag_mask & BIT(hw_port)) &&
+ 		    snap.lan_subif_idx[hw_port] == port_ifindex) {
+-			*npu_port = (eth->zx201_tagging &&
+-				     (base_dev == eth->ndev ||
+-				      base_dev == rcu_access_pointer(eth->companion_lan_ndev))) ?
+-				    ZX279133_ZX201_UNI_PORT : hw_port;
++			*npu_port = (hw_port == ZX279133_L2BR_FTTR_SLOT_BIT) ?
++				    ZX279133_ZX201_FTTR_UNI_PORT :
++				    ((eth->zx201_tagging &&
++				      (base_dev == eth->ndev ||
++				       base_dev == rcu_access_pointer(eth->companion_lan_ndev))) ?
++				     ZX279133_ZX201_UNI_PORT : hw_port);
+ 			*br_bit = (u8)BIT(match_k);
+ 			ok = true;
+ 		}
+@@ -3223,7 +3245,8 @@
+ 		dev_is_pon = true;
+ 	} else if (!zx279133_multi_dev_hw_port(eth, dev, &dev_hw_port,
+ 					       &dev_base) &&
+-		   dev == dev_base && dev_hw_port >= 1 && dev_hw_port <= 6) {
++		   dev == dev_base && dev_hw_port >= 1 &&
++		   dev_hw_port <= ZX279133_L2BR_FTTR_SLOT_BIT) {
+ 		dev_is_lan = true;
+ 	} else if (READ_ONCE(eth->wifi_woe_hw_active) && !is_vlan_dev(dev) &&
+ 		   !zx279133_wifi_dev_vport(eth, dev, &dev_wifi_vp,
+@@ -4736,6 +4759,8 @@
+ 		fdb_cnt += zx279133_hosts_flush_roam_mac(
+ 			np->hosts, req->sta_mac, req->vid, all_bh);
+ 	fdb_cnt += zx279133_wifi_roam_flush_mac(eth, req->sta_mac, all_bh);
++	fdb_cnt += zx279133_fttr_roam_flush_mac(eth, req->sta_mac, req->vid,
++						all_bh);
+ 	mutex_unlock(&np->access);
+ 	req->flushed_fdb = fdb_cnt;
+ 	return 0;
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -4873,6 +4873,8 @@
+ 					continue;
+ 				if (!all_bh &&
+ 				    !ether_addr_equal(entry->spec.data.eth.h_dest,
++						      mreq.sta_mac) &&
++				    !ether_addr_equal(entry->spec.data.eth.h_source,
+ 						      mreq.sta_mac))
+ 					continue;
+ 				if (!zx279133_flow_entry_remove(o, entry, index,
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -1272,6 +1272,10 @@
+ 	unsigned int i, want_parity;
+ 	bool was_up, now_up, now_wan;
+ 
++	if (!dev || (dev->ieee80211_ptr &&
++		     dev->ieee80211_ptr->iftype == NL80211_IFTYPE_MESH_POINT))
++		return -EOPNOTSUPP;
++
+ 	mutex_lock(&zx279133_wifi_reg_lock);
+ 	for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
+ 		if (eth->wifi_slots[i].used &&
+--- a/drivers/net/ethernet/zte/zx279133-fttr.c
++++ b/drivers/net/ethernet/zte/zx279133-fttr.c
+@@ -0,0 +1,1122 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ZTE ZX279133 <-> ZX279201 companion FTTR downlink datapath (fttr0 / UNI 56):
++ *  - 0x0702 4-byte GEM tagging ([DA][SA][0x0702][be16(gemport_id)])
++ *  - Bounded (512-entry, 300s aged) RCU software MAC->GEM FDB + deferred
++ *    process-context 8-word ZCAM SDT 0x0c hardware unicast forwarding sync
++ *    strictly following rtnl_lock -> np->access -> datapath_lock (#183)
++ *  - Zero global hardware flow flush on slave ONU offline / LOS (#136)
++ *  - Controlled inter-ONU hairpin forwarding with skb_iif + 20-bit magic guard
++ *    and split-horizon per-ONU unicast GEM replication for BC/MC frames
++ */
++
++#include <linux/bitops.h>
++#include <linux/capability.h>
++#include <linux/debugfs.h>
++#include <linux/device.h>
++#include <linux/etherdevice.h>
++#include <linux/ethtool.h>
++#include <linux/hashtable.h>
++#include <linux/if_bridge.h>
++#include <linux/if_vlan.h>
++#include <linux/jhash.h>
++#include <linux/jiffies.h>
++#include <linux/netdevice.h>
++#include <linux/rcupdate.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <net/pkt_sched.h>
++
++#include "zx279133.h"
++
++#define ZX279133_FTTR_ZCAM_WORDS	8U
++#define ZX279133_FTTR_FDB_MAX		512U
++#define ZX279133_FTTR_FDB_AGE		(300 * HZ)
++#define ZX279133_FTTR_CB_MAGIC_MASK	0xfffff000U
++#define ZX279133_FTTR_CB_MAGIC		0x702f5000U
++#define ZX279133_FTTR_SSCH_QID		4U
++
++/* Tail 4 bytes of skb->cb[48] survive both br_input_skb_cb and qdisc_skb_cb */
++static_assert(sizeof(struct qdisc_skb_cb) <= 44);
++
++struct zx279133_fttr_zcam_row {
++	struct list_head gc_node;
++	u32 installed[ZX279133_FTTR_ZCAM_WORDS];
++	u8 block;
++	u8 cell;
++	u8 addr;
++	u8 words;
++};
++
++struct zx279133_fttr_fdb_entry {
++	struct hlist_node hnode;
++	struct rcu_head rcu;
++	u8 addr[ETH_ALEN];
++	u16 vid;
++	u16 gemport;
++	u16 hw_gemport;
++	u8 onu_id;
++	bool hw_dirty;
++	unsigned long updated;
++	struct zx279133_fttr_zcam_row zrow;
++};
++
++void zx279133_fttr_skb_mark_ingress(struct sk_buff *skb, u16 gemport)
++{
++	u32 *slot;
++
++	if (!skb || gemport < 0x0100U || gemport >= 0x0ffdU)
++		return;
++	slot = (u32 *)&skb->cb[sizeof(skb->cb) - sizeof(u32)];
++	*slot = ZX279133_FTTR_CB_MAGIC | (gemport & 0x0fffU);
++}
++
++static u16 zx279133_fttr_skb_take_ingress(struct sk_buff *skb,
++					  const struct net_device *ndev)
++{
++	u32 *slot;
++	u32 val;
++	u16 gem;
++
++	/* Fast reject any skb that did not enter Linux through fttr0 */
++	if (likely(skb->skb_iif != ndev->ifindex))
++		return 0;
++
++	slot = (u32 *)&skb->cb[sizeof(skb->cb) - sizeof(u32)];
++	val = *slot;
++	if ((val & ZX279133_FTTR_CB_MAGIC_MASK) != ZX279133_FTTR_CB_MAGIC)
++		return 0;
++	*slot = 0;
++	gem = (u16)(val & 0x0fffU);
++	return (gem >= 0x0100U && gem < 0x0ffdU) ? gem : 0;
++}
++
++static inline u32 zx279133_fttr_fdb_hash(const u8 *mac, u16 vid)
++{
++	return jhash_2words(get_unaligned_be32(mac),
++			    ((u32)get_unaligned_be16(mac + 4) << 16) | vid,
++			    0) & (ARRAY_SIZE(((struct zx279133_eth *)0)->fttr_fdb_ht) - 1U);
++}
++
++static void zx279133_fttr_refresh_onu_mask_locked(struct zx279133_eth *eth)
++{
++	struct zx279133_fttr_fdb_entry *e;
++	u16 gems[32] = {};
++	unsigned int bkt;
++	u32 mask = 0;
++
++	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++)
++		hlist_for_each_entry(e, &eth->fttr_fdb_ht[bkt], hnode) {
++			u8 onu = e->onu_id & 0x1fU;
++
++			mask |= BIT(onu);
++			gems[onu] = e->gemport;
++		}
++	WRITE_ONCE(eth->fttr_onu_fdb_mask, mask);
++	for (bkt = 0; bkt < 32U; bkt++)
++		WRITE_ONCE(eth->fttr_onu_gem[bkt], gems[bkt]);
++}
++
++static bool zx279133_fttr_evict_aged_locked(struct zx279133_eth *eth,
++					    bool *queued_gc)
++{
++	struct zx279133_fttr_fdb_entry *e, *victim = NULL;
++	unsigned long now = jiffies;
++	unsigned int step;
++
++	for (step = 0; step < ARRAY_SIZE(eth->fttr_fdb_ht); step++) {
++		unsigned int bkt = (eth->fttr_evict_bkt + step) &
++				   (ARRAY_SIZE(eth->fttr_fdb_ht) - 1U);
++
++		hlist_for_each_entry(e, &eth->fttr_fdb_ht[bkt], hnode) {
++			if (!time_after(now, e->updated + ZX279133_FTTR_FDB_AGE))
++				continue;
++			if (!victim || time_before(e->updated, victim->updated))
++				victim = e;
++		}
++		if (victim) {
++			eth->fttr_evict_bkt = (u16)((bkt + 1U) &
++				(ARRAY_SIZE(eth->fttr_fdb_ht) - 1U));
++			break;
++		}
++	}
++
++	if (!victim)
++		return false;
++
++	if (victim->zrow.words) {
++		struct zx279133_fttr_zcam_row *old;
++
++		old = kmemdup(&victim->zrow, sizeof(*old), GFP_ATOMIC);
++		if (old) {
++			list_add_tail(&old->gc_node, &eth->fttr_zcam_gc);
++			if (queued_gc)
++				*queued_gc = true;
++		}
++		victim->zrow.words = 0;
++	}
++	hlist_del_rcu(&victim->hnode);
++	if (eth->fttr_fdb_count > 0)
++		eth->fttr_fdb_count--;
++	zx279133_fttr_refresh_onu_mask_locked(eth);
++	dev_dbg(eth->dev, "fttr0: aged out FDB %pM vid=%u gem=0x%04x\n",
++		victim->addr, victim->vid, victim->gemport);
++	kfree_rcu(victim, rcu);
++	return true;
++}
++
++static int zx279133_fttr_zcam_clear_one(struct zte_nppt *np,
++					struct zx279133_fttr_zcam_row *row,
++					bool hw_ready)
++{
++	static const u32 empty[ZX279133_FTTR_ZCAM_WORDS] = {};
++	u32 actual[ZX279133_FTTR_ZCAM_WORDS];
++	int ret;
++
++	if (!row->words)
++		return 0;
++	if (np) {
++		if (hw_ready) {
++			ret = zte_nppt_zcam_read(np, row->block, row->cell,
++						 row->addr, actual, row->words);
++			if (!ret &&
++			    memchr_inv(actual, 0, row->words * sizeof(u32)) &&
++			    !memcmp(actual, row->installed,
++				    row->words * sizeof(u32))) {
++				(void)zte_nppt_zcam_write(np, row->block,
++							  row->cell, row->addr,
++							  empty, row->words);
++			}
++		}
++		zte_nppt_zcam_release(np, row->block, row->cell, row->addr);
++	}
++	row->words = 0;
++	return 0;
++}
++
++static int zx279133_fttr_zcam_program_one(struct zx279133_eth *eth,
++					  struct zx279133_fttr_zcam_row *row,
++					  const u8 *mac, u16 vid, u16 gemport)
++{
++	struct zte_nppt *np = eth->flow_offload;
++	u8 key[8], rsp[16] = {}, hash_key[16] = {};
++	u8 *header;
++	u32 actual[16];
++	u32 r56, r57;
++	unsigned int i;
++	int ret;
++
++	if (!np || !READ_ONCE(eth->hardware_prepared))
++		return -ENETDOWN;
++
++	if (row->words)
++		zx279133_fttr_zcam_clear_one(np, row, true);
++
++	/* 8-byte key matching PPU PC 2812..2814: KEY[0..1]=VID, KEY[2..7]=DA */
++	for (i = 0; i < ETH_ALEN; i++)
++		key[i] = mac[ETH_ALEN - 1U - i];
++	key[6] = (u8)(vid & 0xffU);
++	key[7] = (u8)((vid >> 8) & 0x0fU);
++	memcpy(hash_key, key, sizeof(key));
++
++	/*
++	 * 16-byte SDT 0x0c (tf=0x45, as_rsp=1) response -> PPU r56..r59:
++	 *  - SE hardware sets r56[31]=1 on ZCAM MISS (OEM PC 2727..2729 & 2815);
++	 *    a valid ZCAM HIT response MUST keep r56[31]=0.
++	 *  - r56 (rsp[12..15] LE): qid[24:22] | hw_port[21:16] | 0x0702[15:0]
++	 *  - r57 (rsp[8..11]  LE): gemport[15:0]
++	 */
++	r56 = (((u32)(ZX279133_FTTR_SSCH_QID & 0x7U)) << 22) |
++	      (((u32)(eth->primary_hw_port & 0x3fU)) << 16) |
++	      (u32)ZX279133_ZX201_FTTR_TPID;
++	r57 = (u32)gemport;
++	put_unaligned_le32(r57, rsp + 8);
++	put_unaligned_le32(r56, rsp + 12);
++
++	ret = zte_nppt_zcam_alloc(np, hash_key, eth->miniolt_hash_table_id,
++				  &row->block, &row->cell, &row->addr);
++	if (ret)
++		return ret;
++
++	ret = zte_nppt_zcam_read(np, row->block, row->cell, row->addr,
++				 actual, ARRAY_SIZE(actual));
++	if (ret || memchr_inv(actual, 0, sizeof(actual))) {
++		zte_nppt_zcam_release(np, row->block, row->cell, row->addr);
++		return ret ?: -EEXIST;
++	}
++
++	memset(row->installed, 0, sizeof(row->installed));
++	header = (u8 *)(row->installed + ZX279133_FTTR_ZCAM_WORDS) - 1;
++	memcpy(header - sizeof(key) - sizeof(rsp), rsp, sizeof(rsp));
++	memcpy(header - sizeof(key), key, sizeof(key));
++	*header = BIT(7) | ((ZX279133_FTTR_ZCAM_WORDS / 4U) << 5) |
++		  (eth->miniolt_hash_table_id & 0x1fU);
++	row->words = ZX279133_FTTR_ZCAM_WORDS;
++
++	ret = zte_nppt_zcam_write(np, row->block, row->cell, row->addr,
++				  row->installed, row->words);
++	if (ret) {
++		zte_nppt_zcam_release(np, row->block, row->cell, row->addr);
++		row->words = 0;
++		return ret;
++	}
++	dev_dbg(eth->dev, "fttr0: ZCAM SDT0x0c programmed %pM vid=%u -> gem=0x%04x (%u/%u/%u)\n",
++		mac, vid, gemport, row->block, row->cell, row->addr);
++	return 0;
++}
++
++/* Caller MUST hold np->access -> eth->datapath_lock (e.g. zte_nppt_begin). */
++void zx279133_fttr_hw_sync_locked(struct zx279133_eth *eth)
++{
++	struct zx279133_fttr_zcam_row *gc, *tmp_gc;
++	struct zx279133_fttr_fdb_entry *e;
++	bool hw_ready = READ_ONCE(eth->hardware_prepared);
++	LIST_HEAD(reap_list);
++	unsigned int bkt, guard;
++
++	lockdep_assert_held(&eth->datapath_lock);
++
++	spin_lock_bh(&eth->fttr_fdb_lock);
++	list_splice_init(&eth->fttr_zcam_gc, &reap_list);
++	spin_unlock_bh(&eth->fttr_fdb_lock);
++
++	list_for_each_entry_safe(gc, tmp_gc, &reap_list, gc_node) {
++		list_del(&gc->gc_node);
++		zx279133_fttr_zcam_clear_one(eth->flow_offload, gc, hw_ready);
++		kfree(gc);
++	}
++
++	if (READ_ONCE(eth->fttr_stopping) || !eth->companion_fttr ||
++	    !READ_ONCE(eth->fttr_enabled) || !hw_ready || !eth->flow_offload)
++		return;
++
++	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++) {
++		for (guard = 0; guard < 32U; guard++) {
++			struct zx279133_fttr_zcam_row new_row = {};
++			u8 mac[ETH_ALEN];
++			u16 vid = 0, gem = 0;
++			bool need_prog = false;
++			int ret;
++
++			spin_lock_bh(&eth->fttr_fdb_lock);
++			hlist_for_each_entry(e, &eth->fttr_fdb_ht[bkt], hnode) {
++				if (e->hw_dirty) {
++					ether_addr_copy(mac, e->addr);
++					vid = e->vid;
++					gem = e->gemport;
++					need_prog = true;
++					break;
++				}
++			}
++			spin_unlock_bh(&eth->fttr_fdb_lock);
++
++			if (!need_prog)
++				break;
++
++			ret = zx279133_fttr_zcam_program_one(eth, &new_row,
++							     mac, vid, gem);
++			spin_lock_bh(&eth->fttr_fdb_lock);
++			hlist_for_each_entry(e, &eth->fttr_fdb_ht[bkt], hnode) {
++				if (e->vid == vid &&
++				    ether_addr_equal(e->addr, mac)) {
++					if (e->zrow.words) {
++						struct zx279133_fttr_zcam_row *old;
++
++						old = kmemdup(&e->zrow,
++							      sizeof(*old),
++							      GFP_ATOMIC);
++						if (old)
++							list_add_tail(&old->gc_node,
++								      &eth->fttr_zcam_gc);
++						e->zrow.words = 0;
++					}
++					if (!ret) {
++						e->zrow = new_row;
++						e->hw_gemport = gem;
++						e->hw_dirty = (e->gemport != gem);
++						new_row.words = 0;
++					} else {
++						e->hw_dirty = false;
++					}
++					break;
++				}
++			}
++			spin_unlock_bh(&eth->fttr_fdb_lock);
++
++			if (new_row.words)
++				zx279133_fttr_zcam_clear_one(eth->flow_offload,
++							     &new_row, true);
++		}
++	}
++
++	spin_lock_bh(&eth->fttr_fdb_lock);
++	list_splice_init(&eth->fttr_zcam_gc, &reap_list);
++	spin_unlock_bh(&eth->fttr_fdb_lock);
++
++	list_for_each_entry_safe(gc, tmp_gc, &reap_list, gc_node) {
++		list_del(&gc->gc_node);
++		zx279133_fttr_zcam_clear_one(eth->flow_offload, gc, true);
++		kfree(gc);
++	}
++}
++
++/* Caller MUST hold np->access -> eth->datapath_lock. */
++void zx279133_fttr_hw_clear_locked(struct zx279133_eth *eth)
++{
++	struct zx279133_fttr_zcam_row *gc, *tmp_gc;
++	struct zx279133_fttr_fdb_entry *e;
++	bool hw_ready = READ_ONCE(eth->hardware_prepared);
++	LIST_HEAD(reap_list);
++	unsigned int bkt;
++
++	lockdep_assert_held(&eth->datapath_lock);
++
++	spin_lock_bh(&eth->fttr_fdb_lock);
++	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++) {
++		hlist_for_each_entry(e, &eth->fttr_fdb_ht[bkt], hnode) {
++			if (e->zrow.words) {
++				struct zx279133_fttr_zcam_row *old;
++
++				old = kmemdup(&e->zrow, sizeof(*old),
++					      GFP_ATOMIC);
++				if (old)
++					list_add_tail(&old->gc_node,
++						      &reap_list);
++				e->zrow.words = 0;
++			}
++			e->hw_dirty = true;
++		}
++	}
++	list_splice_tail_init(&eth->fttr_zcam_gc, &reap_list);
++	spin_unlock_bh(&eth->fttr_fdb_lock);
++
++	list_for_each_entry_safe(gc, tmp_gc, &reap_list, gc_node) {
++		list_del(&gc->gc_node);
++		zx279133_fttr_zcam_clear_one(eth->flow_offload, gc, hw_ready);
++		kfree(gc);
++	}
++}
++
++static void zx279133_fttr_zcam_work_fn(struct work_struct *work)
++{
++	struct zx279133_eth *eth =
++		container_of(work, struct zx279133_eth, fttr_zcam_work);
++	struct zte_nppt *np = READ_ONCE(eth->flow_offload);
++
++	if (!np || zte_nppt_begin(np))
++		return;
++	zx279133_fttr_hw_sync_locked(eth);
++	zte_nppt_end(np);
++}
++
++static void zx279133_fttr_learn_one(struct zx279133_eth *eth, const u8 *sa,
++				    u16 vid, u16 gemport)
++{
++	struct zx279133_fttr_fdb_entry *e;
++	bool dirty = false;
++	u32 h = zx279133_fttr_fdb_hash(sa, vid);
++
++	rcu_read_lock();
++	hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[h], hnode) {
++		if (e->vid == vid && ether_addr_equal(e->addr, sa)) {
++			if (READ_ONCE(e->gemport) == gemport) {
++				WRITE_ONCE(e->updated, jiffies);
++				rcu_read_unlock();
++				return;
++			}
++			break;
++		}
++	}
++	rcu_read_unlock();
++
++	spin_lock_bh(&eth->fttr_fdb_lock);
++	if (unlikely(eth->fttr_stopping))
++		goto out_unlock;
++
++	hlist_for_each_entry(e, &eth->fttr_fdb_ht[h], hnode) {
++		if (e->vid == vid && ether_addr_equal(e->addr, sa)) {
++			u8 old_onu = e->onu_id;
++
++			e->gemport = gemport;
++			e->onu_id = (u8)((gemport - 0x0100U) & 0x1fU);
++			e->updated = jiffies;
++			e->hw_dirty = true;
++			if (old_onu != e->onu_id) {
++				zx279133_fttr_refresh_onu_mask_locked(eth);
++			} else {
++				WRITE_ONCE(eth->fttr_onu_fdb_mask,
++					   eth->fttr_onu_fdb_mask |
++					   BIT(e->onu_id));
++				WRITE_ONCE(eth->fttr_onu_gem[e->onu_id],
++					   gemport);
++			}
++			dirty = true;
++			dev_dbg(eth->dev, "fttr0: moved FDB %pM vid=%u -> gem=0x%04x\n",
++				sa, vid, gemport);
++			goto out_unlock;
++		}
++	}
++
++	if (eth->fttr_fdb_count >= ZX279133_FTTR_FDB_MAX &&
++	    !zx279133_fttr_evict_aged_locked(eth, &dirty))
++		goto out_unlock;
++
++	e = kzalloc(sizeof(*e), GFP_ATOMIC);
++	if (e) {
++		ether_addr_copy(e->addr, sa);
++		e->vid = vid;
++		e->gemport = gemport;
++		e->onu_id = (u8)((gemport - 0x0100U) & 0x1fU);
++		e->updated = jiffies;
++		e->hw_dirty = true;
++		hlist_add_head_rcu(&e->hnode, &eth->fttr_fdb_ht[h]);
++		eth->fttr_fdb_count++;
++		WRITE_ONCE(eth->fttr_onu_fdb_mask,
++			   eth->fttr_onu_fdb_mask | BIT(e->onu_id));
++		WRITE_ONCE(eth->fttr_onu_gem[e->onu_id], gemport);
++		dirty = true;
++		dev_dbg(eth->dev, "fttr0: learned FDB %pM vid=%u -> gem=0x%04x\n",
++			sa, vid, gemport);
++	}
++out_unlock:
++	spin_unlock_bh(&eth->fttr_fdb_lock);
++
++	if (dirty && !READ_ONCE(eth->fttr_stopping))
++		schedule_work(&eth->fttr_zcam_work);
++}
++
++void zx279133_fttr_learn_rx(struct zx279133_eth *eth, const u8 *sa,
++			    u16 vid, u16 gemport)
++{
++	if (!eth->companion_fttr || !READ_ONCE(eth->fttr_enabled) ||
++	    READ_ONCE(eth->fttr_stopping) ||
++	    !is_valid_ether_addr(sa) || gemport < 0x0100U || gemport >= 0x0ffdU)
++		return;
++
++	zx279133_fttr_learn_one(eth, sa, vid, gemport);
++	if (vid != 0)
++		zx279133_fttr_learn_one(eth, sa, 0, gemport);
++}
++
++u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid)
++{
++	struct zx279133_fttr_fdb_entry *e;
++	u16 gem = ZX279133_ZX201_FTTR_BC_GEM;
++	u32 h;
++
++	if (is_broadcast_ether_addr(da))
++		return ZX279133_ZX201_FTTR_BC_GEM;
++	if (is_multicast_ether_addr(da))
++		return ZX279133_ZX201_FTTR_MC_GEM;
++
++	h = zx279133_fttr_fdb_hash(da, vid);
++	rcu_read_lock();
++	hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[h], hnode) {
++		if (e->vid == vid && ether_addr_equal(e->addr, da)) {
++			gem = READ_ONCE(e->gemport);
++			rcu_read_unlock();
++			return gem;
++		}
++	}
++	if (vid != 0) {
++		h = zx279133_fttr_fdb_hash(da, 0);
++		hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[h], hnode) {
++			if (e->vid == 0 && ether_addr_equal(e->addr, da)) {
++				gem = READ_ONCE(e->gemport);
++				break;
++			}
++		}
++	}
++	rcu_read_unlock();
++	return gem;
++}
++
++/*
++ * Targeted slave-ONU / downlink LOS eviction (#136): removes ONLY the target
++ * slave ONU's FTTR MAC->GEM entries and schedules SDT 0x0c ZCAM GC. NEVER
++ * invokes global zx279133_flow_offload_flush() on WAN/LAN/Wi-Fi flows.
++ */
++void zx279133_fttr_flush_onu(struct zx279133_eth *eth, u8 onu_id)
++{
++	struct zx279133_fttr_fdb_entry *e;
++	struct hlist_node *tmp;
++	bool need_gc = false;
++	unsigned int bkt;
++
++	spin_lock_bh(&eth->fttr_fdb_lock);
++	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++) {
++		hlist_for_each_entry_safe(e, tmp, &eth->fttr_fdb_ht[bkt], hnode) {
++			if (onu_id == 0xffU || e->onu_id == onu_id) {
++				if (e->zrow.words) {
++					struct zx279133_fttr_zcam_row *old;
++
++					old = kmemdup(&e->zrow, sizeof(*old),
++						      GFP_ATOMIC);
++					if (old) {
++						list_add_tail(&old->gc_node,
++							      &eth->fttr_zcam_gc);
++						need_gc = true;
++					}
++					e->zrow.words = 0;
++				}
++				hlist_del_rcu(&e->hnode);
++				if (eth->fttr_fdb_count > 0)
++					eth->fttr_fdb_count--;
++				kfree_rcu(e, rcu);
++			}
++		}
++	}
++	zx279133_fttr_refresh_onu_mask_locked(eth);
++	spin_unlock_bh(&eth->fttr_fdb_lock);
++
++	if (need_gc && !READ_ONCE(eth->fttr_stopping))
++		schedule_work(&eth->fttr_zcam_work);
++}
++
++/*
++ * Synchronous <1ms roaming flush called from zte_nppt_mesh_roam_flush() with
++ * np->access ALREADY HELD (#183: np->access -> eth->datapath_lock).
++ */
++u32 zx279133_fttr_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
++				 u16 vid, bool all_backhaul)
++{
++	struct zx279133_fttr_zcam_row *gc, *tmp_gc;
++	struct zx279133_fttr_fdb_entry *e;
++	struct hlist_node *tmp;
++	LIST_HEAD(reap_list);
++	unsigned int bkt;
++	u32 flushed = 0;
++
++	if (!eth || !eth->companion_fttr)
++		return 0;
++
++	spin_lock_bh(&eth->fttr_fdb_lock);
++	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++) {
++		hlist_for_each_entry_safe(e, tmp, &eth->fttr_fdb_ht[bkt], hnode) {
++			if (!all_backhaul) {
++				if (!mac || !ether_addr_equal(e->addr, mac))
++					continue;
++				if (vid && e->vid && e->vid != vid)
++					continue;
++			}
++			if (e->zrow.words) {
++				struct zx279133_fttr_zcam_row *old;
++
++				old = kmemdup(&e->zrow, sizeof(*old),
++					      GFP_ATOMIC);
++				if (old)
++					list_add_tail(&old->gc_node, &reap_list);
++				e->zrow.words = 0;
++			}
++			hlist_del_rcu(&e->hnode);
++			if (eth->fttr_fdb_count > 0)
++				eth->fttr_fdb_count--;
++			kfree_rcu(e, rcu);
++			flushed++;
++		}
++	}
++	if (flushed)
++		zx279133_fttr_refresh_onu_mask_locked(eth);
++	spin_unlock_bh(&eth->fttr_fdb_lock);
++
++	if (!list_empty(&reap_list)) {
++		bool hw_ready;
++
++		mutex_lock(&eth->datapath_lock);
++		hw_ready = READ_ONCE(eth->hardware_prepared);
++		list_for_each_entry_safe(gc, tmp_gc, &reap_list, gc_node) {
++			list_del(&gc->gc_node);
++			zx279133_fttr_zcam_clear_one(eth->flow_offload, gc,
++						     hw_ready);
++			kfree(gc);
++		}
++		mutex_unlock(&eth->datapath_lock);
++	}
++	return flushed;
++}
++
++static netdev_tx_t zx279133_companion_fttr_push_xmit(struct zx279133_eth *eth,
++						     struct net_device *ndev,
++						     struct sk_buff *skb,
++						     u16 dst_gem)
++{
++	if (skb_cow_head(skb, ZX279133_ZX201_TAG_LEN)) {
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++
++	/* Push 4B [0x0702][dst_gem] before zx279133_start_xmit_common evaluates
++	 * CHECKSUM_PARTIAL and 64B tagged minimum frame length.
++	 */
++	skb_push(skb, ZX279133_ZX201_TAG_LEN);
++	memmove(skb->data, skb->data + ZX279133_ZX201_TAG_LEN, 2 * ETH_ALEN);
++	put_unaligned_be16(ZX279133_ZX201_FTTR_TPID, skb->data + 2 * ETH_ALEN);
++	put_unaligned_be16(dst_gem, skb->data + 2 * ETH_ALEN + 2);
++
++	return zx279133_start_xmit_common(skb, eth->ndev, ndev);
++}
++
++static netdev_tx_t zx279133_companion_fttr_xmit(struct sk_buff *skb,
++						struct net_device *ndev)
++{
++	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
++	u16 vid = 0, dst_gem, in_gem;
++
++	if (!READ_ONCE(eth->fttr_enabled) || !netif_running(eth->ndev) ||
++	    skb->len < ETH_HLEN) {
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++
++	if (skb_vlan_tag_present(skb))
++		vid = skb_vlan_tag_get_id(skb);
++	else if (skb->len >= VLAN_ETH_HLEN &&
++		 eth_type_vlan(htons(get_unaligned_be16(skb->data + 2 * ETH_ALEN))))
++		vid = get_unaligned_be16(skb->data + 2 * ETH_ALEN + 2) &
++		      VLAN_VID_MASK;
++
++	dst_gem = zx279133_fttr_lookup_gem(eth, skb->data, vid);
++	in_gem = zx279133_fttr_skb_take_ingress(skb, ndev);
++	if (unlikely(in_gem)) {
++		if (!READ_ONCE(eth->fttr_hairpin_en) || in_gem == dst_gem) {
++			dev_kfree_skb_any(skb);
++			return NETDEV_TX_OK;
++		}
++		/* Split-horizon per-ONU unicast GEM replication on 1:N GPON
++		 * splitter: replicate ARP/IPv6-ND/mDNS to peer ONUs on their
++		 * dedicated GEM ports without reflecting SA back to src_onu.
++		 */
++		if (dst_gem == ZX279133_ZX201_FTTR_BC_GEM ||
++		    dst_gem == ZX279133_ZX201_FTTR_MC_GEM) {
++			u8 src_onu = (u8)((in_gem - 0x0100U) & 0x1fU);
++			u32 raw_peers = READ_ONCE(eth->fttr_onu_reg_mask) |
++					READ_ONCE(eth->fttr_onu_fdb_mask);
++			u32 peers = 0;
++			unsigned int b;
++
++			for (b = 0; b < 32U; b++) {
++				u16 pgem;
++
++				if (!(raw_peers & BIT(b)) || b == src_onu)
++					continue;
++				pgem = READ_ONCE(eth->fttr_onu_gem[b]) ?:
++				       (u16)(0x0100U | b);
++				if (pgem != in_gem)
++					peers |= BIT(b);
++			}
++
++			if (!peers) {
++				dev_kfree_skb_any(skb);
++				return NETDEV_TX_OK;
++			}
++			while (peers) {
++				unsigned int bit = __ffs(peers);
++				u16 peer_gem =
++					READ_ONCE(eth->fttr_onu_gem[bit]) ?:
++					(u16)(0x0100U | (bit & 0x1fU));
++
++				peers &= ~BIT(bit);
++				if (peers) {
++					struct sk_buff *cskb;
++
++					cskb = skb_copy_expand(
++						skb, ZX279133_ZX201_TAG_LEN,
++						0, GFP_ATOMIC);
++					if (cskb)
++						zx279133_companion_fttr_push_xmit(
++							eth, ndev, cskb,
++							peer_gem);
++				} else {
++					return zx279133_companion_fttr_push_xmit(
++						eth, ndev, skb, peer_gem);
++				}
++			}
++			return NETDEV_TX_OK;
++		}
++	}
++
++	return zx279133_companion_fttr_push_xmit(eth, ndev, skb, dst_gem);
++}
++
++static int zx279133_companion_fttr_open(struct net_device *ndev)
++{
++	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
++
++	if (!netif_running(eth->ndev))
++		return -ENETDOWN;
++	zx279133_miniolt_update_carrier(eth);
++	netif_tx_start_all_queues(ndev);
++	return 0;
++}
++
++static int zx279133_companion_fttr_stop(struct net_device *ndev)
++{
++	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
++	unsigned int queue, slot;
++
++	netif_tx_disable(ndev);
++	spin_lock_bh(&eth->tx_lock);
++	for (queue = 0; queue < ZX279133_CPU_TX_QUEUES; queue++) {
++		struct zx279133_tx_slot *slots = eth->tx[queue].slots;
++
++		if (slots)
++			for (slot = 0; slot < ZX279133_IDM_TX_DEPTH; slot++)
++				if (slots[slot].ndev == ndev)
++					slots[slot].ndev = NULL;
++		netdev_tx_reset_queue(netdev_get_tx_queue(ndev, queue));
++	}
++	spin_unlock_bh(&eth->tx_lock);
++	return 0;
++}
++
++static int zx279133_companion_fttr_setup_tc(struct net_device *ndev,
++					    enum tc_setup_type type,
++					    void *type_data)
++{
++	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
++
++	return zx279133_flow_offload_setup_tc(eth, ndev, type, type_data);
++}
++
++static int
++zx279133_companion_fttr_get_link_ksettings(struct net_device *ndev,
++					   struct ethtool_link_ksettings *cmd)
++{
++	ethtool_link_ksettings_zero_link_mode(cmd, supported);
++	ethtool_link_ksettings_zero_link_mode(cmd, advertising);
++	ethtool_link_ksettings_add_link_mode(cmd, supported, FIBRE);
++	ethtool_link_ksettings_add_link_mode(cmd, supported, 2500baseX_Full);
++	ethtool_link_ksettings_add_link_mode(cmd, advertising, FIBRE);
++	ethtool_link_ksettings_add_link_mode(cmd, advertising, 2500baseX_Full);
++	cmd->base.speed = netif_carrier_ok(ndev) ? SPEED_2500 : SPEED_UNKNOWN;
++	cmd->base.duplex = netif_carrier_ok(ndev) ? DUPLEX_FULL : DUPLEX_UNKNOWN;
++	cmd->base.port = PORT_FIBRE;
++	cmd->base.autoneg = AUTONEG_DISABLE;
++	return 0;
++}
++
++static const struct ethtool_ops zx279133_companion_fttr_ethtool_ops = {
++	.get_link		= ethtool_op_get_link,
++	.get_link_ksettings	= zx279133_companion_fttr_get_link_ksettings,
++};
++
++static const struct net_device_ops zx279133_companion_fttr_ops = {
++	.ndo_open		= zx279133_companion_fttr_open,
++	.ndo_stop		= zx279133_companion_fttr_stop,
++	.ndo_start_xmit		= zx279133_companion_fttr_xmit,
++	.ndo_set_mac_address	= eth_mac_addr,
++	.ndo_validate_addr	= eth_validate_addr,
++	.ndo_get_stats64	= dev_get_tstats64,
++	.ndo_setup_tc		= zx279133_companion_fttr_setup_tc,
++};
++
++static struct zx279133_eth *zx279133_fttr_eth_from_dev(struct device *dev)
++{
++	struct zx279133_lan_service *svc = dev_get_drvdata(dev);
++
++	return svc ? container_of(svc, struct zx279133_eth, lan_service) : NULL;
++}
++
++static ssize_t fttr_enable_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct zx279133_eth *eth = zx279133_fttr_eth_from_dev(dev);
++
++	if (!eth)
++		return -ENODEV;
++	return sysfs_emit(buf, "%u\n", READ_ONCE(eth->fttr_enabled) ? 1U : 0U);
++}
++
++static ssize_t fttr_enable_store(struct device *dev,
++				 struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	struct zx279133_eth *eth = zx279133_fttr_eth_from_dev(dev);
++	bool en, prev;
++	int ret;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (!eth)
++		return -ENODEV;
++	ret = kstrtobool(buf, &en);
++	if (ret)
++		return ret;
++	prev = READ_ONCE(eth->fttr_enabled);
++	WRITE_ONCE(eth->fttr_enabled, en);
++	if (!en) {
++		WRITE_ONCE(eth->fttr_onu_reg_mask, 0);
++		zx279133_fttr_flush_onu(eth, 0xffU);
++	}
++	zx279133_miniolt_update_carrier(eth);
++	if (en != prev) {
++		zx279133_nppt_wan_port_sync(eth);
++		if (en && !READ_ONCE(eth->fttr_stopping))
++			schedule_work(&eth->fttr_zcam_work);
++	}
++	return count;
++}
++static DEVICE_ATTR_RW(fttr_enable);
++
++static ssize_t fttr_hairpin_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct zx279133_eth *eth = zx279133_fttr_eth_from_dev(dev);
++
++	if (!eth)
++		return -ENODEV;
++	return sysfs_emit(buf, "%u\n", READ_ONCE(eth->fttr_hairpin_en) ? 1U : 0U);
++}
++
++static ssize_t fttr_hairpin_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t count)
++{
++	struct zx279133_eth *eth = zx279133_fttr_eth_from_dev(dev);
++	bool en;
++	int ret;
++
++	if (!eth)
++		return -ENODEV;
++	ret = kstrtobool(buf, &en);
++	if (ret)
++		return ret;
++	WRITE_ONCE(eth->fttr_hairpin_en, en);
++	return count;
++}
++static DEVICE_ATTR_RW(fttr_hairpin);
++
++static ssize_t fttr_onu_mask_show(struct device *dev,
++				  struct device_attribute *attr, char *buf)
++{
++	struct zx279133_eth *eth = zx279133_fttr_eth_from_dev(dev);
++	u32 eff;
++
++	if (!eth)
++		return -ENODEV;
++	eff = READ_ONCE(eth->fttr_onu_reg_mask) |
++	      READ_ONCE(eth->fttr_onu_fdb_mask);
++	return sysfs_emit(buf, "0x%08x\n", eff);
++}
++
++static ssize_t fttr_onu_mask_store(struct device *dev,
++				   struct device_attribute *attr,
++				   const char *buf, size_t count)
++{
++	struct zx279133_eth *eth = zx279133_fttr_eth_from_dev(dev);
++	u32 mask = 0;
++
++	if (!eth)
++		return -ENODEV;
++	if (kstrtou32(buf, 0, &mask))
++		return -EINVAL;
++	WRITE_ONCE(eth->fttr_onu_reg_mask, mask);
++	return count;
++}
++static DEVICE_ATTR_RW(fttr_onu_mask);
++
++static ssize_t fttr_flush_onu_store(struct device *dev,
++				    struct device_attribute *attr,
++				    const char *buf, size_t count)
++{
++	struct zx279133_eth *eth = zx279133_fttr_eth_from_dev(dev);
++	u8 onu_id = 0xffU;
++
++	if (!eth)
++		return -ENODEV;
++	if (!sysfs_streq(buf, "all")) {
++		if (kstrtou8(buf, 0, &onu_id))
++			return -EINVAL;
++	}
++	zx279133_fttr_flush_onu(eth, onu_id);
++	return count;
++}
++static DEVICE_ATTR_WO(fttr_flush_onu);
++
++static ssize_t fttr_fdb_count_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	struct zx279133_eth *eth = zx279133_fttr_eth_from_dev(dev);
++	struct zx279133_fttr_fdb_entry *e;
++	unsigned int bkt, sw_cnt = 0, hw_cnt = 0;
++
++	if (!eth)
++		return -ENODEV;
++	rcu_read_lock();
++	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++) {
++		hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[bkt], hnode) {
++			sw_cnt++;
++			if (READ_ONCE(e->zrow.words))
++				hw_cnt++;
++		}
++	}
++	rcu_read_unlock();
++	return sysfs_emit(buf, "learned=%u zcam_offloaded=%u max=%u\n",
++			  sw_cnt, hw_cnt, ZX279133_FTTR_FDB_MAX);
++}
++static DEVICE_ATTR_RO(fttr_fdb_count);
++
++static struct attribute *zx279133_fttr_attrs[] = {
++	&dev_attr_fttr_enable.attr,
++	&dev_attr_fttr_hairpin.attr,
++	&dev_attr_fttr_onu_mask.attr,
++	&dev_attr_fttr_flush_onu.attr,
++	&dev_attr_fttr_fdb_count.attr,
++	NULL,
++};
++
++static const struct attribute_group zx279133_fttr_attr_group = {
++	.attrs = zx279133_fttr_attrs,
++};
++
++#ifdef CONFIG_DEBUG_FS
++static int zx279133_fttr_debugfs_show(struct seq_file *s, void *unused)
++{
++	struct zx279133_eth *eth = s->private;
++	struct zx279133_fttr_fdb_entry *e;
++	unsigned int bkt, sw_cnt = 0, hw_cnt = 0;
++
++	rcu_read_lock();
++	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++) {
++		hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[bkt], hnode) {
++			sw_cnt++;
++			if (READ_ONCE(e->zrow.words))
++				hw_cnt++;
++		}
++	}
++	rcu_read_unlock();
++
++	seq_printf(s,
++		   "enabled=%u zfp_fttr=%u uni=%u sdt=0x0c(sel=%u) in_pc=%u tx_pc=%u..%u learned=%u zcam=%u hairpin=%u onu_mask=0x%08x\n",
++		   READ_ONCE(eth->fttr_enabled) ? 1U : 0U,
++		   READ_ONCE(eth->zfp_fttr_active) ? 1U : 0U,
++		   ZX279133_ZX201_FTTR_UNI_PORT, eth->miniolt_hash_table_id,
++		   ZFP_X2G5_IN_PC + 3U, ZFP_FTTR_TX_PC,
++		   ZFP_FTTR_TX_PC + ZFP_FTTR_TX_WORDS - 1U,
++		   sw_cnt, hw_cnt, READ_ONCE(eth->fttr_hairpin_en) ? 1U : 0U,
++		   READ_ONCE(eth->fttr_onu_reg_mask) |
++		   READ_ONCE(eth->fttr_onu_fdb_mask));
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(zx279133_fttr_debugfs);
++#endif
++
++static void zx279133_fttr_cleanup(void *data)
++{
++	struct zx279133_eth *eth = data;
++	struct zte_nppt *np;
++
++	spin_lock_bh(&eth->fttr_fdb_lock);
++	WRITE_ONCE(eth->fttr_stopping, true);
++	spin_unlock_bh(&eth->fttr_fdb_lock);
++
++	zx279133_fttr_flush_onu(eth, 0xffU);
++	cancel_work_sync(&eth->fttr_zcam_work);
++
++	/* Strictly preserve np->access -> eth->datapath_lock (#183). */
++	np = READ_ONCE(eth->flow_offload);
++	if (np && !zte_nppt_begin(np)) {
++		zx279133_fttr_hw_clear_locked(eth);
++		zte_nppt_end(np);
++	} else {
++		struct zx279133_fttr_zcam_row *gc, *tmp_gc;
++		LIST_HEAD(reap_list);
++
++		spin_lock_bh(&eth->fttr_fdb_lock);
++		list_splice_init(&eth->fttr_zcam_gc, &reap_list);
++		spin_unlock_bh(&eth->fttr_fdb_lock);
++		list_for_each_entry_safe(gc, tmp_gc, &reap_list, gc_node) {
++			list_del(&gc->gc_node);
++			kfree(gc);
++		}
++	}
++#ifdef CONFIG_DEBUG_FS
++	debugfs_remove(eth->fttr_debugfs);
++	eth->fttr_debugfs = NULL;
++#endif
++}
++
++int zx279133_fttr_init(struct zx279133_eth *eth)
++{
++	unsigned int i;
++
++	spin_lock_init(&eth->fttr_fdb_lock);
++	INIT_WORK(&eth->fttr_zcam_work, zx279133_fttr_zcam_work_fn);
++	INIT_LIST_HEAD(&eth->fttr_zcam_gc);
++	for (i = 0; i < ARRAY_SIZE(eth->fttr_fdb_ht); i++)
++		INIT_HLIST_HEAD(&eth->fttr_fdb_ht[i]);
++	eth->fttr_hairpin_en = true;
++
++	return devm_add_action_or_reset(eth->dev, zx279133_fttr_cleanup, eth);
++}
++
++static void zx279133_companion_fttr_unregister(void *data)
++{
++	struct zx279133_eth *eth = data;
++	struct net_device *ndev = rcu_access_pointer(eth->companion_fttr_ndev);
++
++	if (!ndev)
++		return;
++	RCU_INIT_POINTER(eth->companion_fttr_ndev, NULL);
++	synchronize_net();
++	unregister_netdev(ndev);
++}
++
++int zx279133_companion_fttr_register(struct zx279133_eth *eth)
++{
++	struct net_device *ndev;
++	int ret;
++
++	if (!eth->zx201_tagging || !eth->companion_fttr)
++		return 0;
++
++	ndev = devm_alloc_etherdev_mqs(eth->dev, sizeof(eth),
++				       ZX279133_CPU_TX_QUEUES,
++				       ZX279133_CPU_RX_QUEUES);
++	if (!ndev)
++		return -ENOMEM;
++
++	*(struct zx279133_eth **)netdev_priv(ndev) = eth;
++	strscpy(ndev->name, "fttr0", sizeof(ndev->name));
++	SET_NETDEV_DEV(ndev, eth->dev);
++	ndev->netdev_ops = &zx279133_companion_fttr_ops;
++	ndev->ethtool_ops = &zx279133_companion_fttr_ethtool_ops;
++	ndev->mtu = ETH_DATA_LEN;
++	ndev->min_mtu = ETH_MIN_MTU;
++	ndev->max_mtu = ETH_DATA_LEN;
++	ndev->tstats = devm_netdev_alloc_pcpu_stats(eth->dev,
++						    struct pcpu_sw_netstats);
++	if (!ndev->tstats)
++		return -ENOMEM;
++	ndev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
++	eth_hw_addr_set(ndev, eth->ndev->dev_addr);
++	ndev->hw_features |= eth->ndev->hw_features &
++			     (NETIF_F_HW_CSUM | NETIF_F_RXCSUM |
++			      NETIF_F_RXHASH);
++	ndev->hw_features |= NETIF_F_HW_TC;
++	ndev->features |= ndev->hw_features;
++	ndev->vlan_features |= eth->ndev->vlan_features &
++			       (NETIF_F_HW_CSUM | NETIF_F_RXCSUM);
++	netif_carrier_off(ndev);
++
++	ret = register_netdev(ndev);
++	if (ret)
++		return ret;
++	rcu_assign_pointer(eth->companion_fttr_ndev, ndev);
++	ret = devm_device_add_group(eth->dev, &zx279133_fttr_attr_group);
++	if (ret)
++		dev_warn(eth->dev, "failed to expose FTTR sysfs controls: %d\n",
++			 ret);
++#ifdef CONFIG_DEBUG_FS
++	eth->fttr_debugfs = debugfs_create_file("zx279133-fttr", 0400, NULL,
++						eth,
++						&zx279133_fttr_debugfs_fops);
++#endif
++	dev_info(eth->dev,
++		 "%s: companion FTTR downlink port registered (UNI56, 0x0702/SDT0x0c, ZFP %u..%u)\n",
++		 ndev->name, ZFP_FTTR_TX_PC,
++		 ZFP_FTTR_TX_PC + ZFP_FTTR_TX_WORDS - 1U);
++	return devm_add_action_or_reset(eth->dev,
++					zx279133_companion_fttr_unregister,
++					eth);
++}
+--- a/drivers/net/ethernet/zte/zx279133-native.c
++++ b/drivers/net/ethernet/zte/zx279133-native.c
+@@ -673,7 +673,10 @@
+ {
+ 	return port <= 7 || (port >= 16 && port <= 39) ||
+ 		(port >= 58 && port <= 63) ||
+-		(eth && eth->zx201_tagging && port == ZX279133_ZX201_UNI_PORT);
++		(eth && eth->zx201_tagging &&
++		 (port == ZX279133_ZX201_UNI_PORT ||
++		  (eth->companion_fttr &&
++		   port == ZX279133_ZX201_FTTR_UNI_PORT)));
+ }
+ 
+ int zx279133_native_vlan_mode_get(struct zx279133_eth *eth, u16 vid, u8 port,

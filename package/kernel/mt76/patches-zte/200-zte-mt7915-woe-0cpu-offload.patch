@@ -1,0 +1,3076 @@
+From: ZWRT <zwrt@local>
+Subject: [PATCH] mt76: mt7915: add ZTE ZX279132/ZX279133 0-CPU hardware WOE offload adapter
+
+Stage 3 (0-CPU hardware WOE D-16a/b + D-21 LAN<->Wi-Fi L2 bridge offload):
+- Direct-mapped coherent RX slab + lockless SPSC via 428 zte_woe_rx_slab_*
+  on WOE-bound RXQ4/RXQ5 (eliminates page_pool HardIRQ deadlock, PA hash
+  table, dma_sync on uplink, and SER/unload double-free).
+- Silicon-verified BE32 0x62/0x63 RX punt parsing + source_port 50/51 band
+  mapping + b->enabled guard + immediate slab recycle + rx_check offset fix.
+- Dual-HIF MT7916 (G7615AV5 / G7615V2 / F7615UV3b / G7615) 5G Band 1 TX
+  routed to dedicated PCIe1 WFDMA0 TX19 (0xd8430) with OEM-verified
+  MT_WFDMA_EXT_CSR_PHYS(0x2c) TX19 HIF1 remap; programs MT7916 WFDMA
+  PRI_DLY_INT_CFG0/1 (RX_DATA 64/400us, TX_FREE_DONE 16/200us).
+- Forces MT_MDP_DCR0_RX_HDR_TRANS_EN=1 (802.3 decap for D-16b fastpath while
+  preserving EAPOL 0x888e blacklist punt) and MT_DMA_DCR0_RXD_G5_EN=0 (80B
+  RXD) when WOE is active; programs only OEM-verified woeSetTxWrPtrAddr
+  doorbell CSRs (0x300d4428 / 0x300d8438) and enables zte_woe_en=1 by default.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/dma.c
++++ b/dma.c
+@@ -201,6 +201,11 @@
+ static void
+ mt76_dma_sync_idx(struct mt76_dev *dev, struct mt76_queue *q)
+ {
++#ifdef CONFIG_MT7915_ZTE_WOE
++	if (mt76_queue_is_zte_woe_tx(q) && dev->woe_ops &&
++	    dev->woe_ops->tx_sync_idx(dev, q))
++		return;
++#endif
+ 	if ((q->flags & MT_QFLAG_WED_RRO_EN) &&
+ 	    (!is_mt7992(dev) || !mt76_npu_device_active(dev)))
+ 		Q_WRITE(q, ring_size, MT_DMA_RRO_EN | q->ndesc);
+@@ -412,6 +417,12 @@
+ static void
+ mt76_dma_kick_queue(struct mt76_dev *dev, struct mt76_queue *q)
+ {
++#ifdef CONFIG_MT7915_ZTE_WOE
++	if (mt76_queue_is_zte_woe_tx(q) && dev->woe_ops) {
++		dev->woe_ops->tx_kick(dev, q);
++		return;
++	}
++#endif
+ 	wmb();
+ 	if (mt76_queue_is_emi(q))
+ 		*q->emi_cpu_idx = cpu_to_le16(q->head);
+@@ -428,6 +439,12 @@
+ 	if (!q || !q->ndesc)
+ 		return;
+ 
++#ifdef CONFIG_MT7915_ZTE_WOE
++	if (mt76_queue_is_zte_woe_tx(q) && dev->woe_ops) {
++		dev->woe_ops->tx_cleanup(dev, q, flush);
++		return;
++	}
++#endif
+ 	spin_lock_bh(&q->cleanup_lock);
+ 	if (flush)
+ 		last = -1;
+@@ -730,6 +747,15 @@
+ 		goto unmap;
+ 	}
+ 
++#ifdef CONFIG_MT7915_ZTE_WOE
++	if (mt76_queue_is_zte_woe_tx(q) && dev->woe_ops &&
++	    dev->woe_ops->tx_has_space &&
++	    !dev->woe_ops->tx_has_space(dev, q)) {
++		ret = -ENOMEM;
++		goto unmap;
++	}
++#endif
++
+ 	dma_sync_single_for_cpu(dev->dma_dev, t->dma_addr, dev->drv->txwi_size,
+ 				DMA_TO_DEVICE);
+ 	ret = dev->drv->tx_prepare_skb(dev, txwi, qid, wcid, sta, &tx_info);
+@@ -741,6 +767,15 @@
+ 	if (mt76_npu_device_active(dev))
+ 		return mt76_npu_dma_add_buf(phy, q, skb, &tx_info.buf[1], txwi);
+ 
++#ifdef CONFIG_MT7915_ZTE_WOE
++	if (mt76_queue_is_zte_woe_tx(q) && dev->woe_ops) {
++		ret = dev->woe_ops->tx_add_buf(dev, q, txwi, t, &tx_info);
++		if (ret < 0)
++			goto free;
++		return ret;
++	}
++#endif
++
+ 	return mt76_dma_add_buf(dev, q, tx_info.buf, tx_info.nbuf,
+ 				tx_info.info, tx_info.skb, t);
+ 
+@@ -782,6 +817,12 @@
+ 	if (!q->ndesc)
+ 		return 0;
+ 
++#ifdef CONFIG_MT7915_ZTE_WOE
++	if (mt76_queue_is_zte_woe_rx(q) && dev->woe_ops &&
++	    dev->woe_ops->rx_fill)
++		return dev->woe_ops->rx_fill(dev, q);
++#endif
++
+ 	while (q->queued < q->ndesc - 1) {
+ 		struct mt76_queue_buf qbuf = {};
+ 		void *buf = NULL;
+@@ -898,6 +939,13 @@
+ 		return;
+ 	}
+ 
++#ifdef CONFIG_MT7915_ZTE_WOE
++	if (mt76_queue_is_zte_woe_rx(q) && dev->woe_ops) {
++		dev->woe_ops->rx_cleanup(dev, q);
++		return;
++	}
++#endif
++
+ 	do {
+ 		spin_lock_bh(&q->lock);
+ 		buf = mt76_dma_dequeue(dev, q, true, NULL, NULL, &more, NULL);
+@@ -1008,6 +1056,14 @@
+ 			    !mt76_queue_is_wed_rro_rxdmad_c(q);
+ 	bool more;
+ 
++#ifdef CONFIG_MT7915_ZTE_WOE
++	if (mt76_queue_is_zte_woe_rx(q) && dev->woe_ops) {
++		done = dev->woe_ops->rx_process(dev, q, budget);
++		mt76_dma_rx_fill(dev, q, true);
++		return done;
++	}
++#endif
++
+ 	if ((q->flags & MT_QFLAG_WED_RRO_EN) ||
+ 	    (IS_ENABLED(CONFIG_NET_MEDIATEK_SOC_WED) &&
+ 	     mt76_queue_is_wed_tx_free(q))) {
+@@ -1116,6 +1172,11 @@
+ 
+ 	rcu_read_unlock();
+ 
++#ifdef CONFIG_MT7915_ZTE_WOE
++	if (dev->woe_ops && dev->woe_ops->rx_poll_complete)
++		dev->woe_ops->rx_poll_complete(dev, qid);
++#endif
++
+ 	if (done < budget && napi_complete(napi))
+ 		dev->drv->rx_poll_complete(dev, qid);
+ 
+@@ -1159,7 +1220,10 @@
+ 
+ 	snprintf(dev->napi_dev->name, sizeof(dev->napi_dev->name), "%s",
+ 		 wiphy_name(dev->hw->wiphy));
+-	dev->napi_dev->threaded = 1;
++#ifdef CONFIG_MT7915_ZTE_WOE
++	if (!dev->woe)
++#endif
++		dev->napi_dev->threaded = 1;
+ 	init_completion(&dev->mmio.wed_reset);
+ 	init_completion(&dev->mmio.wed_reset_complete);
+ 
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1578,7 +1578,8 @@
+ 	while ((skb = __skb_dequeue(&dev->rx_skb[q])) != NULL) {
+ 		mt76_check_sta(dev, skb);
+ 		if (mtk_wed_device_active(&dev->mmio.wed) ||
+-		    mt76_npu_device_active(dev))
++		    mt76_npu_device_active(dev) ||
++		    mt76_zte_woe_active(dev))
+ 			__skb_queue_tail(&frames, skb);
+ 		else
+ 			mt76_rx_aggr_reorder(skb, &frames);
+@@ -1710,12 +1711,39 @@
+ 	struct mt76_phy *phy = hw->priv;
+ 	struct mt76_dev *dev = phy->dev;
+ 	struct mt76_wcid *wcid = (struct mt76_wcid *)sta->drv_priv;
++	struct ieee80211_hw *skb_hw;
++	struct sk_buff_head list;
++	struct sk_buff *skb;
++
++	phy = mt76_dev_phy(dev, wcid->phy_idx);
++	__skb_queue_head_init(&list);
+ 
+ 	mutex_lock(&dev->mutex);
+ 	spin_lock_bh(&dev->status_lock);
+-	rcu_assign_pointer(dev->wcid[wcid->idx], NULL);
++	if (wcid != &dev->global_wcid &&
++	    wcid->idx < ARRAY_SIZE(dev->wcid) &&
++	    rcu_access_pointer(dev->wcid[wcid->idx]) == wcid)
++		rcu_assign_pointer(dev->wcid[wcid->idx], NULL);
+ 	spin_unlock_bh(&dev->status_lock);
++
++	spin_lock_bh(&phy->tx_lock);
++	if (!list_empty(&wcid->tx_list))
++		list_del_init(&wcid->tx_list);
++
++	spin_lock(&wcid->tx_pending.lock);
++	skb_queue_splice_tail_init(&wcid->tx_pending, &list);
++	spin_unlock(&wcid->tx_pending.lock);
++
++	spin_lock(&wcid->tx_offchannel.lock);
++	skb_queue_splice_tail_init(&wcid->tx_offchannel, &list);
++	spin_unlock(&wcid->tx_offchannel.lock);
++	spin_unlock_bh(&phy->tx_lock);
+ 	mutex_unlock(&dev->mutex);
++
++	while ((skb = __skb_dequeue(&list)) != NULL) {
++		skb_hw = mt76_tx_status_get_hw(dev, skb);
++		ieee80211_free_txskb(skb_hw, skb);
++	}
+ }
+ EXPORT_SYMBOL_GPL(mt76_sta_pre_rcu_remove);
+ 
+@@ -1743,6 +1771,9 @@
+ 	struct sk_buff *skb;
+ 
+ 	mt76_tx_status_lock(dev, &list);
++	if (wcid != &dev->global_wcid &&
++	    rcu_access_pointer(dev->wcid[wcid->idx]) == wcid)
++		rcu_assign_pointer(dev->wcid[wcid->idx], NULL);
+ 	mt76_tx_status_skb_get(dev, wcid, -1, &list);
+ 	mt76_tx_status_unlock(dev, &list);
+ 
+--- a/mt76.h
++++ b/mt76.h
+@@ -44,6 +44,8 @@
+ #define MT_QFLAG_WED_RRO_EN	BIT(7)
+ #define MT_QFLAG_EMI_EN		BIT(8)
+ #define MT_QFLAG_NPU		BIT(9)
++#define MT_QFLAG_ZTE_WOE_TX	BIT(10)
++#define MT_QFLAG_ZTE_WOE_RX	BIT(11)
+ 
+ #define __MT_WED_Q(_type, _n)	(MT_QFLAG_WED | \
+ 				 FIELD_PREP(MT_QFLAG_WED_TYPE, _type) | \
+@@ -929,6 +931,10 @@
+ 	} leds;
+ };
+ 
++#ifdef CONFIG_MT7915_ZTE_WOE
++struct mt76_zte_woe_ops;
++#endif
++
+ struct mt76_dev {
+ 	struct mt76_phy phy; /* must be first */
+ 	struct mt76_phy *phys[__MT_MAX_BAND];
+@@ -970,6 +976,10 @@
+ 	struct list_head rxwi_cache;
+ 	struct mt76_queue *q_mcu[__MT_MCUQ_MAX];
+ 	struct mt76_queue q_rx[__MT_RXQ_MAX];
++#ifdef CONFIG_MT7915_ZTE_WOE
++	const struct mt76_zte_woe_ops *woe_ops;
++	void *woe;
++#endif
+ 	const struct mt76_queue_ops *queue_ops;
+ 	int tx_dma_idx[4];
+ 	enum mt76_hwrro_mode hwrro_mode;
+@@ -2055,6 +2065,45 @@
+ 	       FIELD_GET(MT_QFLAG_WED_TYPE, q->flags) == MT76_WED_Q_RX;
+ }
+ 
++#ifdef CONFIG_MT7915_ZTE_WOE
++struct mt76_zte_woe_ops {
++	bool (*tx_sync_idx)(struct mt76_dev *dev, struct mt76_queue *q);
++	bool (*tx_has_space)(struct mt76_dev *dev, struct mt76_queue *q);
++	int (*tx_add_buf)(struct mt76_dev *dev, struct mt76_queue *q,
++			  void *txwi, struct mt76_txwi_cache *t,
++			  struct mt76_tx_info *tx_info);
++	void (*tx_kick)(struct mt76_dev *dev, struct mt76_queue *q);
++	void (*tx_cleanup)(struct mt76_dev *dev, struct mt76_queue *q,
++			   bool flush);
++	int (*rx_fill)(struct mt76_dev *dev, struct mt76_queue *q);
++	int (*rx_process)(struct mt76_dev *dev, struct mt76_queue *q,
++			  int budget);
++	void (*rx_cleanup)(struct mt76_dev *dev, struct mt76_queue *q);
++	void (*rx_poll_complete)(struct mt76_dev *dev, enum mt76_rxq_id qid);
++};
++#endif
++
++static inline bool mt76_zte_woe_active(const struct mt76_dev *dev)
++{
++#ifdef CONFIG_MT7915_ZTE_WOE
++	return READ_ONCE(dev->woe) != NULL;
++#else
++	return false;
++#endif
++}
++
++static inline bool mt76_queue_is_zte_woe_tx(struct mt76_queue *q)
++{
++	return IS_ENABLED(CONFIG_MT7915_ZTE_WOE) &&
++	       (q->flags & MT_QFLAG_ZTE_WOE_TX);
++}
++
++static inline bool mt76_queue_is_zte_woe_rx(struct mt76_queue *q)
++{
++	return IS_ENABLED(CONFIG_MT7915_ZTE_WOE) &&
++	       (q->flags & MT_QFLAG_ZTE_WOE_RX);
++}
++
+ static inline bool mt76_queue_is_npu_txfree(struct mt76_queue *q)
+ {
+ 	if (q->flags & MT_QFLAG_WED)
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -634,7 +634,8 @@
+ 	txs = le32_to_cpu(txs_data[0]);
+ 
+ 	/* PPDU based reporting */
+-	if (mtk_wed_device_active(&dev->mmio.wed) &&
++	if ((mtk_wed_device_active(&dev->mmio.wed) ||
++	     mt76_zte_woe_active(dev)) &&
+ 	    FIELD_GET(MT_TXS0_TXS_FORMAT, txs) > 1) {
+ 		stats->tx_bytes +=
+ 			le32_get_bits(txs_data[5], MT_TXS5_MPDU_TX_BYTE) -
+--- a/mt7915/Makefile
++++ b/mt7915/Makefile
+@@ -9,3 +9,4 @@
+ mt7915e-$(CONFIG_NL80211_TESTMODE) += testmode.o
+ mt7915e-$(CONFIG_MT798X_WMAC) += soc.o
+ mt7915e-$(CONFIG_DEV_COREDUMP) += coredump.o
++mt7915e-$(CONFIG_MT7915_ZTE_WOE) += zte_woe.o
+--- a/mt7915/dma.c
++++ b/mt7915/dma.c
+@@ -292,6 +292,11 @@
+ 
+ 			mt76_set(dev, MT_WFDMA_HOST_CONFIG,
+ 				MT_WFDMA_HOST_CONFIG_PDMA_BAND);
++
++			if (is_mt7916(mdev) && mt7915_zte_woe_is_active(dev) &&
++			    !mtk_wed_device_active(&mdev->mmio.wed))
++				mt76_rmw(dev, MT_WFDMA_EXT_CSR_PHYS(0x2c),
++					 GENMASK(24, 17), BIT(25) | BIT(23));
+ 		}
+ 	}
+ 
+@@ -349,25 +354,29 @@
+ 			mt76_wr(dev, MT_WFDMA1_RST_DTX_PTR + hif1_ofs, ~0);
+ 	}
+ 
+-	/* configure delay interrupt off */
+-	mt76_wr(dev, MT_WFDMA0_PRI_DLY_INT_CFG0, 0);
+-	if (is_mt7915(mdev)) {
+-		mt76_wr(dev, MT_WFDMA1_PRI_DLY_INT_CFG0, 0);
++	/* configure delay interrupt (WOE uses Issue #49 tuned RX/TX_FREE batching) */
++	if (mt7915_zte_woe_is_active(dev) && !is_mt7915(mdev)) {
++		mt7915_zte_woe_cfg_delay_int(dev, hif1_ofs);
+ 	} else {
+-		mt76_wr(dev, MT_WFDMA0_PRI_DLY_INT_CFG1, 0);
+-		mt76_wr(dev, MT_WFDMA0_PRI_DLY_INT_CFG2, 0);
+-	}
+-
+-	if (dev->hif2) {
+-		mt76_wr(dev, MT_WFDMA0_PRI_DLY_INT_CFG0 + hif1_ofs, 0);
++		mt76_wr(dev, MT_WFDMA0_PRI_DLY_INT_CFG0, 0);
+ 		if (is_mt7915(mdev)) {
+-			mt76_wr(dev, MT_WFDMA1_PRI_DLY_INT_CFG0 +
+-				hif1_ofs, 0);
++			mt76_wr(dev, MT_WFDMA1_PRI_DLY_INT_CFG0, 0);
+ 		} else {
+-			mt76_wr(dev, MT_WFDMA0_PRI_DLY_INT_CFG1 +
+-				hif1_ofs, 0);
+-			mt76_wr(dev, MT_WFDMA0_PRI_DLY_INT_CFG2 +
+-				hif1_ofs, 0);
++			mt76_wr(dev, MT_WFDMA0_PRI_DLY_INT_CFG1, 0);
++			mt76_wr(dev, MT_WFDMA0_PRI_DLY_INT_CFG2, 0);
++		}
++
++		if (dev->hif2) {
++			mt76_wr(dev, MT_WFDMA0_PRI_DLY_INT_CFG0 + hif1_ofs, 0);
++			if (is_mt7915(mdev)) {
++				mt76_wr(dev, MT_WFDMA1_PRI_DLY_INT_CFG0 +
++					hif1_ofs, 0);
++			} else {
++				mt76_wr(dev, MT_WFDMA0_PRI_DLY_INT_CFG1 +
++					hif1_ofs, 0);
++				mt76_wr(dev, MT_WFDMA0_PRI_DLY_INT_CFG2 +
++					hif1_ofs, 0);
++			}
+ 		}
+ 	}
+ 
+@@ -449,10 +458,21 @@
+ 		return ret;
+ 
+ 	if (phy2) {
++		u32 tx1_base = MT_TXQ_RING_BASE(1);
++
++		/*
++		 * 2-HIF MT7916 (e.g. G7615): route Band 1 5G TX to dedicated
++		 * PCIe1 WFDMA0 TX19 (0xd8430) when WOE offload is active.
++		 */
++		if (dev->hif2 && is_mt7916(mdev) &&
++		    mt7915_zte_woe_is_active(dev) &&
++		    !mtk_wed_device_active(&mdev->mmio.wed))
++			tx1_base += hif1_ofs;
++
+ 		ret = mt7915_init_tx_queues(phy2,
+ 					    MT_TXQ_ID(phy2->mt76->band_idx),
+ 					    MT7915_TX_RING_SIZE,
+-					    MT_TXQ_RING_BASE(1));
++					    tx1_base);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -518,7 +538,8 @@
+ 
+ 		ret = mt76_queue_alloc(dev, &dev->mt76.q_rx[MT_RXQ_MAIN],
+ 				       MT_RXQ_ID(MT_RXQ_MAIN),
+-				       MT7915_RX_RING_SIZE,
++				       mt7915_zte_woe_is_active(dev) ?
++				       2048 : MT7915_RX_RING_SIZE,
+ 				       MT_RX_BUF_SIZE,
+ 				       MT_RXQ_RING_BASE(MT_RXQ_MAIN));
+ 		if (ret)
+@@ -558,7 +579,8 @@
+ 		/* rx data queue for band1 */
+ 		ret = mt76_queue_alloc(dev, &dev->mt76.q_rx[MT_RXQ_BAND1],
+ 				       MT_RXQ_ID(MT_RXQ_BAND1),
+-				       MT7915_RX_RING_SIZE,
++				       mt7915_zte_woe_is_active(dev) ?
++				       2048 : MT7915_RX_RING_SIZE,
+ 				       MT_RX_BUF_SIZE,
+ 				       MT_RXQ_RING_BASE(MT_RXQ_BAND1) + hif1_ofs);
+ 		if (ret)
+@@ -574,6 +596,8 @@
+ 			return ret;
+ 	}
+ 
++	mt7915_zte_woe_attach_queues(dev, phy2);
++
+ 	ret = mt76_init_queues(dev, mt76_dma_rx_poll);
+ 	if (ret < 0)
+ 		return ret;
+@@ -583,6 +607,7 @@
+ 	napi_enable(&dev->mt76.tx_napi);
+ 
+ 	mt7915_dma_enable(dev, false);
++	mt7915_zte_woe_enable(dev);
+ 
+ 	return 0;
+ }
+@@ -593,6 +618,8 @@
+ 	struct mtk_wed_device *wed = &dev->mt76.mmio.wed;
+ 	int i;
+ 
++	mt7915_zte_woe_ser_enter(dev);
++
+ 	/* clean up hw queues */
+ 	for (i = 0; i < ARRAY_SIZE(dev->mt76.phy.q_tx); i++) {
+ 		mt76_queue_tx_cleanup(dev, dev->mphy.q_tx[i], true);
+@@ -615,6 +642,7 @@
+ 
+ 	mt7915_dma_disable(dev, force);
+ 	mt76_wed_dma_reset(&dev->mt76);
++	mt7915_zte_woe_ser_reset(dev);
+ 
+ 	/* reset hw queues */
+ 	for (i = 0; i < __MT_TXQ_MAX; i++) {
+@@ -642,6 +670,7 @@
+ 		mt76_rmw(dev, MT_WFDMA0_EXT0_CFG, MT_WFDMA0_EXT0_RXWB_KEEP,
+ 			 MT_WFDMA0_EXT0_RXWB_KEEP);
+ 
++	mt7915_zte_woe_ser_exit(dev);
+ 	mt7915_dma_enable(dev, !force);
+ 
+ 	return 0;
+@@ -650,6 +679,7 @@
+ void mt7915_dma_cleanup(struct mt7915_dev *dev)
+ {
+ 	mt7915_dma_disable(dev, true);
++	mt7915_zte_woe_exit(dev);
+ 
+ 	mt76_dma_cleanup(&dev->mt76);
+ }
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -580,7 +580,8 @@
+ 	/* MT_TXD5_TX_STATUS_HOST (MPDU format) has higher priority than
+ 	 * MT_AGG_ACR_PPDU_TXS2H (PPDU format) even though ACR bit is set.
+ 	 */
+-	if (mtk_wed_device_active(&dev->mt76.mmio.wed))
++	if (mtk_wed_device_active(&dev->mt76.mmio.wed) ||
++	    mt7915_zte_woe_is_active(dev))
+ 		mt76_set(dev, MT_AGG_ACR4(band), MT_AGG_ACR_PPDU_TXS2H);
+ }
+ 
+@@ -694,8 +695,11 @@
+ 	else
+ 		mt76_clear(dev, MT_PLE_HOST_RPT0, MT_PLE_HOST_RPT0_TX_LATENCY);
+ 
+-	/* enable hardware de-agg */
+-	mt76_set(dev, MT_MDP_DCR0, MT_MDP_DCR0_DAMSDU_EN);
++	/* enable hardware de-agg (and 802.3 RX header translation under WOE) */
++	mt76_set(dev, MT_MDP_DCR0,
++		 MT_MDP_DCR0_DAMSDU_EN |
++		 (mt7915_zte_woe_is_active(dev) ?
++		  MT_MDP_DCR0_RX_HDR_TRANS_EN : 0));
+ 
+ 	for (i = 0; i < mt7915_wtbl_size(dev); i++)
+ 		mt7915_mac_wtbl_update(dev, i,
+@@ -897,6 +901,8 @@
+ 
+ 	INIT_WORK(&dev->init_work, mt7915_init_work);
+ 
++	mt7915_zte_woe_init(dev);
++
+ 	ret = mt7915_dma_init(dev, phy2);
+ 	if (ret)
+ 		return ret;
+@@ -1277,6 +1283,7 @@
+ 		if (!mt76_queue_is_wed_rro(&dev->mt76.q_rx[i]))
+ 			napi_disable(&dev->mt76.napi[i]);
+ 	}
++	mt7915_zte_woe_exit(dev);
+ 	mt7915_mcu_exit(dev);
+ 	mt76_connac2_tx_token_put(&dev->mt76);
+ 	mt7915_dma_cleanup(dev);
+@@ -1371,6 +1378,7 @@
+ 	cancel_work_sync(&dev->dump_work);
+ 	cancel_work_sync(&dev->reset_work);
+ 	cancel_work_sync(&dev->rc_work);
++	mt7915_zte_woe_exit(dev);
+ 	mt7915_unregister_ext_phy(dev);
+ 	mt7915_coredump_unregister(dev);
+ 	mt7915_unregister_thermal(&dev->phy);
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -126,6 +126,8 @@
+ 		spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ 
+ 		idx = msta->wcid.idx;
++		if (rcu_access_pointer(dev->mt76.wcid[idx]) != &msta->wcid)
++			continue;
+ 
+ 		/* refresh peer's airtime reporting */
+ 		addr = mt7915_mac_wtbl_lmac_addr(dev, idx, 20);
+@@ -317,7 +319,8 @@
+ 
+ 	if (status->wcid) {
+ 		msta = container_of(status->wcid, struct mt7915_sta, wcid);
+-		mt76_wcid_add_poll(&dev->mt76, &msta->wcid);
++		if (mt7915_zte_woe_should_poll_sta(dev, idx))
++			mt76_wcid_add_poll(&dev->mt76, &msta->wcid);
+ 	}
+ 
+ 	status->freq = mphy->chandef.chan->center_freq;
+@@ -522,6 +525,38 @@
+ 		if (ieee80211_is_data_qos(fc)) {
+ 			seq_ctrl = le16_to_cpu(hdr->seq_ctrl);
+ 			qos_ctl = *ieee80211_get_qos_ctl(hdr);
++		} else if (ieee80211_is_back_req(fc) &&
++			   !(status->flag & RX_FLAG_FAILED_FCS_CRC) &&
++			   skb->len >= sizeof(struct ieee80211_bar)) {
++			const struct ieee80211_bar *bar =
++				(const struct ieee80211_bar *)hdr;
++			struct mt7915_sta *bar_msta = msta;
++			u16 ctrl = le16_to_cpu(bar->control);
++			u16 ssn = le16_to_cpu(bar->start_seq_num) >> 4;
++			u8 tid = (ctrl & IEEE80211_BAR_CTRL_TID_INFO_MASK) >>
++				 IEEE80211_BAR_CTRL_TID_INFO_SHIFT;
++
++			rcu_read_lock();
++			if (!bar_msta && mt7915_zte_woe_is_active(dev)) {
++				struct ieee80211_sta *bar_sta;
++
++				bar_sta = ieee80211_find_sta_by_ifaddr(
++					mphy->hw, bar->ta, bar->ra);
++				if (!bar_sta)
++					bar_sta = ieee80211_find_sta_by_ifaddr(
++						mphy->hw, bar->ta, NULL);
++				if (bar_sta)
++					bar_msta = (struct mt7915_sta *)bar_sta->drv_priv;
++			}
++			if (bar_msta && bar_msta->wcid.sta)
++				mt7915_zte_woe_ba_bar(dev, bar_msta,
++						      bar_msta->wcid.idx,
++						      tid, ssn);
++			rcu_read_unlock();
++
++			if (mt7915_zte_woe_is_active(dev) &&
++			    !(mphy->hw->conf.flags & IEEE80211_CONF_MONITOR))
++				return -ECANCELED;
+ 		}
+ 	} else {
+ 		status->flag |= RX_FLAG_8023;
+@@ -756,6 +791,8 @@
+ 			info->flags |= IEEE80211_TX_CTL_REQ_TX_STATUS;
+ 			msta->jiffies = jiffies;
+ 		}
++		if (qid < MT_TXQ_PSD && mt7915_zte_woe_is_active(dev))
++			wcid->stats.tx_packets++;
+ 	}
+ 
+ 	t = (struct mt76_txwi_cache *)(txwi + mdev->drv->txwi_size);
+@@ -850,12 +887,14 @@
+ {
+ 	struct sk_buff *skb, *tmp;
+ 
+-	mt7915_mac_sta_poll(dev);
++	if (!list_empty_careful(&dev->mt76.sta_poll_list))
++		mt7915_mac_sta_poll(dev);
+ 
+ 	if (wake)
+ 		mt76_set_tx_blocked(&dev->mt76, false);
+ 
+-	mt76_worker_schedule(&dev->mt76.tx_worker);
++	if (wake || !list_empty(free_list) || !mt7915_zte_woe_is_active(dev))
++		mt76_worker_schedule(&dev->mt76.tx_worker);
+ 
+ 	list_for_each_entry_safe(skb, tmp, free_list, list) {
+ 		skb_list_del_init(skb);
+@@ -876,6 +915,7 @@
+ 	void *end = data + len;
+ 	bool v3, wake = false;
+ 	u16 total, count = 0;
++	u32 woe_pkts = 0;
+ 	u32 txd = le32_to_cpu(free->txd);
+ 	__le32 *cur_info;
+ 
+@@ -889,7 +929,7 @@
+ 		u8 i;
+ 
+ 		if (WARN_ON_ONCE((void *)cur_info >= end))
+-			return;
++			break;
+ 
+ 		/*
+ 		 * 1'b1: new wcid pair.
+@@ -900,6 +940,12 @@
+ 			struct mt7915_sta *msta;
+ 			u16 idx;
+ 
++			if (woe_pkts && sta && wcid) {
++				mt7915_zte_woe_tx_free_sta(dev, sta, wcid,
++							   woe_pkts);
++				woe_pkts = 0;
++			}
++
+ 			idx = FIELD_GET(MT_TX_FREE_WLAN_ID, info);
+ 			wcid = mt76_wcid_ptr(dev, idx);
+ 			sta = wcid_to_sta(wcid);
+@@ -907,11 +953,13 @@
+ 				continue;
+ 
+ 			msta = container_of(wcid, struct mt7915_sta, wcid);
+-			mt76_wcid_add_poll(&dev->mt76, &msta->wcid);
++			if (mt7915_zte_woe_should_poll_sta(dev, idx))
++				mt76_wcid_add_poll(&dev->mt76, &msta->wcid);
+ 			continue;
+ 		}
+ 
+-		if (!mtk_wed_device_active(&mdev->mmio.wed) && wcid) {
++		if (!mtk_wed_device_active(&mdev->mmio.wed) &&
++		    !mt7915_zte_woe_is_active(dev) && wcid) {
+ 			u32 tx_retries = 0, tx_failed = 0, count;
+ 
+ 			if (v3 && (info & MT_TX_FREE_MPDU_HEADER_V3)) {
+@@ -941,14 +989,23 @@
+ 				msdu = FIELD_GET(MT_TX_FREE_MSDU_ID, info);
+ 			}
+ 			count++;
++			if (mt7915_zte_woe_tx_free_collect(dev, msdu)) {
++				woe_pkts++;
++				continue;
++			}
+ 			txwi = mt76_token_release(mdev, msdu, &wake);
+ 			if (!txwi)
+ 				continue;
+ 
++			if (sta && wcid)
++				mt76_wcid_add_poll(&dev->mt76, wcid);
+ 			mt76_connac2_txwi_free(mdev, txwi, sta, &free_list);
+ 		}
+ 	}
+ 
++	if (woe_pkts && sta && wcid)
++		mt7915_zte_woe_tx_free_sta(dev, sta, wcid, woe_pkts);
++
+ 	mt7915_mac_tx_free_done(dev, &free_list, wake);
+ }
+ 
+@@ -988,13 +1045,16 @@
+ 	struct mt7915_sta *msta = NULL;
+ 	struct mt76_wcid *wcid;
+ 	__le32 *txs_data = data;
++	bool woe_ppdu_txs;
+ 	u16 wcidx;
+ 	u8 pid;
+ 
+ 	wcidx = le32_get_bits(txs_data[2], MT_TXS2_WCID);
+ 	pid = le32_get_bits(txs_data[3], MT_TXS3_PID);
++	woe_ppdu_txs = mt7915_zte_woe_is_active(dev) &&
++		       le32_get_bits(txs_data[0], MT_TXS0_TXS_FORMAT) > 1;
+ 
+-	if (pid < MT_PACKET_ID_WED)
++	if (pid < MT_PACKET_ID_WED && !woe_ppdu_txs)
+ 		return;
+ 
+ 	rcu_read_lock();
+@@ -1005,7 +1065,7 @@
+ 
+ 	msta = container_of(wcid, struct mt7915_sta, wcid);
+ 
+-	if (pid == MT_PACKET_ID_WED)
++	if (pid == MT_PACKET_ID_WED || woe_ppdu_txs)
+ 		mt76_connac2_mac_fill_txs(&dev->mt76, wcid, txs_data);
+ 	else
+ 		mt76_connac2_mac_add_txs_skb(&dev->mt76, wcid, pid, txs_data);
+@@ -1013,7 +1073,13 @@
+ 	if (!wcid->sta)
+ 		goto out;
+ 
+-	mt76_wcid_add_poll(&dev->mt76, &msta->wcid);
++	if (woe_ppdu_txs)
++		mt7915_zte_woe_check_tx_ba(
++			dev, wcid,
++			le32_get_bits(txs_data[0], MT_TXS0_TID));
++
++	if (mt7915_zte_woe_should_poll_sta(dev, wcidx))
++		mt76_wcid_add_poll(&dev->mt76, &msta->wcid);
+ 
+ out:
+ 	rcu_read_unlock();
+@@ -1460,11 +1526,22 @@
+ 
+ 	mt76_reset_device(&dev->mt76);
+ 
+-	INIT_LIST_HEAD(&dev->sta_rc_list);
++	spin_lock_bh(&dev->mt76.sta_poll_lock);
++	while (!list_empty(&dev->sta_rc_list)) {
++		struct mt7915_sta *msta;
++
++		msta = list_first_entry(&dev->sta_rc_list, struct mt7915_sta,
++					rc_list);
++		list_del_init(&msta->rc_list);
++	}
++	spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ 	INIT_LIST_HEAD(&dev->twt_list);
+ 
+ 	i = mt76_wcid_alloc(dev->mt76.wcid_mask, MT7915_WTBL_STA);
+ 	dev->mt76.global_wcid.idx = i;
++	mt76_wcid_init(&dev->mt76.global_wcid, 0);
++	dev->mt76.global_wcid.tx_info |= MT_WCID_TX_INFO_SET;
++	rcu_assign_pointer(dev->mt76.wcid[i], &dev->mt76.global_wcid);
+ 	dev->recovery.hw_full_reset = false;
+ 
+ 	mutex_unlock(&dev->mt76.mutex);
+@@ -1976,6 +2053,7 @@
+ 	u32 changed;
+ 	LIST_HEAD(list);
+ 
++	mutex_lock(&dev->mt76.mutex);
+ 	spin_lock_bh(&dev->mt76.sta_poll_lock);
+ 	list_splice_init(&dev->sta_rc_list, &list);
+ 
+@@ -1986,21 +2064,28 @@
+ 		msta->changed = 0;
+ 		spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ 
+-		sta = container_of((void *)msta, struct ieee80211_sta, drv_priv);
+-		vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
+-
+-		if (changed & (IEEE80211_RC_SUPP_RATES_CHANGED |
+-			       IEEE80211_RC_NSS_CHANGED |
+-			       IEEE80211_RC_BW_CHANGED))
+-			mt7915_mcu_add_rate_ctrl(dev, vif, sta, &msta->wcid, true);
++		if (rcu_access_pointer(dev->mt76.wcid[msta->wcid.idx]) ==
++		    &msta->wcid) {
++			sta = container_of((void *)msta, struct ieee80211_sta,
++					   drv_priv);
++			vif = container_of((void *)msta->vif,
++					   struct ieee80211_vif, drv_priv);
++
++			if (changed & (IEEE80211_RC_SUPP_RATES_CHANGED |
++				       IEEE80211_RC_NSS_CHANGED |
++				       IEEE80211_RC_BW_CHANGED))
++				mt7915_mcu_add_rate_ctrl(dev, vif, sta,
++							 &msta->wcid, true);
+ 
+ 		if (changed & IEEE80211_RC_SMPS_CHANGED)
+-			mt7915_mcu_add_smps(dev, vif, sta);
++				mt7915_mcu_add_smps(dev, vif, sta);
++		}
+ 
+ 		spin_lock_bh(&dev->mt76.sta_poll_lock);
+ 	}
+ 
+ 	spin_unlock_bh(&dev->mt76.sta_poll_lock);
++	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
+ void mt7915_mac_work(struct work_struct *work)
+@@ -2028,6 +2113,7 @@
+ 	mutex_unlock(&mphy->dev->mutex);
+ 
+ 	mt76_tx_status_check(mphy->dev, false);
++	mt7915_zte_woe_watchdog(phy);
+ 
+ 	ieee80211_queue_delayed_work(mphy->hw, &mphy->mac_work,
+ 				     MT7915_WATCHDOG_TIME);
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -29,7 +29,9 @@
+ 
+ 	running = mt7915_dev_running(dev);
+ 
+-	if (!running) {
++	if (!running ||
++	    (phy == &dev->phy &&
++	     !test_bit(MT76_STATE_RUNNING, &dev->mphy.state))) {
+ 		ret = mt76_connac_mcu_set_pm(&dev->mt76,
+ 					     dev->phy.mt76->band_idx, 0);
+ 		if (ret)
+@@ -57,6 +59,9 @@
+ 		mt7915_mac_enable_nf(dev, phy->mt76->band_idx);
+ 	}
+ 
++	if (mt7915_zte_woe_is_active(dev))
++		mt76_set(dev, MT_MDP_DCR0, MT_MDP_DCR0_RX_HDR_TRANS_EN);
++
+ 	ret = mt7915_mcu_set_thermal_throttling(phy,
+ 						MT7915_THERMAL_THROTTLE_MAX);
+ 
+@@ -121,14 +126,24 @@
+ 
+ 	clear_bit(MT76_STATE_RUNNING, &phy->mt76->state);
+ 
++	/*
++	 * MCU_EXT_CMD(RX_HDR_TRANS) is chip-global: never disable hardware
++	 * 802.3 RX decap when stopping a single band during DBDC wifi reload
++	 * or while ZTE 0-CPU WOE is active.
++	 */
+ 	if (phy != &dev->phy) {
++		bool keep_hdr_trans = mt7915_dev_running(dev) ||
++				      mt7915_zte_woe_is_active(dev);
++
+ 		mt76_connac_mcu_set_pm(&dev->mt76, phy->mt76->band_idx, 1);
+-		mt7915_mcu_set_mac(dev, phy->mt76->band_idx, false, false);
++		mt7915_mcu_set_mac(dev, phy->mt76->band_idx, false,
++				   keep_hdr_trans);
+ 	}
+ 
+ 	if (!mt7915_dev_running(dev)) {
+ 		mt76_connac_mcu_set_pm(&dev->mt76, dev->phy.mt76->band_idx, 1);
+-		mt7915_mcu_set_mac(dev, dev->phy.mt76->band_idx, false, false);
++		mt7915_mcu_set_mac(dev, dev->phy.mt76->band_idx, false,
++				   mt7915_zte_woe_is_active(dev));
+ 	}
+ 
+ 	mutex_unlock(&dev->mt76.mutex);
+@@ -276,6 +291,8 @@
+ 	mt7915_mcu_add_bss_info(phy, vif, true);
+ 	mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_PORT_SECURE, true);
+ 	rcu_assign_pointer(dev->mt76.wcid[idx], &mvif->sta.wcid);
++	mt7915_zte_woe_vif_update(dev, vif, mvif->mt76.idx, mvif->mt76.band_idx,
++				  vif->addr, true);
+ 
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+@@ -305,6 +322,7 @@
+ 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
+ 	int idx = msta->wcid.idx;
+ 
++	mt7915_zte_woe_vif_remove(dev, vif, mvif->mt76.band_idx);
+ 	mt7915_mcu_add_bss_info(phy, vif, false);
+ 	mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_DISCONNECT, false);
+ 
+@@ -317,7 +335,17 @@
+ 
+ 	mt7915_mcu_add_dev_info(phy, vif, false);
+ 
+-	rcu_assign_pointer(dev->mt76.wcid[idx], NULL);
++	spin_lock_bh(&dev->mt76.status_lock);
++	if (rcu_access_pointer(dev->mt76.wcid[idx]) == &msta->wcid)
++		rcu_assign_pointer(dev->mt76.wcid[idx], NULL);
++	spin_unlock_bh(&dev->mt76.status_lock);
++
++	spin_lock_bh(&phy->mt76->tx_lock);
++	if (!list_empty(&msta->wcid.tx_list))
++		list_del_init(&msta->wcid.tx_list);
++	spin_unlock_bh(&phy->mt76->tx_lock);
++
++	synchronize_net();
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 	dev->mt76.vif_mask &= ~BIT_ULL(mvif->mt76.idx);
+@@ -505,9 +533,10 @@
+ 		}
+ 
+ 		mt76_rmw_field(dev, MT_DMA_DCR0(band), MT_DMA_DCR0_RXD_G5_EN,
+-			       enabled);
++			       enabled && !mt7915_zte_woe_is_active(dev));
+ 		mt76_rmw_field(dev, MT_MDP_DCR0, MT_MDP_DCR0_RX_HDR_TRANS_EN,
+-			       !dev->monitor_mask);
++			       !dev->monitor_mask ||
++			       mt7915_zte_woe_is_active(dev));
+ 		mt76_testmode_reset(phy->mt76, true);
+ 		mt76_wr(dev, MT_WF_RFCR(band), rxfilter);
+ 	}
+@@ -686,6 +715,21 @@
+ 	if (set_sta == 0)
+ 		mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_DISCONNECT, false);
+ 
++	if (set_bss_info >= 0) {
++		struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
++
++		mt7915_zte_woe_vif_update(dev, vif, mvif->mt76.idx,
++					  mvif->mt76.band_idx, info->bssid,
++					  set_bss_info == 1);
++	} else if ((changed & BSS_CHANGED_BEACON_ENABLED) &&
++		   vif->type == NL80211_IFTYPE_AP) {
++		struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
++
++		mt7915_zte_woe_vif_update(dev, vif, mvif->mt76.idx,
++					  mvif->mt76.band_idx, vif->addr,
++					  info->enable_beacon);
++	}
++
+ 	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
+@@ -881,14 +925,24 @@
+ 		msta->wcid.tx_info |= MT_WCID_TX_INFO_SET;
+ 		msta->wcid.sta = 1;
+ 		msta->wcid.sta_disabled = 0;
++		mt7915_zte_woe_sta_update(dev, vif, msta->wcid.idx, sta->addr, true);
+ 
+ 		return 0;
+ 
+ 	case MT76_STA_EVENT_AUTHORIZE:
+ 		mt7915_drop_other_sta(dev, vif, sta);
+-		return mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_PORT_SECURE, false);
++		if (mt7915_zte_woe_is_active(dev) &&
++		    (vif->type == NL80211_IFTYPE_AP ||
++		     vif->type == NL80211_IFTYPE_STATION))
++			set_bit(MT_WCID_FLAG_HDR_TRANS, &msta->wcid.flags);
++		ret = mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_PORT_SECURE, false);
++		if (!ret)
++			mt7915_zte_woe_sta_update(dev, vif, msta->wcid.idx,
++						  sta->addr, true);
++		return ret;
+ 
+ 	case MT76_STA_EVENT_DISASSOC:
++		mt7915_zte_woe_sta_update(dev, vif, msta->wcid.idx, sta->addr, false);
+ 		mutex_lock(&dev->mt76.mutex);
+ 		for (i = 0; i < ARRAY_SIZE(msta->twt.flow); i++)
+ 			mt7915_mac_twt_teardown_flow(dev, msta, i);
+@@ -910,6 +964,7 @@
+ 	struct mt7915_dev *dev = container_of(mdev, struct mt7915_dev, mt76);
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+ 
++	mt7915_zte_woe_sta_update(dev, vif, msta->wcid.idx, sta->addr, false);
+ 	mt7915_mac_wtbl_update(dev, msta->wcid.idx,
+ 			       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
+ 
+@@ -988,8 +1043,12 @@
+ 		mt76_rx_aggr_start(&dev->mt76, &msta->wcid, tid, ssn,
+ 				   params->buf_size);
+ 		ret = mt7915_mcu_add_rx_ba(dev, params, true);
++		if (!ret)
++			mt7915_zte_woe_ba_start(dev, vif, msta->wcid.idx, tid,
++						params->buf_size, ssn);
+ 		break;
+ 	case IEEE80211_AMPDU_RX_STOP:
++		mt7915_zte_woe_ba_stop(dev, vif, msta->wcid.idx, tid);
+ 		mt76_rx_aggr_stop(&dev->mt76, &msta->wcid, tid);
+ 		ret = mt7915_mcu_add_rx_ba(dev, params, false);
+ 		break;
+@@ -1200,7 +1259,13 @@
+ 	struct rate_info *txrate = &msta->wcid.rate;
+ 	struct rate_info rxrate = {};
+ 
+-	if (!mt7915_mcu_get_rx_rate(phy, vif, sta, &rxrate)) {
++	if (mt7915_zte_woe_rx_rate_cached(phy->dev, msta->wcid.idx,
++					  &rxrate, false)) {
++		sinfo->rxrate = rxrate;
++		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
++	} else if (!mt7915_mcu_get_rx_rate(phy, vif, sta, &rxrate)) {
++		mt7915_zte_woe_rx_rate_cached(phy->dev, msta->wcid.idx,
++					      &rxrate, true);
+ 		sinfo->rxrate = rxrate;
+ 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
+ 	}
+@@ -1239,6 +1304,14 @@
+ 			sinfo->rx_packets = msta->wcid.stats.rx_packets;
+ 			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_PACKETS);
+ 		}
++	} else if (mt7915_zte_woe_is_active(phy->dev)) {
++		mt7915_zte_woe_refresh_sta_active(phy, sta, &msta->wcid);
++
++		sinfo->tx_bytes = msta->wcid.stats.tx_bytes;
++		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BYTES64);
++
++		sinfo->tx_packets = msta->wcid.stats.tx_packets;
++		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_PACKETS);
+ 	}
+ 
+ 	sinfo->tx_failed = msta->wcid.stats.tx_failed;
+@@ -1261,9 +1334,11 @@
+ 	u32 *changed = data;
+ 
+ 	spin_lock_bh(&dev->mt76.sta_poll_lock);
+-	msta->changed |= *changed;
+-	if (list_empty(&msta->rc_list))
+-		list_add_tail(&msta->rc_list, &dev->sta_rc_list);
++	if (rcu_access_pointer(dev->mt76.wcid[msta->wcid.idx]) == &msta->wcid) {
++		msta->changed |= *changed;
++		if (list_empty(&msta->rc_list))
++			list_add_tail(&msta->rc_list, &dev->sta_rc_list);
++	}
+ 	spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ }
+ 
+@@ -1363,6 +1438,10 @@
+ 		return;
+ 
+ 	mt76_connac_mcu_wtbl_update_hdr_trans(&dev->mt76, vif, sta);
++	if (mt7915_zte_woe_is_active(dev))
++		mt76_connac_mcu_sta_update_hdr_trans(&dev->mt76, vif,
++						     &msta->wcid,
++						     MCU_EXT_CMD(STA_REC_UPDATE));
+ }
+ 
+ static void mt7915_sta_set_decap_offload(struct ieee80211_hw *hw,
+@@ -1373,6 +1452,12 @@
+ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+ 
++	if (mt7915_zte_woe_is_active(dev) &&
++	    (vif->type == NL80211_IFTYPE_AP ||
++	     vif->type == NL80211_IFTYPE_STATION) &&
++	    msta->wcid.sta && !msta->wcid.sta_disabled)
++		enabled = true;
++
+ 	if (enabled)
+ 		set_bit(MT_WCID_FLAG_HDR_TRANS, &msta->wcid.flags);
+ 	else
+@@ -1382,6 +1467,10 @@
+ 		return;
+ 
+ 	mt76_connac_mcu_wtbl_update_hdr_trans(&dev->mt76, vif, sta);
++	if (mt7915_zte_woe_is_active(dev))
++		mt76_connac_mcu_sta_update_hdr_trans(&dev->mt76, vif,
++						     &msta->wcid,
++						     MCU_EXT_CMD(STA_REC_UPDATE));
+ }
+ 
+ static void mt7915_sta_set_airtime_weight(struct ieee80211_hw *hw,
+@@ -1839,6 +1928,35 @@
+ 
+ 	return 0;
+ }
++#elif defined(CONFIG_MT7915_ZTE_WOE)
++static int
++mt7915_zte_net_fill_forward_path(struct ieee80211_hw *hw,
++				 struct ieee80211_vif *vif,
++				 struct ieee80211_sta *sta,
++				 struct net_device_path_ctx *ctx,
++				 struct net_device_path *path)
++{
++	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++	struct mt7915_dev *dev = mt7915_hw_dev(hw);
++	struct wireless_dev *wdev = vif ? ieee80211_vif_to_wdev(vif) : NULL;
++
++	if (!mt7915_zte_woe_is_active(dev))
++		return -ENODEV;
++	if (!vif || (vif->type != NL80211_IFTYPE_AP &&
++		     vif->type != NL80211_IFTYPE_AP_VLAN &&
++		     !(vif->type == NL80211_IFTYPE_STATION &&
++		       (test_bit(MT_WCID_FLAG_4ADDR, &msta->wcid.flags) ||
++			(wdev && wdev->use_4addr)))))
++		return -EOPNOTSUPP;
++	if (msta->wcid.idx > MT7915_WTBL_STA)
++		return -EIO;
++
++	path->type = DEV_PATH_IEEE80211;
++	path->dev = ctx->dev;
++	ctx->dev = NULL;
++
++	return 0;
++}
+ #endif
+ 
+ static void
+@@ -1910,6 +2028,8 @@
+ #ifdef CONFIG_NET_MEDIATEK_SOC_WED
+ 	.net_fill_forward_path = mt7915_net_fill_forward_path,
+ 	.net_setup_tc = mt76_wed_net_setup_tc,
++#elif defined(CONFIG_MT7915_ZTE_WOE)
++	.net_fill_forward_path = mt7915_zte_net_fill_forward_path,
+ #endif
+ 	.reconfig_complete = mt7915_reconfig_complete,
+ };
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -2556,6 +2556,11 @@
+ 	};
+ 	int ret;
+ 
++	if (hdr_trans && mt7915_zte_woe_is_active(dev)) {
++		req_trans.remove_vlan = 1;
++		req_trans.tid = 1;
++	}
++
+ 	ret = mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(RX_HDR_TRANS),
+ 				&req_trans, sizeof(req_trans), false);
+ 	if (ret)
+--- a/mt7915/mmio.c
++++ b/mt7915/mmio.c
+@@ -898,13 +898,18 @@
+ 	struct mt7915_dev *dev = dev_instance;
+ 	struct mtk_wed_device *wed = &dev->mt76.mmio.wed;
+ 
+-	if (mtk_wed_device_active(wed))
++	if (mtk_wed_device_active(wed)) {
+ 		mtk_wed_device_irq_set_mask(wed, 0);
+-	else
++	} else {
+ 		mt76_wr(dev, MT_INT_MASK_CSR, 0);
++		if (!dev->hif2)
++			(void)mt76_rr(dev, MT_INT_MASK_CSR);
++	}
+ 
+-	if (dev->hif2)
++	if (dev->hif2) {
+ 		mt76_wr(dev, MT_INT1_MASK_CSR, 0);
++		(void)mt76_rr(dev, MT_INT1_MASK_CSR);
++	}
+ 
+ 	if (!test_bit(MT76_STATE_INITIALIZED, &dev->mphy.state))
+ 		return IRQ_NONE;
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -670,4 +670,6 @@
+ int mt7915_mmio_wed_init(struct mt7915_dev *dev, void *pdev_ptr,
+ 			 bool pci, int *irq);
+ 
++#include "zte_woe.h"
++
+ #endif
+--- a/mt7915/pci.c
++++ b/mt7915/pci.c
+@@ -163,8 +163,16 @@
+ 	mt76_wr(dev, MT_PCIE_MAC_INT_ENABLE, 0xff);
+ 
+ 	if (hif2) {
++		struct pci_dev *hif2_dev = container_of(hif2->dev,
++							struct pci_dev, dev);
++
+ 		dev->hif2 = hif2;
+ 
++		ret = pci_alloc_irq_vectors(hif2_dev, 1, 1, PCI_IRQ_ALL_TYPES);
++		if (ret < 0)
++			goto free_hif2;
++		dev->hif2->irq = hif2_dev->irq;
++
+ 		mt76_wr(dev, MT_INT1_MASK_CSR, 0);
+ 		/* master switch of PCIe tnterrupt enable */
+ 		if (is_mt7915(mdev))
+@@ -176,7 +184,7 @@
+ 				       mt7915_irq_handler, IRQF_SHARED,
+ 				       KBUILD_MODNAME "-hif", dev);
+ 		if (ret)
+-			goto free_hif2;
++			goto free_hif2_irq_vector;
+ 	}
+ 
+ 	ret = mt7915_register_device(dev);
+@@ -188,6 +196,10 @@
+ free_hif2_irq:
+ 	if (dev->hif2)
+ 		devm_free_irq(mdev->dev, dev->hif2->irq, dev);
++free_hif2_irq_vector:
++	if (dev->hif2)
++		pci_free_irq_vectors(container_of(dev->hif2->dev,
++						  struct pci_dev, dev));
+ free_hif2:
+ 	if (dev->hif2)
+ 		put_device(dev->hif2->dev);
+@@ -212,13 +224,21 @@
+ 
+ static void mt7915_pci_remove(struct pci_dev *pdev)
+ {
+-	struct mt76_dev *mdev;
+-	struct mt7915_dev *dev;
++	struct mt76_dev *mdev = pci_get_drvdata(pdev);
++	struct mt7915_dev *dev = container_of(mdev, struct mt7915_dev, mt76);
++	struct mt7915_hif *hif2 = dev->hif2;
+ 
+-	mdev = pci_get_drvdata(pdev);
+-	dev = container_of(mdev, struct mt7915_dev, mt76);
+-	mt7915_put_hif2(dev->hif2);
+ 	mt7915_unregister_device(dev);
++	if (hif2) {
++		devm_free_irq(mdev->dev, hif2->irq, dev);
++		pci_free_irq_vectors(container_of(hif2->dev,
++						  struct pci_dev, dev));
++		mt7915_put_hif2(hif2);
++	}
++	if (!mtk_wed_device_active(&mdev->mmio.wed)) {
++		devm_free_irq(mdev->dev, pdev->irq, dev);
++		pci_free_irq_vectors(pdev);
++	}
+ }
+ 
+ struct pci_driver mt7915_hif_driver = {
+--- a/mt7915/zte_woe.c
++++ b/mt7915/zte_woe.c
+@@ -0,0 +1,1576 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ZTE ZX279132 / ZX279133 0-CPU Hardware WOE Adapter for mt76 / mt7915e (MT7916)
++ *
++ * Bridges mainline mt7915e WFDMA TX18/TX19 (1-HIF 0xd4420/0xd4430 & 2-HIF
++ * 0xd4420/0xd8430) and RX4/RX5 (depth 2048) to the unified kernel 428 WOE /
++ * WLTBL / Reorder / IDM / Direct-Mapped Coherent RX Slab backend (D-16
++ * microcode on mcode_intel.bin).
++ *
++ * Strictly gated to MT7916 (is_mt7916()) on CONFIG_TARGET_zte; non-MT7916
++ * devices and boards without the ZTE WOE platform driver run unmodified mt76.
++ */
++
++#include <linux/delay.h>
++#include <linux/jiffies.h>
++#include <linux/moduleparam.h>
++#include <linux/pci.h>
++#include <linux/percpu.h>
++#include <linux/skbuff.h>
++#include <linux/swab.h>
++#include <linux/unaligned.h>
++#include <linux/zte_woe.h>
++
++#include "mt7915.h"
++#include "../dma.h"
++#include "mac.h"
++#include "zte_woe.h"
++
++static bool zte_woe_en = true;
++module_param(zte_woe_en, bool, 0644);
++MODULE_PARM_DESC(zte_woe_en,
++		 "Enable ZTE ZX279132/ZX279133 0-CPU hardware WOE offload on MT7916 (default=1)");
++
++#define MT7915_ZTE_WOE_CPU_TXD_MAX_LEN	128U
++#define MT7915_ZTE_WOE_BATCH_MAX	128U
++#define MT7915_ZTE_WOE_PUNT_Q_MAX	1024U
++#define MT7915_ZTE_WOE_SER_READY_LOOPS		500U /* 500 x 100 us = 50 ms */
++#define MT7915_ZTE_WOE_STA_POLL_JIFFIES		(HZ / 4)
++#define MT7915_ZTE_WOE_RX_RATE_JIFFIES		(HZ / 4)
++#define MT7915_ZTE_WOE_BA_KEEPALIVE_JIFFIES	(HZ / 4)
++#define MT7915_ZTE_WOE_BA_START_JIFFIES		HZ
++
++/*
++ * WFDMA PRI_DLY_INT_CFG (20 us/tick):
++ *  - Each WA TX_FREE v3 event packs 32..64+ MSDU tokens (2 tokens/dword),
++ *    and WOE TX_RING_HIGH_THD backpressures at ~325 in-flight packets; using
++ *    64 events / 5.10 ms (0xc0ff) stalls 5G downlink at ~179 batches/s.
++ *  - Program 8 events (~256..512 tokens) / 10 ticks (200 us) on both WFDMA0
++ *    +0x2f0 (R2/R3 TX_FREE) and WFDMA0_PCIE1 +0x2f0 [15:0] (R3_PCI1 TX_FREE1),
++ *    while keeping RX_DATA (R4/R5 & R5_PCI1) at 48 pkts / 27 ticks (540 us).
++ */
++#define MT_WFDMA_PRI_DLY_ENTRY(pkts, ticks) \
++	(BIT(15) | (((pkts) & 0x7fU) << 8) | ((ticks) & 0xffU))
++#define MT7915_ZTE_DLY_TX_FREE		MT_WFDMA_PRI_DLY_ENTRY(8U, 10U)
++#define MT7915_ZTE_DLY_RX_DATA		MT_WFDMA_PRI_DLY_ENTRY(48U, 27U)
++
++struct mt7915_zte_woe_free_batch {
++	u16 tokens[ZTE_WOE_MAX_PORTS][MT7915_ZTE_WOE_BATCH_MAX];
++	u16 count[ZTE_WOE_MAX_PORTS];
++	bool need_sync[ZTE_WOE_MAX_PORTS];
++};
++
++struct mt7915_woe_band {
++	u32 woe_id;
++	bool configured;
++	bool enabled;
++	bool slab_ready;
++	enum mt76_rxq_id rx_qid;
++	struct mt76_queue *tx_q;
++	struct mt76_queue *rx_q;
++	u32 token_start;
++	u32 token_end;
++	struct zte_woe_ring_info info;
++
++	/* CPU-originated TX lockstep state */
++	spinlock_t cpu_tx_lock;
++	u32 pending_cpu_dmad_wr;
++	bool cpu_dmad_pending;
++
++	/* WFDMA RX DIDX tracker + punted 0x62/0x63 SKBs delivered inside NAPI */
++	u32 rx_ring_wr;
++	struct sk_buff_head punt_q;
++	spinlock_t sg_lock;
++	struct sk_buff *sg_skb;
++
++	struct mt7915_zte_woe_ctx *parent;
++};
++
++struct mt7915_zte_woe_ctx {
++	struct mt7915_dev *dev;
++	bool active;
++	bool is_zx279132;
++	bool ser_in_progress;
++	bool reorder_ready;
++	bool red_relaxed;
++	bool trap_cb_registered;
++	phys_addr_t bar0_pa;
++	struct mt7915_zte_woe_free_batch __percpu *pcpu_free;
++	spinlock_t rx_rate_lock;
++	unsigned long sta_poll_next[MT7916_WTBL_SIZE];
++	unsigned long rx_rate_next[MT7916_WTBL_SIZE];
++	struct rate_info rx_rate_cache[MT7916_WTBL_SIZE];
++	unsigned long ba_keepalive_next[MT7916_WTBL_SIZE];
++	unsigned long ba_start_next[MT7916_WTBL_SIZE];
++	unsigned long sta_active_next[MT7916_WTBL_SIZE];
++	struct mt7915_woe_band bands[ZTE_WOE_MAX_PORTS];
++};
++
++static struct mt7915_woe_band *
++mt7915_woe_band_by_txq(struct mt7915_zte_woe_ctx *ctx, struct mt76_queue *q)
++{
++	u32 i;
++
++	if (!ctx || !READ_ONCE(ctx->active))
++		return NULL;
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		if (ctx->bands[i].configured && ctx->bands[i].tx_q == q)
++			return &ctx->bands[i];
++	}
++	return NULL;
++}
++
++static struct mt7915_woe_band *
++mt7915_woe_band_by_rxq(struct mt7915_zte_woe_ctx *ctx, struct mt76_queue *q)
++{
++	u32 i;
++
++	if (!ctx || !READ_ONCE(ctx->active))
++		return NULL;
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		if (ctx->bands[i].configured && ctx->bands[i].rx_q == q)
++			return &ctx->bands[i];
++	}
++	return NULL;
++}
++
++/* Kernel 428 WOE wifi_ops callbacks */
++static u32 mt7915_woe_cb_read_hw_didx(void *priv, u32 woe_id)
++{
++	struct mt7915_woe_band *b = priv;
++
++	(void)woe_id;
++	if (!b->tx_q || !b->tx_q->regs)
++		return 0;
++	return readl(&b->tx_q->regs->dma_idx);
++}
++
++static void mt7915_woe_cb_notify_tx_dmad_wr(void *priv, u32 woe_id, u32 wr_idx)
++{
++	struct mt7915_woe_band *b = priv;
++
++	(void)woe_id;
++	if (b->tx_q && b->tx_q->regs)
++		writel(wr_idx, &b->tx_q->regs->cpu_idx);
++}
++
++static void mt7915_woe_flush_pending_cpu_dmad(struct mt7915_woe_band *b,
++					      int max_tries)
++{
++	unsigned long flags;
++
++	if (!b || max_tries <= 0)
++		return;
++
++	spin_lock_irqsave(&b->cpu_tx_lock, flags);
++	if (b->cpu_dmad_pending &&
++	    zte_woe_submit_cpu_dmad(b->woe_id, b->pending_cpu_dmad_wr) == 0)
++		WRITE_ONCE(b->cpu_dmad_pending, false);
++	spin_unlock_irqrestore(&b->cpu_tx_lock, flags);
++}
++
++static void mt7915_woe_cb_notify_cpu_dmad_done(void *priv, u32 woe_id)
++{
++	struct mt7915_woe_band *b = priv;
++
++	(void)woe_id;
++	mt7915_woe_flush_pending_cpu_dmad(b, 1);
++}
++
++static void mt7915_woe_cb_notify_rx_ready(void *priv, u32 woe_id)
++{
++	struct mt7915_woe_band *b = priv;
++	struct mt7915_zte_woe_ctx *ctx = b->parent;
++
++	(void)woe_id;
++	if (READ_ONCE(ctx->active) && READ_ONCE(b->enabled) && b->rx_q)
++		napi_schedule(&ctx->dev->mt76.napi[b->rx_qid]);
++}
++
++static const struct zte_woe_wifi_ops mt7915_zte_woe_hw_ops = {
++	.read_hw_didx = mt7915_woe_cb_read_hw_didx,
++	.notify_tx_dmad_wr = mt7915_woe_cb_notify_tx_dmad_wr,
++	.notify_cpu_dmad_done = mt7915_woe_cb_notify_cpu_dmad_done,
++	.notify_rx_ready = mt7915_woe_cb_notify_rx_ready,
++};
++
++/*
++ * D-16b RX punt trap (0x62 Origin Desc, 0x63 / word1 BIT(29) Reorder Desc):
++ *  - ZX279132 (G7615): IDM does not swap trap payload words -> arrives in BE32
++ *    (verified against g7615-ct/mt7916.ko unconditional desc_endian_change()).
++ *  - ZX279133 (G7615AV5/G7615V2/F7615UV3b): WOE 0x5010=0x3 swaps LE->BE into
++ *    PPU SRAM and IDM+0x0000 BIT(13)=1 swaps BE->LE on egress to DDR -> arrives
++ *    in LE32 (verified against g7615av5/mt7916.ko wlan_offload_init @ 0x13b278).
++ * Copies the punted frame out of the direct-mapped coherent RX slab into a
++ * fresh SKB, IMMEDIATELY recycles the slab PA back to SPSC, and wakes mt76's
++ * own NAPI so rx_check() and rx_skb() always run inside mt76 NAPI context.
++ */
++static inline u32 mt7915_woe_trap_word(const struct mt7915_zte_woe_ctx *ctx,
++				       const void *data, u32 off)
++{
++	const u8 *p = (const u8 *)data + off;
++
++	if (ctx->is_zx279132)
++		return get_unaligned_be32(p);
++	return get_unaligned_le32(p);
++}
++
++static void mt7915_woe_desc_endian_change(u8 *buf, unsigned int words)
++{
++	unsigned int i;
++
++	for (i = 0; i < words; i++) {
++		u32 v = get_unaligned_le32(buf + i * 4U);
++
++		put_unaligned_le32(swab32(v), buf + i * 4U);
++	}
++}
++
++static void mt7915_woe_band_sg_reset(struct mt7915_woe_band *b)
++{
++	struct sk_buff *old;
++	unsigned long flags;
++
++	if (!b)
++		return;
++	spin_lock_irqsave(&b->sg_lock, flags);
++	old = b->sg_skb;
++	b->sg_skb = NULL;
++	spin_unlock_irqrestore(&b->sg_lock, flags);
++	if (old)
++		dev_kfree_skb_any(old);
++}
++
++static void mt7915_woe_rx_trap_cb(void *priv,
++				  const struct zte_wifi_rx_trap_info *info,
++				  struct sk_buff *trap_skb)
++{
++	struct mt7915_zte_woe_ctx *ctx = priv;
++	struct mt7915_woe_band *b;
++	struct mt76_dev *mdev;
++	struct sk_buff *skb = NULL;
++	u32 woe_id = 0, buf_pa = 0, slot_pa = 0, frame_len = 0;
++	bool is_origin_desc = false, ls0 = true;
++	void *va;
++
++	if (!ctx || !READ_ONCE(ctx->active) || !trap_skb) {
++		if (trap_skb)
++			dev_kfree_skb_any(trap_skb);
++		return;
++	}
++
++	if (!info->reorder_flag &&
++	    (info->low_power_flag || info->trap_type == 0x62U)) {
++		u32 dw0, dw1;
++
++		if (info->low_power_flag) {
++			u8 lp_buf[12];
++
++			if (trap_skb->len < 13U) {
++				dev_kfree_skb_any(trap_skb);
++				return;
++			}
++			memcpy(lp_buf, trap_skb->data, sizeof(lp_buf));
++			if (!ctx->is_zx279132)
++				mt7915_woe_desc_endian_change(lp_buf, 3U);
++			dw0 = get_unaligned_be32(lp_buf + 1U);
++			dw1 = get_unaligned_be32(lp_buf + 5U);
++		} else {
++			if (trap_skb->len < 12U) {
++				dev_kfree_skb_any(trap_skb);
++				return;
++			}
++			dw0 = mt7915_woe_trap_word(ctx, trap_skb->data, 0U);
++			dw1 = mt7915_woe_trap_word(ctx, trap_skb->data, 4U);
++		}
++		is_origin_desc = true;
++		buf_pa = dw0;
++		frame_len = (dw1 >> 16) & 0x3fffU;
++		ls0 = !!(dw1 & BIT(30));
++		/* 132 Band 1 = port 50 (0x32), 133 Band 1 (ring 2) = port 51 (0x33) */
++		woe_id = (info->source_port == 50U || info->source_port == 51U) ?
++			 1U : 0U;
++	} else {
++		u32 dw1, dw2, dw3, pktoffset, pktlen;
++
++		if (trap_skb->len < 20U) {
++			dev_kfree_skb_any(trap_skb);
++			return;
++		}
++		dw1 = mt7915_woe_trap_word(ctx, trap_skb->data, 4U);
++		dw2 = mt7915_woe_trap_word(ctx, trap_skb->data, 8U);
++		dw3 = mt7915_woe_trap_word(ctx, trap_skb->data, 12U);
++		buf_pa = dw2;
++		pktoffset = (dw3 >> 24) & 0xffU;
++		pktlen = (dw3 >> 10) & 0x3fffU;
++		frame_len = pktoffset + pktlen;
++		woe_id = (info->source_port == 50U || info->source_port == 51U) ?
++			 1U : ((dw1 >> 13) & 1U);
++	}
++	dev_kfree_skb_any(trap_skb);
++
++	if (woe_id >= ZTE_WOE_MAX_PORTS)
++		return;
++	b = &ctx->bands[woe_id];
++	if (!buf_pa) {
++		if (is_origin_desc)
++			mt7915_woe_band_sg_reset(b);
++		return;
++	}
++
++	va = zte_woe_rx_slab_pa_to_va(woe_id, buf_pa, &slot_pa);
++	if (!va) {
++		if (is_origin_desc)
++			mt7915_woe_band_sg_reset(b);
++		return;
++	}
++
++	if (!READ_ONCE(b->enabled) || !b->rx_q ||
++	    !frame_len || frame_len > ZTE_WOE_RX_SLAB_SLOT_SIZE ||
++	    skb_queue_len(&b->punt_q) >= MT7915_ZTE_WOE_PUNT_Q_MAX) {
++		zte_woe_rx_slab_recycle_any(woe_id, slot_pa);
++		if (is_origin_desc)
++			mt7915_woe_band_sg_reset(b);
++		return;
++	}
++
++	dma_rmb();
++	if (is_origin_desc && !ls0) {
++		struct sk_buff *sg;
++		unsigned long flags;
++
++		spin_lock_irqsave(&b->sg_lock, flags);
++		sg = b->sg_skb;
++		if (!sg) {
++			sg = dev_alloc_skb(ZTE_WOE_RX_SLAB_SLOT_SIZE * 4U + 64U);
++			if (sg) {
++				skb_reserve(sg, 64U);
++				sg->zte_wifi_punted = 1;
++				b->sg_skb = sg;
++			}
++		}
++		if (sg && skb_tailroom(sg) >= frame_len) {
++			memcpy(skb_put(sg, frame_len), va, frame_len);
++		} else if (sg) {
++			b->sg_skb = NULL;
++			dev_kfree_skb_any(sg);
++		}
++		spin_unlock_irqrestore(&b->sg_lock, flags);
++		zte_woe_rx_slab_recycle_any(woe_id, slot_pa);
++		return;
++	}
++
++	if (is_origin_desc) {
++		struct sk_buff *sg;
++		unsigned long flags;
++
++		spin_lock_irqsave(&b->sg_lock, flags);
++		sg = b->sg_skb;
++		b->sg_skb = NULL;
++		spin_unlock_irqrestore(&b->sg_lock, flags);
++		if (sg) {
++			if (skb_tailroom(sg) >= frame_len) {
++				memcpy(skb_put(sg, frame_len), va, frame_len);
++				skb = sg;
++			} else {
++				dev_kfree_skb_any(sg);
++			}
++		}
++	}
++
++	if (!skb) {
++		skb = dev_alloc_skb(frame_len + 64U);
++		if (likely(skb)) {
++			skb_reserve(skb, 64U);
++			memcpy(skb_put(skb, frame_len), va, frame_len);
++			skb->zte_wifi_punted = 1;
++		}
++	}
++
++	/* Return coherent slab slot immediately to SPSC (zero leak / double-free) */
++	zte_woe_rx_slab_recycle_any(woe_id, slot_pa);
++
++	if (likely(skb)) {
++		skb_queue_tail(&b->punt_q, skb);
++		mdev = &ctx->dev->mt76;
++		napi_schedule(&mdev->napi[b->rx_qid]);
++	}
++}
++
++/* mt76_zte_woe_ops implementations (invoked from mt76.ko dma.c) */
++static bool mt7915_woe_op_tx_sync_idx(struct mt76_dev *mdev,
++				      struct mt76_queue *q)
++{
++	struct mt7915_zte_woe_ctx *ctx = mdev->woe;
++	struct mt7915_woe_band *b = mt7915_woe_band_by_txq(ctx, q);
++
++	if (!b || !b->info.tx_dmad_ring_pa || !q->regs)
++		return false;
++
++	writel(lower_32_bits(b->info.tx_dmad_ring_pa), &q->regs->desc_base);
++	writel(b->info.tx_ring_depth ? b->info.tx_ring_depth : q->ndesc,
++	       &q->regs->ring_size);
++	writel(0, &q->regs->cpu_idx);
++	q->head = 0;
++	q->tail = 0;
++	q->queued = 0;
++	return true;
++}
++
++static bool mt7915_woe_op_tx_has_space(struct mt76_dev *mdev,
++				       struct mt76_queue *q)
++{
++	struct mt7915_zte_woe_ctx *ctx = mdev->woe;
++	struct mt7915_woe_band *b = mt7915_woe_band_by_txq(ctx, q);
++
++	if (!b)
++		return false;
++	return woe_get_num_of_ept_cpu_txd(b->woe_id) > 0U &&
++	       woe_get_num_of_ept_cpu_dmad(b->woe_id) > 0U;
++}
++
++static void mt7915_woe_release_tx_token(struct mt76_dev *mdev, void *txwi)
++{
++	struct mt76_connac_fw_txp *txp =
++		(struct mt76_connac_fw_txp *)((u8 *)txwi + MT_TXD_SIZE);
++	bool wake = false;
++	u16 tok = le16_to_cpu(txp->token);
++
++	mt76_token_release(mdev, tok, &wake);
++	if (wake)
++		mt76_set_tx_blocked(mdev, false);
++}
++
++static void mt7915_woe_abort_txwi(struct mt76_dev *mdev, void *txwi,
++				  struct mt76_txwi_cache *t,
++				  struct mt76_tx_info *tx_info)
++{
++	struct mt76_connac_fw_txp *txp;
++
++	if (txwi)
++		mt7915_woe_release_tx_token(mdev, txwi);
++	if (!t)
++		return;
++
++	mt76_connac_txp_skb_unmap(mdev, t);
++	txp = (struct mt76_connac_fw_txp *)((u8 *)mt76_get_txwi_ptr(mdev, t) +
++					    MT_TXD_SIZE);
++	txp->nbuf = 0;
++	if (t->skb) {
++		struct mt76_tx_cb *cb = mt76_tx_skb_cb(t->skb);
++		u8 pktid = cb->pktid;
++
++		if (pktid >= MT_PACKET_ID_FIRST) {
++			struct mt76_wcid *wcid;
++
++			rcu_read_lock();
++			spin_lock_bh(&mdev->status_lock);
++			if (cb->wcid < ARRAY_SIZE(mdev->wcid)) {
++				wcid = rcu_dereference(mdev->wcid[cb->wcid]);
++				if (wcid) {
++					idr_remove(&wcid->pktid, pktid);
++					if (idr_is_empty(&wcid->pktid))
++						list_del_init(&wcid->list);
++				}
++			}
++			cb->pktid = MT_PACKET_ID_NO_SKB;
++			spin_unlock_bh(&mdev->status_lock);
++			rcu_read_unlock();
++		}
++		if (tx_info)
++			tx_info->skb = t->skb;
++		t->skb = NULL;
++	}
++}
++
++static int mt7915_woe_op_tx_add_buf(struct mt76_dev *mdev,
++				    struct mt76_queue *q,
++				    void *txwi,
++				    struct mt76_txwi_cache *t,
++				    struct mt76_tx_info *tx_info)
++{
++	struct mt7915_zte_woe_ctx *ctx = mdev->woe;
++	struct mt7915_woe_band *b = mt7915_woe_band_by_txq(ctx, q);
++	void *cpu_txd;
++	struct mt76_desc *cpu_dmad;
++	dma_addr_t cpu_txd_pa = 0;
++	u32 txd_idx = 0, next_dmad_wr = 0, len0, len1, ctrl;
++	unsigned long flags;
++
++	if (!b || !txwi || !tx_info) {
++		mt7915_woe_abort_txwi(mdev, txwi, t, tx_info);
++		return -ENODEV;
++	}
++
++	len0 = min_t(u32, tx_info->buf[0].len, MT7915_ZTE_WOE_CPU_TXD_MAX_LEN);
++	len1 = (tx_info->nbuf > 1) ? tx_info->buf[1].len : 0U;
++
++	/*
++	 * Hold b->cpu_tx_lock across CPU_TXD + CPU_DMAD allocation, descriptor
++	 * write, and pending_cpu_dmad_wr update so concurrent callers or IRQ
++	 * notify_cpu_dmad_done() can never observe or submit an unfilled slot.
++	 * Lock hierarchy: b->cpu_tx_lock -> woe p->tx_lock (leaf).
++	 */
++	spin_lock_irqsave(&b->cpu_tx_lock, flags);
++	cpu_txd = zte_woe_alloc_cpu_txd(b->woe_id, &txd_idx, &cpu_txd_pa);
++	if (!cpu_txd) {
++		spin_unlock_irqrestore(&b->cpu_tx_lock, flags);
++		mt7915_woe_abort_txwi(mdev, txwi, t, tx_info);
++		return -ENOMEM;
++	}
++
++	cpu_dmad = zte_woe_alloc_cpu_dmad(b->woe_id, &next_dmad_wr, NULL);
++	if (!cpu_dmad) {
++		zte_woe_rollback_cpu_txd(b->woe_id, txd_idx);
++		spin_unlock_irqrestore(&b->cpu_tx_lock, flags);
++		mt7915_woe_abort_txwi(mdev, txwi, t, tx_info);
++		return -ENOMEM;
++	}
++
++	memcpy(cpu_txd, txwi, len0);
++	ctrl = FIELD_PREP(MT_DMA_CTL_SD_LEN0, len0);
++	if (len1)
++		ctrl |= FIELD_PREP(MT_DMA_CTL_SD_LEN1, len1) |
++			MT_DMA_CTL_LAST_SEC1;
++	else
++		ctrl |= MT_DMA_CTL_LAST_SEC0;
++
++	cpu_dmad->buf0 = cpu_to_le32(lower_32_bits(cpu_txd_pa));
++	cpu_dmad->buf1 = cpu_to_le32(len1 ? lower_32_bits(tx_info->buf[1].addr) : 0U);
++	cpu_dmad->ctrl = cpu_to_le32(ctrl);
++	cpu_dmad->info = cpu_to_le32(tx_info->info);
++	dma_wmb();
++
++	b->pending_cpu_dmad_wr = next_dmad_wr;
++	WRITE_ONCE(b->cpu_dmad_pending, true);
++	spin_unlock_irqrestore(&b->cpu_tx_lock, flags);
++
++	return (int)next_dmad_wr;
++}
++
++static void mt7915_woe_op_tx_kick(struct mt76_dev *mdev, struct mt76_queue *q)
++{
++	struct mt7915_zte_woe_ctx *ctx = mdev->woe;
++	struct mt7915_woe_band *b = mt7915_woe_band_by_txq(ctx, q);
++
++	mt7915_woe_flush_pending_cpu_dmad(b, 4);
++}
++
++static void mt7915_woe_op_tx_cleanup(struct mt76_dev *mdev,
++				     struct mt76_queue *q, bool flush)
++{
++	struct mt7915_zte_woe_ctx *ctx = mdev->woe;
++	struct mt7915_woe_band *b = mt7915_woe_band_by_txq(ctx, q);
++
++	if (!b || !q->regs)
++		return;
++	/*
++	 * Defer routine WFDMA TX DMA_IDX MMIO reads to once per NAPI poll in
++	 * mt7915_woe_op_rx_poll_complete() (matching OEM mt7916.ko
++	 * pci_rx_event_dma_done_handle @ 0x19789c..0x1978f8).
++	 */
++	if (flush || READ_ONCE(b->cpu_dmad_pending)) {
++		zte_woe_sync_tx_done(b->woe_id);
++		if (READ_ONCE(b->cpu_dmad_pending))
++			mt7915_woe_flush_pending_cpu_dmad(b, 1);
++	}
++}
++
++/*
++ * Invoked under q->lock from mt76_dma_rx_fill(). Fills MT7916 RXQ4/RXQ5
++ * directly with coherent 2 KiB slab PAs from 428's lockless SPSC ring,
++ * keeping q->entry[].buf == NULL (zero page_pool involvement).
++ */
++static int mt7915_woe_op_rx_fill(struct mt76_dev *mdev, struct mt76_queue *q)
++{
++	struct mt7915_zte_woe_ctx *ctx = mdev->woe;
++	struct mt7915_woe_band *b = mt7915_woe_band_by_rxq(ctx, q);
++	bool polled = false;
++	u32 pas[64];
++	int frames = 0;
++
++	if (!b || !b->slab_ready || !q->ndesc)
++		return 0;
++
++	while (q->queued < q->ndesc - 1) {
++		u32 want = min_t(u32, (u32)(q->ndesc - 1 - q->queued),
++				 ARRAY_SIZE(pas));
++		u32 got, i;
++
++		if (unlikely(!polled &&
++			     zte_woe_rx_slab_avail(b->woe_id) < want)) {
++			zte_woe_rx_slab_poll_recycle(b->woe_id);
++			polled = true;
++		}
++		got = zte_woe_rx_slab_pop_batch(b->woe_id, pas, want);
++		if (unlikely(!got)) {
++			if (!polled) {
++				zte_woe_rx_slab_poll_recycle(b->woe_id);
++				polled = true;
++				got = zte_woe_rx_slab_pop_batch(b->woe_id,
++								pas, want);
++			}
++			if (!got)
++				break;
++		}
++
++		for (i = 0; i < got; i++) {
++			u32 idx = q->head;
++			struct mt76_desc *desc = &q->desc[idx];
++			u32 pa = pas[i];
++
++			desc->buf0 = cpu_to_le32(pa);
++			desc->buf1 = 0;
++			desc->ctrl = cpu_to_le32(FIELD_PREP(MT_DMA_CTL_SD_LEN0,
++							    ZTE_WOE_RX_SLAB_SLOT_SIZE));
++			desc->info = 0;
++
++			q->entry[idx].buf = NULL;
++			q->entry[idx].dma_addr[0] = pa;
++			if (++idx >= (u32)q->ndesc)
++				idx = 0;
++			q->head = idx;
++			q->queued++;
++			frames++;
++		}
++	}
++
++	if (frames && q->regs) {
++		dma_wmb();
++		writel(q->head, &q->regs->cpu_idx);
++	}
++	return frames;
++}
++
++static int mt7915_woe_op_rx_process(struct mt76_dev *mdev,
++				    struct mt76_queue *q, int budget)
++{
++	struct mt7915_zte_woe_ctx *ctx = mdev->woe;
++	struct mt7915_woe_band *b = mt7915_woe_band_by_rxq(ctx, q);
++	int qid = q - mdev->q_rx;
++	int done = 0;
++	bool wr_advanced = false, rd_reaped = false;
++	u32 didx, wr, hw_rd, ring_size;
++
++	if (!b || !q->ndesc)
++		return 0;
++
++	ring_size = q->ndesc;
++	zte_woe_rx_slab_poll_recycle(b->woe_id);
++
++	/*
++	 * 1. Reap descriptors already consumed by WOE HW first so q->tail
++	 * advances before forwarding new WFDMA RX DIDX entries.
++	 */
++	hw_rd = zte_woe_get_rx_rd_idx(b->woe_id) % ring_size;
++	spin_lock_bh(&q->lock);
++	while (q->queued > 0 && q->tail != hw_rd) {
++		q->entry[q->tail].buf = NULL;
++		q->entry[q->tail].dma_addr[0] = 0;
++		q->tail = (q->tail + 1U) % ring_size;
++		q->queued--;
++		rd_reaped = true;
++	}
++	spin_unlock_bh(&q->lock);
++
++	/*
++	 * 2. Forward MT7916 WFDMA RX DIDX advance to WOE HW (428 atomically
++	 * syncs live RX_CPU_RD_SOFT under p->tx_lock before writing RX_WR).
++	 */
++	didx = readl(&q->regs->dma_idx) % ring_size;
++	wr = b->rx_ring_wr % ring_size;
++	while (wr != didx) {
++		if (!zte_woe_ddone_wait(&q->desc[wr].ctrl))
++			break;
++		if (++wr >= ring_size)
++			wr = 0;
++	}
++	if (wr != b->rx_ring_wr) {
++		b->rx_ring_wr = wr;
++		woe_set_rx_wr_index(b->woe_id, b->woe_id ? 2U : 0U, wr);
++		wr_advanced = true;
++	}
++
++	/* 3. Drain IDM FREE_RING2/3/4 straight into coherent RX slab SPSC */
++	zte_woe_rx_slab_poll_recycle(b->woe_id);
++
++	/* 4. Deliver punted 0x62/0x63 SKBs cleanly inside mt76 NAPI context */
++	while (done < budget) {
++		struct sk_buff *skb = skb_dequeue(&b->punt_q);
++		u32 info = 0;
++
++		if (!skb)
++			break;
++
++		/* skb->data already points at byte 0 of MT7916 80B RXD */
++		if (mdev->drv->rx_check &&
++		    !mdev->drv->rx_check(mdev, skb->data, skb->len)) {
++			dev_kfree_skb_any(skb);
++			done++;
++			continue;
++		}
++
++		*(u32 *)skb->cb = info;
++		mdev->drv->rx_skb(mdev, qid, skb, &info);
++		done++;
++	}
++
++	/* 5. Reap any additional descriptors WOE HW drained during this poll */
++	hw_rd = zte_woe_get_rx_rd_idx(b->woe_id) % ring_size;
++	spin_lock_bh(&q->lock);
++	while (q->queued > 0 && q->tail != hw_rd) {
++		q->entry[q->tail].buf = NULL;
++		q->entry[q->tail].dma_addr[0] = 0;
++		q->tail = (q->tail + 1U) % ring_size;
++		q->queued--;
++		rd_reaped = true;
++	}
++	spin_unlock_bh(&q->lock);
++
++	if (rd_reaped && !wr_advanced && !READ_ONCE(ctx->ser_in_progress))
++		woe_update_rx_rd_index(b->woe_id, b->woe_id ? 2U : 0U, hw_rd);
++
++	return done;
++}
++
++static void mt7915_woe_op_rx_cleanup(struct mt76_dev *mdev,
++				     struct mt76_queue *q)
++{
++	struct mt7915_zte_woe_ctx *ctx = mdev->woe;
++	struct mt7915_woe_band *b = mt7915_woe_band_by_rxq(ctx, q);
++
++	if (!b)
++		return;
++
++	mt7915_woe_band_sg_reset(b);
++	skb_queue_purge(&b->punt_q);
++	zte_woe_rx_slab_poll_recycle(b->woe_id);
++
++	spin_lock_bh(&q->lock);
++	q->head = 0;
++	q->tail = 0;
++	q->queued = 0;
++	if (q->rx_head) {
++		dev_kfree_skb(q->rx_head);
++		q->rx_head = NULL;
++	}
++	spin_unlock_bh(&q->lock);
++	b->rx_ring_wr = 0;
++}
++
++static void mt7915_woe_op_rx_poll_complete(struct mt76_dev *mdev,
++					   enum mt76_rxq_id qid)
++{
++	struct mt7915_zte_woe_ctx *ctx = mdev->woe;
++	struct mt7915_zte_woe_free_batch *batch;
++	u32 i;
++
++	(void)qid;
++	if (!ctx || !READ_ONCE(ctx->active) || !ctx->pcpu_free)
++		return;
++
++	local_bh_disable();
++	batch = this_cpu_ptr(ctx->pcpu_free);
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		struct mt7915_woe_band *b = &ctx->bands[i];
++		u16 cnt;
++
++		if (!b->configured) {
++			batch->count[i] = 0;
++			batch->need_sync[i] = false;
++			continue;
++		}
++		cnt = min_t(u16, batch->count[i], MT7915_ZTE_WOE_BATCH_MAX);
++		if (cnt) {
++			zte_woe_tx_free_batch(i, batch->tokens[i], cnt, 0U);
++			batch->count[i] = 0;
++			batch->need_sync[i] = false;
++		} else if (batch->need_sync[i] ||
++			   READ_ONCE(b->cpu_dmad_pending)) {
++			batch->need_sync[i] = false;
++			zte_woe_sync_tx_done(i);
++		}
++		if (READ_ONCE(b->cpu_dmad_pending))
++			mt7915_woe_flush_pending_cpu_dmad(b, 1);
++
++		if (b->enabled && b->slab_ready && b->rx_q &&
++		    !READ_ONCE(ctx->ser_in_progress) &&
++		    b->rx_q->ndesc > 1 &&
++		    READ_ONCE(b->rx_q->queued) < b->rx_q->ndesc - 1) {
++			zte_woe_rx_slab_poll_recycle(i);
++			spin_lock_bh(&b->rx_q->lock);
++			if (b->enabled && b->slab_ready && b->rx_q->ndesc > 1)
++				mt7915_woe_op_rx_fill(mdev, b->rx_q);
++			spin_unlock_bh(&b->rx_q->lock);
++		}
++	}
++	local_bh_enable();
++}
++
++static const struct mt76_zte_woe_ops mt7915_mt76_woe_ops = {
++	.tx_sync_idx = mt7915_woe_op_tx_sync_idx,
++	.tx_has_space = mt7915_woe_op_tx_has_space,
++	.tx_add_buf = mt7915_woe_op_tx_add_buf,
++	.tx_kick = mt7915_woe_op_tx_kick,
++	.tx_cleanup = mt7915_woe_op_tx_cleanup,
++	.rx_fill = mt7915_woe_op_rx_fill,
++	.rx_process = mt7915_woe_op_rx_process,
++	.rx_cleanup = mt7915_woe_op_rx_cleanup,
++	.rx_poll_complete = mt7915_woe_op_rx_poll_complete,
++};
++
++void mt7915_zte_woe_watchdog(struct mt7915_phy *phy)
++{
++	struct mt7915_dev *dev;
++	struct mt7915_zte_woe_ctx *ctx;
++	struct mt7915_woe_band *b;
++	u32 band;
++
++	if (!phy || !phy->dev || !phy->mt76)
++		return;
++	dev = phy->dev;
++	ctx = dev->mt76.woe;
++	if (!ctx || !READ_ONCE(ctx->active) || READ_ONCE(ctx->ser_in_progress))
++		return;
++	band = phy->mt76->band_idx;
++	if (band >= ZTE_WOE_MAX_PORTS)
++		return;
++	b = &ctx->bands[band];
++	if (!b->configured || !READ_ONCE(b->enabled) || !b->slab_ready ||
++	    !b->rx_q || b->rx_q->ndesc <= 1)
++		return;
++	if (READ_ONCE(b->cpu_dmad_pending) ||
++	    (READ_ONCE(b->rx_q->queued) < (b->rx_q->ndesc >> 2) &&
++	     zte_woe_rx_slab_avail(band) > 0))
++		napi_schedule(&dev->mt76.napi[b->rx_qid]);
++}
++
++bool mt7915_zte_woe_is_active(struct mt7915_dev *dev)
++{
++	struct mt7915_zte_woe_ctx *ctx;
++
++	if (!dev)
++		return false;
++	ctx = dev->mt76.woe;
++	return ctx && READ_ONCE(ctx->active);
++}
++
++void mt7915_zte_woe_cfg_delay_int(struct mt7915_dev *dev, u32 hif1_ofs)
++{
++	/*
++	 * MT7916 WFDMA0 PRI_DLY_INT:
++	 *  - CFG0: PRI0=R2 (TX_FREE Band0), PRI1=R3 (TX_FREE Band1 on 1-HIF)
++	 *  - CFG1: PRI0=R4 (RX_DATA Band0), PRI1=R5 (RX_DATA Band1 on 1-HIF)
++	 *  - PCIE1+CFG0 (2-HIF): PRI0=R3_PCI1 (TX_FREE Band1), PRI1=R5_PCI1 (RX_DATA Band1)
++	 */
++	mt76_wr(dev, MT_WFDMA0_PRI_DLY_INT_CFG0,
++		(MT7915_ZTE_DLY_TX_FREE << 16) | MT7915_ZTE_DLY_TX_FREE);
++	mt76_wr(dev, MT_WFDMA0_PRI_DLY_INT_CFG1,
++		(MT7915_ZTE_DLY_RX_DATA << 16) | MT7915_ZTE_DLY_RX_DATA);
++	mt76_wr(dev, MT_WFDMA0_PRI_DLY_INT_CFG2, 0);
++
++	if (dev->hif2) {
++		mt76_wr(dev, MT_WFDMA0_PRI_DLY_INT_CFG0 + hif1_ofs,
++			(MT7915_ZTE_DLY_RX_DATA << 16) | MT7915_ZTE_DLY_TX_FREE);
++		mt76_wr(dev, MT_WFDMA0_PRI_DLY_INT_CFG1 + hif1_ofs, 0);
++		mt76_wr(dev, MT_WFDMA0_PRI_DLY_INT_CFG2 + hif1_ofs, 0);
++	}
++}
++
++void mt7915_zte_woe_init(struct mt7915_dev *dev)
++{
++	struct mt76_dev *mdev = &dev->mt76;
++	struct mt7915_zte_woe_ctx *ctx;
++	u32 num_bands, i;
++
++	if (!zte_woe_en || !is_mt7916(mdev) || !zte_woe_available())
++		return;
++	if (!dev_is_pci(mdev->dev))
++		return;
++
++	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return;
++
++	ctx->pcpu_free = alloc_percpu(struct mt7915_zte_woe_free_batch);
++	if (!ctx->pcpu_free) {
++		kfree(ctx);
++		return;
++	}
++
++	ctx->dev = dev;
++	spin_lock_init(&ctx->rx_rate_lock);
++	ctx->bar0_pa = pci_resource_start(to_pci_dev(mdev->dev), 0);
++	mdev->mmio.phy_addr = ctx->bar0_pa;
++
++	num_bands = dev->dbdc_support ? ZTE_WOE_MAX_PORTS : 1U;
++	for (i = 0; i < num_bands; i++) {
++		struct mt7915_woe_band *b = &ctx->bands[i];
++
++		b->parent = ctx;
++		b->woe_id = i;
++		b->rx_qid = i ? MT_RXQ_BAND1 : MT_RXQ_MAIN;
++		spin_lock_init(&b->cpu_tx_lock);
++		spin_lock_init(&b->sg_lock);
++		skb_queue_head_init(&b->punt_q);
++
++		if (!woe_init_all(i, 0x7916U, 0U))
++			continue;
++		if (zte_woe_get_ring_info(i, &b->info))
++			continue;
++
++		ctx->is_zx279132 = b->info.is_zx279132;
++		b->token_start = b->info.token_start;
++		b->token_end = b->info.token_start + b->info.token_count - 1U;
++		zte_woe_register_wifi_ops(i, &mt7915_zte_woe_hw_ops, b);
++		b->configured = true;
++	}
++
++	if (!ctx->bands[0].configured && !ctx->bands[1].configured) {
++		free_percpu(ctx->pcpu_free);
++		kfree(ctx);
++		return;
++	}
++
++	if (!zte_wifi_register_rx_trap_cb(mt7915_woe_rx_trap_cb, ctx))
++		ctx->trap_cb_registered = true;
++	if (!zte_woe_tm_red_relax(true))
++		ctx->red_relaxed = true;
++	if (!zte_woe_reorder_init(true, ZTE_WOE_REORDER_DEFAULT_BAIDS))
++		ctx->reorder_ready = true;
++
++	/* Reserve CPU tokens [0..1023]; WOE owns Band0 [1024..3071] + Band1 [4096..8191] */
++	mdev->token_start = 0;
++	mdev->token_size = 1024;
++	WRITE_ONCE(ctx->active, true);
++	mdev->woe = ctx;
++	mdev->woe_ops = &mt7915_mt76_woe_ops;
++
++	dev_info(mdev->dev,
++		 "mt7915e ZTE WOE 0-CPU offload armed (bar0=%pa, hif2=%u, band0=%u[%u..%u], band1=%u[%u..%u], reorder=%u)\n",
++		 &ctx->bar0_pa, !!dev->hif2,
++		 ctx->bands[0].configured, ctx->bands[0].token_start,
++		 ctx->bands[0].token_end,
++		 ctx->bands[1].configured, ctx->bands[1].token_start,
++		 ctx->bands[1].token_end, ctx->reorder_ready);
++}
++
++static void mt7915_zte_woe_bind_band_queues(struct mt7915_zte_woe_ctx *ctx,
++					    u32 band,
++					    struct mt76_queue *tx_q,
++					    struct mt76_queue *rx_q)
++{
++	struct mt76_dev *mdev = &ctx->dev->mt76;
++	struct mt7915_woe_band *b = &ctx->bands[band];
++
++	if (!b->configured)
++		return;
++
++	if (rx_q && rx_q->ndesc) {
++		u32 want_slots = (b->woe_id == 0U) ? 3072U : 8192U;
++		int ret;
++
++		ret = zte_woe_rx_slab_init(b->woe_id, want_slots);
++		if (ret) {
++			dev_err(mdev->dev,
++				"WOE%u coherent RX slab init (%u slots) failed: %d\n",
++				b->woe_id, want_slots, ret);
++			b->configured = false;
++			return;
++		}
++		b->slab_ready = true;
++		b->rx_q = rx_q;
++		rx_q->flags |= MT_QFLAG_ZTE_WOE_RX;
++		b->rx_ring_wr = 0;
++		zte_woe_bind_rx_ring(b->woe_id, rx_q->desc_dma,
++				     rx_q->ndesc, ZTE_WOE_RX_SLAB_SLOT_SIZE);
++	}
++
++	if (tx_q) {
++		b->tx_q = tx_q;
++		tx_q->flags |= MT_QFLAG_ZTE_WOE_TX;
++		mt7915_woe_op_tx_sync_idx(mdev, tx_q);
++
++		if (ctx->bar0_pa && !upper_32_bits(ctx->bar0_pa) && tx_q->regs) {
++			u32 reg_off = (u32)((u8 __iomem *)tx_q->regs -
++					    (u8 __iomem *)mdev->mmio.regs);
++			u32 cidx_pa = lower_32_bits(ctx->bar0_pa) + reg_off +
++				      offsetof(struct mt76_queue_regs, cpu_idx);
++
++			zte_woe_set_tx_wr_ptr_addr(b->woe_id, cidx_pa);
++		}
++	}
++}
++
++void mt7915_zte_woe_attach_queues(struct mt7915_dev *dev,
++				  struct mt7915_phy *phy2)
++{
++	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
++
++	if (!ctx || !READ_ONCE(ctx->active))
++		return;
++
++	mt7915_zte_woe_bind_band_queues(ctx, 0,
++					dev->mphy.q_tx[0],
++					&dev->mt76.q_rx[MT_RXQ_MAIN]);
++	if (phy2)
++		mt7915_zte_woe_bind_band_queues(ctx, 1,
++						phy2->mt76->q_tx[0],
++						&dev->mt76.q_rx[MT_RXQ_BAND1]);
++}
++
++void mt7915_zte_woe_enable(struct mt7915_dev *dev)
++{
++	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
++	u32 i;
++
++	if (!ctx || !READ_ONCE(ctx->active))
++		return;
++
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		struct mt7915_woe_band *b = &ctx->bands[i];
++
++		if (!b->configured || !b->slab_ready || !b->tx_q || !b->rx_q)
++			continue;
++		if (!woe_enable(i, 1U))
++			WRITE_ONCE(b->enabled, true);
++	}
++}
++
++void mt7915_zte_woe_exit(struct mt7915_dev *dev)
++{
++	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
++	u32 i;
++
++	if (!ctx)
++		return;
++
++	WRITE_ONCE(ctx->active, false);
++	WRITE_ONCE(dev->mt76.woe, NULL);
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		struct mt7915_woe_band *b = &ctx->bands[i];
++
++		if (!b->configured)
++			continue;
++		WRITE_ONCE(b->enabled, false);
++		woe_enable(i, 0U);
++		zte_woe_unregister_wifi_ops(i);
++	}
++
++	if (ctx->trap_cb_registered) {
++		zte_wifi_unregister_rx_trap_cb();
++		ctx->trap_cb_registered = false;
++	}
++
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		struct mt7915_woe_band *b = &ctx->bands[i];
++
++		mt7915_woe_band_sg_reset(b);
++		skb_queue_purge(&b->punt_q);
++		if (b->tx_q)
++			b->tx_q->flags &= ~MT_QFLAG_ZTE_WOE_TX;
++		if (b->rx_q)
++			b->rx_q->flags &= ~MT_QFLAG_ZTE_WOE_RX;
++		if (b->slab_ready) {
++			zte_woe_rx_slab_exit(i);
++			b->slab_ready = false;
++		}
++		b->configured = false;
++	}
++
++	if (ctx->reorder_ready) {
++		zte_woe_reorder_init(false, 0U);
++		ctx->reorder_ready = false;
++	}
++	if (ctx->red_relaxed) {
++		zte_woe_tm_red_relax(false);
++		ctx->red_relaxed = false;
++	}
++
++	dev->mt76.woe_ops = NULL;
++	dev->mt76.woe = NULL;
++	free_percpu(ctx->pcpu_free);
++	kfree(ctx);
++}
++
++bool mt7915_zte_woe_tx_free_collect(struct mt7915_dev *dev, u16 token_id)
++{
++	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
++	struct mt7915_zte_woe_free_batch *batch;
++	u32 i;
++
++	if (!ctx || !READ_ONCE(ctx->active) || !ctx->pcpu_free)
++		return false;
++
++	local_bh_disable();
++	batch = this_cpu_ptr(ctx->pcpu_free);
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		struct mt7915_woe_band *b = &ctx->bands[i];
++
++		if (!b->configured)
++			continue;
++		if (token_id >= b->token_start && token_id <= b->token_end) {
++			if (unlikely(batch->count[i] >= MT7915_ZTE_WOE_BATCH_MAX)) {
++				zte_woe_tx_free_batch(i, batch->tokens[i],
++						      MT7915_ZTE_WOE_BATCH_MAX, 1U);
++				batch->count[i] = 0;
++			}
++			batch->tokens[i][batch->count[i]++] = token_id;
++			batch->need_sync[i] = true;
++			if (batch->count[i] >= MT7915_ZTE_WOE_BATCH_MAX) {
++				/* Defer PCIe DMA_IDX read to rx_poll_complete */
++				zte_woe_tx_free_batch(i, batch->tokens[i],
++						      batch->count[i], 1U);
++				batch->count[i] = 0;
++			}
++			local_bh_enable();
++			return true;
++		}
++	}
++
++	if (token_id < (u16)dev->mt76.token_size) {
++		for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++			if (ctx->bands[i].configured)
++				batch->need_sync[i] = true;
++		}
++	}
++	local_bh_enable();
++	return false;
++}
++
++void mt7915_zte_woe_check_tx_ba(struct mt7915_dev *dev,
++				struct mt76_wcid *wcid, u8 tid)
++{
++	struct mt7915_zte_woe_ctx *ctx;
++	struct ieee80211_sta *sta;
++	unsigned long now, next;
++	u16 idx;
++
++	if (!dev || !wcid || !wcid->sta || wcid->sta_disabled || tid >= 6U)
++		return;
++	ctx = dev->mt76.woe;
++	idx = wcid->idx;
++	if (!ctx || !READ_ONCE(ctx->active) || idx >= MT7916_WTBL_SIZE)
++		return;
++	if (test_bit(tid, &wcid->ampdu_state))
++		return;
++
++	sta = wcid_to_sta(wcid);
++	if (!sta ||
++	    !(sta->deflink.ht_cap.ht_supported || sta->deflink.he_cap.has_he))
++		return;
++
++	now = jiffies;
++	next = READ_ONCE(ctx->ba_start_next[idx]);
++	if (next && time_before(now, next))
++		return;
++
++	WRITE_ONCE(ctx->ba_start_next[idx],
++		   (now + MT7915_ZTE_WOE_BA_START_JIFFIES) ?: 1UL);
++	rcu_read_lock();
++	if (!test_and_set_bit(tid, &wcid->ampdu_state)) {
++		if (ieee80211_start_tx_ba_session(sta, tid, 0))
++			clear_bit(tid, &wcid->ampdu_state);
++	}
++	rcu_read_unlock();
++}
++
++void mt7915_zte_woe_tx_free_sta(struct mt7915_dev *dev,
++				struct ieee80211_sta *sta,
++				struct mt76_wcid *wcid, u32 pkts)
++{
++	struct mt7915_zte_woe_ctx *ctx;
++	unsigned long now, next;
++	u16 idx;
++	u8 tid;
++
++	if (!dev || !sta || !wcid || !pkts)
++		return;
++	wcid->stats.tx_packets += pkts;
++	if (!wcid->sta || wcid->sta_disabled)
++		return;
++
++	ctx = dev->mt76.woe;
++	idx = wcid->idx;
++	if (!ctx || !READ_ONCE(ctx->active) || idx >= MT7916_WTBL_SIZE)
++		return;
++
++	now = jiffies;
++	next = READ_ONCE(ctx->ba_keepalive_next[idx]);
++	if (!next || time_after_eq(now, next)) {
++		struct ieee80211_tx_info info = {
++			.flags = IEEE80211_TX_STAT_ACK,
++		};
++		struct ieee80211_tx_status status = {
++			.sta = sta,
++			.info = &info,
++		};
++		struct ieee80211_hw *hw =
++			mt76_phy_hw(&dev->mt76, wcid->phy_idx);
++
++		WRITE_ONCE(ctx->ba_keepalive_next[idx],
++			   (now + MT7915_ZTE_WOE_BA_KEEPALIVE_JIFFIES) ?: 1UL);
++		info.status.rates[0].idx = -1;
++		rcu_read_lock();
++		if (READ_ONCE(wcid->ampdu_state)) {
++			for (tid = 0; tid < 8U; tid++) {
++				if (test_bit(tid, &wcid->ampdu_state))
++					ieee80211_refresh_tx_agg_session_timer(
++						sta, tid);
++			}
++		}
++		/*
++		 * Refresh mac80211 sta->deflink.status_stats.last_ack (zero skb
++		 * alloc) so bidirectional 0-CPU WOE + D-21 offload never lets
++		 * sinfo->inactive_time climb to ~5s and trigger periodic
++		 * hostapd NullFunc probes over high-priority CPU_DMAD.
++		 */
++		if (hw) {
++			spin_lock_bh(&dev->mt76.rx_lock);
++			ieee80211_tx_status_ext(hw, &status);
++			spin_unlock_bh(&dev->mt76.rx_lock);
++		}
++		rcu_read_unlock();
++	}
++
++	if (!test_bit(0, &wcid->ampdu_state))
++		mt7915_zte_woe_check_tx_ba(dev, wcid, 0);
++}
++
++void mt7915_zte_woe_refresh_sta_active(struct mt7915_phy *phy,
++				       struct ieee80211_sta *sta,
++				       struct mt76_wcid *wcid)
++{
++	struct mt7915_dev *dev;
++	struct mt7915_zte_woe_ctx *ctx;
++	unsigned long now, next;
++	u16 idx;
++
++	if (!phy || !phy->dev || !sta || !wcid ||
++	    !wcid->sta || wcid->sta_disabled)
++		return;
++
++	dev = phy->dev;
++	ctx = dev->mt76.woe;
++	idx = wcid->idx;
++	if (!ctx || !READ_ONCE(ctx->active) || idx >= MT7916_WTBL_SIZE)
++		return;
++
++	now = jiffies;
++	next = READ_ONCE(ctx->sta_active_next[idx]);
++	if (next && time_before(now, next))
++		return;
++	WRITE_ONCE(ctx->sta_active_next[idx], (now + HZ) ?: 1UL);
++
++	if (!zte_wifi_sta_is_hw_active(sta->addr, 90UL * HZ))
++		return;
++
++	{
++		struct ieee80211_tx_info info = {
++			.flags = IEEE80211_TX_STAT_ACK,
++		};
++		struct ieee80211_tx_status status = {
++			.sta = sta,
++			.info = &info,
++		};
++		struct ieee80211_hw *hw = phy->mt76->hw;
++
++		info.status.rates[0].idx = -1;
++		if (hw) {
++			rcu_read_lock();
++			spin_lock_bh(&dev->mt76.rx_lock);
++			ieee80211_tx_status_ext(hw, &status);
++			spin_unlock_bh(&dev->mt76.rx_lock);
++			rcu_read_unlock();
++		}
++	}
++}
++
++bool mt7915_zte_woe_should_poll_sta(struct mt7915_dev *dev, u16 wcid)
++{
++	struct mt7915_zte_woe_ctx *ctx;
++	unsigned long now, next;
++
++	if (!dev)
++		return true;
++	ctx = dev->mt76.woe;
++	if (!ctx || !READ_ONCE(ctx->active) || wcid >= MT7916_WTBL_SIZE)
++		return true;
++
++	now = jiffies;
++	next = READ_ONCE(ctx->sta_poll_next[wcid]);
++	if (!next || time_after_eq(now, next)) {
++		WRITE_ONCE(ctx->sta_poll_next[wcid],
++			   (now + MT7915_ZTE_WOE_STA_POLL_JIFFIES) ?: 1UL);
++		return true;
++	}
++	return false;
++}
++
++bool mt7915_zte_woe_rx_rate_cached(struct mt7915_dev *dev, u16 wcid,
++				   struct rate_info *rate, bool store)
++{
++	struct mt7915_zte_woe_ctx *ctx;
++	unsigned long flags, now, exp;
++	bool hit = false;
++
++	if (!dev || !rate || wcid >= MT7916_WTBL_SIZE)
++		return false;
++	ctx = dev->mt76.woe;
++	if (!ctx || !READ_ONCE(ctx->active))
++		return false;
++
++	now = jiffies;
++	spin_lock_irqsave(&ctx->rx_rate_lock, flags);
++	if (store) {
++		ctx->rx_rate_cache[wcid] = *rate;
++		WRITE_ONCE(ctx->rx_rate_next[wcid],
++			   (now + MT7915_ZTE_WOE_RX_RATE_JIFFIES) ?: 1UL);
++		hit = true;
++	} else {
++		exp = READ_ONCE(ctx->rx_rate_next[wcid]);
++		if (exp && time_before(now, exp)) {
++			*rate = ctx->rx_rate_cache[wcid];
++			hit = true;
++		}
++	}
++	spin_unlock_irqrestore(&ctx->rx_rate_lock, flags);
++	return hit;
++}
++
++/* mac80211 VIF / STA / BA control-plane hooks */
++static bool mt7915_woe_vif_supported(struct ieee80211_vif *vif,
++				     const struct wireless_dev *wdev)
++{
++	if (!vif || !wdev)
++		return false;
++	/* Exclude 802.11s MESH_POINT (6-addr Mesh Header) and 3-addr STA;
++	 * allow AP, 4-addr WDS AP_VLAN, and 4-addr WDS STA backhaul.
++	 */
++	return vif->type == NL80211_IFTYPE_AP ||
++	       vif->type == NL80211_IFTYPE_AP_VLAN ||
++	       (vif->type == NL80211_IFTYPE_STATION && wdev->use_4addr);
++}
++
++static struct net_device *mt7915_woe_vif_ndev(struct ieee80211_vif *vif)
++{
++	struct wireless_dev *wdev = vif ? ieee80211_vif_to_wdev(vif) : NULL;
++
++	if (!mt7915_woe_vif_supported(vif, wdev))
++		return NULL;
++	return wdev->netdev;
++}
++
++void mt7915_zte_woe_vif_update(struct mt7915_dev *dev,
++			       struct ieee80211_vif *vif,
++			       u8 bss_idx, u8 band_idx,
++			       const u8 *bssid, bool valid)
++{
++	struct net_device *ndev = mt7915_woe_vif_ndev(vif);
++	int vport;
++
++	if (!dev || !is_mt7916(&dev->mt76) || !ndev)
++		return;
++	vport = zte_wifi_vport_register(ndev, bss_idx, band_idx);
++	if (dev->mt76.woe && vport >= 16)
++		zte_wltbl_bssid_update((u8)vport, bssid ? bssid : vif->addr,
++				       band_idx, valid);
++}
++
++void mt7915_zte_woe_vif_remove(struct mt7915_dev *dev,
++			       struct ieee80211_vif *vif, u8 band_idx)
++{
++	struct net_device *ndev = mt7915_woe_vif_ndev(vif);
++	int vport;
++
++	if (!dev || !is_mt7916(&dev->mt76) || !ndev)
++		return;
++	if (dev->mt76.woe) {
++		vport = zte_wifi_get_vport(ndev);
++		if (vport >= 16)
++			zte_wltbl_bssid_update((u8)vport, vif->addr, band_idx,
++					       false);
++	}
++	zte_wifi_vport_unregister(ndev);
++}
++
++void mt7915_zte_woe_sta_update(struct mt7915_dev *dev,
++			       struct ieee80211_vif *vif,
++			       u16 wcid, const u8 *addr, bool valid)
++{
++	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
++	struct net_device *ndev = mt7915_woe_vif_ndev(vif);
++	int vport;
++
++	if (!ctx || !ndev)
++		return;
++	if (wcid < MT7916_WTBL_SIZE) {
++		WRITE_ONCE(ctx->sta_poll_next[wcid], 0UL);
++		WRITE_ONCE(ctx->rx_rate_next[wcid], 0UL);
++		WRITE_ONCE(ctx->ba_keepalive_next[wcid], 0UL);
++		WRITE_ONCE(ctx->ba_start_next[wcid], 0UL);
++		WRITE_ONCE(ctx->sta_active_next[wcid], 0UL);
++	}
++	vport = zte_wifi_get_vport(ndev);
++	if (vport >= 16)
++		zte_wltbl_sta_update(wcid, (u8)vport, addr, valid);
++}
++
++void mt7915_zte_woe_ba_start(struct mt7915_dev *dev,
++			     struct ieee80211_vif *vif,
++			     u16 wcid, u8 tid, u16 buf_size, u16 ssn)
++{
++	struct net_device *ndev = mt7915_woe_vif_ndev(vif);
++	int vport;
++
++	if (!dev->mt76.woe || !ndev)
++		return;
++	vport = zte_wifi_get_vport(ndev);
++	if (vport >= 16)
++		zte_woe_ba_alloc_and_setup(wcid, (u8)vport, tid, buf_size,
++					   ssn, 0xb1U);
++}
++
++void mt7915_zte_woe_ba_stop(struct mt7915_dev *dev,
++			    struct ieee80211_vif *vif,
++			    u16 wcid, u8 tid)
++{
++	struct net_device *ndev = mt7915_woe_vif_ndev(vif);
++	int vport;
++
++	if (!dev->mt76.woe || !ndev)
++		return;
++	vport = zte_wifi_get_vport(ndev);
++	if (vport >= 16)
++		zte_woe_ba_delete(wcid, (u8)vport, tid);
++}
++
++void mt7915_zte_woe_ba_bar(struct mt7915_dev *dev,
++			   struct mt7915_sta *msta,
++			   u16 wcid, u8 tid, u16 ssn)
++{
++	struct ieee80211_vif *vif;
++	struct net_device *ndev;
++	int vport;
++
++	if (!dev->mt76.woe || !msta || !msta->vif)
++		return;
++	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
++	ndev = mt7915_woe_vif_ndev(vif);
++	if (!ndev)
++		return;
++	vport = zte_wifi_get_vport(ndev);
++	if (vport >= 16)
++		zte_woe_ba_bar_ssn_update(wcid, (u8)vport, tid, ssn);
++}
++
++/* SER L0/L1 recovery hooks with bounded HW idle readiness poll */
++void mt7915_zte_woe_ser_enter(struct mt7915_dev *dev)
++{
++	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
++	u32 i;
++
++	if (!ctx || !READ_ONCE(ctx->active))
++		return;
++	WRITE_ONCE(ctx->ser_in_progress, true);
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		u32 loop;
++
++		if (!ctx->bands[i].configured)
++			continue;
++		WRITE_ONCE(ctx->bands[i].enabled, false);
++		woe_set_ser_mode(i, 1U);
++		for (loop = 0; loop < MT7915_ZTE_WOE_SER_READY_LOOPS; loop++) {
++			if (woe_get_ser_tx_ready(i) && woe_get_ser_rx_ready(i))
++				break;
++			udelay(100);
++		}
++		if (loop == MT7915_ZTE_WOE_SER_READY_LOOPS)
++			dev_warn(dev->mt76.dev,
++				 "mt7915-woe: SER idle timeout on WOE%u (tx=%u rx=%u)\n",
++				 i, woe_get_ser_tx_ready(i), woe_get_ser_rx_ready(i));
++	}
++}
++
++void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev)
++{
++	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
++	int cpu;
++	u32 i;
++
++	if (!ctx || !READ_ONCE(ctx->active))
++		return;
++	if (ctx->pcpu_free) {
++		for_each_possible_cpu(cpu)
++			memset(per_cpu_ptr(ctx->pcpu_free, cpu), 0,
++			       sizeof(struct mt7915_zte_woe_free_batch));
++	}
++	memset(ctx->sta_poll_next, 0, sizeof(ctx->sta_poll_next));
++	memset(ctx->rx_rate_next, 0, sizeof(ctx->rx_rate_next));
++	memset(ctx->ba_keepalive_next, 0, sizeof(ctx->ba_keepalive_next));
++	memset(ctx->ba_start_next, 0, sizeof(ctx->ba_start_next));
++	memset(ctx->sta_active_next, 0, sizeof(ctx->sta_active_next));
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		struct mt7915_woe_band *b = &ctx->bands[i];
++
++		if (!b->configured)
++			continue;
++		mt7915_woe_band_sg_reset(b);
++		skb_queue_purge(&b->punt_q);
++		zte_woe_rx_slab_poll_recycle(i);
++		woe_ser_reset_tx(i);
++		woe_ser_reset_rx(i);
++		if (b->slab_ready)
++			zte_woe_rx_slab_reset(i);
++		b->rx_ring_wr = 0;
++		{
++			unsigned long flags;
++
++			spin_lock_irqsave(&b->cpu_tx_lock, flags);
++			b->pending_cpu_dmad_wr = 0;
++			WRITE_ONCE(b->cpu_dmad_pending, false);
++			spin_unlock_irqrestore(&b->cpu_tx_lock, flags);
++		}
++		if (b->rx_q && b->rx_q->ndesc)
++			zte_woe_bind_rx_ring(i, b->rx_q->desc_dma,
++					     b->rx_q->ndesc,
++					     ZTE_WOE_RX_SLAB_SLOT_SIZE);
++	}
++}
++
++void mt7915_zte_woe_ser_exit(struct mt7915_dev *dev)
++{
++	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
++	struct mt76_dev *mdev = &dev->mt76;
++	u32 i;
++
++	if (!ctx || !READ_ONCE(ctx->active))
++		return;
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		struct mt7915_woe_band *b = &ctx->bands[i];
++
++		if (!b->configured)
++			continue;
++		if (ctx->bar0_pa && !upper_32_bits(ctx->bar0_pa) &&
++		    b->tx_q && b->tx_q->regs) {
++			u32 reg_off = (u32)((u8 __iomem *)b->tx_q->regs -
++					    (u8 __iomem *)mdev->mmio.regs);
++			u32 cidx_pa = lower_32_bits(ctx->bar0_pa) + reg_off +
++				      offsetof(struct mt76_queue_regs, cpu_idx);
++
++			zte_woe_set_tx_wr_ptr_addr(b->woe_id, cidx_pa);
++		}
++		if (b->tx_q)
++			mt7915_woe_op_tx_sync_idx(mdev, b->tx_q);
++		woe_set_ser_mode(i, 0U);
++	}
++	WRITE_ONCE(ctx->ser_in_progress, false);
++	mt7915_zte_woe_enable(dev);
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		struct mt7915_woe_band *b = &ctx->bands[i];
++
++		if (b->configured && b->rx_q)
++			woe_update_rx_rd_index(b->woe_id, b->woe_id ? 2U : 0U,
++					       0U);
++	}
++}
+--- a/mt7915/zte_woe.h
++++ b/mt7915/zte_woe.h
+@@ -0,0 +1,204 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __MT7915_ZTE_WOE_H
++#define __MT7915_ZTE_WOE_H
++
++struct mt76_wcid;
++struct mt7915_dev;
++struct mt7915_phy;
++struct mt7915_sta;
++struct ieee80211_vif;
++struct ieee80211_sta;
++struct rate_info;
++
++#ifdef CONFIG_MT7915_ZTE_WOE
++
++bool mt7915_zte_woe_is_active(struct mt7915_dev *dev);
++void mt7915_zte_woe_init(struct mt7915_dev *dev);
++void mt7915_zte_woe_attach_queues(struct mt7915_dev *dev,
++				  struct mt7915_phy *phy2);
++void mt7915_zte_woe_cfg_delay_int(struct mt7915_dev *dev, u32 hif1_ofs);
++void mt7915_zte_woe_enable(struct mt7915_dev *dev);
++void mt7915_zte_woe_exit(struct mt7915_dev *dev);
++void mt7915_zte_woe_watchdog(struct mt7915_phy *phy);
++
++bool mt7915_zte_woe_tx_free_collect(struct mt7915_dev *dev, u16 token_id);
++void mt7915_zte_woe_check_tx_ba(struct mt7915_dev *dev,
++				struct mt76_wcid *wcid, u8 tid);
++void mt7915_zte_woe_tx_free_sta(struct mt7915_dev *dev,
++				struct ieee80211_sta *sta,
++				struct mt76_wcid *wcid, u32 pkts);
++void mt7915_zte_woe_refresh_sta_active(struct mt7915_phy *phy,
++				       struct ieee80211_sta *sta,
++				       struct mt76_wcid *wcid);
++bool mt7915_zte_woe_should_poll_sta(struct mt7915_dev *dev, u16 wcid);
++bool mt7915_zte_woe_rx_rate_cached(struct mt7915_dev *dev, u16 wcid,
++				   struct rate_info *rate, bool store);
++
++void mt7915_zte_woe_vif_update(struct mt7915_dev *dev,
++			       struct ieee80211_vif *vif,
++			       u8 bss_idx, u8 band_idx,
++			       const u8 *bssid, bool valid);
++void mt7915_zte_woe_vif_remove(struct mt7915_dev *dev,
++			       struct ieee80211_vif *vif, u8 band_idx);
++void mt7915_zte_woe_sta_update(struct mt7915_dev *dev,
++			       struct ieee80211_vif *vif,
++			       u16 wcid, const u8 *addr, bool valid);
++void mt7915_zte_woe_ba_start(struct mt7915_dev *dev,
++			     struct ieee80211_vif *vif,
++			     u16 wcid, u8 tid, u16 buf_size, u16 ssn);
++void mt7915_zte_woe_ba_stop(struct mt7915_dev *dev,
++			    struct ieee80211_vif *vif,
++			    u16 wcid, u8 tid);
++void mt7915_zte_woe_ba_bar(struct mt7915_dev *dev,
++			   struct mt7915_sta *msta,
++			   u16 wcid, u8 tid, u16 ssn);
++
++void mt7915_zte_woe_ser_enter(struct mt7915_dev *dev);
++void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev);
++void mt7915_zte_woe_ser_exit(struct mt7915_dev *dev);
++
++#else
++
++static inline bool mt7915_zte_woe_is_active(struct mt7915_dev *dev)
++{
++	(void)dev;
++	return false;
++}
++static inline void mt7915_zte_woe_init(struct mt7915_dev *dev) { (void)dev; }
++static inline void mt7915_zte_woe_attach_queues(struct mt7915_dev *dev,
++						struct mt7915_phy *phy2)
++{
++	(void)dev;
++	(void)phy2;
++}
++static inline void mt7915_zte_woe_cfg_delay_int(struct mt7915_dev *dev,
++						u32 hif1_ofs)
++{
++	(void)dev;
++	(void)hif1_ofs;
++}
++static inline void mt7915_zte_woe_enable(struct mt7915_dev *dev) { (void)dev; }
++static inline void mt7915_zte_woe_exit(struct mt7915_dev *dev) { (void)dev; }
++static inline void mt7915_zte_woe_watchdog(struct mt7915_phy *phy)
++{
++	(void)phy;
++}
++static inline bool
++mt7915_zte_woe_tx_free_collect(struct mt7915_dev *dev, u16 token_id)
++{
++	(void)dev;
++	(void)token_id;
++	return false;
++}
++static inline void
++mt7915_zte_woe_check_tx_ba(struct mt7915_dev *dev,
++			   struct mt76_wcid *wcid, u8 tid)
++{
++	(void)dev;
++	(void)wcid;
++	(void)tid;
++}
++static inline void
++mt7915_zte_woe_tx_free_sta(struct mt7915_dev *dev,
++			   struct ieee80211_sta *sta,
++			   struct mt76_wcid *wcid, u32 pkts)
++{
++	(void)dev;
++	(void)sta;
++	(void)wcid;
++	(void)pkts;
++}
++static inline void
++mt7915_zte_woe_refresh_sta_active(struct mt7915_phy *phy,
++				  struct ieee80211_sta *sta,
++				  struct mt76_wcid *wcid)
++{
++	(void)phy;
++	(void)sta;
++	(void)wcid;
++}
++static inline bool
++mt7915_zte_woe_should_poll_sta(struct mt7915_dev *dev, u16 wcid)
++{
++	(void)dev;
++	(void)wcid;
++	return true;
++}
++static inline bool
++mt7915_zte_woe_rx_rate_cached(struct mt7915_dev *dev, u16 wcid,
++			      struct rate_info *rate, bool store)
++{
++	(void)dev;
++	(void)wcid;
++	(void)rate;
++	(void)store;
++	return false;
++}
++static inline void mt7915_zte_woe_vif_update(struct mt7915_dev *dev,
++					     struct ieee80211_vif *vif,
++					     u8 bss_idx, u8 band_idx,
++					     const u8 *bssid, bool valid)
++{
++	(void)dev;
++	(void)vif;
++	(void)bss_idx;
++	(void)band_idx;
++	(void)bssid;
++	(void)valid;
++}
++static inline void mt7915_zte_woe_vif_remove(struct mt7915_dev *dev,
++					     struct ieee80211_vif *vif,
++					     u8 band_idx)
++{
++	(void)dev;
++	(void)vif;
++	(void)band_idx;
++}
++static inline void mt7915_zte_woe_sta_update(struct mt7915_dev *dev,
++					     struct ieee80211_vif *vif,
++					     u16 wcid, const u8 *addr,
++					     bool valid)
++{
++	(void)dev;
++	(void)vif;
++	(void)wcid;
++	(void)addr;
++	(void)valid;
++}
++static inline void mt7915_zte_woe_ba_start(struct mt7915_dev *dev,
++					   struct ieee80211_vif *vif,
++					   u16 wcid, u8 tid,
++					   u16 buf_size, u16 ssn)
++{
++	(void)dev;
++	(void)vif;
++	(void)wcid;
++	(void)tid;
++	(void)buf_size;
++	(void)ssn;
++}
++static inline void mt7915_zte_woe_ba_stop(struct mt7915_dev *dev,
++					  struct ieee80211_vif *vif,
++					  u16 wcid, u8 tid)
++{
++	(void)dev;
++	(void)vif;
++	(void)wcid;
++	(void)tid;
++}
++static inline void mt7915_zte_woe_ba_bar(struct mt7915_dev *dev,
++					 struct mt7915_sta *msta,
++					 u16 wcid, u8 tid, u16 ssn)
++{
++	(void)dev;
++	(void)msta;
++	(void)wcid;
++	(void)tid;
++	(void)ssn;
++}
++static inline void mt7915_zte_woe_ser_enter(struct mt7915_dev *dev) { (void)dev; }
++static inline void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev) { (void)dev; }
++static inline void mt7915_zte_woe_ser_exit(struct mt7915_dev *dev) { (void)dev; }
++
++#endif /* CONFIG_MT7915_ZTE_WOE */
++#endif /* __MT7915_ZTE_WOE_H */
+--- a/tx.c
++++ b/tx.c
+@@ -146,6 +146,11 @@
+ 	}
+ 
+ 	spin_lock_bh(&dev->status_lock);
++	if (wcid != &dev->global_wcid &&
++	    rcu_access_pointer(dev->wcid[wcid->idx]) != wcid) {
++		pid = MT_PACKET_ID_NO_ACK;
++		goto out;
++	}
+ 
+ 	pid = idr_alloc(&wcid->pktid, skb, MT_PACKET_ID_FIRST,
+ 			MT_PACKET_ID_MASK, GFP_ATOMIC);
+@@ -303,6 +308,23 @@
+ 
+ 		hw = mt76_tx_status_get_hw(dev, skb);
+ 		status.sta = wcid_to_sta(wcid);
++		if (status.sta &&
++		    !(IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
++		    skb->len >= offsetofend(struct ieee80211_hdr, addr1)) {
++			struct ieee80211_hdr *hdr = (void *)skb->data;
++
++			if (!is_multicast_ether_addr(hdr->addr1) &&
++			    !ether_addr_equal(hdr->addr1, status.sta->addr)) {
++				struct ieee80211_link_sta *link_sta = NULL;
++
++				if (wcid->link_valid &&
++				    wcid->link_id < ARRAY_SIZE(status.sta->link))
++					link_sta = rcu_dereference(status.sta->link[wcid->link_id]);
++				if (!link_sta ||
++				    !ether_addr_equal(hdr->addr1, link_sta->addr))
++					status.sta = NULL;
++			}
++		}
+ 		if (status.sta && (wcid->rate.flags || wcid->rate.legacy)) {
+ 			rs.rate_idx = wcid->rate;
+ 			status.rates = &rs;
+@@ -383,11 +405,19 @@
+ 	else
+ 		head = &wcid->tx_pending;
+ 
+-	spin_lock_bh(&head->lock);
++	spin_lock_bh(&phy->tx_lock);
++	if ((wcid->sta || mt76_zte_woe_active(phy->dev)) &&
++	    wcid != &phy->dev->global_wcid &&
++	    rcu_access_pointer(phy->dev->wcid[wcid->idx]) != wcid) {
++		spin_unlock_bh(&phy->tx_lock);
++		ieee80211_free_txskb(phy->hw, skb);
++		return;
++	}
++
++	spin_lock(&head->lock);
+ 	__skb_queue_tail(head, skb);
+-	spin_unlock_bh(&head->lock);
++	spin_unlock(&head->lock);
+ 
+-	spin_lock_bh(&phy->tx_lock);
+ 	if (list_empty(&wcid->tx_list))
+ 		list_add_tail(&wcid->tx_list, &phy->tx_list);
+ 	spin_unlock_bh(&phy->tx_lock);
+@@ -707,6 +737,14 @@
+ 		__skb_unlink(skb, head);
+ 		spin_unlock(&head->lock);
+ 
++		if ((wcid->sta || mt76_zte_woe_active(dev)) &&
++		    wcid != &dev->global_wcid &&
++		    rcu_access_pointer(dev->wcid[wcid->idx]) != wcid) {
++			ieee80211_free_txskb(phy->hw, skb);
++			spin_lock(&head->lock);
++			continue;
++		}
++
+ 		sta = wcid_to_sta(wcid);
+ 		spin_lock(&q->lock);
+ 		__mt76_tx_queue_skb(phy, qid, skb, wcid, sta, NULL);
+@@ -748,6 +786,9 @@
+ 
+ 		if ((!skb_queue_empty(&wcid->tx_pending) ||
+ 		     !skb_queue_empty(&wcid->tx_offchannel)) &&
++		    (!(wcid->sta || mt76_zte_woe_active(phy->dev)) ||
++		     wcid == &phy->dev->global_wcid ||
++		     rcu_access_pointer(phy->dev->wcid[wcid->idx]) == wcid) &&
+ 		    list_empty(&wcid->tx_list))
+ 			list_add_tail(&wcid->tx_list, &phy->tx_list);
+ 	}

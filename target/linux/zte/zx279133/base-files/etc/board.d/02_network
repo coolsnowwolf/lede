@@ -1,18 +1,183 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# ZX279133 board network initialization:
+#  - DSA switch topology (ZTE SR1010, external RTL8372N switch): separate WAN
+#    and DSA LAN port layout, honoring optional DT `label` properties.
+#  - Direct multi-port topology (STAR SG350H, ZTE F7005MV3, and future
+#    GE + 2.5G PHY + PON ONUs/gateways): topology-driven discovery from
+#    Device Tree `label` properties with zero board-name hardcoding.
 
 . /lib/functions/uci-defaults.sh
 . /lib/functions/system.sh
 
+NPPT_DT="/proc/device-tree/soc/ethernet@19000000"
+
+dt_node_enabled() {
+	local node="$1"
+	local st=""
+
+	[ -d "$node" ] || return 1
+	if [ -r "$node/status" ]; then
+		st="$(tr -d '\0\r\n' < "$node/status" 2>/dev/null)"
+		case "$st" in
+		""|okay|ok) ;;
+		*) return 1 ;;
+		esac
+	fi
+	return 0
+}
+
+dt_read_label() {
+	local node="$1"
+	local fallback="$2"
+	local lbl=""
+
+	if [ -r "$node/label" ]; then
+		lbl="$(tr -d '\0\r\n' < "$node/label" 2>/dev/null)"
+	fi
+	if [ -n "$lbl" ]; then
+		printf '%s' "$lbl"
+	else
+		printf '%s' "$fallback"
+	fi
+}
+
+add_unique_port() {
+	local list="$1"
+	local port="$2"
+
+	[ -n "$port" ] || { printf '%s' "$list"; return; }
+	case " $list " in
+	*" $port "*) printf '%s' "$list" ;;
+	*) printf '%s' "${list:+$list }$port" ;;
+	esac
+}
+
+is_dsa_router_topology() {
+	case "$(board_name)" in
+	zte,zx279133-sr1010|zte,zx279133-sr1010-max) return 0 ;;
+	esac
+	[ -e "$NPPT_DT/zte,direct-multi-port" ] && return 1
+	dt_node_enabled "$NPPT_DT/ethernet-lan-cpu" && return 0
+	dt_node_enabled "$NPPT_DT/lan-conduit" && return 0
+	return 1
+}
+
+discover_dsa_lan_ports() {
+	local ports="" sw_ports="" idx def p
+
+	for cand in \
+		"$NPPT_DT/switch/ports" \
+		"$NPPT_DT/switch/ethernet-ports" \
+		/proc/device-tree/soc/mdio@*/switch@*/ports \
+		/proc/device-tree/soc/mdio@*/switch@*/ethernet-ports; do
+		if [ -d "$cand" ]; then
+			sw_ports="$cand"
+			break
+		fi
+	done
+
+	for pair in "4:lan1" "5:lan2" "6:lan3" "7:lan4"; do
+		idx="${pair%%:*}"
+		def="${pair#*:}"
+		if [ -n "$sw_ports" ] && dt_node_enabled "$sw_ports/port@$idx"; then
+			p="$(dt_read_label "$sw_ports/port@$idx" "$def")"
+			ports="$(add_unique_port "$ports" "$p")"
+		fi
+	done
+
+	[ -n "$ports" ] || ports="lan1 lan2 lan3 lan4"
+	printf '%s' "$ports"
+}
+
+discover_direct_ports() {
+	local ge_base="" nppt_name="" ports="" wan_port="" pair reg def p
+
+	for cand in "$NPPT_DT/ge-ports" "$NPPT_DT/sg351-ge-ports"; do
+		if dt_node_enabled "$cand"; then
+			ge_base="$cand"
+			break
+		fi
+	done
+
+	if dt_node_enabled "$NPPT_DT"; then
+		nppt_name="$(dt_read_label "$NPPT_DT" "eth0")"
+	fi
+
+	# Companion switch (ZX279201): the 2.5G user port is the kernel
+	# companion LAN netdev (`lan1`); the SoC XMAC0 conduit is the internal
+	# transport (`eth0`) and must not be bridged.  Only boards that
+	# describe a separate companion LAN port opt in.
+	if [ -e "$NPPT_DT/zte,companion-lan" ]; then
+		ports="$(add_unique_port "$ports" "lan1")"
+		nppt_name=""
+	fi
+	if [ -e "$NPPT_DT/zte,companion-fttr" ]; then
+		ports="$(add_unique_port "$ports" "fttr0")"
+		nppt_name=""
+	fi
+
+	# Keep natural lan1..lan4 ordering when XMAC (&nppt) itself is labeled lan1.
+	case "$nppt_name" in
+	wan) wan_port="$nppt_name" ;;
+	lan1) ports="$(add_unique_port "$ports" "$nppt_name")" ;;
+	esac
+
+	# Direct SMAC ports: port@3 (SMAC3) .. port@0 (SMAC0).
+	# Iterate in ascending silkscreen order when labeled, or default 3..0.
+	for pair in "3:lan1" "2:lan2" "1:lan3" "0:lan4"; do
+		reg="${pair%%:*}"
+		def="${pair#*:}"
+		if [ -n "$ge_base" ] && dt_node_enabled "$ge_base/port@$reg"; then
+			p="$(dt_read_label "$ge_base/port@$reg" "$def")"
+			if [ "$p" = "wan" ] && [ -z "$wan_port" ]; then
+				wan_port="$p"
+			else
+				ports="$(add_unique_port "$ports" "$p")"
+			fi
+		fi
+	done
+
+	if [ -n "$nppt_name" ] && [ "$nppt_name" != "wan" ] && [ "$nppt_name" != "lan1" ]; then
+		ports="$(add_unique_port "$ports" "$nppt_name")"
+	fi
+
+	# Normalize natural lan1..lan4 order if present (e.g. F7005MV3: lan1 lan2 lan3 lan4).
+	if [ -n "$ports" ]; then
+		local ordered="" tok
+		for tok in lan1 lan2 lan3 lan4; do
+			case " $ports " in
+			*" $tok "*) ordered="$(add_unique_port "$ordered" "$tok")" ;;
+			esac
+		done
+		for tok in $ports; do
+			ordered="$(add_unique_port "$ordered" "$tok")"
+		done
+		ports="$ordered"
+	else
+		ports="lan1 lan2 lan3 eth0"
+	fi
+
+	printf '%s|%s' "$wan_port" "$ports"
+}
+
 board_config_update
 
-case "$(board_name)" in
-zte,zx279133-sr1010)
-	ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "eth0"
-	;;
-*)
-	echo "Unsupported hardware. Network interfaces not initialized"
-	;;
-esac
+if is_dsa_router_topology; then
+	wan_dev="$(dt_read_label "$NPPT_DT" "eth0")"
+	lan_devs="$(discover_dsa_lan_ports)"
+	ucidef_set_interfaces_lan_wan "$lan_devs" "$wan_dev"
+else
+	result="$(discover_direct_ports)"
+	wan_dev="${result%%|*}"
+	lan_devs="${result#*|}"
+	if [ -n "$wan_dev" ]; then
+		ucidef_set_interfaces_lan_wan "$lan_devs" "$wan_dev"
+	else
+		ucidef_set_interface_lan "$lan_devs"
+	fi
+fi
 
 board_config_flush
 

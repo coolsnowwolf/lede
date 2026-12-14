@@ -1,0 +1,1169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nattsu39 <nattsu39@outlook.com>
+Date: Thu, 10 Dec 2026 17:20:00 +0800
+Subject: [PATCH] crypto: zte: optimize zx279133-ipsec kTLS fragmented SG and PD0 hot path
+
+Eliminate per-record kmalloc(order=3)/kfree_sensitive(16 KiB memzero) and
+bidirectional cache flushes on real GbE kTLS fragmented scatterlists:
+1. Coalesce physically & virtually contiguous multi-entry SG runs in
+   zx_sg_contiguous_ptr() (e.g. kTLS sk_msg_alloc frags and contiguous
+   zerocopy_from_iter() pages).
+2. Add a pre-allocated PD0 split DMA bounce pool (128 x 20 KiB WC src +
+   cached dst, gracefully scaling down on low-RAM boards) and half-ZC
+   dual-DMA fast paths when dst is strictly cache-line aligned (avoiding
+   non-coherent DMA_FROM_DEVICE DC CIVAC corruption on kTLS sk_page_frag
+   records packed at unaligned +5/+16406 offsets) or src is contiguous.
+   Skip redundant pre-DMA invalidation on never-dirtied bpool_dst buffers.
+3. Stage PD0 WC descriptors lock-free outside priv->ring_lock, remove
+   redundant 128B slot memset under ring_lock, and bypass 1Q-Mux locking
+   on PD0 completion drain after boot probe whenever no /dev/zx279133-sec
+   or /dev/crypto file descriptors are open.
+4. Expose per-path GCM DMA counters and bounce-pool stats in debugfs.
+
+Signed-off-by: Nattsu39 <nattsu39@outlook.com>
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/crypto/zte/zx279133-ipsec.c
++++ b/drivers/crypto/zte/zx279133-ipsec.c
+@@ -221,6 +221,16 @@
+ #define ZX_RING_ALIGN_MASK		0x07ffffU
+ #define ZX_MAX_PKT_LEN			ZX_SEC_MAX_DATA_LEN
+ 
++/* Pre-allocated split DMA bounce pool (WC src + cached dst) for PD0 */
++#define ZX_BOUNCE_POOL_MAX_SLOTS	256U
++#define ZX_BOUNCE_POOL_DEF_SLOTS	128U
++#define ZX_BOUNCE_SLOT_SIZE		20480U /* 5 pages: 16 KiB TLS + tag + headroom */
++
++#define ZX_BPOOL_NONE			0U
++#define ZX_BPOOL_SRC_ONLY		1U /* WC src from pool; dst is direct dma_map */
++#define ZX_BPOOL_DST_ONLY		2U /* src is direct dma_map; cached dst from pool */
++#define ZX_BPOOL_BOTH			3U /* WC src + cached dst both from pool */
++
+ /* Hardware cipher & authentication algorithm IDs (verified in ipsec.ko) */
+ #define ZX_CIPHER_NONE			0x00
+ #define ZX_CIPHER_AES_CTR		0x11
+@@ -263,12 +273,15 @@
+ static unsigned int coal_ticks = 16;
+ static unsigned int sec_spin_us = 15;
+ static unsigned int sec_arena_kb = 1024;
++static unsigned int bounce_slots = ZX_BOUNCE_POOL_DEF_SLOTS;
+ static bool force_mux_pd0;
+ 
+ module_param_named(spin_us, sec_spin_us, uint, 0644);
+ MODULE_PARM_DESC(spin_us, "PD1 (/dev/zx279133-sec & /dev/crypto) adaptive spin-poll window in us (default: 15)");
+ module_param(sec_arena_kb, uint, 0644);
+ MODULE_PARM_DESC(sec_arena_kb, "Default per-fd WC mmap arena size in KiB (default: 1024, range: 64..4096)");
++module_param(bounce_slots, uint, 0444);
++MODULE_PARM_DESC(bounce_slots, "Pre-allocated PD0 split DMA bounce pool slots of 20 KiB each (default: 128, 0 to disable, range: 16..256)");
+ module_param(force_mux_pd0, bool, 0444);
+ MODULE_PARM_DESC(force_mux_pd0, "Force userspace /dev/crypto & /dev/zx279133-sec onto shared PD0 1Q-Mux at boot (default: false)");
+ 
+@@ -348,6 +361,8 @@
+ 	bool in_use;
+ 	bool dual_dma;
+ 	bool copy_aad_only;
++	u8 bpool_flags;
++	u16 bpool_idx;
+ 	enum zx_req_kind kind;
+ 	enum zx_stat_id stat_id;
+ 	u8 dir;
+@@ -482,6 +497,19 @@
+ 	struct zx_slot_state drain_st[ZX_DRAIN_BATCH];
+ 	int drain_err[ZX_DRAIN_BATCH];
+ 
++	/* Pre-allocated PD0 split DMA bounce pool (WC src + cached dst) */
++	spinlock_t bpool_lock;
++	u8 *bpool_src_cpu;
++	dma_addr_t bpool_src_dma;
++	size_t bpool_src_bytes;
++	u8 **bpool_dst_cpu;
++	dma_addr_t *bpool_dst_dma;
++	u16 *bpool_free_ring;
++	u32 bpool_free_head;
++	u32 bpool_free_tail;
++	u32 bpool_free_count;
++	u32 bpool_total_slots;
++
+ 	/* Userspace /dev/zx279133-sec queue state (PD1..PD3 dedicated or PD0 mux) */
+ 	spinlock_t pd1_lock;
+ 	spinlock_t pd1_sess_lock;
+@@ -562,6 +590,13 @@
+ 	atomic64_t cdev_bytes;
+ 	atomic64_t cdev_errors;
+ 	atomic64_t trng_bytes;
++	atomic64_t gcm_zc_full;
++	atomic64_t gcm_zc_inplace;
++	atomic64_t gcm_zc_dual;
++	atomic64_t gcm_half_dst_zc;
++	atomic64_t gcm_half_src_zc;
++	atomic64_t gcm_pool_bounce;
++	atomic64_t gcm_kmalloc_bounce;
+ 	struct zx_alg_stats stats[ZX_STAT_MAX];
+ };
+ 
+@@ -1033,13 +1068,49 @@
+ static void *zx_sg_contiguous_ptr(struct scatterlist *sg, unsigned int offset,
+ 				  unsigned int len)
+ {
++	u8 *start_va, *expected_va;
++	phys_addr_t expected_pa;
++	unsigned int first_avail, rem;
++
++	if (unlikely(!len))
++		return NULL;
++
+ 	while (sg && offset >= sg->length) {
+ 		offset -= sg->length;
+ 		sg = sg_next(sg);
+ 	}
+-	if (!sg || sg->length - offset < len || PageHighMem(sg_page(sg)))
++	if (!sg || PageHighMem(sg_page(sg)))
+ 		return NULL;
+-	return (u8 *)sg_virt(sg) + offset;
++
++	start_va = (u8 *)sg_virt(sg) + offset;
++	first_avail = sg->length - offset;
++	if (likely(first_avail >= len))
++		return start_va;
++
++	/*
++	 * Detect multi-entry physically & virtually contiguous SG runs (such
++	 * as kTLS sk_msg_alloc order-3 page frags or contiguous pages returned
++	 * by zerocopy_from_iter()).
++	 */
++	rem = len - first_avail;
++	expected_va = start_va + first_avail;
++	expected_pa = sg_phys(sg) + sg->length;
++	sg = sg_next(sg);
++
++	while (rem > 0) {
++		if (!sg || PageHighMem(sg_page(sg)))
++			return NULL;
++		if ((u8 *)sg_virt(sg) != expected_va ||
++		    sg_phys(sg) != expected_pa)
++			return NULL;
++		if (sg->length >= rem)
++			return start_va;
++		rem -= sg->length;
++		expected_va += sg->length;
++		expected_pa += sg->length;
++		sg = sg_next(sg);
++	}
++	return start_va;
+ }
+ 
+ static inline bool zx_can_zerocopy_buf(const struct zx279133_ipsec_dev *priv,
+@@ -1060,6 +1131,33 @@
+ 	return false;
+ }
+ 
++/*
++ * Non-coherent DMA_FROM_DEVICE writes into a caller-owned destination buffer
++ * MUST be cache-line aligned at both start and end. Otherwise dma_unmap_single
++ * runs DC CIVAC on shared partial boundary lines (e.g. kTLS sk_page_frag
++ * packing consecutive encrypted records at +5 / +16406) and clobbers in-flight
++ * GCM tags or adjacent record headers.
++ */
++static inline bool zx_can_zerocopy_dst_hw(const struct zx279133_ipsec_dev *priv,
++					  const void *va, unsigned int span,
++					  const void *hw_ptr)
++{
++	unsigned int align;
++
++	if (!va || !hw_ptr || !span)
++		return false;
++	align = dma_get_cache_alignment();
++	return IS_ALIGNED((unsigned long)va, align) &&
++	       IS_ALIGNED(span, align) &&
++	       (IS_ALIGNED((unsigned long)hw_ptr, 16U) || priv->hw_unaligned_dma_ok);
++}
++
++static inline bool zx_can_zerocopy_dst(const struct zx279133_ipsec_dev *priv,
++				       const void *va, unsigned int span)
++{
++	return zx_can_zerocopy_dst_hw(priv, va, span, va);
++}
++
+ static void zx_ipsec_queue_irq_set_enabled(struct zx279133_ipsec_dev *priv,
+ 					   unsigned int q, bool en)
+ {
+@@ -1460,15 +1558,217 @@
+ 	put_unaligned_be32(hw->dst_phys, khb + 0x38);
+ }
+ 
++static inline bool zx_pd0_mux_active(const struct zx279133_ipsec_dev *priv)
++{
++	return unlikely(priv->sec_mux_pd0 &&
++			(!READ_ONCE(priv->algs_registered) ||
++			 atomic_read(&priv->pd1_open_files) > 0 ||
++			 atomic_read(&priv->cdev_open_files) > 0 ||
++			 READ_ONCE(priv->pd0_mux_count) > 0));
++}
++
++static void zx_bpool_destroy(struct zx279133_ipsec_dev *priv)
++{
++	u32 i, n = priv->bpool_total_slots;
++
++	priv->bpool_total_slots = 0;
++	priv->bpool_free_count = 0;
++	priv->bpool_free_head = 0;
++	priv->bpool_free_tail = 0;
++
++	if (priv->bpool_dst_cpu) {
++		for (i = 0; i < n; i++) {
++			if (priv->bpool_dst_cpu[i]) {
++				if (priv->bpool_dst_dma &&
++				    priv->bpool_dst_dma[i] &&
++				    !dma_mapping_error(priv->dev,
++						       priv->bpool_dst_dma[i]))
++					dma_unmap_single(priv->dev,
++							 priv->bpool_dst_dma[i],
++							 ZX_BOUNCE_SLOT_SIZE,
++							 DMA_FROM_DEVICE);
++				memzero_explicit(priv->bpool_dst_cpu[i],
++						 ZX_BOUNCE_SLOT_SIZE);
++				free_pages_exact(priv->bpool_dst_cpu[i],
++						 ZX_BOUNCE_SLOT_SIZE);
++			}
++		}
++		kfree(priv->bpool_dst_cpu);
++		priv->bpool_dst_cpu = NULL;
++	}
++	kfree(priv->bpool_dst_dma);
++	priv->bpool_dst_dma = NULL;
++	kfree(priv->bpool_free_ring);
++	priv->bpool_free_ring = NULL;
++
++	if (priv->bpool_src_cpu) {
++		memzero_explicit(priv->bpool_src_cpu, priv->bpool_src_bytes);
++		dma_free_wc(priv->dev, priv->bpool_src_bytes,
++			    priv->bpool_src_cpu, priv->bpool_src_dma);
++		priv->bpool_src_cpu = NULL;
++		priv->bpool_src_dma = 0;
++		priv->bpool_src_bytes = 0;
++	}
++}
++
++static void zx_bpool_init(struct zx279133_ipsec_dev *priv)
++{
++	unsigned int want = READ_ONCE(bounce_slots);
++	unsigned int n, i, built = 0;
++
++	if (!want || !priv->gcm_dual_dma_ok)
++		return;
++
++	want = clamp_val(want, 16U, ZX_BOUNCE_POOL_MAX_SLOTS);
++
++	for (n = want; n >= 16U; n >>= 1) {
++		size_t bytes = (size_t)n * ZX_BOUNCE_SLOT_SIZE;
++		dma_addr_t dma = 0;
++		void *cpu = dma_alloc_wc(priv->dev, bytes, &dma,
++					 GFP_KERNEL | __GFP_NOWARN);
++
++		if (!cpu)
++			continue;
++		if (upper_32_bits(dma) || upper_32_bits(dma + bytes - 1U)) {
++			dma_free_wc(priv->dev, bytes, cpu, dma);
++			continue;
++		}
++		priv->bpool_src_cpu = cpu;
++		priv->bpool_src_dma = dma;
++		priv->bpool_src_bytes = bytes;
++		break;
++	}
++	if (!priv->bpool_src_cpu) {
++		dev_warn(priv->dev,
++			 "PD0 bounce pool disabled (WC alloc unavailable)\n");
++		return;
++	}
++
++	priv->bpool_dst_cpu = kcalloc(n, sizeof(*priv->bpool_dst_cpu),
++				      GFP_KERNEL);
++	priv->bpool_dst_dma = kcalloc(n, sizeof(*priv->bpool_dst_dma),
++				      GFP_KERNEL);
++	priv->bpool_free_ring = kcalloc(n, sizeof(*priv->bpool_free_ring),
++					GFP_KERNEL);
++	if (!priv->bpool_dst_cpu || !priv->bpool_dst_dma ||
++	    !priv->bpool_free_ring) {
++		zx_bpool_destroy(priv);
++		return;
++	}
++
++	for (i = 0; i < n; i++) {
++		u8 *buf = alloc_pages_exact(ZX_BOUNCE_SLOT_SIZE,
++					    GFP_KERNEL | __GFP_NOWARN);
++		dma_addr_t d;
++
++		if (!buf)
++			break;
++		d = dma_map_single(priv->dev, buf, ZX_BOUNCE_SLOT_SIZE,
++				   DMA_FROM_DEVICE);
++		if (dma_mapping_error(priv->dev, d) ||
++		    upper_32_bits(d) ||
++		    upper_32_bits(d + ZX_BOUNCE_SLOT_SIZE - 1U)) {
++			if (!dma_mapping_error(priv->dev, d))
++				dma_unmap_single(priv->dev, d,
++						 ZX_BOUNCE_SLOT_SIZE,
++						 DMA_FROM_DEVICE);
++			free_pages_exact(buf, ZX_BOUNCE_SLOT_SIZE);
++			break;
++		}
++		priv->bpool_dst_cpu[i] = buf;
++		priv->bpool_dst_dma[i] = d;
++		priv->bpool_free_ring[i] = (u16)i;
++		built++;
++	}
++
++	if (built < 16U) {
++		priv->bpool_total_slots = built;
++		zx_bpool_destroy(priv);
++		return;
++	}
++
++	priv->bpool_total_slots = built;
++	priv->bpool_free_count = built;
++	priv->bpool_free_head = 0;
++	priv->bpool_free_tail = 0;
++	dev_info(priv->dev,
++		 "PD0 split DMA bounce pool ready (%u x %u KiB WC-src + cached-dst)\n",
++		 built, ZX_BOUNCE_SLOT_SIZE >> 10);
++}
++
++static int zx_bpool_alloc(struct zx279133_ipsec_dev *priv)
++{
++	unsigned long flags;
++	u16 idx;
++
++	if (unlikely(!priv->bpool_total_slots))
++		return -ENOSPC;
++
++	spin_lock_irqsave(&priv->bpool_lock, flags);
++	if (unlikely(!priv->bpool_free_count)) {
++		spin_unlock_irqrestore(&priv->bpool_lock, flags);
++		return -ENOSPC;
++	}
++	idx = priv->bpool_free_ring[priv->bpool_free_head];
++	priv->bpool_free_head++;
++	if (priv->bpool_free_head >= priv->bpool_total_slots)
++		priv->bpool_free_head = 0;
++	priv->bpool_free_count--;
++	spin_unlock_irqrestore(&priv->bpool_lock, flags);
++	return (int)idx;
++}
++
++static void zx_bpool_free(struct zx279133_ipsec_dev *priv, u16 idx)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&priv->bpool_lock, flags);
++	if (WARN_ON_ONCE(idx >= priv->bpool_total_slots ||
++			 priv->bpool_free_count >= priv->bpool_total_slots)) {
++		spin_unlock_irqrestore(&priv->bpool_lock, flags);
++		return;
++	}
++	priv->bpool_free_ring[priv->bpool_free_tail] = idx;
++	priv->bpool_free_tail++;
++	if (priv->bpool_free_tail >= priv->bpool_total_slots)
++		priv->bpool_free_tail = 0;
++	priv->bpool_free_count++;
++	spin_unlock_irqrestore(&priv->bpool_lock, flags);
++}
++
++static void zx_bpool_free_batch(struct zx279133_ipsec_dev *priv,
++				const u16 *ids, u32 cnt)
++{
++	unsigned long flags;
++	u32 i;
++
++	if (!cnt)
++		return;
++
++	spin_lock_irqsave(&priv->bpool_lock, flags);
++	for (i = 0; i < cnt; i++) {
++		u16 idx = ids[i];
++
++		if (WARN_ON_ONCE(idx >= priv->bpool_total_slots ||
++				 priv->bpool_free_count >= priv->bpool_total_slots))
++			continue;
++		priv->bpool_free_ring[priv->bpool_free_tail] = idx;
++		priv->bpool_free_tail++;
++		if (priv->bpool_free_tail >= priv->bpool_total_slots)
++			priv->bpool_free_tail = 0;
++		priv->bpool_free_count++;
++	}
++	spin_unlock_irqrestore(&priv->bpool_lock, flags);
++}
++
+ /*
+- * Queue 0 (PD0) submission: write key span into ctxStatic (plus optional inline
+- * AAD at +192), optional 16B IV into ctxDynamic, 128B [PD|KHB] into WC ring,
+- * push pd_phys into Queue 0 FIFO, and ring Queue 0 doorbell.
+- * Caller holds priv->ring_lock.
++ * Stage key span into ctxStatic (plus optional inline AAD at +192), optional
++ * 16B IV into ctxDynamic, and 128B [PD|KHB] into the WC ring for an already
++ * reserved PD0 slot_idx. Safe to run lock-free across CPUs before FIFO push.
+  */
+-static int zx_ipsec_submit_locked(struct zx279133_ipsec_dev *priv,
+-				  u16 slot_idx,
+-				  const struct zx_hw_desc_req *hw)
++static u32 zx_ipsec_stage_desc(struct zx279133_ipsec_dev *priv,
++			       u16 slot_idx,
++			       const struct zx_hw_desc_req *hw)
+ {
+ 	void __iomem *desc_io = priv->ring_virt + (u32)slot_idx * ZX_DESC_STRIDE;
+ 	void __iomem *cstat_io = priv->ring_virt + ZX_CTX_STATIC_OFFSET +
+@@ -1482,19 +1782,9 @@
+ 			(u32)slot_idx * ZX_CTX_DYNAMIC_SIZE;
+ 	u32 key_total = (u32)hw->cipher_key_len + (u32)hw->auth_key_len;
+ 	u32 src_phys = hw->src_phys;
+-	u32 max_depth = zx_pd0_max_inflight(priv);
+-	u32 hw_depth = hw->dir ? priv->inflight_dec : priv->inflight_enc;
+ 	u8 desc[ZX_DESC_STRIDE];
+ 	u8 cstat[ZX_CTX_KEY_MAX];
+ 
+-	if (unlikely(key_total > ZX_CTX_KEY_MAX ||
+-		     hw->inline_aad_len > ZX_CTX_AAD_MAX ||
+-		     hw->iv_len > AES_BLOCK_SIZE))
+-		return -EINVAL;
+-
+-	if (unlikely(hw_depth >= max_depth))
+-		return -EBUSY;
+-
+ 	if (!hw->auth_key_len && hw->cipher_key &&
+ 	    (hw->cipher_key_len == 16U || hw->cipher_key_len == 32U)) {
+ 		memcpy_toio(cstat_io, hw->cipher_key, hw->cipher_key_len);
+@@ -1535,23 +1825,45 @@
+ 	zx_format_pd_khb(desc, pd_phys, cstat_phys, cdyn_phys, src_phys, hw);
+ 	memcpy_toio(desc_io, desc, sizeof(desc));
+ 
++	/* Flush WC descriptor ring & WC bounce-pool writes before FIFO push */
+ 	wmb();
++	return pd_phys;
++}
+ 
+-	if (unlikely(priv->sec_mux_pd0))
+-		spin_lock(&priv->fifo0_lock);
++/*
++ * Queue 0 (PD0) submission for boot-time KAT callers holding priv->ring_lock.
++ */
++static int zx_ipsec_submit_locked(struct zx279133_ipsec_dev *priv,
++				  u16 slot_idx,
++				  const struct zx_hw_desc_req *hw)
++{
++	u32 key_total = (u32)hw->cipher_key_len + (u32)hw->auth_key_len;
++	u32 max_depth = zx_pd0_max_inflight(priv);
++	u32 hw_depth = hw->dir ? priv->inflight_dec : priv->inflight_enc;
++	u32 pd_phys;
++
++	if (unlikely(key_total > ZX_CTX_KEY_MAX ||
++		     hw->inline_aad_len > ZX_CTX_AAD_MAX ||
++		     hw->iv_len > AES_BLOCK_SIZE))
++		return -EINVAL;
++
++	if (unlikely(hw_depth >= max_depth))
++		return -EBUSY;
++
++	pd_phys = zx_ipsec_stage_desc(priv, slot_idx, hw);
++
++	spin_lock(&priv->fifo0_lock);
+ 	if (hw->dir == 0) {
+ 		priv->inflight_enc++;
+ 		writel_relaxed(pd_phys, priv->fifo_base + ZX_FIFO_PUSH_ENC(0));
+-		wmb();
+ 		writel_relaxed(1U, priv->ctrl_base + ZX_CTRL_DB_ENC(0));
+ 	} else {
+ 		priv->inflight_dec++;
+ 		writel_relaxed(pd_phys, priv->fifo_base + ZX_FIFO_PUSH_DEC(0));
+-		wmb();
+ 		writel_relaxed(1U, priv->ctrl_base + ZX_CTRL_DB_DEC(0));
+ 	}
+-	if (unlikely(priv->sec_mux_pd0))
+-		spin_unlock(&priv->fifo0_lock);
++	wmb();
++	spin_unlock(&priv->fifo0_lock);
+ 
+ 	return 0;
+ }
+@@ -1592,9 +1904,38 @@
+ 		kfree(buf);
+ }
+ 
++static inline void zx_release_slot_buf(struct zx279133_ipsec_dev *priv,
++				       const struct zx_slot_state *st,
++				       bool sensitive)
++{
++	if (st->bpool_flags != ZX_BPOOL_NONE)
++		zx_bpool_free(priv, st->bpool_idx);
++	else
++		zx_free_bounce_buf(st->bounce_buf, sensitive);
++}
++
+ static void zx_unmap_slot_dma(struct zx279133_ipsec_dev *priv,
+ 			      const struct zx_slot_state *st)
+ {
++	switch (st->bpool_flags) {
++	case ZX_BPOOL_SRC_ONLY:
++		dma_unmap_single(priv->dev, st->dma_dst, st->dma_dst_len,
++				 DMA_FROM_DEVICE);
++		return;
++	case ZX_BPOOL_DST_ONLY:
++		dma_unmap_single(priv->dev, st->dma_src, st->dma_src_len,
++				 DMA_TO_DEVICE);
++		dma_sync_single_for_cpu(priv->dev, st->dma_dst, st->dma_dst_len,
++					DMA_FROM_DEVICE);
++		return;
++	case ZX_BPOOL_BOTH:
++		dma_sync_single_for_cpu(priv->dev, st->dma_dst, st->dma_dst_len,
++					DMA_FROM_DEVICE);
++		return;
++	default:
++		break;
++	}
++
+ 	if (st->dual_dma) {
+ 		dma_unmap_single(priv->dev, st->dma_src, st->dma_src_len,
+ 				 DMA_TO_DEVICE);
+@@ -1610,39 +1951,75 @@
+ 				const struct zx_slot_state *prep,
+ 				const struct zx_hw_desc_req *hw)
+ {
++	u32 key_total = (u32)hw->cipher_key_len + (u32)hw->auth_key_len;
++	u32 max_depth, hw_depth, pd_phys;
+ 	unsigned long flags;
+ 	u16 slot_idx;
+ 	int ret;
+ 
++	if (unlikely(key_total > ZX_CTX_KEY_MAX ||
++		     hw->inline_aad_len > ZX_CTX_AAD_MAX ||
++		     hw->iv_len > AES_BLOCK_SIZE)) {
++		zx_unmap_slot_dma(priv, prep);
++		zx_release_slot_buf(priv, prep, true);
++		return -EINVAL;
++	}
++
+ 	if (unlikely(!down_read_trylock(&priv->hw_reset_sem))) {
+ 		zx_unmap_slot_dma(priv, prep);
+-		zx_free_bounce_buf(prep->bounce_buf, true);
++		zx_release_slot_buf(priv, prep, true);
+ 		return -EBUSY;
+ 	}
+ 
+ 	spin_lock_irqsave(&priv->ring_lock, flags);
+-	ret = zx_slot_alloc_locked(priv, &slot_idx);
+-	if (!ret) {
+-		priv->slots[slot_idx] = *prep;
+-		priv->slots[slot_idx].in_use = true;
+-		ret = zx_ipsec_submit_locked(priv, slot_idx, hw);
+-		if (ret) {
+-			memset(&priv->slots[slot_idx], 0,
+-			       sizeof(priv->slots[slot_idx]));
+-			zx_slot_free_locked(priv, slot_idx, hw->dir);
++	max_depth = zx_pd0_max_inflight(priv);
++	hw_depth = hw->dir ? priv->inflight_dec : priv->inflight_enc;
++	if (unlikely(hw_depth >= max_depth)) {
++		ret = -EBUSY;
++	} else {
++		ret = zx_slot_alloc_locked(priv, &slot_idx);
++		if (!ret) {
++			priv->slots[slot_idx] = *prep;
++			priv->slots[slot_idx].in_use = true;
++			if (hw->dir == 0)
++				priv->inflight_enc++;
++			else
++				priv->inflight_dec++;
+ 		}
+ 	}
+ 	spin_unlock_irqrestore(&priv->ring_lock, flags);
+-	up_read(&priv->hw_reset_sem);
+ 
+-	if (ret) {
+-		if (ret == -EBUSY)
++	if (unlikely(ret)) {
++		if (ret == -EBUSY) {
++			u32 done_off = hw->dir ? ZX_CTRL_DONE_DEC(0) :
++						 ZX_CTRL_DONE_ENC(0);
++
++			if (readl_relaxed(priv->ctrl_base + done_off) ||
++			    READ_ONCE(priv->pd0_mux_count) > 0)
++				tasklet_schedule(&priv->done_tasklet);
+ 			atomic64_inc(&priv->ring_full_cnt);
++		}
++		up_read(&priv->hw_reset_sem);
+ 		zx_unmap_slot_dma(priv, prep);
+-		zx_free_bounce_buf(prep->bounce_buf, true);
++		zx_release_slot_buf(priv, prep, true);
+ 		return ret;
+ 	}
+ 
++	/* Stage descriptor & WC ring writes lock-free outside ring_lock */
++	pd_phys = zx_ipsec_stage_desc(priv, slot_idx, hw);
++
++	spin_lock_irqsave(&priv->fifo0_lock, flags);
++	if (hw->dir == 0) {
++		writel_relaxed(pd_phys, priv->fifo_base + ZX_FIFO_PUSH_ENC(0));
++		writel_relaxed(1U, priv->ctrl_base + ZX_CTRL_DB_ENC(0));
++	} else {
++		writel_relaxed(pd_phys, priv->fifo_base + ZX_FIFO_PUSH_DEC(0));
++		writel_relaxed(1U, priv->ctrl_base + ZX_CTRL_DB_DEC(0));
++	}
++	wmb();
++	spin_unlock_irqrestore(&priv->fifo0_lock, flags);
++	up_read(&priv->hw_reset_sem);
++
+ 	if (prep->stat_id < ZX_STAT_MAX)
+ 		atomic64_inc(&priv->stats[prep->stat_id].enqueued);
+ 	return -EINPROGRESS;
+@@ -1660,8 +2037,33 @@
+ 	return -EIO;
+ }
+ 
+-static void zx_complete_one_slot(struct zx279133_ipsec_dev *priv,
+-				 struct zx_slot_state *st, int hw_err)
++struct zx_pd0_batch_acct {
++	u16 bpool_ids[ZX_DRAIN_BATCH];
++	u32 bpool_cnt;
++	u32 completed[ZX_STAT_MAX];
++	u32 errors[ZX_STAT_MAX];
++	u64 bytes[ZX_STAT_MAX];
++	u32 active_mask;
++};
++
++static inline void zx_release_slot_buf_batched(struct zx279133_ipsec_dev *priv,
++					       const struct zx_slot_state *st,
++					       bool sensitive,
++					       struct zx_pd0_batch_acct *acct)
++{
++	if (st->bpool_flags != ZX_BPOOL_NONE) {
++		if (likely(acct && acct->bpool_cnt < ZX_DRAIN_BATCH))
++			acct->bpool_ids[acct->bpool_cnt++] = st->bpool_idx;
++		else
++			zx_bpool_free(priv, st->bpool_idx);
++	} else {
++		zx_free_bounce_buf(st->bounce_buf, sensitive);
++	}
++}
++
++static void zx_complete_one_slot_ext(struct zx279133_ipsec_dev *priv,
++				     struct zx_slot_state *st, int hw_err,
++				     struct zx_pd0_batch_acct *acct)
+ {
+ 	int err = hw_err;
+ 	bool sensitive = (err != 0 || st->dir == 1 ||
+@@ -1723,9 +2125,18 @@
+ 
+ 		if (!err) {
+ 			if (st->bounce_buf) {
+-				if (req->src != req->dst && req->assoclen)
+-					memcpy_sglist(req->dst, req->src,
+-						      req->assoclen);
++				if (req->src != req->dst && req->assoclen) {
++					void *sa = zx_sg_contiguous_ptr(req->src,
++									0,
++									req->assoclen);
++					void *da = zx_sg_contiguous_ptr(req->dst,
++									0,
++									req->assoclen);
++
++					if (!sa || sa != da)
++						memcpy_sglist(req->dst, req->src,
++							      req->assoclen);
++				}
+ 				if (st->copy_len)
+ 					memcpy_to_sglist(req->dst, req->assoclen,
+ 							 (u8 *)st->bounce_buf + st->assoclen,
+@@ -1741,7 +2152,7 @@
+ 						      req->assoclen);
+ 			}
+ 		}
+-		zx_free_bounce_buf(st->bounce_buf, sensitive);
++		zx_release_slot_buf_batched(priv, st, sensitive, acct);
+ 		aead_request_complete(req, err);
+ 		break;
+ 	}
+@@ -1763,20 +2174,34 @@
+ 		break;
+ 	}
+ 	default:
+-		zx_free_bounce_buf(st->bounce_buf, true);
++		zx_release_slot_buf_batched(priv, st, true, acct);
+ 		break;
+ 	}
+ 
+ 	if (st->stat_id < ZX_STAT_MAX) {
+-		if (err)
++		if (likely(acct)) {
++			acct->active_mask |= BIT(st->stat_id);
++			if (err) {
++				acct->errors[st->stat_id]++;
++			} else {
++				acct->completed[st->stat_id]++;
++				acct->bytes[st->stat_id] += st->copy_len;
++			}
++		} else if (err) {
+ 			atomic64_inc(&priv->stats[st->stat_id].errors);
+-		else {
++		} else {
+ 			atomic64_inc(&priv->stats[st->stat_id].completed);
+ 			atomic64_add(st->copy_len, &priv->stats[st->stat_id].bytes);
+ 		}
+ 	}
+ }
+ 
++static void zx_complete_one_slot(struct zx279133_ipsec_dev *priv,
++				 struct zx_slot_state *st, int hw_err)
++{
++	zx_complete_one_slot_ext(priv, st, hw_err, NULL);
++}
++
+ static void zx_ipsec_reclaim_pd0_slots(struct zx279133_ipsec_dev *priv,
+ 				       int abort_err)
+ {
+@@ -1920,17 +2345,39 @@
+ 				continue;
+ 			priv->drain_st[claimed] = priv->slots[idx];
+ 			priv->drain_err[claimed] = raw_err[i];
+-			memset(&priv->slots[idx], 0,
+-			       sizeof(priv->slots[idx]));
++			priv->slots[idx].kat_done = NULL;
+ 			zx_slot_free_locked(priv, idx, dir);
+ 			claimed++;
+ 		}
+ 	}
+ 	spin_unlock_irqrestore(&priv->ring_lock, flags);
+ 
+-	for (i = 0; i < claimed; i++)
+-		zx_complete_one_slot(priv, &priv->drain_st[i],
+-				     priv->drain_err[i]);
++	if (likely(claimed)) {
++		struct zx_pd0_batch_acct acct = {};
++		u32 mask;
++
++		for (i = 0; i < claimed; i++)
++			zx_complete_one_slot_ext(priv, &priv->drain_st[i],
++						 priv->drain_err[i], &acct);
++		if (acct.bpool_cnt)
++			zx_bpool_free_batch(priv, acct.bpool_ids,
++					    acct.bpool_cnt);
++		mask = acct.active_mask;
++		while (mask) {
++			unsigned int sid = __ffs(mask);
++
++			mask &= ~BIT(sid);
++			if (acct.completed[sid])
++				atomic64_add(acct.completed[sid],
++					     &priv->stats[sid].completed);
++			if (acct.bytes[sid])
++				atomic64_add(acct.bytes[sid],
++					     &priv->stats[sid].bytes);
++			if (acct.errors[sid])
++				atomic64_add(acct.errors[sid],
++					     &priv->stats[sid].errors);
++		}
++	}
+ }
+ 
+ static void zx_pd1_complete_one_locked(struct zx279133_ipsec_dev *priv,
+@@ -2027,7 +2474,7 @@
+ 	u32 done_off = dir ? ZX_CTRL_DONE_DEC(0) : ZX_CTRL_DONE_ENC(0);
+ 	u32 rem = count;
+ 
+-	if (likely(!priv->sec_mux_pd0)) {
++	if (likely(!zx_pd0_mux_active(priv))) {
+ 		while (rem > 0) {
+ 			u32 batch = min_t(u32, rem, ZX_DRAIN_BATCH);
+ 			u16 raw_idx[ZX_DRAIN_BATCH];
+@@ -2049,6 +2496,8 @@
+ 					continue;
+ 				raw_idx[valid++] = idx;
+ 			}
++			if (batch)
++				(void)readl(priv->ctrl_base + done_off);
+ 			zx_pd0_complete_hw_slots(priv, dir, raw_idx, valid);
+ 		}
+ 		return;
+@@ -2111,7 +2560,7 @@
+ 	for (;;) {
+ 		u32 done_dec, done_enc;
+ 
+-		if (unlikely(priv->sec_mux_pd0))
++		if (unlikely(zx_pd0_mux_active(priv)))
+ 			zx_drain_pd0_mux_ring(priv);
+ 
+ 		done_dec = readl(priv->ctrl_base + ZX_CTRL_DONE_DEC(0));
+@@ -2533,7 +2982,7 @@
+ 		 src_va : zx_sg_contiguous_ptr(req->dst, 0, len);
+ 
+ 	if (zx_can_zerocopy_buf(priv, src_va, len, src_va) &&
+-	    zx_can_zerocopy_buf(priv, dst_va, len, dst_va)) {
++	    zx_can_zerocopy_dst_hw(priv, dst_va, len, dst_va)) {
+ 		uintptr_t s_addr = (uintptr_t)src_va;
+ 		uintptr_t d_addr = (uintptr_t)dst_va;
+ 
+@@ -2865,8 +3314,8 @@
+ 	zc_va = (req->src == req->dst) ?
+ 		zx_sg_contiguous_ptr(req->src, 0, total_span) : NULL;
+ 
+-	if (zx_can_zerocopy_buf(priv, zc_va, total_span,
+-				zc_va ? (u8 *)zc_va + assoclen : NULL)) {
++	if (zx_can_zerocopy_dst_hw(priv, zc_va, total_span,
++				   zc_va ? (const u8 *)zc_va + assoclen : NULL)) {
+ 		prep.dma_src_len = total_span;
+ 		prep.dma_src_dir = DMA_BIDIRECTIONAL;
+ 		prep.dma_src = dma_map_single(priv->dev, zc_va,
+@@ -3081,7 +3530,7 @@
+ 			}
+ 		}
+ 
+-		if (zx_can_zerocopy_buf(priv, pay_va, pay_span, pay_va)) {
++		if (zx_can_zerocopy_dst_hw(priv, pay_va, pay_span, pay_va)) {
+ 			prep.dma_src_len = pay_span;
+ 			prep.dma_src_dir = DMA_BIDIRECTIONAL;
+ 			prep.dma_src = dma_map_single(priv->dev, pay_va,
+@@ -3404,8 +3853,8 @@
+ 		prep.assoclen = 0;
+ 
+ 		if (full_va &&
+-		    zx_can_zerocopy_buf(priv, full_va, total_span,
+-					(u8 *)full_va + sg_pay_off)) {
++		    zx_can_zerocopy_dst_hw(priv, full_va, total_span,
++					   (const u8 *)full_va + sg_pay_off)) {
+ 			pay_buf_off = sg_pay_off;
+ 			prep.dma_src_len = total_span;
+ 			prep.dma_src_dir = DMA_BIDIRECTIONAL;
+@@ -3417,14 +3866,19 @@
+ 				return -ENOMEM;
+ 			}
+ 			prep.dma_dst = prep.dma_src;
++			atomic64_inc(&priv->gcm_zc_full);
+ 			zc_mapped = true;
+ 		} else if (req->src == req->dst) {
+ 			void *pay_va = zx_sg_contiguous_ptr(req->src,
+ 							    sg_pay_off,
+ 							    pay_span);
++			void *src_pay_va = pay_va ?:
++					   zx_sg_contiguous_ptr(req->src,
++								sg_pay_off,
++								pay_in_len);
+ 
+-			if (zx_can_zerocopy_buf(priv, pay_va, pay_span,
+-						pay_va)) {
++			if (zx_can_zerocopy_dst_hw(priv, pay_va, pay_span,
++						   pay_va)) {
+ 				pay_buf_off = 0;
+ 				prep.dma_src_len = pay_span;
+ 				prep.dma_src_dir = DMA_BIDIRECTIONAL;
+@@ -3436,7 +3890,46 @@
+ 					return -ENOMEM;
+ 				}
+ 				prep.dma_dst = prep.dma_src;
++				atomic64_inc(&priv->gcm_zc_inplace);
+ 				zc_mapped = true;
++			} else if (priv->gcm_dual_dma_ok && pay_in_len > 0 &&
++				   zx_can_zerocopy_buf(priv, src_pay_va,
++						       pay_in_len,
++						       src_pay_va) &&
++				   pay_out_len <= ZX_BOUNCE_SLOT_SIZE) {
++				/*
++				 * Cacheline-safe in-place Half-ZC src promotion
++				 * (XFRM ESP & unaligned in-place kTLS RX): map
++				 * skb src read-only (DC CVAC) and DMA output to
++				 * disjoint 64B-aligned bpool_dst_dma[bidx] so
++				 * DC CIVAC never clobbers skb_shared_info.
++				 */
++				int bidx = zx_bpool_alloc(priv);
++
++				if (bidx >= 0) {
++					size_t dst_sync = ALIGN(
++						pay_out_len,
++						dma_get_cache_alignment());
++
++					prep.dma_src = dma_map_single(
++						priv->dev, src_pay_va,
++						pay_in_len, DMA_TO_DEVICE);
++					if (dma_mapping_error(priv->dev,
++							      prep.dma_src)) {
++						zx_bpool_free(priv, (u16)bidx);
++						memzero_explicit(j0, sizeof(j0));
++						return -ENOMEM;
++					}
++					pay_buf_off = 0;
++					prep.bpool_flags = ZX_BPOOL_DST_ONLY;
++					prep.bpool_idx = (u16)bidx;
++					prep.bounce_buf = priv->bpool_dst_cpu[bidx];
++					prep.dma_src_len = pay_in_len;
++					prep.dma_dst = priv->bpool_dst_dma[bidx];
++					prep.dma_dst_len = dst_sync;
++					atomic64_inc(&priv->gcm_half_src_zc);
++					zc_mapped = true;
++				}
+ 			}
+ 		} else {
+ 			void *src_pay_va = zx_sg_contiguous_ptr(req->src,
+@@ -3445,12 +3938,17 @@
+ 			void *dst_pay_va = zx_sg_contiguous_ptr(req->dst,
+ 								sg_pay_off,
+ 								pay_out_len);
++			bool src_ok = zx_can_zerocopy_buf(priv, src_pay_va,
++							  pay_in_len,
++							  src_pay_va);
++			bool dst_ok = zx_can_zerocopy_dst(priv, dst_pay_va,
++							  pay_out_len);
+ 
+ 			if (src_pay_va && src_pay_va == dst_pay_va &&
+ 			    zx_sg_contiguous_ptr(req->dst, sg_pay_off,
+ 						 pay_span) &&
+-			    zx_can_zerocopy_buf(priv, dst_pay_va, pay_span,
+-						dst_pay_va)) {
++			    zx_can_zerocopy_dst_hw(priv, dst_pay_va, pay_span,
++						   dst_pay_va)) {
+ 				pay_buf_off = 0;
+ 				prep.copy_aad_only = true;
+ 				prep.dma_src_len = pay_span;
+@@ -3464,12 +3962,9 @@
+ 					return -ENOMEM;
+ 				}
+ 				prep.dma_dst = prep.dma_src;
++				atomic64_inc(&priv->gcm_zc_inplace);
+ 				zc_mapped = true;
+-			} else if (priv->gcm_dual_dma_ok &&
+-				   zx_can_zerocopy_buf(priv, src_pay_va,
+-						       pay_in_len, src_pay_va) &&
+-				   zx_can_zerocopy_buf(priv, dst_pay_va,
+-						       pay_out_len, dst_pay_va)) {
++			} else if (priv->gcm_dual_dma_ok && src_ok && dst_ok) {
+ 				uintptr_t s_a = (uintptr_t)src_pay_va;
+ 				uintptr_t d_a = (uintptr_t)dst_pay_va;
+ 
+@@ -3500,8 +3995,117 @@
+ 						memzero_explicit(j0, sizeof(j0));
+ 						return -ENOMEM;
+ 					}
++					atomic64_inc(&priv->gcm_zc_dual);
++					zc_mapped = true;
++				}
++			} else if (priv->gcm_dual_dma_ok && !src_ok && dst_ok &&
++				   pay_in_len <= ZX_BOUNCE_SLOT_SIZE) {
++				/*
++				 * Half-ZC dst fast path (e.g. kTLS TX splice
++				 * from fragmented TCP skbs into contiguous
++				 * sk_msg_alloc order-3 page frag): stream src
++				 * into WC pool, DMA output directly to dst.
++				 */
++				int bidx = zx_bpool_alloc(priv);
++
++				if (bidx >= 0) {
++					u8 *wc_src = priv->bpool_src_cpu +
++						     (size_t)bidx * ZX_BOUNCE_SLOT_SIZE;
++
++					prep.dma_dst = dma_map_single(
++						priv->dev, dst_pay_va,
++						pay_out_len, DMA_FROM_DEVICE);
++					if (dma_mapping_error(priv->dev,
++							      prep.dma_dst)) {
++						zx_bpool_free(priv, (u16)bidx);
++						memzero_explicit(j0, sizeof(j0));
++						return -ENOMEM;
++					}
++					memcpy_from_sglist(wc_src, req->src,
++							   sg_pay_off,
++							   pay_in_len);
++					pay_buf_off = 0;
++					prep.copy_aad_only = true;
++					prep.bpool_flags = ZX_BPOOL_SRC_ONLY;
++					prep.bpool_idx = (u16)bidx;
++					prep.dma_src = priv->bpool_src_dma +
++						       (size_t)bidx * ZX_BOUNCE_SLOT_SIZE;
++					prep.dma_dst_len = pay_out_len;
++					atomic64_inc(&priv->gcm_half_dst_zc);
+ 					zc_mapped = true;
+ 				}
++			} else if (priv->gcm_dual_dma_ok && src_ok && !dst_ok &&
++				   pay_out_len <= ZX_BOUNCE_SLOT_SIZE) {
++				/*
++				 * Half-ZC src fast path (e.g. contiguous src
++				 * into multi-page fragmented dst): DMA src
++				 * directly, write output to cached dst pool.
++				 */
++				int bidx = zx_bpool_alloc(priv);
++
++				if (bidx >= 0) {
++					size_t dst_sync = ALIGN(
++						pay_out_len,
++						dma_get_cache_alignment());
++
++					prep.dma_src = dma_map_single(
++						priv->dev, src_pay_va,
++						pay_in_len, DMA_TO_DEVICE);
++					if (dma_mapping_error(priv->dev,
++							      prep.dma_src)) {
++						zx_bpool_free(priv, (u16)bidx);
++						memzero_explicit(j0, sizeof(j0));
++						return -ENOMEM;
++					}
++					/*
++					 * bpool_dst_cpu[bidx] is read-only by
++					 * CPU after boot dma_map_single(), so
++					 * it holds no dirty lines; post-DMA
++					 * dma_sync_single_for_cpu() invalidates
++					 * stale/speculative clean lines.
++					 */
++					pay_buf_off = 0;
++					prep.bpool_flags = ZX_BPOOL_DST_ONLY;
++					prep.bpool_idx = (u16)bidx;
++					prep.bounce_buf = priv->bpool_dst_cpu[bidx];
++					prep.dma_src_len = pay_in_len;
++					prep.dma_dst = priv->bpool_dst_dma[bidx];
++					prep.dma_dst_len = dst_sync;
++					atomic64_inc(&priv->gcm_half_src_zc);
++					zc_mapped = true;
++				}
++			}
++		}
++
++		if (!zc_mapped && priv->gcm_dual_dma_ok &&
++		    pay_in_len <= ZX_BOUNCE_SLOT_SIZE &&
++		    pay_out_len <= ZX_BOUNCE_SLOT_SIZE) {
++			int bidx = zx_bpool_alloc(priv);
++
++			if (bidx >= 0) {
++				u8 *wc_src = priv->bpool_src_cpu +
++					     (size_t)bidx * ZX_BOUNCE_SLOT_SIZE;
++				size_t dst_sync = ALIGN(
++					pay_out_len,
++					dma_get_cache_alignment());
++
++				memcpy_from_sglist(wc_src, req->src, sg_pay_off,
++						   pay_in_len);
++				/*
++				 * bpool_dst_cpu[bidx] is never dirtied by CPU
++				 * while mapped; post-DMA sync_for_cpu handles
++				 * invalidation before memcpy_to_sglist().
++				 */
++				pay_buf_off = 0;
++				prep.bpool_flags = ZX_BPOOL_BOTH;
++				prep.bpool_idx = (u16)bidx;
++				prep.bounce_buf = priv->bpool_dst_cpu[bidx];
++				prep.dma_src = priv->bpool_src_dma +
++					       (size_t)bidx * ZX_BOUNCE_SLOT_SIZE;
++				prep.dma_dst = priv->bpool_dst_dma[bidx];
++				prep.dma_dst_len = dst_sync;
++				atomic64_inc(&priv->gcm_pool_bounce);
++				zc_mapped = true;
+ 			}
+ 		}
+ 
+@@ -3530,6 +4134,7 @@
+ 				return -ENOMEM;
+ 			}
+ 			prep.dma_dst = prep.dma_src;
++			atomic64_inc(&priv->gcm_kmalloc_bounce);
+ 		}
+ 	} else {
+ 		unsigned int buf_len = aad_off + pay_span;
+@@ -3564,6 +4169,7 @@
+ 		}
+ 		prep.dma_dst = prep.dma_src;
+ 		pay_buf_off = aad_off;
++		atomic64_inc(&priv->gcm_kmalloc_bounce);
+ 	}
+ 
+ 	hw.khb_flags = dir ? ZX_KHB_CIPHER_ONLY_DEC : ZX_KHB_CIPHER_ONLY_ENC;
+@@ -5069,6 +5675,11 @@
+ 	init_waitqueue_head(&ufile->idle_wq);
+ 	filp->private_data = ufile;
+ 	atomic_inc(&priv->pd1_open_files);
++	if (priv->sec_mux_pd0) {
++		smp_mb__after_atomic();
++		tasklet_disable(&priv->done_tasklet);
++		tasklet_enable(&priv->done_tasklet);
++	}
+ 	return 0;
+ }
+ 
+@@ -5261,6 +5872,11 @@
+ 	atomic_set(&cfile->active_ops, 0);
+ 	init_waitqueue_head(&cfile->idle_wq);
+ 	atomic_inc(&priv->cdev_open_files);
++	if (priv->sec_mux_pd0) {
++		smp_mb__after_atomic();
++		tasklet_disable(&priv->done_tasklet);
++		tasklet_enable(&priv->done_tasklet);
++	}
+ 	return cfile;
+ }
+ 
+@@ -8577,6 +9193,17 @@
+ 		   READ_ONCE(force_mux_pd0));
+ 	seq_printf(s, "  pd0_slots_free : %u / %u (sw_enc=%u sw_dec=%u)\n",
+ 		   free_cnt, ZX_PD0_SLOTS, inf_enc, inf_dec);
++	seq_printf(s, "  pd0_bpool      : %u / %u free (%u KiB WC-src + cached-dst)\n",
++		   READ_ONCE(priv->bpool_free_count), priv->bpool_total_slots,
++		   ZX_BOUNCE_SLOT_SIZE >> 10);
++	seq_printf(s, "  gcm_dma_paths  : zc_full=%lld zc_inpl=%lld zc_dual=%lld half_dst=%lld half_src=%lld pool=%lld kmalloc=%lld\n",
++		   atomic64_read(&priv->gcm_zc_full),
++		   atomic64_read(&priv->gcm_zc_inplace),
++		   atomic64_read(&priv->gcm_zc_dual),
++		   atomic64_read(&priv->gcm_half_dst_zc),
++		   atomic64_read(&priv->gcm_half_src_zc),
++		   atomic64_read(&priv->gcm_pool_bounce),
++		   atomic64_read(&priv->gcm_kmalloc_bounce));
+ 	{
+ 		u32 q0_in_e = 0, q0_in_d = 0, q0_dn_e = 0, q0_dn_d = 0;
+ 		u32 q1_in_e = 0, q1_in_d = 0, q1_dn_e = 0, q1_dn_d = 0;
+@@ -8853,7 +9480,7 @@
+ 		priv->ahash_reg_mask |= BIT(i);
+ 	}
+ 
+-	priv->algs_registered = true;
++	WRITE_ONCE(priv->algs_registered, true);
+ 	return 0;
+ 
+ err_ahash:
+@@ -8889,7 +9516,7 @@
+ {
+ 	unsigned int i;
+ 
+-	if (!priv->algs_registered)
++	if (!READ_ONCE(priv->algs_registered))
+ 		return;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(zx_ahash_algs); i++) {
+@@ -8915,7 +9542,7 @@
+ 	priv->ahash_reg_mask = 0;
+ 	priv->aead_reg_mask = 0;
+ 	priv->skcipher_reg_mask = 0;
+-	priv->algs_registered = false;
++	WRITE_ONCE(priv->algs_registered, false);
+ }
+ 
+ static int zx279133_ipsec_probe(struct platform_device *pdev)
+@@ -8962,6 +9589,7 @@
+ 
+ 	spin_lock_init(&priv->ring_lock);
+ 	spin_lock_init(&priv->fifo0_lock);
++	spin_lock_init(&priv->bpool_lock);
+ 	spin_lock_init(&priv->pd1_lock);
+ 	spin_lock_init(&priv->pd1_sess_lock);
+ 	spin_lock_init(&priv->irq_mask_lock);
+@@ -9141,10 +9769,13 @@
+ 			dev_warn(dev, "failed to register TRNG: %d\n", ret);
+ 	}
+ 
++	zx_bpool_init(priv);
++
+ 	ret = zx279133_ipsec_register_algs(priv);
+ 	if (ret) {
+ 		WRITE_ONCE(zx_global_dev, NULL);
+ 		zx_ipsec_quiesce_sec(priv);
++		zx_bpool_destroy(priv);
+ 		if (priv->sec_irq > 0) {
+ 			devm_free_irq(dev, priv->sec_irq, priv);
+ 			priv->sec_irq = -1;
+@@ -9260,6 +9891,7 @@
+ 	zx279133_ipsec_unregister_algs(priv);
+ 	WRITE_ONCE(zx_global_dev, NULL);
+ 	zx_ipsec_quiesce_sec(priv);
++	zx_bpool_destroy(priv);
+ }
+ 
+ static const struct of_device_id zx279133_ipsec_of_match[] = {

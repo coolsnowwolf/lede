@@ -1,0 +1,565 @@
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/net/netfilter/nf_flow_table_sqm.c
++++ b/net/netfilter/nf_flow_table_sqm.c
+@@ -4121,6 +4121,13 @@
+ 			if (nf_sqm_split_active(sqm) &&
+ 			    nf_sqm_mark_is_explicit(raw_mark, flags))
+ 				return q & 7U;
++			/*
++			 * Pre-offload hint only. Unclassified flows are spread by
++			 * the NPU over the isoweight default qmask and the offload
++			 * driver re-tags their stats scope and bound queue with
++			 * the queue it picked, so this value must not be treated
++			 * as the hardware queue.
++			 */
+ 			return nf_sqm_split_active(sqm) ? 4U : nf_sqm_ct_hash_q8(flow->ct);
+ 		}
+ 	}
+@@ -4137,21 +4144,61 @@
+ 					   u8 new_q)
+ {
+ 	u8 old_q = 0;
+-	bool changed = false;
+ 
+ 	spin_lock_bh(&flow->hw_lock);
+ 	if (flow->sqm_bound && flow->sqm_bound_queue != new_q) {
+ 		old_q = flow->sqm_bound_queue;
+ 		flow->sqm_bound_queue = new_q;
+-		changed = true;
++		/* Counter moves stay inside the lock: deactivate() and the
++		 * driver-driven correction take the same lock, so a flow can
++		 * never be moved twice or dropped from both buckets.
++		 */
++		atomic_dec(&sqm->qstats[old_q & 7].flows);
++		atomic_inc(&sqm->qstats[new_q & 7].flows);
+ 	}
+ 	spin_unlock_bh(&flow->hw_lock);
++}
++
++/*
++ * Driver-driven queue correction: the NPU decides the hardware egress queue
++ * after the flowtable has already booked its per-queue flow count through
++ * nf_sqm_flow_queue() (both in split mode across the isoweight default qmask
++ * and in uniform mode where the driver hashes the 5-tuple flower key). Move
++ * the counter onto the queue the offload really programmed; the WAN-egress
++ * direction owns the single counter because the two directions may be hashed
++ * onto different queues.
++ */
++void nf_flow_sqm_flow_set_queue(struct flow_offload *flow,
++				enum flow_offload_tuple_dir dir, u8 queue)
++{
++	struct nf_sqm_net *sqm;
++	struct net *net;
++	u8 new_q = queue & 7U;
++
++	if (!flow || !flow->ct || (unsigned int)dir >= FLOW_OFFLOAD_DIR_MAX)
++		return;
++	net = nf_ct_net(flow->ct);
++	if (!net)
++		return;
++	rcu_read_lock();
++	sqm = rcu_dereference(net->ft.sqm);
++	if (!sqm)
++		goto unlock;
++	if (!nf_sqm_tuple_egress_is_wan(net, sqm, flow, dir))
++		goto unlock;
++	spin_lock_bh(&flow->hw_lock);
++	if (flow->sqm_bound && flow->sqm_bound_queue != new_q) {
++		u8 old_q = flow->sqm_bound_queue;
+ 
+-	if (changed) {
++		flow->sqm_bound_queue = new_q;
+ 		atomic_dec(&sqm->qstats[old_q & 7].flows);
+-		atomic_inc(&sqm->qstats[new_q & 7].flows);
++		atomic_inc(&sqm->qstats[new_q].flows);
+ 	}
++	spin_unlock_bh(&flow->hw_lock);
++unlock:
++	rcu_read_unlock();
+ }
++EXPORT_SYMBOL_GPL(nf_flow_sqm_flow_set_queue);
+ 
+ static __maybe_unused void nf_sqm_flow_release_probe(struct nf_sqm_net *sqm,
+ 				      struct flow_offload *flow)
+@@ -4395,6 +4442,7 @@
+ 		cap_cookie = flow->sqm_cap_cookie;
+ 		flow->sqm_cap_id = 0;
+ 		flow->sqm_cap_cookie = 0;
++		atomic_dec(&sqm->qstats[q & 7].flows);
+ 		was_bound = true;
+ 	}
+ 	if (flow->sqm_hw_probe) {
+@@ -4414,10 +4462,8 @@
+ 	}
+ 	spin_unlock_bh(&sqm->lock);
+ 
+-	if (was_bound) {
++	if (was_bound)
+ 		nf_sqm_flush_flow_mac_pend(net, sqm, flow, q & 7);
+-		atomic_dec(&sqm->qstats[q & 7].flows);
+-	}
+ 	if (had_probe)
+ 		atomic_dec(&sqm->active_probes);
+ }
+@@ -4742,6 +4788,25 @@
+ 		  ((u32)scope_app << 16);
+ }
+ 
++/*
++ * Re-tag a packed stats scope with the egress queue the datapath really uses.
++ * nf_flow_sqm_pack_scope() runs before the offload driver resolves a flow: in
++ * split mode the NPU hashes unclassified flows across the isoweight default
++ * qmask, so the scope would otherwise book every default flow into the Q4
++ * bucket. Drivers that know the final queue call this before handing the scope
++ * to their counter groups. The queue stays part of the scope key, so a
++ * client's flows on different queues keep separate accounting groups. A zero
++ * tag means SQM accounting is disabled for this flow and is left untouched.
++ */
++void nf_flow_sqm_scope_set_queue(struct flow_stats_scope *scope, u8 queue)
++{
++	if (!scope || !((scope->path[0] >> 24) & 0x0fU))
++		return;
++	scope->path[0] = (scope->path[0] & ~(0x0fU << 24)) |
++			 ((u32)((queue & 7U) + 1U) << 24);
++}
++EXPORT_SYMBOL_GPL(nf_flow_sqm_scope_set_queue);
++
+ void nf_flow_sqm_account_scope(struct net *net, const u32 path[4],
+ 			       u64 pkts, u64 bytes)
+ {
+@@ -4878,10 +4943,10 @@
+ 					ds_act = 2U;
+ 			}
+ 		} else {
+-			q = 0U;
++			q = nf_sqm_flow_queue(sqm, flow, NULL, NULL);
+ 		}
+ 	} else {
+-		q = 0U;
++		q = nf_sqm_flow_queue(sqm, flow, NULL, NULL);
+ 	}
+ 	gen = READ_ONCE(sqm->policy_gen) & 0x3fU;
+ 
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -612,6 +612,9 @@
+ 			    enum flow_offload_tuple_dir dir, u32 path[4]);
+ void nf_flow_sqm_account_scope(struct net *net, const u32 path[4],
+ 			       u64 pkts, u64 bytes);
++void nf_flow_sqm_scope_set_queue(struct flow_stats_scope *scope, u8 queue);
++void nf_flow_sqm_flow_set_queue(struct flow_offload *flow,
++				enum flow_offload_tuple_dir dir, u8 queue);
+ u8 nf_flow_sqm_stats_tag(struct net *net, const struct flow_offload *flow);
+ u32 nf_flow_sqm_qos_token(struct net *net, const struct flow_offload *flow);
+ bool nf_flow_sqm_should_teardown(struct net *net, struct flow_offload *flow);
+@@ -917,6 +920,11 @@
+ 					  u32 path[4]) {}
+ static inline void nf_flow_sqm_account_scope(struct net *n, const u32 path[4],
+ 					     u64 p, u64 b) {}
++static inline void nf_flow_sqm_scope_set_queue(struct flow_stats_scope *s,
++					       u8 q) {}
++static inline void nf_flow_sqm_flow_set_queue(struct flow_offload *f,
++					      enum flow_offload_tuple_dir d,
++					      u8 q) {}
+ static inline u8 nf_flow_sqm_stats_tag(struct net *n,
+ 				       const struct flow_offload *f)
+ {
+--- a/drivers/net/ethernet/zte/zx279133-shared-stats.h
++++ b/drivers/net/ethernet/zte/zx279133-shared-stats.h
+@@ -30,40 +30,54 @@
+ 			  from->lastused, FLOW_ACTION_HW_STATS_DELAYED);
+ }
+ 
+-static int zx279133_stat_group_get(struct zx279133_flow_offload *o,
+-				  struct zx279133_flow_entry *entry,
+-				  const struct flow_stats_scope *scope)
++static void zx279133_stat_key_init(struct zx279133_stat_key *key,
++				   const struct zx279133_flow_entry *entry,
++				   const struct flow_stats_scope *scope)
+ {
+-	struct zx279133_stat_key key = {};
++	memset(key, 0, sizeof(*key));
++	key->owner = scope->owner;
++	key->domain = scope->domain;
++	key->src = scope->src;
++	key->dst = scope->dst;
++	memcpy(key->path, scope->path, sizeof(key->path));
++	key->frame_bytes = ETH_HLEN + ETH_FCS_LEN +
++		(entry->pppoe ? PPPOE_SES_HLEN : 0) +
++		(entry->tun_4in6 ? sizeof(struct ipv6hdr) : 0) +
++		(entry->wan_vlan ? VLAN_HLEN : 0);
++}
++
++/* offload->lock held. Returns a group carrying one reference, or NULL on
++ * failure with *error set.
++ */
++static struct zx279133_stat_group *
++zx279133_stat_group_acquire(struct zx279133_flow_offload *o,
++			    const struct zx279133_flow_entry *entry,
++			    const struct flow_stats_scope *scope, int *error)
++{
++	struct zx279133_stat_key key;
+ 	struct zx279133_stat_group *g;
+ 	u32 hash;
+ 	int ret;
+ 
+-	key.owner = scope->owner;
+-	key.domain = scope->domain;
+-	key.src = scope->src;
+-	key.dst = scope->dst;
+-	memcpy(key.path, scope->path, sizeof(key.path));
+-	key.frame_bytes = ETH_HLEN + ETH_FCS_LEN +
+-		(entry->pppoe ? PPPOE_SES_HLEN : 0) +
+-		(entry->tun_4in6 ? sizeof(struct ipv6hdr) : 0) +
+-		(entry->wan_vlan ? VLAN_HLEN : 0);
++	zx279133_stat_key_init(&key, entry, scope);
+ 	hash = jhash(&key, sizeof(key), 0);
+ 	hash_for_each_possible(o->stat_groups, g, node, hash) {
+ 		if (memcmp(&g->key, &key, sizeof(key)))
+ 			continue;
+-		if (g->refs == U32_MAX)
+-			return -EOVERFLOW;
++		if (g->refs == U32_MAX) {
++			*error = -EOVERFLOW;
++			return NULL;
++		}
+ 		g->refs++;
+-		entry->stat_group = g;
+-		entry->stat = g->id;
+-		entry->has_stat = true;
+-		return 0;
++		return g;
+ 	}
+ 	g = kzalloc(sizeof(*g), GFP_KERNEL);
+-	if (!g)
+-		return -ENOMEM;
+-	ret = zx279133_fast_index_alloc(o->stat_used, ZX279133_FAST_STAT_DEPTH, &g->id);
++	if (!g) {
++		*error = -ENOMEM;
++		return NULL;
++	}
++	ret = zx279133_fast_index_alloc(o->stat_used, ZX279133_FAST_STAT_DEPTH,
++					&g->id);
+ 	if (ret)
+ 		goto free;
+ 	ret = zte_nppt_stats_read(o->np, g->id, &g->packets, &g->bytes);
+@@ -77,13 +91,27 @@
+ 	g->scope.get(&g->scope);
+ 	hash_add(o->stat_groups, &g->node, hash);
+ 	o->stat_group_count++;
++	return g;
++free:
++	kfree(g);
++	*error = ret;
++	return NULL;
++}
++
++static int zx279133_stat_group_get(struct zx279133_flow_offload *o,
++				   struct zx279133_flow_entry *entry,
++				   const struct flow_stats_scope *scope)
++{
++	struct zx279133_stat_group *g;
++	int err = 0;
++
++	g = zx279133_stat_group_acquire(o, entry, scope, &err);
++	if (!g)
++		return err;
+ 	entry->stat_group = g;
+ 	entry->stat = g->id;
+ 	entry->has_stat = true;
+ 	return 0;
+-free:
+-	kfree(g);
+-	return ret;
+ }
+ 
+ /* Caller holds the NPU transaction and offload->lock. One read per group,
+@@ -148,22 +176,83 @@
+ 	return error;
+ }
+ 
++static void zx279133_stat_group_release(struct zx279133_flow_offload *o,
++					struct zx279133_stat_group *g)
++{
++	if (!g)
++		return;
++	if (!--g->refs) {
++		hash_del(&g->node);
++		__clear_bit(g->id, o->stat_used);
++		o->stat_group_count--;
++		g->scope.put(&g->scope);
++		kfree(g);
++	}
++}
++
+ static void zx279133_stat_put(struct zx279133_flow_offload *o,
+ 			      struct zx279133_flow_entry *entry)
+ {
+-	struct zx279133_stat_group *g = entry->stat_group;
+-
+-	if (g) {
+-		if (!--g->refs) {
+-			hash_del(&g->node);
+-			__clear_bit(g->id, o->stat_used);
+-			o->stat_group_count--;
+-			g->scope.put(&g->scope);
+-			kfree(g);
+-		}
++	if (entry->stat_group) {
++		zx279133_stat_group_release(o, entry->stat_group);
+ 		entry->stat_group = NULL;
+ 	} else if (entry->has_stat) {
+ 		__clear_bit(entry->stat, o->stat_used);
+ 	}
+ 	entry->has_stat = false;
+ }
++
++/* A queue or app/scope change alters the accounting group identity, so the
++ * entry has to move to a group matching the new scope. Returns the acquired
++ * group, or NULL when the group key is unchanged or the counter pool is
++ * exhausted (the caller then keeps the old bucket and still updates QoS).
++ */
++static struct zx279133_stat_group *
++zx279133_stat_group_migrate_prepare(struct zx279133_flow_offload *o,
++				    const struct zx279133_flow_entry *entry,
++				    const struct flow_stats_scope *scope)
++{
++	struct zx279133_stat_group *old = entry->stat_group;
++	struct zx279133_stat_key key;
++	int err = 0;
++
++	if (!old || !scope || !scope->owner || !scope->get ||
++	    !scope->put || !scope->account)
++		return NULL;
++	zx279133_stat_key_init(&key, entry, scope);
++	if (!memcmp(&old->key, &key, sizeof(key)))
++		return NULL;
++	return zx279133_stat_group_acquire(o, entry, scope, &err);
++}
++
++static struct zx279133_stat_group *
++zx279133_stat_group_retag_prepare(struct zx279133_flow_offload *o,
++				  const struct zx279133_flow_entry *entry,
++				  u8 queue)
++{
++	struct flow_stats_scope scope;
++
++	if (!entry->stat_group)
++		return NULL;
++	scope = entry->stat_group->scope;
++	nf_flow_sqm_scope_set_queue(&scope, queue);
++	return zx279133_stat_group_migrate_prepare(o, entry, &scope);
++}
++
++/* The NPU now counts into @ng. Settle what the retired counter still holds
++ * under the old tag before its id can be handed to another group, then bind
++ * the entry to the new group.
++ */
++static void zx279133_stat_group_retag_commit(struct zx279133_flow_offload *o,
++					     struct zx279133_flow_entry *entry,
++					     struct zx279133_stat_group *ng)
++{
++	struct zx279133_stat_group *old = entry->stat_group;
++
++	if (old && old->refs == 1)
++		zx279133_stat_group_read(o, old, true);
++	zx279133_stat_put(o, entry);
++	entry->stat_group = ng;
++	entry->stat = ng->id;
++	entry->has_stat = true;
++}
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -1904,7 +1904,8 @@
+ 					    struct zx279133_flow_block *block,
+ 					    struct zx279133_flow_entry *peer,
+ 					    struct zx279133_flow_spec *new_spec,
+-					    struct flow_cls_offload *f)
++					    struct flow_cls_offload *f,
++					    u16 stat, bool has_stat)
+ {
+ 	struct zte_nppt_meter *new_meter = NULL, *old_meter = peer->meter;
+ 	u8 fast[ZX279133_FAST_DATA_SIZE];
+@@ -1942,8 +1943,8 @@
+ 		new_spec->data.meter_flow_id = zte_nppt_meter_flow_id(new_meter);
+ 	}
+ 
+-	zx279133_fast_response_build(fast, new_spec, peer->ikey, peer->stat,
+-				     peer->has_stat, peer->pppoe, peer->wanid);
++	zx279133_fast_response_build(fast, new_spec, peer->ikey, stat,
++				     has_stat, peer->pppoe, peer->wanid);
+ 	if (peer->full) {
+ 		zx279133_fast_full_table_build(table, fast, peer->key, peer->age);
+ 		table_words = ARRAY_SIZE(table);
+@@ -2025,6 +2026,46 @@
+ 	return ret;
+ }
+ 
++/* For flowtable blocks, cls_flow->cookie is &flow->tuplehash[dir].tuple;
++ * recover the owner so the flowtable can move its per-queue flow count onto
++ * the queue we programmed. Non-flowtable callers (tc cls_flower) supply a
++ * different pointer type and must never be dereferenced here.
++ */
++static struct flow_offload *
++zx279133_flow_cookie(unsigned long cookie, enum flow_offload_tuple_dir *out_dir)
++{
++	const struct flow_offload_tuple *t = (const void *)cookie;
++	struct flow_offload_tuple_rhash *rh;
++	struct flow_offload *flow;
++	unsigned int dir;
++
++	if (!cookie)
++		return NULL;
++	dir = t->dir;
++	if (dir >= FLOW_OFFLOAD_DIR_MAX)
++		return NULL;
++	rh = container_of(t, struct flow_offload_tuple_rhash, tuple);
++	flow = container_of(rh - dir, struct flow_offload, tuplehash[0]);
++	if (out_dir)
++		*out_dir = dir;
++	return flow;
++}
++
++static void
++zx279133_flow_notify_sqm_queue(bool flowtable, unsigned long cookie,
++			       const struct zx279133_flow_spec *spec)
++{
++	enum flow_offload_tuple_dir sqm_dir;
++	struct flow_offload *sqm_flow;
++
++	if (!flowtable || !spec->data.egress_queue_set)
++		return;
++	sqm_flow = zx279133_flow_cookie(cookie, &sqm_dir);
++	if (sqm_flow)
++		nf_flow_sqm_flow_set_queue(sqm_flow, sqm_dir,
++					   spec->data.egress_queue);
++}
++
+ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 				 struct zx279133_flow_block *block,
+ 				 struct flow_cls_offload *f)
+@@ -2135,10 +2176,41 @@
+ 		if (!peer->retired && !peer->refused && !peer->stale &&
+ 		    peer->fblock == block->fblock &&
+ 		    zx279133_flow_spec_same_forwarding(&peer->spec, &entry->spec)) {
++			struct zx279133_stat_group *ng = NULL;
++			u16 stat = peer->stat;
++			bool has_stat = peer->has_stat;
++
++			if (peer->stat_group) {
++				if (f->stats_scope.owner && f->stats_scope.get &&
++				    f->stats_scope.put && f->stats_scope.account) {
++					struct flow_stats_scope scope = f->stats_scope;
++
++					nf_flow_sqm_scope_set_queue(
++						&scope,
++						entry->spec.data.egress_queue);
++					ng = zx279133_stat_group_migrate_prepare(
++						offload, peer, &scope);
++				} else {
++					ng = zx279133_stat_group_retag_prepare(
++						offload, peer,
++						entry->spec.data.egress_queue);
++				}
++				if (ng) {
++					stat = ng->id;
++					has_stat = true;
++				}
++			}
+ 			ret = zx279133_flow_update_qos_inplace(offload, block,
+-							       peer, &entry->spec, f);
+-			if (!ret)
++							       peer, &entry->spec, f,
++							       stat, has_stat);
++			if (!ret) {
++				if (ng)
++					zx279133_stat_group_retag_commit(
++						offload, peer, ng);
+ 				goto out_free;
++			}
++			if (ng)
++				zx279133_stat_group_release(offload, ng);
+ 		}
+ 		/*
+ 		 * Break before make: a changed rule is never acknowledged as the
+@@ -2300,7 +2372,15 @@
+ 	}
+ 	if (f->stats_scope.owner && f->stats_scope.get &&
+ 	    f->stats_scope.put && f->stats_scope.account) {
+-		ret = zx279133_stat_group_get(offload, entry, &f->stats_scope);
++		struct flow_stats_scope scope = f->stats_scope;
++
++		/* Counters must follow the queue this rule really uses: the
++		 * pre-offload tag is a guess and, for hashed default flows, is
++		 * always Q4 while the NPU spreads them over the isoweight
++		 * default qmask.
++		 */
++		nf_flow_sqm_scope_set_queue(&scope, spec.data.egress_queue);
++		ret = zx279133_stat_group_get(offload, entry, &scope);
+ 		if (ret) {
+ 			NL_SET_ERR_MSG_MOD(f->common.extack,
+ 				"NPPT endpoint accounting groups exhausted or unreadable");
+@@ -2475,6 +2555,7 @@
+ 	zte_nppt_rx_flow_get(offload->np);
+ 	zx279133_clients_sync(offload);
+ 	mutex_unlock(&offload->lock);
++	zx279133_flow_notify_sqm_queue(block->flowtable, f->cookie, &spec);
+ 	return 0;
+ 
+ out_clear_ikey:
+@@ -2510,6 +2591,8 @@
+ 	}
+ 	mutex_unlock(&offload->lock);
+ 	kfree(entry);
++	if (!ret)
++		zx279133_flow_notify_sqm_queue(block->flowtable, f->cookie, &spec);
+ 	return ret;
+ }
+ 
+@@ -3401,7 +3484,11 @@
+ 	struct zx279133_flow_offload *offload, bool evict_ext_police)
+ {
+ 	struct zx279133_flow_entry *entry;
++	struct zx279133_stat_group *ng;
+ 	unsigned long index;
++	u16 stat;
++	int update_ret;
++	bool has_stat;
+ 	bool split = !evict_ext_police &&
+ 		     zte_nppt_qos_split_enabled(offload->np);
+ 	u8 qmask = evict_ext_police ?
+@@ -3436,14 +3523,31 @@
+ 		}
+ 		if (zx279133_flow_spec_equal(&entry->spec, &new_spec))
+ 			continue;
+-		if (zx279133_flow_update_qos_inplace(offload, NULL, entry,
+-						     &new_spec, NULL)) {
++		stat = entry->stat;
++		has_stat = entry->has_stat;
++		ng = zx279133_stat_group_retag_prepare(offload, entry,
++						       new_spec.data.egress_queue);
++		if (ng) {
++			stat = ng->id;
++			has_stat = true;
++		}
++		update_ret = zx279133_flow_update_qos_inplace(offload, NULL, entry,
++							      &new_spec, NULL,
++							      stat, has_stat);
++		if (update_ret) {
++			if (ng)
++				zx279133_stat_group_release(offload, ng);
+ 			if (zx279133_flow_entry_remove(offload, entry, index,
+ 						       NULL, true))
+ 				dev_warn(offload->dev,
+ 					 "quarantined SQM flow %lu after QoS resync\n",
+ 					 index);
++			continue;
+ 		}
++		if (ng)
++			zx279133_stat_group_retag_commit(offload, entry, ng);
++		zx279133_flow_notify_sqm_queue(entry->flowtable, index,
++					       &entry->spec);
+ 	}
+ }
+ 

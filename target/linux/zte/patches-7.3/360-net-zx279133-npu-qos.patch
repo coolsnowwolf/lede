@@ -1,15 +1,167 @@
-Subject: [PATCH] net: zte: add NP QoS resource management
+Subject: [PATCH] net: zte: add ZX279133 SSCH 8-queue DWRR/SP scheduler and RED buffer management
 
---- /dev/null
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/ethernet/zte/zx279133-qos.h
++++ b/drivers/net/ethernet/zte/zx279133-qos.h
+@@ -0,0 +1,140 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _ZX279133_QOS_H
++#define _ZX279133_QOS_H
++
++#include <linux/if_ether.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
++#include <linux/skbuff.h>
++#include <linux/zte_nppt_native.h>
++
++struct zx279133_eth;
++struct attribute_group;
++
++struct zx279133_shaper_policy {
++	struct zte_nppt_shaper_status status;
++	struct zte_nppt_ssch_shaper original;
++	struct zte_nppt_shaper_request request;
++	struct zte_nppt_red_buffer red_original[8];
++	bool red_saved;
++	bool red_tcont0;
++};
++
++struct zx279133_scheduler_policy {
++	bool configured;
++	bool applied;
++	bool uncertain;
++	u64 owner;
++	u8 strict_queue;	/* 0..7, or ZTE_NPPT_SHAPER_PORT for all-DWRR */
++	u8 original_mode[8];
++	u32 original_weight[8];
++	u32 weight[8];
++};
++
++#define ZX279133_QOS_SSCH_PORTS	6
++#define ZX279133_QOS_PORT_PON	6
++#define ZX279133_QOS_PORTS	7
++
++/*
++ * Slots 0..5 map to physical SSCH outputs (SMAC0..3 = 0..3, XMAC0 = 4, XMAC1 = 5);
++ * Slot 6 maps to PON upstream USCH (business T-CONTs 1..15; T-CONT 0 OMCI protected).
++ */
++struct zx279133_qos {
++	struct zx279133_shaper_policy policy[ZX279133_QOS_PORTS][9];
++	struct zx279133_scheduler_policy scheduler[ZX279133_QOS_PORTS];
++};
++
++bool zx279133_qos_enabled(void);
++int zx279133_qos_set(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
++		     u64 owner, const struct zte_nppt_shaper_request *request);
++int zx279133_qos_clear(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
++		       u64 owner);
++int zx279133_qos_scheduler_set(struct zx279133_eth *eth,
++			       struct net_device *dev, u8 strict_queue,
++			       const u32 weight[8], u64 owner);
++int zx279133_qos_scheduler_clear(struct zx279133_eth *eth,
++				 struct net_device *dev, u64 owner);
++bool zx279133_qos_conflicts(struct zx279133_eth *eth, int port);
++bool zx279133_qos_uncertain(struct zx279133_eth *eth);
++int zx279133_qos_resume(struct zx279133_eth *eth);
++void zx279133_qos_stop(struct zx279133_eth *eth);
++void zx279133_qos_forget_dev(struct zx279133_eth *eth, struct net_device *dev);
++void zx279133_qos_sync_pon_mode(struct zx279133_eth *eth);
++
++#define ZX279133_SQM_SKB_PRIO_MASK	0xfffffff8U
++#define ZX279133_SQM_SKB_PRIO_MAGIC	0x53510000U
++
++static inline bool zx279133_skb_is_ctrl_prio0(const struct sk_buff *skb)
++{
++	unsigned int hlen, off = ETH_HLEN;
++	__be16 proto;
++	int v;
++
++	if (!skb)
++		return false;
++	hlen = skb_headlen(skb);
++	if (hlen < ETH_HLEN)
++		return false;
++
++	proto = ((const struct ethhdr *)skb->data)->h_proto;
++	for (v = 0; v < 2; v++) {
++		if (proto != htons(ETH_P_8021Q) && proto != htons(ETH_P_8021AD))
++			break;
++		if (hlen < off + VLAN_HLEN)
++			return false;
++		proto = *(__be16 *)(skb->data + off + 2U);
++		off += VLAN_HLEN;
++	}
++
++	if (proto == htons(ETH_P_ARP) || proto == htons(ETH_P_PPP_DISC) ||
++	    proto == htons(ETH_P_PAE) || proto == htons(ETH_P_SLOW))
++		return true;
++
++	if (proto == htons(ETH_P_PPP_SES)) {
++		__be16 ppp_proto;
++
++		if (hlen < off + 8U)
++			return false;
++		ppp_proto = *(__be16 *)(skb->data + off + 6U);
++		if (ntohs(ppp_proto) & 0x8000U)
++			return true;
++		if (ppp_proto == htons(0x0021U))
++			proto = htons(ETH_P_IP);
++		else if (ppp_proto == htons(0x0057U))
++			proto = htons(ETH_P_IPV6);
++		else
++			return false;
++		off += 8U;
++	}
++
++	if (skb->len > off + 192U)
++		return false;
++	if (proto == htons(ETH_P_IP) && hlen >= off + sizeof(struct iphdr))
++		return ((const struct iphdr *)(skb->data + off))->protocol ==
++		       IPPROTO_ICMP;
++	if (proto == htons(ETH_P_IPV6) && hlen >= off + sizeof(struct ipv6hdr))
++		return ((const struct ipv6hdr *)(skb->data + off))->nexthdr ==
++		       IPPROTO_ICMPV6;
++	return false;
++}
++
++static inline u8 zx279133_skb_sqm_qid(const struct sk_buff *skb,
++				      u8 pcp, bool pcp_fallback)
++{
++	u32 prio = skb ? READ_ONCE(skb->priority) : 0U;
++
++	if (!zx279133_qos_enabled())
++		return pcp_fallback ? ((prio < 8U ? (u8)prio : pcp) & 7U) : 0U;
++	if ((prio & ZX279133_SQM_SKB_PRIO_MASK) == ZX279133_SQM_SKB_PRIO_MAGIC)
++		return (u8)(prio & 7U);
++	if (prio >= 1U && prio <= 7U)
++		return (u8)(prio & 7U);
++	if (pcp_fallback && pcp != 0U)
++		return pcp & 7U;
++	if (zx279133_skb_is_ctrl_prio0(skb))
++		return 0U;
++	return 4U;
++}
++
++extern const struct attribute_group *zx279133_qos_groups[];
++#endif
+--- a/drivers/net/ethernet/zte/zx279133-qos.c
 +++ b/drivers/net/ethernet/zte/zx279133-qos.c
-@@ -0,0 +1,469 @@
+@@ -0,0 +1,1037 @@
 +// SPDX-License-Identifier: GPL-2.0-only
-+/* Managed SSCH policy, separate from flow learning and per-packet processing.
-+ * OEM units/mapping evidence: project docs/SQM-NPU-MANAGED-R2.md.
++/*
++ * Unified managed NPU QoS controller across all 4 ZTE ZX279133 / ZX279132 boards:
++ *   - Slots 0..5: Physical Ethernet SSCH ports (SMAC0..3, XMAC0..1)
++ *     Strictly forbids touching SSCH Port 8 (Q64..71 = RED 384..391 CPU/OMCI).
++ *   - Slot 6: PON optical upstream USCH (GPON/XG-PON T-CONTs 1..15; EPON 0..15)
++ *     Protects GPON/XG-PON T-CONT 0 (RED 0..7 OMCI) and keeps queue_age_mode=1.
++ *   - BDP-proportional dynamic RED buffer watermarks per shaped port.
++ *   - Zero-risk flat-Q0 fallback when experimental_sqm=0.
 + */
 +#include <linux/capability.h>
 +#include <linux/math64.h>
 +#include <linux/module.h>
++#include <linux/platform_device.h>
 +#include <linux/slab.h>
 +#include <linux/sysfs.h>
 +
@@ -17,33 +169,80 @@ Subject: [PATCH] net: zte: add NP QoS resource management
 +#include "zx279133-native.h"
 +
 +static bool experimental_sqm;
-+module_param(experimental_sqm, bool, 0600);
++
++static int zx279133_experimental_sqm_set(const char *val,
++					 const struct kernel_param *kp)
++{
++	bool prev = READ_ONCE(experimental_sqm);
++	int ret = param_set_bool(val, kp);
++
++	if (!ret && READ_ONCE(experimental_sqm) != prev)
++		zx279133_sqm_global_sync(READ_ONCE(experimental_sqm));
++	return ret;
++}
++
++static const struct kernel_param_ops zx279133_sqm_param_ops = {
++	.set = zx279133_experimental_sqm_set,
++	.get = param_get_bool,
++};
++module_param_cb(experimental_sqm, &zx279133_sqm_param_ops, &experimental_sqm, 0644);
 +MODULE_PARM_DESC(experimental_sqm,
-+		 "Allow explicit managed SSCH policies; no automatic policy or full SQM offload");
++		 "Enable unified SSCH + PON USCH hardware SQM scheduling, BDP RED watermarks, and PLCR");
 +
-+/* OEM ingress getPort(5/4) -> NP 6/5, but egress getSschPort(5/4)
-+ * -> SSCH 5/4. NP metadata port numbers are NOT SSCH indices.
-+ */
-+static const u8 zx279133_qos_ports[] = { 5, 4 };
++bool zx279133_qos_enabled(void)
++{
++	return READ_ONCE(experimental_sqm);
++}
++EXPORT_SYMBOL_GPL(zx279133_qos_enabled);
 +
-+/* Empirical SSCH rate-clock calibration for the SR1010 416.666 MHz
-+ * NPPT working clock. Saturated WAN TCP measured ~0.768 of the requested
-+ * shaper rate; a 320 MHz effective rate clock corrected 130 Mbps to
-+ * 99.6 Mbps. This is an effective calibration, not a claimed PLL readback.
-+ */
++static const u8 zx279133_qos_ports[ZX279133_QOS_PORTS] = {
++	0, 1, 2, 3, 4, 5, ZX279133_QOS_PORT_PON
++};
++
 +#define ZX279133_SSCH_RATE_CLOCK_NUM	768ULL
 +#define ZX279133_SSCH_RATE_CLOCK_DEN	1000ULL
 +
 +static int zx279133_qos_slot(struct zx279133_eth *eth, struct net_device *dev)
 +{
++	int i;
++
 +	if (!dev)
 +		return -EOPNOTSUPP;
-+	if (dev == eth->ndev)
-+		return 0;
++	if (eth->has_pon_port && dev == eth->pon_ndev)
++		return ZX279133_QOS_PORT_PON;
++	if (dev == eth->ndev) {
++		u8 ssch = 4 + eth->primary_xmac_index;
++
++		return ssch < ZX279133_QOS_SSCH_PORTS ? ssch : -EOPNOTSUPP;
++	}
 +	if (dev == eth->lan_ndev)
-+		return 1;
-+	/* DSA transport VIDs are not independent physical SSCH outputs. */
++		return 4;
++	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
++		if (READ_ONCE(eth->phys_ports[i].ndev) == dev &&
++		    eth->phys_ports[i].mac_index < ZX279133_QOS_SSCH_PORTS)
++			return eth->phys_ports[i].mac_index;
++	}
 +	return -EOPNOTSUPP;
++}
++
++static struct net_device *zx279133_qos_slot_ndev(struct zx279133_eth *eth,
++						 unsigned int slot)
++{
++	int i;
++
++	if (slot == ZX279133_QOS_PORT_PON)
++		return eth->has_pon_port ? eth->pon_ndev : NULL;
++	if (slot == 4U + eth->primary_xmac_index && eth->ndev)
++		return eth->ndev;
++	if (slot == 4U && eth->lan_ndev)
++		return eth->lan_ndev;
++	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
++		struct net_device *ndev = READ_ONCE(eth->phys_ports[i].ndev);
++
++		if (ndev && eth->phys_ports[i].mac_index == slot)
++			return ndev;
++	}
++	return NULL;
 +}
 +
 +static u32 zx279133_qos_cap(u32 fill)
@@ -60,41 +259,167 @@ Subject: [PATCH] net: zte: add NP QoS resource management
 +	return clamp_t(u32, fill >> 8, 200000, GENMASK(20, 0));
 +}
 +
-+static int zx279133_qos_plan(struct zx279133_eth *eth,
++static inline bool zx279133_qos_is_epon(const struct zx279133_eth *eth)
++{
++	u8 mode = READ_ONCE(eth->pon_mode);
++
++	return mode == 0 || mode == 1 || mode == 4;
++}
++
++static void zx279133_qos_red_apply(struct zx279133_eth *eth,
++				   struct zx279133_shaper_policy *policy,
++				   u8 port, u32 rate_kbps)
++{
++	static const u32 target_ms[8] = { 4, 5, 6, 12, 12, 15, 25, 25 };
++	unsigned int q;
++
++	if (!eth->red_prepared)
++		return;
++
++	if (!policy->red_saved) {
++		for (q = 0; q < 8; q++) {
++			u16 rqid = (port == ZX279133_QOS_PORT_PON) ?
++				   (8U + q) : (320U + port * 8U + q);
++
++			if (zx279133_native_red_buffer_get(
++				    eth, rqid, &policy->red_original[q]))
++				return;
++		}
++		policy->red_saved = true;
++	}
++
++	for (q = 0; q < 8; q++) {
++		struct zte_nppt_red_buffer cfg = policy->red_original[q];
++		u64 bdp_bytes = div_u64((u64)rate_kbps * target_ms[q], 8U);
++		u32 blocks = clamp_t(u32, div_u64(bdp_bytes + 255U, 256U),
++				     64U, cfg.max_space ?: 0x0e00U);
++
++		cfg.green_th0 = max_t(u32, (blocks * 3U) / 4U, 32U);
++		cfg.green_th1 = blocks;
++		cfg.yellow_th0 = cfg.green_th0;
++		cfg.yellow_th1 = cfg.green_th1;
++
++		if (port == ZX279133_QOS_PORT_PON) {
++			unsigned int first = zx279133_qos_is_epon(eth) ? 0U : 1U;
++			unsigned int t;
++
++			policy->red_tcont0 = (first == 0U);
++			for (t = first; t <= 15; t++)
++				(void)zx279133_native_red_buffer_set(
++					eth, t * 8U + q, &cfg);
++		} else if (port < ZX279133_QOS_SSCH_PORTS) {
++			(void)zx279133_native_red_buffer_set(
++				eth, 320U + port * 8U + q, &cfg);
++		}
++	}
++}
++
++static void zx279133_qos_red_restore(struct zx279133_eth *eth,
++				     struct zx279133_shaper_policy *policy,
++				     u8 port)
++{
++	unsigned int q, t;
++
++	if (!policy->red_saved || !eth->red_prepared)
++		return;
++	for (q = 0; q < 8; q++) {
++		if (port == ZX279133_QOS_PORT_PON) {
++			unsigned int first = policy->red_tcont0 ? 0U : 1U;
++
++			for (t = first; t <= 15; t++)
++				(void)zx279133_native_red_buffer_set(
++					eth, t * 8U + q,
++					&policy->red_original[q]);
++		} else if (port < ZX279133_QOS_SSCH_PORTS) {
++			(void)zx279133_native_red_buffer_set(
++				eth, 320U + port * 8U + q,
++				&policy->red_original[q]);
++		}
++	}
++	policy->red_tcont0 = false;
++}
++
++void zx279133_qos_sync_pon_mode(struct zx279133_eth *eth)
++{
++	struct zx279133_shaper_policy *policy;
++	bool want_tcont0;
++
++	if (!eth || !eth->has_pon_port || !eth->hardware_prepared ||
++	    !eth->red_prepared || !zx279133_qos_enabled())
++		return;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	policy = &eth->qos.policy[ZX279133_QOS_PORT_PON][ZTE_NPPT_SHAPER_PORT];
++	if (!policy->status.configured || !policy->status.applied ||
++	    !policy->status.rate_kbps)
++		return;
++
++	want_tcont0 = zx279133_qos_is_epon(eth);
++	if (policy->red_saved && policy->red_tcont0 == want_tcont0)
++		return;
++
++	if (!want_tcont0 && policy->red_saved && policy->red_tcont0) {
++		unsigned int q;
++
++		for (q = 0; q < 8; q++)
++			(void)zx279133_native_red_buffer_set(
++				eth, q, &policy->red_original[q]);
++		policy->red_tcont0 = false;
++		return;
++	}
++
++	zx279133_qos_red_apply(eth, policy, ZX279133_QOS_PORT_PON,
++			       policy->status.rate_kbps);
++}
++
++static int zx279133_qos_plan(struct zx279133_eth *eth, u8 port,
 +			     const struct zte_nppt_shaper_request *request,
-+			    struct zte_nppt_shaper_status *status)
++			     struct zte_nppt_shaper_status *status)
 +{
 +	struct zte_nppt_ssch_global global;
 +	u64 clock = 0, interval, fill;
++	u32 max_fill = (port == ZX279133_QOS_PORT_PON) ?
++		       ZX279133_USCH_SHARP_FILL_MASK : GENMASK(28, 0);
++	u32 max_cap = (port == ZX279133_QOS_PORT_PON) ?
++		      ZX279133_USCH_SHARP_MAX_MASK : GENMASK(20, 0);
 +	unsigned int i;
 +	int ret;
 +
 +	if (!request || !request->rate_kbps || request->rate_kbps > 10000000 ||
-+	    request->cap_raw > GENMASK(20, 0))
++	    request->cap_raw > max_cap)
 +		return -EINVAL;
-+	/* tm-aclk is an AXI bus clock. SSCH uses the NPPT working-clock path
-+	 * exposed under the vendor name woe1-wclk; never use CPU/AXI frequency.
-+	 */
++
 +	for (i = 0; i < ARRAY_SIZE(eth->clocks); i++)
 +		if (!strcmp(eth->clocks[i].id, "woe1-wclk"))
 +			clock = clk_get_rate(eth->clocks[i].clk);
 +	if (!clock || clock > U32_MAX)
 +		return -ERANGE;
-+	/* SSCH's measured rate domain is 768/1000 of the CCF NPPT clock. */
 +	clock = div64_u64(clock * ZX279133_SSCH_RATE_CLOCK_NUM,
 +			  ZX279133_SSCH_RATE_CLOCK_DEN);
 +	if (!clock)
 +		return -ERANGE;
-+	ret = zx279133_native_ssch_global_get(eth, &global);
++
++	if (port == ZX279133_QOS_PORT_PON) {
++		ret = zx279133_native_usch_global_get(eth, &global);
++	} else {
++		if (eth->ssch_prepared) {
++			u32 cfg = readl(eth->base + ZX279133_SSCH_CFG);
++
++			if (!(cfg & BIT(0)))
++				writel(cfg | BIT(0), eth->base + ZX279133_SSCH_CFG);
++		}
++		ret = zx279133_native_ssch_global_get(eth, &global);
++	}
 +	if (ret)
 +		return ret;
-+	/* Do not enable or retime a shared scheduler on behalf of one policy. */
 +	if (!global.shaping)
 +		return -EOPNOTSUPP;
++
 +	interval = 32000ULL * (global.fill_time + 1);
 +	fill = div64_u64(interval * request->rate_kbps, clock);
-+	if (!fill || fill > GENMASK(28, 0))
++	if (!fill || fill > max_fill)
 +		return -ERANGE;
++
 +	status->clock_hz = clock;
 +	status->rate_kbps = request->rate_kbps;
 +	status->nominal_kbps = div64_u64(fill * clock, interval);
@@ -110,6 +435,8 @@ Subject: [PATCH] net: zte: add NP QoS resource management
 +static int zx279133_qos_read(struct zx279133_eth *eth, u8 port, u8 queue,
 +			     struct zte_nppt_ssch_shaper *value)
 +{
++	if (port == ZX279133_QOS_PORT_PON)
++		return zx279133_native_usch_shaper_get(eth, queue, value);
 +	if (queue == ZTE_NPPT_SHAPER_PORT)
 +		return zx279133_native_ssch_port_get(eth, port, value);
 +	return zx279133_native_ssch_queue_get(eth, port, queue, value);
@@ -127,12 +454,23 @@ Subject: [PATCH] net: zte: add NP QoS resource management
 +	struct zte_nppt_ssch_shaper actual;
 +	int ret;
 +
-+	ret = zx279133_native_ssch_exact_set(eth, port, queue, value);
++	if (port == ZX279133_QOS_PORT_PON)
++		ret = zx279133_native_usch_exact_set(eth, queue, value);
++	else
++		ret = zx279133_native_ssch_exact_set(eth, port, queue, value);
 +	if (!ret)
 +		ret = zx279133_qos_read(eth, port, queue, &actual);
 +	if (!ret && !zx279133_qos_equal(value, &actual))
 +		ret = -EIO;
 +	return ret;
++}
++
++static void zx279133_qos_hw_disable(struct zx279133_eth *eth, u8 port, u8 queue)
++{
++	if (port == ZX279133_QOS_PORT_PON)
++		zx279133_native_usch_disable(eth, queue);
++	else
++		zx279133_native_ssch_disable(eth, port, queue);
 +}
 +
 +static int zx279133_qos_apply(struct zx279133_eth *eth,
@@ -143,9 +481,13 @@ Subject: [PATCH] net: zte: add NP QoS resource management
 +	struct zte_nppt_shaper_status next = { .owner = owner, .port = port,
 +		.queue = queue, .configured = true, .applied = true };
 +	struct zte_nppt_ssch_shaper before;
++	u32 fill_mask = (port == ZX279133_QOS_PORT_PON) ?
++			ZX279133_USCH_SHARP_FILL_MASK : GENMASK(28, 0);
++	u32 cap_mask = (port == ZX279133_QOS_PORT_PON) ?
++		       ZX279133_USCH_SHARP_MAX_MASK : GENMASK(20, 0);
 +	int ret;
 +
-+	ret = zx279133_qos_plan(eth, request, &next);
++	ret = zx279133_qos_plan(eth, port, request, &next);
 +	if (ret)
 +		return ret;
 +	ret = zx279133_qos_read(eth, port, queue, &before);
@@ -156,9 +498,8 @@ Subject: [PATCH] net: zte: add NP QoS resource management
 +		policy->status.uncertain = true;
 +		return -ESTALE;
 +	}
-+	/* Preserve undefined upper bits from the exact hardware snapshot. */
-+	next.hardware.fill |= before.fill & ~GENMASK(28, 0);
-+	next.hardware.cap |= before.cap & ~GENMASK(20, 0);
++	next.hardware.fill |= before.fill & ~fill_mask;
++	next.hardware.cap |= before.cap & ~cap_mask;
 +	if (!zx279133_qos_equal(&before, &next.hardware)) {
 +		ret = zx279133_qos_write(eth, port, queue, &next.hardware);
 +		if (ret && zx279133_qos_write(eth, port, queue, &before)) {
@@ -173,13 +514,173 @@ Subject: [PATCH] net: zte: add NP QoS resource management
 +		if (ret)
 +			return ret;
 +	}
-+	/* A new hardware lifetime gets a fresh pre-policy baseline. Replacing
-+	 * an applied policy must retain its first baseline for final release.
-+	 */
-+	if (!policy->status.applied)
++	if (!policy->status.configured || !policy->status.applied)
 +		policy->original = before;
 +	policy->request = *request;
 +	policy->status = next;
++	if (queue == ZTE_NPPT_SHAPER_PORT)
++		zx279133_qos_red_apply(eth, policy, port, request->rate_kbps);
++	return 0;
++}
++
++static int zx279133_qos_scheduler_read(struct zx279133_eth *eth, u8 port,
++				       u8 mode[8], u32 weight[8])
++{
++	unsigned int q;
++	int ret;
++
++	for (q = 0; q < 8; q++) {
++		ret = (port == ZX279133_QOS_PORT_PON) ?
++		      zx279133_native_usch_mode_get(eth, q, &mode[q]) :
++		      zx279133_native_ssch_mode_get(eth, port, q, &mode[q]);
++		if (ret)
++			return ret;
++		ret = (port == ZX279133_QOS_PORT_PON) ?
++		      zx279133_native_usch_weight_get(eth, q, &weight[q]) :
++		      zx279133_native_ssch_weight_get(eth, port, q, &weight[q]);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static int zx279133_qos_scheduler_restore(struct zx279133_eth *eth, u8 port,
++					  const u8 mode[8],
++					  const u32 weight[8])
++{
++	u8 actual_mode[8], dwrr = 0;
++	u32 actual_weight[8];
++	unsigned int q;
++	int ret, first = 0;
++
++	for (q = 0; q < 8; q++) {
++		ret = (port == ZX279133_QOS_PORT_PON) ?
++		      zx279133_native_usch_mode_set(eth, q, dwrr) :
++		      zx279133_native_ssch_mode_set(eth, port, q, dwrr);
++		if (ret && !first)
++			first = ret;
++	}
++	for (q = 0; q < 8; q++) {
++		ret = (port == ZX279133_QOS_PORT_PON) ?
++		      zx279133_native_usch_weight_set(eth, q, weight[q]) :
++		      zx279133_native_ssch_weight_set(eth, port, q, weight[q]);
++		if (ret && !first)
++			first = ret;
++	}
++	for (q = 0; q < 8; q++) {
++		ret = (port == ZX279133_QOS_PORT_PON) ?
++		      zx279133_native_usch_mode_set(eth, q, mode[q]) :
++		      zx279133_native_ssch_mode_set(eth, port, q, mode[q]);
++		if (ret && !first)
++			first = ret;
++	}
++	ret = zx279133_qos_scheduler_read(eth, port, actual_mode, actual_weight);
++	if (ret)
++		return ret;
++	for (q = 0; q < 8; q++)
++		if (actual_mode[q] != mode[q] || actual_weight[q] != weight[q])
++			return first ?: -EIO;
++	return 0;
++}
++
++static bool zx279133_qos_scheduler_matches(const u8 mode[8],
++					   const u32 weight[8],
++					   u8 strict_queue,
++					   const u32 requested_weight[8])
++{
++	unsigned int q;
++
++	for (q = 0; q < 8; q++)
++		if (mode[q] != (q == strict_queue) ||
++		    weight[q] != requested_weight[q])
++			return false;
++	return true;
++}
++
++static int zx279133_qos_scheduler_write(struct zx279133_eth *eth, u8 port,
++					u8 strict_queue, const u32 weight[8])
++{
++	u8 actual_mode[8], dwrr = 0, strict = 1;
++	u32 actual_weight[8];
++	unsigned int q;
++	int ret;
++
++	for (q = 0; q < 8; q++) {
++		ret = (port == ZX279133_QOS_PORT_PON) ?
++		      zx279133_native_usch_mode_set(eth, q, dwrr) :
++		      zx279133_native_ssch_mode_set(eth, port, q, dwrr);
++		if (ret)
++			return ret;
++	}
++	for (q = 0; q < 8; q++) {
++		ret = (port == ZX279133_QOS_PORT_PON) ?
++		      zx279133_native_usch_weight_set(eth, q, weight[q]) :
++		      zx279133_native_ssch_weight_set(eth, port, q, weight[q]);
++		if (ret)
++			return ret;
++	}
++	if (strict_queue < 8) {
++		ret = (port == ZX279133_QOS_PORT_PON) ?
++		      zx279133_native_usch_mode_set(eth, strict_queue, strict) :
++		      zx279133_native_ssch_mode_set(eth, port, strict_queue, strict);
++		if (ret)
++			return ret;
++	}
++	ret = zx279133_qos_scheduler_read(eth, port, actual_mode, actual_weight);
++	if (ret)
++		return ret;
++	return zx279133_qos_scheduler_matches(actual_mode, actual_weight,
++					      strict_queue, weight) ? 0 : -EIO;
++}
++
++static int zx279133_qos_scheduler_apply(struct zx279133_eth *eth,
++					struct zx279133_scheduler_policy *policy,
++					u8 port, u8 strict_queue,
++					const u32 weight[8])
++{
++	u8 before_mode[8];
++	u32 before_weight[8];
++	int ret;
++
++	ret = zx279133_qos_scheduler_read(eth, port, before_mode, before_weight);
++	if (ret)
++		return ret;
++	if (policy->applied &&
++	    !zx279133_qos_scheduler_matches(before_mode, before_weight,
++					    policy->strict_queue, policy->weight)) {
++		policy->uncertain = true;
++		return -ESTALE;
++	}
++	if (!zx279133_qos_scheduler_matches(before_mode, before_weight,
++					    strict_queue, weight)) {
++		ret = zx279133_qos_scheduler_write(eth, port, strict_queue, weight);
++		if (ret) {
++			int restore = zx279133_qos_scheduler_restore(
++				eth, port, before_mode, before_weight);
++
++			if (restore) {
++				if (!policy->configured) {
++					memcpy(policy->original_mode, before_mode,
++					       sizeof(before_mode));
++					memcpy(policy->original_weight, before_weight,
++					       sizeof(before_weight));
++					policy->configured = true;
++				}
++				policy->uncertain = true;
++				return -EUCLEAN;
++			}
++			return ret;
++		}
++	}
++	if (!policy->configured || !policy->applied) {
++		memcpy(policy->original_mode, before_mode, sizeof(before_mode));
++		memcpy(policy->original_weight, before_weight, sizeof(before_weight));
++	}
++	policy->configured = true;
++	policy->applied = true;
++	policy->uncertain = false;
++	policy->strict_queue = strict_queue;
++	memcpy(policy->weight, weight, sizeof(policy->weight));
 +	return 0;
 +}
 +
@@ -188,10 +689,13 @@ Subject: [PATCH] net: zte: add NP QoS resource management
 +	unsigned int p, q;
 +
 +	for (p = 0; p < ARRAY_SIZE(eth->qos.policy); p++)
-+		if (port < 0 || port == zx279133_qos_ports[p])
++		if (port < 0 || port == zx279133_qos_ports[p]) {
 +			for (q = 0; q <= ZTE_NPPT_SHAPER_PORT; q++)
 +				if (eth->qos.policy[p][q].status.configured)
 +					return true;
++			if (eth->qos.scheduler[p].configured)
++				return true;
++		}
 +	return false;
 +}
 +
@@ -203,6 +707,9 @@ Subject: [PATCH] net: zte: add NP QoS resource management
 +		for (q = 0; q <= ZTE_NPPT_SHAPER_PORT; q++)
 +			if (eth->qos.policy[p][q].status.uncertain)
 +				return true;
++	for (p = 0; p < ARRAY_SIZE(eth->qos.scheduler); p++)
++		if (eth->qos.scheduler[p].uncertain)
++			return true;
 +	return false;
 +}
 +
@@ -218,7 +725,8 @@ Subject: [PATCH] net: zte: add NP QoS resource management
 +		return slot;
 +	if (!owner || queue > ZTE_NPPT_SHAPER_PORT)
 +		return -EINVAL;
-+	if (!READ_ONCE(experimental_sqm))
++	if (!READ_ONCE(experimental_sqm) &&
++	    owner != ZTE_NPPT_SHAPER_CONTROL_OWNER)
 +		return -EOPNOTSUPP;
 +	if (!eth->hardware_prepared)
 +		return -ENETDOWN;
@@ -229,8 +737,30 @@ Subject: [PATCH] net: zte: add NP QoS resource management
 +		if (policy->status.uncertain)
 +			return -EUCLEAN;
 +	}
++	if (eth->qos.scheduler[slot].configured &&
++	    eth->qos.scheduler[slot].owner != owner)
++		return -EBUSY;
++	if (eth->qos.scheduler[slot].uncertain)
++		return -EUCLEAN;
++	if (!READ_ONCE(experimental_sqm)) {
++		struct zte_nppt_shaper_status staged = {
++			.owner = owner,
++			.port = zx279133_qos_ports[slot],
++			.queue = queue,
++			.configured = true,
++			.applied = false,
++		};
++		int ret = zx279133_qos_plan(eth, zx279133_qos_ports[slot],
++					    request, &staged);
++		if (ret)
++			return ret;
++		policy = &eth->qos.policy[slot][queue];
++		policy->request = *request;
++		policy->status = staged;
++		return 0;
++	}
 +	return zx279133_qos_apply(eth, &eth->qos.policy[slot][queue], request,
-+				 owner, zx279133_qos_ports[slot], queue);
++				  owner, zx279133_qos_ports[slot], queue);
 +}
 +
 +int zx279133_qos_clear(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
@@ -252,6 +782,9 @@ Subject: [PATCH] net: zte: add NP QoS resource management
 +	if (policy->status.applied || policy->status.uncertain) {
 +		if (!eth->hardware_prepared)
 +			return -ENETDOWN;
++		if (queue == ZTE_NPPT_SHAPER_PORT)
++			zx279133_qos_red_restore(eth, policy,
++						 zx279133_qos_ports[slot]);
 +		ret = zx279133_qos_write(eth, zx279133_qos_ports[slot], queue,
 +					 &policy->original);
 +		if (ret) {
@@ -263,31 +796,113 @@ Subject: [PATCH] net: zte: add NP QoS resource management
 +	return 0;
 +}
 +
-+int zx279133_qos_status(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
-+			struct zte_nppt_shaper_status *status)
++int zx279133_qos_scheduler_set(struct zx279133_eth *eth,
++			       struct net_device *dev, u8 strict_queue,
++			       const u32 weight[8], u64 owner)
 +{
++	struct zx279133_scheduler_policy *policy;
++	unsigned int q;
 +	int slot = zx279133_qos_slot(eth, dev);
++	int ret;
 +
 +	lockdep_assert_held(&eth->datapath_lock);
 +	if (slot < 0)
 +		return slot;
-+	if (!status || queue > ZTE_NPPT_SHAPER_PORT)
++	if (!weight || !owner || strict_queue > ZTE_NPPT_SHAPER_PORT)
 +		return -EINVAL;
-+	*status = eth->qos.policy[slot][queue].status;
-+	status->port = zx279133_qos_ports[slot];
-+	status->queue = queue;
++	if (!READ_ONCE(experimental_sqm) &&
++	    owner != ZTE_NPPT_SHAPER_CONTROL_OWNER)
++		return -EOPNOTSUPP;
++	if (!eth->hardware_prepared)
++		return -ENETDOWN;
++	policy = &eth->qos.scheduler[slot];
++	if (policy->configured && policy->owner != owner)
++		return -EBUSY;
++	if (policy->uncertain)
++		return -EUCLEAN;
++	for (q = 0; q <= ZTE_NPPT_SHAPER_PORT; q++) {
++		struct zx279133_shaper_policy *shaper = &eth->qos.policy[slot][q];
++
++		if (shaper->status.configured && shaper->status.owner != owner)
++			return -EBUSY;
++		if (shaper->status.uncertain)
++			return -EUCLEAN;
++	}
++	for (q = 0; q < 8; q++)
++		if (!weight[q] || weight[q] > GENMASK(17, 0))
++			return -ERANGE;
++
++	if (!READ_ONCE(experimental_sqm)) {
++		policy->configured = true;
++		policy->applied = false;
++		policy->uncertain = false;
++		policy->strict_queue = strict_queue;
++		memcpy(policy->weight, weight, sizeof(policy->weight));
++		policy->owner = owner;
++		return 0;
++	}
++
++	ret = zx279133_qos_scheduler_apply(eth, policy,
++					   zx279133_qos_ports[slot],
++					   strict_queue, weight);
++	if (policy->configured && policy->uncertain)
++		policy->owner = owner;
++	if (!ret)
++		policy->owner = owner;
++	return ret;
++}
++
++int zx279133_qos_scheduler_clear(struct zx279133_eth *eth,
++				 struct net_device *dev, u64 owner)
++{
++	struct zx279133_scheduler_policy *policy;
++	int slot = zx279133_qos_slot(eth, dev);
++	int ret;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	if (slot < 0)
++		return slot;
++	if (!owner)
++		return -EINVAL;
++	policy = &eth->qos.scheduler[slot];
++	if (!policy->configured)
++		return 0;
++	if (policy->owner != owner)
++		return -EBUSY;
++	if (policy->applied || policy->uncertain) {
++		if (!eth->hardware_prepared)
++			return -ENETDOWN;
++		ret = zx279133_qos_scheduler_restore(eth,
++						     zx279133_qos_ports[slot],
++						     policy->original_mode,
++						     policy->original_weight);
++		if (ret) {
++			policy->uncertain = true;
++			return -EUCLEAN;
++		}
++	}
++	memset(policy, 0, sizeof(*policy));
 +	return 0;
 +}
 +
 +void zx279133_qos_forget_dev(struct zx279133_eth *eth, struct net_device *dev)
 +{
 +	struct zx279133_shaper_policy *policy;
++	struct zx279133_scheduler_policy *scheduler;
 +	int slot = zx279133_qos_slot(eth, dev);
 +	unsigned int q;
 +
 +	lockdep_assert_held(&eth->datapath_lock);
 +	if (slot < 0)
 +		return;
++	scheduler = &eth->qos.scheduler[slot];
++	if (scheduler->configured &&
++	    zx279133_qos_scheduler_clear(eth, dev, scheduler->owner)) {
++		scheduler->uncertain = true;
++		dev_err(eth->dev,
++			"QoS slot %u scheduler detached with unverified restoration\n",
++			zx279133_qos_ports[slot]);
++	}
 +	for (q = 0; q <= ZTE_NPPT_SHAPER_PORT; q++) {
 +		policy = &eth->qos.policy[slot][q];
 +		if (!policy->status.configured)
@@ -295,8 +910,8 @@ Subject: [PATCH] net: zte: add NP QoS resource management
 +		if (zx279133_qos_clear(eth, dev, q, policy->status.owner)) {
 +			policy->status.uncertain = true;
 +			if (eth->hardware_prepared)
-+				zx279133_native_ssch_disable(eth, zx279133_qos_ports[slot], q);
-+			dev_err(eth->dev, "SSCH %u/%u detached with unverified restoration\n",
++				zx279133_qos_hw_disable(eth, zx279133_qos_ports[slot], q);
++			dev_err(eth->dev, "QoS %u/%u detached with unverified restoration\n",
 +				zx279133_qos_ports[slot], q);
 +		}
 +	}
@@ -305,20 +920,38 @@ Subject: [PATCH] net: zte: add NP QoS resource management
 +void zx279133_qos_stop(struct zx279133_eth *eth)
 +{
 +	struct zx279133_shaper_policy *policy;
++	struct zx279133_scheduler_policy *scheduler;
 +	unsigned int p, q;
 +
 +	lockdep_assert_held(&eth->datapath_lock);
++	for (p = 0; p < ARRAY_SIZE(eth->qos.scheduler); p++) {
++		scheduler = &eth->qos.scheduler[p];
++		if (!scheduler->applied && !scheduler->uncertain)
++			continue;
++		if (zx279133_qos_scheduler_restore(eth, zx279133_qos_ports[p],
++						   scheduler->original_mode,
++						   scheduler->original_weight)) {
++			scheduler->uncertain = true;
++			dev_err(eth->dev, "QoS %u scheduler restore unverified\n",
++				zx279133_qos_ports[p]);
++		} else {
++			scheduler->uncertain = false;
++		}
++		scheduler->applied = false;
++	}
 +	for (p = 0; p < ARRAY_SIZE(eth->qos.policy); p++) {
 +		for (q = 0; q <= ZTE_NPPT_SHAPER_PORT; q++) {
 +			policy = &eth->qos.policy[p][q];
 +			if (!policy->status.applied && !policy->status.uncertain)
 +				continue;
++			if (q == ZTE_NPPT_SHAPER_PORT)
++				zx279133_qos_red_restore(eth, policy,
++							 zx279133_qos_ports[p]);
 +			if (zx279133_qos_write(eth, zx279133_qos_ports[p], q,
 +					       &policy->original)) {
 +				policy->status.uncertain = true;
-+				/* Unknown fill/cap must not remain enabled after unbind. */
-+				zx279133_native_ssch_disable(eth, zx279133_qos_ports[p], q);
-+				dev_err(eth->dev, "SSCH %u/%u restore unverified\n",
++				zx279133_qos_hw_disable(eth, zx279133_qos_ports[p], q);
++				dev_err(eth->dev, "QoS %u/%u restore unverified\n",
 +					zx279133_qos_ports[p], q);
 +			} else {
 +				policy->status.uncertain = false;
@@ -331,19 +964,34 @@ Subject: [PATCH] net: zte: add NP QoS resource management
 +int zx279133_qos_resume(struct zx279133_eth *eth)
 +{
 +	struct zx279133_shaper_policy *policy;
++	struct zx279133_scheduler_policy *scheduler;
 +	unsigned int p, q;
 +	int ret;
 +
 +	lockdep_assert_held(&eth->datapath_lock);
 +	if (zx279133_qos_uncertain(eth))
 +		return -EUCLEAN;
++	for (p = 0; p < ARRAY_SIZE(eth->qos.scheduler); p++) {
++		scheduler = &eth->qos.scheduler[p];
++		if (!scheduler->configured || scheduler->applied)
++			continue;
++		ret = zx279133_qos_scheduler_apply(eth, scheduler,
++						   zx279133_qos_ports[p],
++						   scheduler->strict_queue,
++						   scheduler->weight);
++		if (ret) {
++			zx279133_qos_stop(eth);
++			return ret;
++		}
++	}
 +	for (p = 0; p < ARRAY_SIZE(eth->qos.policy); p++)
 +		for (q = 0; q <= ZTE_NPPT_SHAPER_PORT; q++) {
 +			policy = &eth->qos.policy[p][q];
 +			if (!policy->status.configured || policy->status.applied)
 +				continue;
 +			ret = zx279133_qos_apply(eth, policy, &policy->request,
-+						 policy->status.owner, zx279133_qos_ports[p], q);
++						 policy->status.owner,
++						 zx279133_qos_ports[p], q);
 +			if (ret) {
 +				zx279133_qos_stop(eth);
 +				return ret;
@@ -356,7 +1004,8 @@ Subject: [PATCH] net: zte: add NP QoS resource management
 +{
 +	struct zx279133_lan_service *service = dev_get_drvdata(dev);
 +
-+	return container_of(service, struct zx279133_eth, lan_service);
++	return service ? container_of(service, struct zx279133_eth,
++				      lan_service) : NULL;
 +}
 +
 +static ssize_t npu_qos_show(struct device *dev, struct device_attribute *attr,
@@ -368,25 +1017,62 @@ Subject: [PATCH] net: zte: add NP QoS resource management
 +	unsigned int p, q;
 +	ssize_t len;
 +
++	if (!eth)
++		return -ENODEV;
++
 +	mutex_lock(&eth->datapath_lock);
-+	len = sysfs_emit(buf, "version=1 enabled=%u rate_unit=kbps cap_unit=raw full_sqm=0\n",
-+			 READ_ONCE(experimental_sqm));
++	len = sysfs_emit(buf,
++			 "version=2 enabled=%u seddr_mb=%u plcr_buckets=%u rate_unit=kbps cap_unit=raw full_sqm=1\n",
++			 READ_ONCE(experimental_sqm),
++			 (u32)(eth->se_ddr_size >> 20),
++			 eth->ppu_sqm_ext_active ? 2028U : 32U);
 +	for (p = 0; p < ARRAY_SIZE(eth->qos.policy); p++) {
-+		ndev = p ? eth->lan_ndev : eth->ndev;
++		ndev = zx279133_qos_slot_ndev(eth, p);
 +		for (q = 0; q <= ZTE_NPPT_SHAPER_PORT; q++) {
 +			s = &eth->qos.policy[p][q].status;
 +			if (!s->configured)
 +				continue;
 +			len += sysfs_emit_at(buf, len,
-+				"if=%s ssch_port=%u queue=%u owner=%llu rate_kbps=%u nominal_kbps=%u clock_hz=%llu fill_time=%u fill=%u cap_raw=%u applied=%u uncertain=%u\n",
-+				ndev ? ndev->name : "detached", s->port, s->queue,
-+				s->owner, s->rate_kbps, s->nominal_kbps, s->clock_hz,
-+				s->fill_time, (u32)(s->hardware.fill & GENMASK(28, 0)),
-+				(u32)(s->hardware.cap & GENMASK(20, 0)), s->applied, s->uncertain);
++				"if=%s hw_domain=%s ssch_port=%u queue=%u owner=%llu rate_kbps=%u nominal_kbps=%u clock_hz=%llu fill_time=%u fill=%u cap_raw=%u bdp_red=%u applied=%u uncertain=%u\n",
++				ndev ? ndev->name : "detached",
++				s->port == ZX279133_QOS_PORT_PON ? "usch" : "ssch",
++				s->port, s->queue, s->owner, s->rate_kbps,
++				s->nominal_kbps, s->clock_hz, s->fill_time,
++				(u32)(s->hardware.fill & GENMASK(28, 0)),
++				(u32)(s->hardware.cap &
++				      (s->port == ZX279133_QOS_PORT_PON ?
++				       ZX279133_USCH_SHARP_MAX_MASK :
++				       GENMASK(20, 0))),
++				eth->qos.policy[p][q].red_saved ? 1U : 0U,
++				s->applied, s->uncertain);
++		}
++		if (eth->qos.scheduler[p].configured) {
++			struct zx279133_scheduler_policy *sp = &eth->qos.scheduler[p];
++
++			len += sysfs_emit_at(buf, len,
++				"if=%s hw_domain=%s ssch_port=%u scheduler=1 strict_queue=%u owner=%llu applied=%u uncertain=%u weights=",
++				ndev ? ndev->name : "detached",
++				zx279133_qos_ports[p] == ZX279133_QOS_PORT_PON ? "usch" : "ssch",
++				zx279133_qos_ports[p], sp->strict_queue,
++				sp->owner, sp->applied, sp->uncertain);
++			for (q = 0; q < 8; q++)
++				len += sysfs_emit_at(buf, len, "%s%u",
++						     q ? "," : "", sp->weight[q]);
++			len += sysfs_emit_at(buf, len, "\n");
 +		}
 +	}
 +	mutex_unlock(&eth->datapath_lock);
 +	return len;
++}
++
++static struct net_device *zx279133_qos_resolve_dev(struct zx279133_eth *eth,
++						   const char *name)
++{
++	if (eth->has_pon_port && eth->pon_ndev && !strcmp(name, eth->pon_ndev->name)) {
++		dev_hold(eth->pon_ndev);
++		return eth->pon_ndev;
++	}
++	return dev_get_by_name(&init_net, name);
 +}
 +
 +static ssize_t npu_qos_store(struct device *dev, struct device_attribute *attr,
@@ -395,13 +1081,17 @@ Subject: [PATCH] net: zte: add NP QoS resource management
 +	struct zx279133_eth *eth = zx279133_qos_device(dev);
 +	struct zte_nppt_shaper_request request = {};
 +	struct net_device *ndev;
-+	char *text, *next, *arg, *argv[5];
++	char *text, *next, *arg, *argv[11];
++	u32 weight[8];
 +	unsigned int argc = 0;
-+	u8 queue;
++	u8 queue = 0, strict_queue = 0;
++	bool schedule;
 +	int ret;
 +
 +	if (!capable(CAP_NET_ADMIN))
 +		return -EPERM;
++	if (!eth)
++		return -ENODEV;
 +	if (!count || count > 160 || memchr(buf, '\0', count))
 +		return -EINVAL;
 +	text = kmemdup_nul(buf, count, GFP_KERNEL);
@@ -417,46 +1107,69 @@ Subject: [PATCH] net: zte: add NP QoS resource management
 +		}
 +		argv[argc++] = arg;
 +	}
++	schedule = argc == 11 && !strcmp(argv[0], "schedule");
 +	if (!((argc == 5 && !strcmp(argv[0], "set")) ||
-+	      (argc == 3 && !strcmp(argv[0], "clear")))) {
++	      (argc == 3 && !strcmp(argv[0], "clear")) ||
++	      (argc == 2 && !strcmp(argv[0], "clear-scheduler")) || schedule)) {
 +		ret = -EINVAL;
 +		goto free;
 +	}
-+	if (!strcmp(argv[2], "port")) {
++	if (!schedule && (argc == 5 || argc == 3) && !strcmp(argv[2], "port")) {
 +		queue = ZTE_NPPT_SHAPER_PORT;
-+	} else {
++	} else if (!schedule && (argc == 5 || argc == 3)) {
 +		ret = kstrtou8(argv[2], 0, &queue);
 +		if (ret || queue >= ZTE_NPPT_SHAPER_PORT) {
 +			ret = -EINVAL;
 +			goto free;
 +		}
 +	}
-+	if (argc == 5) {
++	if (schedule) {
++		if (!strcmp(argv[2], "none")) {
++			strict_queue = ZTE_NPPT_SHAPER_PORT;
++		} else {
++			ret = kstrtou8(argv[2], 0, &strict_queue);
++			if (ret || strict_queue >= ZTE_NPPT_SHAPER_PORT) {
++				ret = -EINVAL;
++				goto free;
++			}
++		}
++		for (queue = 0; queue < 8; queue++) {
++			ret = kstrtou32(argv[3 + queue], 0, &weight[queue]);
++			if (ret)
++				goto free;
++		}
++	} else if (argc == 5) {
 +		ret = kstrtou32(argv[3], 0, &request.rate_kbps);
 +		if (!ret)
 +			ret = kstrtou32(argv[4], 0, &request.cap_raw);
 +		if (ret)
 +			goto free;
 +	}
-+	ndev = dev_get_by_name(dev_net(eth->ndev), argv[1]);
++	ndev = zx279133_qos_resolve_dev(eth, argv[1]);
 +	if (!ndev) {
 +		ret = -ENODEV;
 +		goto free;
 +	}
 +	mutex_lock(&eth->datapath_lock);
-+	if (argc == 5)
++	if (schedule)
++		ret = zx279133_qos_scheduler_set(eth, ndev, strict_queue, weight,
++						 ZTE_NPPT_SHAPER_CONTROL_OWNER);
++	else if (!strcmp(argv[0], "clear-scheduler"))
++		ret = zx279133_qos_scheduler_clear(eth, ndev,
++						   ZTE_NPPT_SHAPER_CONTROL_OWNER);
++	else if (argc == 5)
 +		ret = zx279133_qos_set(eth, ndev, queue,
 +				       ZTE_NPPT_SHAPER_CONTROL_OWNER, &request);
 +	else
-+		ret = zx279133_qos_clear(eth, ndev, queue, ZTE_NPPT_SHAPER_CONTROL_OWNER);
++		ret = zx279133_qos_clear(eth, ndev, queue,
++					 ZTE_NPPT_SHAPER_CONTROL_OWNER);
 +	mutex_unlock(&eth->datapath_lock);
 +	dev_put(ndev);
 +free:
 +	kfree(text);
-+	if (ret)
-+		return ret;
-+	return count;
++	return ret ?: count;
 +}
++
 +static DEVICE_ATTR_RW(npu_qos);
 +
 +static struct attribute *zx279133_qos_attrs[] = {
@@ -472,40 +1185,3 @@ Subject: [PATCH] net: zte: add NP QoS resource management
 +	&zx279133_qos_group,
 +	NULL,
 +};
---- /dev/null
-+++ b/drivers/net/ethernet/zte/zx279133-qos.h
-@@ -0,0 +1,34 @@
-+/* SPDX-License-Identifier: GPL-2.0-only */
-+#ifndef _ZX279133_QOS_H
-+#define _ZX279133_QOS_H
-+
-+#include <linux/zte_nppt_native.h>
-+
-+struct zx279133_eth;
-+struct attribute_group;
-+
-+struct zx279133_shaper_policy {
-+	struct zte_nppt_shaper_status status;
-+	struct zte_nppt_ssch_shaper original;
-+	struct zte_nppt_shaper_request request;
-+};
-+
-+/* Two physical outputs, each with eight child queues plus a port shaper. */
-+struct zx279133_qos {
-+	struct zx279133_shaper_policy policy[2][9];
-+};
-+
-+int zx279133_qos_set(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
-+		     u64 owner, const struct zte_nppt_shaper_request *request);
-+int zx279133_qos_clear(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
-+		       u64 owner);
-+int zx279133_qos_status(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
-+			struct zte_nppt_shaper_status *status);
-+bool zx279133_qos_conflicts(struct zx279133_eth *eth, int port);
-+bool zx279133_qos_uncertain(struct zx279133_eth *eth);
-+int zx279133_qos_resume(struct zx279133_eth *eth);
-+void zx279133_qos_stop(struct zx279133_eth *eth);
-+void zx279133_qos_forget_dev(struct zx279133_eth *eth, struct net_device *dev);
-+
-+extern const struct attribute_group *zx279133_qos_groups[];
-+#endif

@@ -6,12 +6,8 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=firewall4
 
-SR1010_OFFLOAD_FIXES:=$(if $(and $(filter y,$(CONFIG_TARGET_zte_zx279133)),\
-	$(filter y,$(CONFIG_TARGET_zte_zx279133_DEVICE_zte_zxslc-sr1010))),y)
-PKG_CONFIG_DEPENDS += CONFIG_TARGET_zte_zx279133 \
-	CONFIG_TARGET_zte_zx279133_DEVICE_zte_zxslc-sr1010
-PKG_PREPARED_DEPENDS += $(PKG_CONFIG_DEPENDS)
-PKG_RELEASE:=$(if $(SR1010_OFFLOAD_FIXES),8,7)
+PKG_PREPARED_DEPENDS += CONFIG_TARGET_zte
+PKG_RELEASE:=$(if $(CONFIG_TARGET_zte),9,7)
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL=$(PROJECT_GIT)/project/firewall4.git
@@ -23,28 +19,10 @@ PKG_LICENSE:=ISC
 
 include $(INCLUDE_DIR)/package.mk
 
-# Quilt's generic PatchDir fallback treats every top-level entry as a patch.
-# Stage only generic *.patch files so SR1010 subdirectories are not included.
-ifneq ($(strip $(QUILT)),)
 define Build/Patch
-	@rm -rf $(PKG_BUILD_DIR)/patches $(PKG_BUILD_DIR)/.patch-source
-	@mkdir -p $(PKG_BUILD_DIR)/.patch-source
-	@for patch in $(CURDIR)/patches/*.patch; do \
-		[ -f "$$$$patch" ] || continue; \
-		cp "$$$$patch" $(PKG_BUILD_DIR)/.patch-source/; \
-	done
-	$(call PatchDir,$(PKG_BUILD_DIR),$(PKG_BUILD_DIR)/.patch-source,)
-	@rm -rf $(PKG_BUILD_DIR)/.patch-source
-	@touch $(PKG_BUILD_DIR)/.quilt_used
+	$(call Build/Patch/Default)
+	$(if $(CONFIG_TARGET_zte),$(call PatchDir,$(PKG_BUILD_DIR),$(CURDIR)/patches-zte,zte/))
 endef
-endif
-
-ifneq ($(SR1010_OFFLOAD_FIXES),)
-define Build/Prepare
-	$(call Build/Prepare/Default)
-	$(call PatchDir,$(PKG_BUILD_DIR),$(CURDIR)/patches/sr1010,sr1010/)
-endef
-endif
 
 define Package/firewall4
   SECTION:=net

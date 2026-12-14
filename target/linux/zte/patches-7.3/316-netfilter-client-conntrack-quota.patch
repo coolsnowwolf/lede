@@ -1,0 +1,1348 @@
+Subject: [PATCH] netfilter: enforce SR1010 client quotas at conntrack admission
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/net/netfilter/Kconfig
++++ b/net/netfilter/Kconfig
+@@ -145,6 +145,13 @@
+ 
+ 	  If unsure, say `N'.
+ 
++config NF_CONNTRACK_CLIENT_QUOTA
++	bool "Connection quotas for configured client addresses"
++	depends on NF_CONNTRACK && PROC_FS
++	help
++	  Count and cap confirmed connections for a configured group of client
++	  IPv4 and IPv6 addresses, independent of flow offload.
++
+ config NF_CONNTRACK_PROCFS
+ 	bool "Supply CT list in procfs (OBSOLETE)"
+ 	depends on PROC_FS
+--- a/include/net/netfilter/nf_conntrack.h
++++ b/include/net/netfilter/nf_conntrack.h
+@@ -49,6 +49,10 @@
+ };
+ 
+ struct nf_conntrack_net {
++#ifdef CONFIG_NF_CONNTRACK_CLIENT_QUOTA
++	struct nf_ct_client_quota *client_quota;
++	struct ct_ip_bucket *client_ip_buckets;
++#endif
+ 	/* only used when new connection is allocated: */
+ 	atomic_t count;
+ 	unsigned int expect_count;
+--- a/net/netfilter/nf_conntrack_core.c
++++ b/net/netfilter/nf_conntrack_core.c
+@@ -207,6 +207,8 @@
+ seqcount_spinlock_t nf_conntrack_generation __read_mostly;
+ static siphash_aligned_key_t nf_conntrack_hash_rnd;
+ 
++#include "nf_conntrack_client_quota.h"
++
+ static u32 hash_conntrack_raw(const struct nf_conntrack_tuple *tuple,
+ 			      unsigned int zoneid,
+ 			      const struct net *net)
+@@ -507,6 +509,7 @@
+ static void
+ clean_from_lists(struct nf_conn *ct)
+ {
++	ct_client_release(ct);
+ 	hlist_nulls_del_rcu(&ct->tuplehash[IP_CT_DIR_ORIGINAL].hnnode);
+ 	hlist_nulls_del_rcu(&ct->tuplehash[IP_CT_DIR_REPLY].hnnode);
+ 
+@@ -902,6 +905,11 @@
+ 			goto chaintoolong;
+ 	}
+ 
++	if (!ct_client_admit(ct)) {
++		err = -EDQUOT;
++		goto out;
++	}
++
+ 	smp_wmb();
+ 	/* The caller holds a reference to this object */
+ 	refcount_set(&ct->ct_general.use, 2);
+@@ -1077,6 +1085,9 @@
+ 			return __nf_ct_resolve_clash(skb, h);
+ 	}
+ 
++	if (!ct_client_admit(loser_ct))
++		return NF_DROP;
++
+ 	/* We want the clashing entry to go away real soon: 1 second timeout. */
+ 	WRITE_ONCE(loser_ct->timeout, nfct_time_stamp + HZ);
+ 
+@@ -1265,6 +1276,11 @@
+ 		}
+ 	}
+ 
++	if (!ct_client_admit(ct)) {
++		NF_CT_STAT_INC(net, insert_failed);
++		goto dying;
++	}
++
+ 	/* Timeout is relative to confirmation time, not original
+ 	   setting time, otherwise we'd get timer wrap in
+ 	   weird delay cases. */
+@@ -2513,6 +2529,7 @@
+ 	flush_work(&conntrack_gc_work.dwork.work);
+ 
+ 	list_for_each_entry(net, net_exit_list, exit_list) {
++		ct_quota_exit(net);
+ 		warn_on_keymap_list_leak(net);
+ 		nf_conntrack_ecache_pernet_fini(net);
+ 		nf_conntrack_expect_pernet_fini(net);
+@@ -2761,6 +2778,9 @@
+ 	nf_conntrack_tstamp_pernet_init(net);
+ 	nf_conntrack_ecache_pernet_init(net);
+ 	nf_conntrack_proto_pernet_init(net);
++	ret = ct_quota_init(net);
++	if (ret)
++		goto err_quota;
+ 
+ #ifdef CONFIG_NF_CONNTRACK_CHAIN_EVENTS
+ 	ATOMIC_INIT_NOTIFIER_HEAD(&net->ct.nf_conntrack_chain);
+@@ -2768,6 +2788,9 @@
+ 
+ 	return 0;
+ 
++err_quota:
++	nf_conntrack_ecache_pernet_fini(net);
++	nf_conntrack_expect_pernet_fini(net);
+ err_expect:
+ 	free_percpu(net->ct.stat);
+ 	return ret;
+--- a/net/netfilter/nf_flow_table_clients.c
++++ b/net/netfilter/nf_flow_table_clients.c
+@@ -31,9 +31,6 @@
+ 	atomic_t connections;
+ 	atomic_t hw_connections;
+ 	atomic_t hw_partial_connections;
+-	/* Candidate reservations and installed HW flows; table->lock held. */
+-	u32 hw_limit;
+-	u32 hw_slots;
+ 	u64 previous[2];
+ 	u64 total[2];
+ 	u64 rate[2];
+@@ -61,11 +58,30 @@
+ 	u32 sampled_hw_connections;
+ };
+ 
++struct nf_flow_endpoint_key {
++	union nf_inet_addr address;
++	u32 ifindex;
++	u32 hash;
++	u8 family;
++	bool valid;
++};
++
+ static struct nf_flow_client *
+-nf_flow_client_get(struct nf_flow_clients *table, const u8 *mac)
++nf_flow_client_lookup_rcu(struct nf_flow_clients *table, const u8 *mac,
++			  u32 hash)
++{
++	struct nf_flow_client *client;
++
++	hash_for_each_possible_rcu(table->macs, client, hash, hash)
++		if (ether_addr_equal(client->mac, mac))
++			return client;
++	return NULL;
++}
++
++static struct nf_flow_client *
++nf_flow_client_get(struct nf_flow_clients *table, const u8 *mac, u32 hash)
+ {
+ 	struct nf_flow_client *client;
+-	u32 hash = jhash(mac, ETH_ALEN, 0);
+ 
+ 	/* Flow insertion only; packet accounting uses the existing flow refs. */
+ 	hash_for_each_possible(table->macs, client, hash, hash)
+@@ -77,43 +93,78 @@
+ 	if (!client)
+ 		return NULL;
+ 	ether_addr_copy(client->mac, mac);
+-	hash_add(table->macs, &client->hash, hash);
++	hash_add_rcu(table->macs, &client->hash, hash);
+ 	list_add_tail_rcu(&client->list, &table->records);
+ 	table->count++;
+ 	return client;
+ }
+ 
+-/* Only flow insertion performs this lookup; packet accounting keeps its refs. */
+-static struct nf_flow_client *
+-nf_flow_endpoint_get(struct nf_flow_clients *table, struct nf_flow_client *parent,
+-		     struct flow_offload *flow, int dir)
++static void
++nf_flow_endpoint_key_resolve(struct flow_offload *flow, int dir,
++			     u32 mac_hash, struct nf_flow_endpoint_key *key)
+ {
+ 	const struct flow_offload_tuple *tuple = &flow->tuplehash[dir].tuple;
+-	const union nf_inet_addr *source = &flow->ct->tuplehash[!dir].tuple.src.u3;
+-	union nf_inet_addr address = {};
++	const union nf_inet_addr *source =
++		&flow->ct->tuplehash[!dir].tuple.src.u3;
+ 	struct net_device *dev, *master;
+-	struct nf_flow_client *client;
+-	u32 ifindex, hash;
+ 
++	memset(key, 0, sizeof(*key));
+ 	dev = tuple->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT ?
+ 		dev_get_by_index_rcu(nf_ct_net(flow->ct), tuple->out.ifidx) :
+ 		tuple->dst_cache->dev;
+ 	if (!dev)
+-		return NULL;
++		return;
+ 	master = netdev_master_upper_dev_get_rcu(dev);
+-	ifindex = master && netif_is_bridge_master(master) ? master->ifindex : dev->ifindex;
++	key->ifindex = master && netif_is_bridge_master(master) ?
++		master->ifindex : dev->ifindex;
+ 	if (tuple->l3proto == NFPROTO_IPV4)
+-		address.ip = source->ip;
++		key->address.ip = source->ip;
+ 	else if (tuple->l3proto == NFPROTO_IPV6)
+-		address = *source;
++		key->address = *source;
+ 	else
++		return;
++	key->family = tuple->l3proto;
++	key->hash = jhash2(key->address.all, ARRAY_SIZE(key->address.all),
++			   key->ifindex ^ tuple->l3proto) ^ mac_hash;
++	key->valid = true;
++}
++
++static struct nf_flow_client *
++nf_flow_endpoint_lookup_rcu(struct nf_flow_clients *table,
++			    struct nf_flow_client *parent,
++			    const struct nf_flow_endpoint_key *key)
++{
++	struct nf_flow_client *client;
++
++	if (!key->valid)
+ 		return NULL;
+-	hash = jhash2(address.all, ARRAY_SIZE(address.all), ifindex ^ tuple->l3proto) ^
+-		jhash(parent->mac, ETH_ALEN, 0);
+-	hash_for_each_possible(table->endpoints, client, hash, hash) {
+-		if (client->parent == parent && client->ifindex == ifindex &&
+-		    client->family == tuple->l3proto &&
+-		    !memcmp(&client->address, &address, sizeof(address)))
++	hash_for_each_possible_rcu(table->endpoints, client, hash, key->hash) {
++		if (client->parent == parent &&
++		    client->ifindex == key->ifindex &&
++		    client->family == key->family &&
++		    !memcmp(&client->address, &key->address,
++			    sizeof(key->address)))
++			return client;
++	}
++	return NULL;
++}
++
++/* Only flow insertion performs this lookup; packet accounting keeps its refs. */
++static struct nf_flow_client *
++nf_flow_endpoint_get(struct nf_flow_clients *table,
++		     struct nf_flow_client *parent,
++		     const struct nf_flow_endpoint_key *key)
++{
++	struct nf_flow_client *client;
++
++	if (!key->valid)
++		return NULL;
++	hash_for_each_possible(table->endpoints, client, hash, key->hash) {
++		if (client->parent == parent &&
++		    client->ifindex == key->ifindex &&
++		    client->family == key->family &&
++		    !memcmp(&client->address, &key->address,
++			    sizeof(key->address)))
+ 			return client;
+ 	}
+ 	if (table->endpoint_count >= NF_FLOW_ENDPOINT_LIMIT)
+@@ -122,11 +173,11 @@
+ 	if (!client)
+ 		return NULL;
+ 	client->parent = parent;
+-	client->address = address;
+-	client->family = tuple->l3proto;
+-	client->ifindex = ifindex;
++	client->address = key->address;
++	client->family = key->family;
++	client->ifindex = key->ifindex;
+ 	ether_addr_copy(client->mac, parent->mac);
+-	hash_add(table->endpoints, &client->hash, hash);
++	hash_add_rcu(table->endpoints, &client->hash, key->hash);
+ 	list_add_tail_rcu(&client->list, &table->records);
+ 	table->endpoint_count++;
+ 	return client;
+@@ -138,84 +189,6 @@
+ 	return level ? flow->client_ip[dir] : flow->client[dir];
+ }
+ 
+-/* One slot per logical connection, even when both directions/endpoints match.
+- * Reservations prevent concurrent ADD workers from oversubscribing a limit.
+- * Existing slots survive policy changes and client deactivation until actual
+- * hardware removal (or final flow free) has completed.
+- */
+-static int nf_flow_clients_reserve_locked(struct flow_offload *flow)
+-{
+-	struct nf_flow_client *c;
+-	int d;
+-
+-	if (flow->client_hw_slot)
+-		return 0;
+-	for (d = 0; d < FLOW_OFFLOAD_DIR_MAX; d++) {
+-		c = flow->client[d];
+-		if (!c || (d && c == flow->client[0]))
+-			continue;
+-		if (c->hw_limit && c->hw_slots >= c->hw_limit)
+-			return -EDQUOT;
+-	}
+-	for (d = 0; d < FLOW_OFFLOAD_DIR_MAX; d++) {
+-		c = flow->client[d];
+-		if (c && (!d || c != flow->client[0]))
+-			c->hw_slots++;
+-	}
+-	flow->client_hw_slot = true;
+-	return 0;
+-}
+-
+-static void nf_flow_clients_slot_put_locked(struct flow_offload *flow)
+-{
+-	struct nf_flow_client *c;
+-	int d;
+-
+-	if (!flow->client_hw_slot)
+-		return;
+-	for (d = 0; d < FLOW_OFFLOAD_DIR_MAX; d++) {
+-		c = flow->client[d];
+-		if (c && (!d || c != flow->client[0])) {
+-			if (WARN_ON_ONCE(!c->hw_slots))
+-				continue;
+-			c->hw_slots--;
+-		}
+-	}
+-	flow->client_hw_slot = false;
+-}
+-
+-/* A failed/uncertain MMIO delete must not create a reusable quota slot. */
+-static bool nf_flow_clients_slot_safe(struct flow_offload *flow)
+-{
+-	int d, error;
+-
+-	for (d = 0; d < FLOW_OFFLOAD_DIR_MAX; d++) {
+-		if (flow->hw[d].state == NF_FLOW_HW_QUARANTINED)
+-			return false;
+-		error = flow->hw[d].error;
+-		if (error && error != -EAGAIN && error != -ENOSPC &&
+-		    error != -ENOMEM && error != -EOPNOTSUPP && error != -EEXIST &&
+-		    error != -ENETDOWN && error != -ENOENT && error != -EDQUOT)
+-			return false;
+-	}
+-	return true;
+-}
+-
+-int nf_flow_clients_reserve(struct flow_offload *flow)
+-{
+-	struct nf_flow_clients *table = nf_ct_net(flow->ct)->ft.clients;
+-	int ret;
+-
+-	if (READ_ONCE(flow->client_hw_slot))
+-		return 0;
+-	spin_lock_bh(&table->lock);
+-	spin_lock_bh(&flow->hw_lock);
+-	ret = flow->client_active ? nf_flow_clients_reserve_locked(flow) : -ENOENT;
+-	spin_unlock_bh(&flow->hw_lock);
+-	spin_unlock_bh(&table->lock);
+-	return ret;
+-}
+-
+ static bool nf_flow_client_mac(struct flow_offload *flow, int dir, u8 *mac)
+ {
+ 	const struct flow_offload_tuple *tuple = &flow->tuplehash[dir].tuple;
+@@ -248,34 +221,60 @@
+ 	return found;
+ }
+ 
+-int nf_flow_clients_bind(struct nf_flowtable *flowtable, struct flow_offload *flow)
++void nf_flow_clients_bind(struct flow_offload *flow)
+ {
+ 	struct nf_flow_clients *table = nf_ct_net(flow->ct)->ft.clients;
+-	u8 mac[ETH_ALEN];
+-	int dir, level, ret = 0;
++	struct nf_flow_endpoint_key ep_key[FLOW_OFFLOAD_DIR_MAX];
++	u8 mac[FLOW_OFFLOAD_DIR_MAX][ETH_ALEN];
++	u32 mac_hash[FLOW_OFFLOAD_DIR_MAX];
++	bool has_mac[FLOW_OFFLOAD_DIR_MAX] = {};
++	bool need_lock = false;
++	int dir, level;
+ 
+ 	rcu_read_lock();
+-	spin_lock_bh(&table->lock);
++	if (unlikely(READ_ONCE(table->dead))) {
++		rcu_read_unlock();
++		return;
++	}
+ 	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
+-		if (!nf_flow_client_mac(flow, dir, mac))
+-			continue;
+-		flow->client[dir] = nf_flow_client_get(table, mac);
+-		if (!flow->client[dir]) {
+-			table->errors++;
++		if (!nf_flow_client_mac(flow, dir, mac[dir]))
+ 			continue;
++		has_mac[dir] = true;
++		mac_hash[dir] = jhash(mac[dir], ETH_ALEN, 0);
++		nf_flow_endpoint_key_resolve(flow, dir, mac_hash[dir],
++					     &ep_key[dir]);
++		flow->client[dir] = nf_flow_client_lookup_rcu(table, mac[dir],
++							      mac_hash[dir]);
++		if (likely(flow->client[dir]))
++			flow->client_ip[dir] = nf_flow_endpoint_lookup_rcu(
++				table, flow->client[dir], &ep_key[dir]);
++		if (unlikely(!flow->client[dir] || !flow->client_ip[dir]))
++			need_lock = true;
++	}
++	if (unlikely(need_lock)) {
++		spin_lock_bh(&table->lock);
++		for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
++			if (!has_mac[dir])
++				continue;
++			if (!flow->client[dir])
++				flow->client[dir] = nf_flow_client_get(
++					table, mac[dir], mac_hash[dir]);
++			if (!flow->client[dir]) {
++				WRITE_ONCE(table->errors, table->errors + 1);
++				continue;
++			}
++			if (!flow->client_ip[dir])
++				flow->client_ip[dir] = nf_flow_endpoint_get(
++					table, flow->client[dir],
++					&ep_key[dir]);
++			if (!flow->client_ip[dir])
++				WRITE_ONCE(table->errors, table->errors + 1);
+ 		}
+-		flow->client_ip[dir] = nf_flow_endpoint_get(table, flow->client[dir], flow, dir);
+-		if (!flow->client_ip[dir])
+-			table->errors++;
++		spin_unlock_bh(&table->lock);
+ 	}
+ 	spin_lock_bh(&flow->hw_lock);
+ 	if (!test_bit(NF_FLOW_TEARDOWN, &flow->flags) &&
+ 	    !test_bit(NF_FLOW_CLOSING, &flow->flags)) {
+-		if (nf_flowtable_hw_offload(flowtable)) {
+-			ret = nf_flow_clients_reserve_locked(flow);
+-			if (ret)
+-				goto unlock;
+-		}
+ 		flow->client_active = true;
+ 		atomic_inc(&table->connections);
+ 		for (level = 0; level < 2; level++)
+@@ -286,11 +285,8 @@
+ 					atomic_inc(&client->connections);
+ 			}
+ 	}
+-unlock:
+ 	spin_unlock_bh(&flow->hw_lock);
+-	spin_unlock_bh(&table->lock);
+ 	rcu_read_unlock();
+-	return ret;
+ }
+ 
+ static void nf_flow_clients_hw_locked(struct flow_offload *flow, u8 hw_mask)
+@@ -320,21 +316,11 @@
+ 
+ void nf_flow_clients_hw(struct flow_offload *flow, u8 hw_mask)
+ {
+-	struct nf_flow_clients *table = nf_ct_net(flow->ct)->ft.clients;
+-
+-	/* Stable periodic STATS samples need no new shared-table lock. */
+-	if (hw_mask && READ_ONCE(flow->client_hw_mask) == hw_mask)
+-		return;
+-	if (!hw_mask && !READ_ONCE(flow->client_hw_slot) &&
+-	    !READ_ONCE(flow->client_hw_mask))
++	if (READ_ONCE(flow->client_hw_mask) == hw_mask)
+ 		return;
+-	spin_lock_bh(&table->lock);
+ 	spin_lock_bh(&flow->hw_lock);
+ 	nf_flow_clients_hw_locked(flow, hw_mask);
+-	if (!hw_mask && nf_flow_clients_slot_safe(flow))
+-		nf_flow_clients_slot_put_locked(flow);
+ 	spin_unlock_bh(&flow->hw_lock);
+-	spin_unlock_bh(&table->lock);
+ }
+ 
+ void nf_flow_clients_deactivate(struct flow_offload *flow)
+@@ -358,22 +344,6 @@
+ 	spin_unlock_bh(&flow->hw_lock);
+ }
+ 
+-void nf_flow_clients_release(struct flow_offload *flow)
+-{
+-	struct nf_flow_clients *table = nf_ct_net(flow->ct)->ft.clients;
+-
+-	/* Final free follows hardware-work completion; also unwinds failed ADD. */
+-	nf_flow_clients_deactivate(flow);
+-	if (!flow->client_hw_slot)
+-		return;
+-	spin_lock_bh(&table->lock);
+-	spin_lock_bh(&flow->hw_lock);
+-	if (nf_flow_clients_slot_safe(flow))
+-		nf_flow_clients_slot_put_locked(flow);
+-	spin_unlock_bh(&flow->hw_lock);
+-	spin_unlock_bh(&table->lock);
+-}
+-
+ void nf_flow_clients_account(struct flow_offload *flow, int dir,
+ 			     u64 bytes, bool hardware)
+ {
+@@ -565,80 +535,3 @@
+ 	synchronize_rcu();
+ 	nf_flow_clients_scope_put(table);
+ }
+-
+-
+-/* Policy writes never alter live counts or walk the connection table. */
+-int nf_flow_clients_limits_write(struct file *file, char *buf, size_t count)
+-{
+-	struct seq_file *seq = file->private_data;
+-	struct nf_flow_clients *table = seq_file_single_net(seq)->ft.clients;
+-	struct { u8 mac[ETH_ALEN]; u32 limit; struct nf_flow_client *client; } rows[32];
+-	struct nf_flow_client *c;
+-	char *cursor = buf, *line, mac[18], number[11], extra;
+-	unsigned int limit, n = 0, i;
+-	bool replace;
+-	int ret = 0;
+-
+-	if (!count || count > 4096)
+-		return -EINVAL;
+-	replace = !strncmp(buf, "replace\n", 8);
+-	if (replace)
+-		cursor += 8;
+-	else if (!strncmp(buf, "set ", 4))
+-		cursor += 4;
+-	else
+-		return -EINVAL;
+-	while ((line = strsep(&cursor, "\n"))) {
+-		if (!*line)
+-			continue;
+-		if (n == ARRAY_SIZE(rows) || (!replace && n) ||
+-		    sscanf(line, "%17s %10s %c", mac, number, &extra) != 2 ||
+-		    kstrtou32(number, 10, &limit) ||
+-		    strlen(mac) != 17 || !mac_pton(mac, rows[n].mac) ||
+-		    !is_valid_ether_addr(rows[n].mac) || limit > 65535)
+-			return -EINVAL;
+-		for (i = 0; i < n; i++)
+-			if (ether_addr_equal(rows[i].mac, rows[n].mac))
+-				return -EINVAL;
+-		rows[n++].limit = limit;
+-	}
+-	if (!replace && !n)
+-		return -EINVAL;
+-	spin_lock_bh(&table->lock);
+-	/* Allocate all required MAC records before changing any existing policy. */
+-	for (i = 0; i < n; i++) {
+-		rows[i].client = nf_flow_client_get(table, rows[i].mac);
+-		if (!rows[i].client) {
+-			ret = -ENOMEM;
+-			goto out;
+-		}
+-	}
+-	if (replace)
+-		list_for_each_entry(c, &table->records, list)
+-			if (!c->parent)
+-				WRITE_ONCE(c->hw_limit, 0);
+-	for (i = 0; i < n; i++)
+-		WRITE_ONCE(rows[i].client->hw_limit, rows[i].limit);
+-out:
+-	spin_unlock_bh(&table->lock);
+-	return ret;
+-}
+-
+-int nf_flow_clients_limits_show(struct seq_file *seq, void *v)
+-{
+-	struct nf_flow_clients *table = seq_file_single_net(seq)->ft.clients;
+-	struct nf_flow_client *c;
+-	int bucket;
+-
+-	seq_puts(seq, "version=2 source=flowtable quota=npu-connections\n");
+-	rcu_read_lock();
+-	hash_for_each_rcu(table->macs, bucket, c, hash) {
+-		if (!READ_ONCE(c->hw_limit))
+-			continue;
+-		seq_printf(seq, "client_mac=%pM limit=%u slots=%u hw_connections=%d\n",
+-			   c->mac, READ_ONCE(c->hw_limit), READ_ONCE(c->hw_slots),
+-			   atomic_read(&c->hw_connections));
+-	}
+-	rcu_read_unlock();
+-	return 0;
+-}
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -256,7 +256,6 @@
+ 	struct nf_flow_client *client_ip[FLOW_OFFLOAD_DIR_MAX];
+ 	u8 client_hw_mask;
+ 	bool client_active;
+-	bool client_hw_slot;
+ #endif
+ };
+ 
+@@ -495,13 +494,9 @@
+ 	this_cpu_dec((net)->ft.stat->count)
+ 
+ #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
+-int nf_flow_clients_bind(struct nf_flowtable *table, struct flow_offload *flow);
+-int nf_flow_clients_reserve(struct flow_offload *flow);
+-int nf_flow_clients_limits_show(struct seq_file *seq, void *v);
+-int nf_flow_clients_limits_write(struct file *file, char *buf, size_t count);
++void nf_flow_clients_bind(struct flow_offload *flow);
+ void nf_flow_clients_hw(struct flow_offload *flow, u8 hw_mask);
+ void nf_flow_clients_deactivate(struct flow_offload *flow);
+-void nf_flow_clients_release(struct flow_offload *flow);
+ void *nf_flow_clients_scope_owner(struct net *net);
+ void nf_flow_clients_scope_get(const void *owner);
+ void nf_flow_clients_scope_put(const void *owner);
+@@ -522,12 +517,10 @@
+ void nf_flow_offload_stats_force(struct nf_flowtable *table, struct flow_offload *flow);
+ void nf_flow_offload_stats_flush(void);
+ #else
+-static inline int nf_flow_clients_bind(struct nf_flowtable *t, struct flow_offload *f) { return 0; }
+-static inline int nf_flow_clients_reserve(struct flow_offload *f) { return 0; }
++static inline void nf_flow_clients_bind(struct flow_offload *f) {}
+ static inline void nf_flow_clients_hw(struct flow_offload *f, u8 hw_mask) {}
+ static inline void nf_flow_clients_deactivate(struct flow_offload *f) {}
+ static inline void nf_flow_clients_stats_error(struct flow_offload *f) {}
+-static inline void nf_flow_clients_release(struct flow_offload *f) {}
+ static inline void nf_flow_clients_account(struct flow_offload *f, int d, u64 b, bool h) {}
+ static inline int nf_flow_clients_init_net(struct net *n) { return 0; }
+ static inline void nf_flow_clients_free_net(struct net *n) {}
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -272,7 +272,7 @@
+ 
+ void flow_offload_free(struct flow_offload *flow)
+ {
+-	nf_flow_clients_release(flow);
++	nf_flow_clients_deactivate(flow);
+ 	switch (flow->type) {
+ 	case NF_FLOW_OFFLOAD_ROUTE:
+ 		flow_offload_route_release(flow);
+@@ -341,9 +341,7 @@
+ {
+ 	int err;
+ 
+-	err = nf_flow_clients_bind(flow_table, flow);
+-	if (err)
+-		return err;
++	nf_flow_clients_bind(flow);
+ 	flow->timeout = nf_flowtable_time_stamp + flow_offload_get_timeout(flow);
+ 
+ 	err = rhashtable_insert_fast(&flow_table->rhashtable,
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -1233,28 +1233,12 @@
+ 	struct nf_flow_hw_result result;
+ 	struct nf_flow_rule *rule;
+ 	struct flow_stats stats;
+-	int dir, ret;
++	int dir;
+ 
+ 	if (test_bit(NF_FLOW_TEARDOWN, &flow->flags) ||
+ 	    test_bit(NF_FLOW_CLOSING, &flow->flags) ||
+ 	    test_bit(NF_FLOW_HW_DYING, &flow->flags))
+ 		return;
+-	/* Existing software flows may retry HW admission; never oversubscribe.
+-	 * New over-limit candidates are already dropped synchronously by ADD.
+-	 */
+-	ret = nf_flow_clients_reserve(flow);
+-	if (ret == -ENOENT)
+-		return;
+-	if (ret) {
+-		memset(&result, 0, sizeof(result));
+-		result.error = ret;
+-		strscpy(result.reason, "client NPU connection limit reached",
+-			sizeof(result.reason));
+-		for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++)
+-			if (flow->hw[dir].state != NF_FLOW_HW_INSTALLED)
+-				nf_flow_hw_record(flow, dir, &result, true);
+-		return;
+-	}
+ 	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
+ 		if (dir == FLOW_OFFLOAD_DIR_REPLY &&
+ 		    !test_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags))
+--- a/net/netfilter/nf_flow_table_procfs.c
++++ b/net/netfilter/nf_flow_table_procfs.c
+@@ -87,19 +87,9 @@
+ 		remove_proc_entry("nf_flowtable", net->proc_net_stat);
+ 		return -ENOMEM;
+ 	}
+-	pde = proc_create_net_single_write("nf_flowtable_client_limits", 0600,
+-					 net->proc_net, nf_flow_clients_limits_show,
+-					 nf_flow_clients_limits_write, NULL);
+-	if (!pde) {
+-		remove_proc_entry("nf_flowtable_clients", net->proc_net);
+-		remove_proc_entry("nf_flowtable_hw", net->proc_net);
+-		remove_proc_entry("nf_flowtable", net->proc_net_stat);
+-		return -ENOMEM;
+-	}
+ 	pde = proc_create_net_single("nf_flowtable_summary", 0400, net->proc_net,
+ 				     nf_flow_summary_seq_show, NULL);
+ 	if (!pde) {
+-		remove_proc_entry("nf_flowtable_client_limits", net->proc_net);
+ 		remove_proc_entry("nf_flowtable_clients", net->proc_net);
+ 		remove_proc_entry("nf_flowtable_hw", net->proc_net);
+ 		remove_proc_entry("nf_flowtable", net->proc_net_stat);
+@@ -115,7 +105,6 @@
+ 	remove_proc_entry("nf_flowtable", net->proc_net_stat);
+ #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
+ 	remove_proc_entry("nf_flowtable_clients", net->proc_net);
+-	remove_proc_entry("nf_flowtable_client_limits", net->proc_net);
+ 	remove_proc_entry("nf_flowtable_summary", net->proc_net);
+ #endif
+ }
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -51,7 +51,6 @@
+ 				  struct nft_regs *regs,
+ 				  const struct nft_pktinfo *pkt)
+ {
+-	bool quota_drop = false;
+ 	struct nft_flow_offload *priv = nft_expr_priv(expr);
+ 	struct nf_flowtable *flowtable = &priv->flowtable->data;
+ 	struct tcphdr _tcph, *tcph = NULL;
+@@ -120,10 +119,8 @@
+ 
+ 	__set_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags);
+ 	ret = flow_offload_add(flowtable, flow);
+-	if (ret < 0) {
+-		quota_drop = ret == -EDQUOT;
++	if (ret < 0)
+ 		goto err_flow_add;
+-	}
+ 
+ 	return;
+ 
+@@ -135,7 +132,7 @@
+ err_flow_route:
+ 	clear_bit(IPS_OFFLOAD_BIT, &ct->status);
+ out:
+-	regs->verdict.code = quota_drop ? NF_DROP : NFT_BREAK;
++	regs->verdict.code = NFT_BREAK;
+ }
+ 
+ static int nft_flow_offload_validate(const struct nft_ctx *ctx,
+--- a/net/netfilter/nf_conntrack_client_quota.h
++++ b/net/netfilter/nf_conntrack_client_quota.h
+@@ -0,0 +1,616 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Included by nf_conntrack_core.c to share its table mutation locks. */
++#ifdef CONFIG_NF_CONNTRACK_CLIENT_QUOTA
++
++#include <linux/capability.h>
++#include <linux/etherdevice.h>
++#include <linux/hashtable.h>
++#include <linux/hex.h>
++#include <linux/inet.h>
++#include <linux/jhash.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/uaccess.h>
++#include <net/ipv6.h>
++
++#define CT_QUOTA_CLIENTS 32
++#define CT_QUOTA_ADDRS 512
++#define CT_IP_BUCKETS 4096
++
++struct ct_ip_bucket {
++	spinlock_t lock;
++	struct hlist_head head;
++};
++
++struct ct_ip_count {
++	struct hlist_node node;
++	union nf_inet_addr addr;
++	u32 count;
++	u16 family;
++};
++
++static u32 ct_ip_hash(const union nf_inet_addr *addr, u16 family)
++{
++	return jhash(addr, family == NFPROTO_IPV4 ? sizeof(addr->ip) :
++		     sizeof(addr->ip6), family) & (CT_IP_BUCKETS - 1);
++}
++
++static struct ct_ip_count *ct_ip_find(struct nf_conntrack_net *cnet,
++			const union nf_inet_addr *addr, u16 family, u32 bucket)
++{
++	struct ct_ip_count *entry;
++	size_t len = family == NFPROTO_IPV4 ? sizeof(addr->ip) : sizeof(addr->ip6);
++
++	hlist_for_each_entry(entry, &cnet->client_ip_buckets[bucket].head, node)
++		if (entry->family == family && !memcmp(&entry->addr, addr, len))
++			return entry;
++	return NULL;
++}
++
++/* One constant-time bucket operation per distinct endpoint at confirmation
++ * and deletion. There is no timer or conntrack-table walk. */
++static bool ct_ip_change(struct nf_conntrack_net *cnet,
++			 const union nf_inet_addr *addr, u16 family, bool insert)
++{
++	u32 bucket = ct_ip_hash(addr, family);
++	struct ct_ip_count *entry;
++	bool ok = true;
++
++	spin_lock_bh(&cnet->client_ip_buckets[bucket].lock);
++	entry = ct_ip_find(cnet, addr, family, bucket);
++	if (insert) {
++		if (!entry) {
++			entry = kmalloc(sizeof(*entry), GFP_ATOMIC);
++			if (!entry) { ok = false; goto out; }
++			entry->addr = *addr;
++			entry->family = family;
++			entry->count = 0;
++			hlist_add_head(&entry->node, &cnet->client_ip_buckets[bucket].head);
++		}
++		if (entry->count == U32_MAX) { ok = false; goto out; }
++		entry->count++;
++	} else if (entry) {
++		if (WARN_ON_ONCE(!entry->count)) goto out;
++		if (!--entry->count) {
++			hlist_del(&entry->node);
++			kfree(entry);
++		}
++	}
++out:
++	spin_unlock_bh(&cnet->client_ip_buckets[bucket].lock);
++	return ok;
++}
++
++static u32 ct_ip_get(struct nf_conntrack_net *cnet,
++		     const union nf_inet_addr *addr, u16 family)
++{
++	u32 bucket = ct_ip_hash(addr, family), count = 0;
++	struct ct_ip_count *entry;
++
++	spin_lock_bh(&cnet->client_ip_buckets[bucket].lock);
++	entry = ct_ip_find(cnet, addr, family, bucket);
++	if (entry) count = entry->count;
++	spin_unlock_bh(&cnet->client_ip_buckets[bucket].lock);
++	return count;
++}
++
++static bool ct_ip_update(struct nf_conn *ct, bool insert)
++{
++	struct nf_conntrack_net *cnet = nf_ct_pernet(nf_ct_net(ct));
++	const struct nf_conntrack_tuple *orig = &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
++	const struct nf_conntrack_tuple *reply = &ct->tuplehash[IP_CT_DIR_REPLY].tuple;
++	u16 family = orig->src.l3num;
++	size_t len;
++
++	if (family != NFPROTO_IPV4 && family != NFPROTO_IPV6) return true;
++	len = family == NFPROTO_IPV4 ? sizeof(orig->src.u3.ip) : sizeof(orig->src.u3.ip6);
++	if (!ct_ip_change(cnet, &orig->src.u3, family, insert)) return false;
++	if (!memcmp(&orig->src.u3, &reply->src.u3, len)) return true;
++	if (ct_ip_change(cnet, &reply->src.u3, family, insert)) return true;
++	ct_ip_change(cnet, &orig->src.u3, family, false);
++	return false;
++}
++
++struct ct_quota_client {
++	spinlock_t lock;
++	u32 limit;
++	u32 count;
++	u8 mac[ETH_ALEN];
++};
++
++struct ct_quota_addr {
++	struct hlist_node node;
++	union nf_inet_addr addr;
++	u16 family;
++	u16 owner;
++};
++
++struct nf_ct_client_quota {
++	DECLARE_HASHTABLE(addresses, 8);
++	struct ct_quota_client clients[CT_QUOTA_CLIENTS];
++	struct ct_quota_addr keys[CT_QUOTA_ADDRS];
++	unsigned int clients_used;
++	unsigned int keys_used;
++};
++
++static int ct_quota_lookup(struct nf_ct_client_quota *quota,
++			   const union nf_inet_addr *addr, u16 family)
++{
++	struct ct_quota_addr *key;
++	size_t len = family == NFPROTO_IPV4 ? sizeof(addr->ip) : sizeof(addr->ip6);
++	u32 hash = jhash(addr, len, family);
++
++	hash_for_each_possible(quota->addresses, key, node, hash)
++		if (key->family == family && !memcmp(&key->addr, addr, len))
++			return key->owner;
++	return -1;
++}
++
++/* The source of each direction is its local endpoint on the LAN side of
++ * NAT. In particular the reply source includes the translated DNAT target.
++ */
++static void ct_quota_endpoints(struct nf_ct_client_quota *quota,
++			       const struct nf_conn *ct, int *first, int *second)
++{
++	const struct nf_conntrack_tuple *orig = &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
++	const struct nf_conntrack_tuple *reply = &ct->tuplehash[IP_CT_DIR_REPLY].tuple;
++	u16 family = orig->src.l3num;
++
++	*first = -1;
++	*second = -1;
++	if (family != NFPROTO_IPV4 && family != NFPROTO_IPV6)
++		return;
++
++	*first = ct_quota_lookup(quota, &orig->src.u3, family);
++	*second = ct_quota_lookup(quota, &reply->src.u3, family);
++	if (*first == *second)
++		*second = -1;
++	if (*second >= 0 && (*first < 0 || *second < *first))
++		swap(*first, *second);
++}
++
++/* Caller holds the conntrack bucket locks. A policy replacement takes the
++ * all-buckets barrier, so the address map cannot change during this call.
++ */
++static bool ct_quota_update(const struct nf_conn *ct, bool insert)
++{
++	struct nf_ct_client_quota *quota = READ_ONCE(nf_ct_pernet(nf_ct_net(ct))->client_quota);
++	struct ct_quota_client *a, *b = NULL;
++	int first, second;
++	bool allowed = true;
++
++	if (!quota)
++		return true;
++	ct_quota_endpoints(quota, ct, &first, &second);
++	if (first < 0)
++		return true;
++
++	a = &quota->clients[first];
++	if (second >= 0)
++		b = &quota->clients[second];
++
++	spin_lock(&a->lock);
++	if (b)
++		spin_lock_nested(&b->lock, SINGLE_DEPTH_NESTING);
++
++	if (insert) {
++		allowed = a->count < a->limit && (!b || b->count < b->limit);
++		if (allowed) {
++			a->count++;
++			if (b)
++				b->count++;
++		}
++	} else {
++		if (!WARN_ON_ONCE(!a->count))
++			a->count--;
++		if (b && !WARN_ON_ONCE(!b->count))
++			b->count--;
++	}
++
++	if (b)
++		spin_unlock(&b->lock);
++	spin_unlock(&a->lock);
++	return allowed;
++}
++
++static bool ct_client_admit(struct nf_conn *ct)
++{
++	if (!ct_quota_update(ct, true)) return false;
++	if (ct_ip_update(ct, true)) return true;
++	ct_quota_update(ct, false);
++	return false;
++}
++
++static void ct_client_release(struct nf_conn *ct)
++{
++	ct_quota_update(ct, false);
++	ct_ip_update(ct, false);
++}
++
++static int ct_quota_add(struct nf_ct_client_quota *quota, char *mac_text,
++			char *limit_text, char *address)
++{
++	struct ct_quota_client *client;
++	struct ct_quota_addr *key;
++	const char *end;
++	union nf_inet_addr addr = {};
++	u8 mac[ETH_ALEN];
++	unsigned int limit, owner;
++	size_t len;
++	u16 family;
++
++	if (strlen(mac_text) != 17 || !mac_pton(mac_text, mac) ||
++	    !is_valid_ether_addr(mac) || kstrtouint(limit_text, 10, &limit) ||
++	    !limit || limit > U16_MAX)
++		return -EINVAL;
++
++	if (in4_pton(address, -1, (u8 *)&addr.ip, -1, &end) && !*end) {
++		if (!addr.ip || ipv4_is_multicast(addr.ip) || ipv4_is_lbcast(addr.ip))
++			return -EINVAL;
++		family = NFPROTO_IPV4;
++		len = sizeof(addr.ip);
++	} else if (in6_pton(address, -1, (u8 *)&addr.in6, -1, &end) && !*end) {
++		if (ipv6_addr_any(&addr.in6) || ipv6_addr_is_multicast(&addr.in6) ||
++		    (addr.in6.s6_addr[0] == 0xfe && (addr.in6.s6_addr[1] & 0xc0) == 0x80))
++			return -EINVAL;
++		family = NFPROTO_IPV6;
++		len = sizeof(addr.ip6);
++	} else {
++		return -EINVAL;
++	}
++
++	for (owner = 0; owner < quota->clients_used; owner++)
++		if (ether_addr_equal(quota->clients[owner].mac, mac))
++			break;
++
++	if (owner == CT_QUOTA_CLIENTS || quota->keys_used == CT_QUOTA_ADDRS)
++		return -E2BIG;
++	if (ct_quota_lookup(quota, &addr, family) >= 0)
++		return -EEXIST;
++
++	client = &quota->clients[owner];
++	if (owner == quota->clients_used) {
++		ether_addr_copy(client->mac, mac);
++		client->limit = limit;
++		spin_lock_init(&client->lock);
++		quota->clients_used++;
++	} else if (client->limit != limit) {
++		return -EINVAL;
++	}
++
++	key = &quota->keys[quota->keys_used++];
++	key->addr = addr;
++	key->family = family;
++	key->owner = owner;
++	hash_add(quota->addresses, &key->node, jhash(&addr, len, family));
++	return 0;
++}
++
++static void ct_quota_replace(struct net *net, struct nf_ct_client_quota *next)
++{
++	struct nf_conntrack_net *cnet = nf_ct_pernet(net);
++	struct nf_ct_client_quota *old;
++	unsigned int i;
++
++	mutex_lock(&nf_conntrack_mutex);
++	old = cnet->client_quota;
++	if (!next && !old)
++		goto unlock;
++
++	/* Ordered control rows allow the common threshold-only update to keep
++	 * live counters with no traversal of existing connections.
++	 */
++	if (old && next && old->keys_used == next->keys_used &&
++	    old->clients_used == next->clients_used) {
++		bool same_bindings = true, same_limits = true;
++
++		for (i = 0; i < old->clients_used; i++) {
++			same_bindings &= ether_addr_equal(old->clients[i].mac,
++						  next->clients[i].mac);
++			same_limits &= old->clients[i].limit == next->clients[i].limit;
++		}
++		for (i = 0; i < old->keys_used && same_bindings; i++)
++			same_bindings = old->keys[i].family == next->keys[i].family &&
++				old->keys[i].owner == next->keys[i].owner &&
++				!memcmp(&old->keys[i].addr, &next->keys[i].addr,
++					sizeof(old->keys[i].addr));
++		if (same_bindings && same_limits) {
++			old = next;
++			goto unlock;
++		}
++		if (same_bindings) {
++			local_bh_disable();
++			nf_conntrack_all_lock();
++			for (i = 0; i < old->clients_used; i++)
++				old->clients[i].limit = next->clients[i].limit;
++			nf_conntrack_all_unlock();
++			local_bh_enable();
++			old = next;
++			goto unlock;
++		}
++	}
++
++	local_bh_disable();
++	nf_conntrack_all_lock();
++	/* Seed from incrementally maintained address totals, never from the
++	 * conntrack table. The all-buckets barrier freezes confirm/deletion.
++	 */
++	if (next)
++		for (i = 0; i < next->keys_used; i++) {
++			struct ct_quota_addr *key = &next->keys[i];
++			u32 count = ct_ip_get(cnet, &key->addr, key->family);
++
++			next->clients[key->owner].count =
++				min_t(u64, (u64)next->clients[key->owner].count + count, U32_MAX);
++		}
++	WRITE_ONCE(cnet->client_quota, next);
++	nf_conntrack_all_unlock();
++	local_bh_enable();
++unlock:
++	mutex_unlock(&nf_conntrack_mutex);
++	kvfree(old);
++}
++
++static int ct_quota_write(struct file *file, char *buf, size_t count)
++{
++	struct seq_file *seq = file->private_data;
++	struct net *net = seq->private;
++	struct nf_ct_client_quota *next;
++	char *line;
++	int ret = -EINVAL;
++
++	if (!ns_capable(net->user_ns, CAP_NET_ADMIN))
++		return -EPERM;
++	if (!count || count >= PAGE_SIZE || memchr(buf, '\0', count))
++		return -EINVAL;
++	line = strsep(&buf, "\n");
++	if (strcmp(line, "replace"))
++		return -EINVAL;
++	if (!buf || !*buf) {
++		ct_quota_replace(net, NULL);
++		return 0;
++	}
++	next = kvzalloc(sizeof(*next), GFP_KERNEL);
++	if (!next)
++		return -ENOMEM;
++	hash_init(next->addresses);
++	while ((line = strsep(&buf, "\n"))) {
++		char *mac, *limit;
++
++		if (!*line && !buf)
++			break;
++		mac = strsep(&line, " ");
++		limit = strsep(&line, " ");
++		if (!limit || !line)
++			goto fail;
++		ret = ct_quota_add(next, mac, limit, line);
++		if (ret)
++			goto fail;
++		ret = -EINVAL;
++	}
++	ct_quota_replace(net, next);
++	return 0;
++fail:
++	kvfree(next);
++	return ret;
++}
++
++static int ct_quota_show(struct seq_file *seq, void *unused)
++{
++	struct net *net = seq->private;
++	struct nf_ct_client_quota *quota;
++	unsigned int i;
++
++	mutex_lock(&nf_conntrack_mutex);
++	quota = nf_ct_pernet(net)->client_quota;
++	seq_puts(seq, "version=1 quota=conntrack-total\n");
++	for (i = 0; quota && i < quota->clients_used; i++) {
++		const struct ct_quota_client *c = &quota->clients[i];
++
++		seq_printf(seq, "client_mac=%pM limit=%u total=%u\n",
++			   c->mac, c->limit, READ_ONCE(c->count));
++	}
++	mutex_unlock(&nf_conntrack_mutex);
++	return 0;
++}
++
++static int ct_quota_open(struct inode *inode, struct file *file)
++{
++	struct net *net = get_net(pde_data(inode));
++	int ret = single_open(file, ct_quota_show, net);
++
++	if (ret)
++		put_net(net);
++	return ret;
++}
++
++static int ct_quota_release(struct inode *inode, struct file *file)
++{
++	struct seq_file *seq = file->private_data;
++	struct net *net = seq->private;
++	int ret = single_release(inode, file);
++
++	put_net(net);
++	return ret;
++}
++
++static ssize_t ct_quota_proc_write(struct file *file, const char __user *ubuf,
++				   size_t count, loff_t *ppos)
++{
++	char *buf;
++	int ret;
++
++	/* Allow zero-length segments emitted by musl stdio writev() when
++	 * payloads exceed BUFSIZ (1024 B) on proc files without write_iter.
++	 */
++	if (!count)
++		return 0;
++	if (count >= PAGE_SIZE)
++		return -EINVAL;
++	buf = memdup_user_nul(ubuf, count);
++	if (IS_ERR(buf))
++		return PTR_ERR(buf);
++	ret = ct_quota_write(file, buf, count);
++	kfree(buf);
++	return ret == 0 ? count : ret;
++}
++
++static const struct proc_ops ct_quota_ops = {
++	.proc_open = ct_quota_open,
++	.proc_read = seq_read,
++	.proc_lseek = seq_lseek,
++	.proc_write = ct_quota_proc_write,
++	.proc_release = ct_quota_release,
++};
++
++#define CT_IP_QUERY_REPLY_SIZE (PAGE_SIZE * 2 - 512)
++
++struct ct_ip_query {
++	struct mutex lock;
++	struct net *net;
++	size_t len;
++	char reply[CT_IP_QUERY_REPLY_SIZE];
++};
++
++static int ct_ip_query_open(struct inode *inode, struct file *file)
++{
++	struct ct_ip_query *query = kzalloc(sizeof(*query), GFP_KERNEL);
++
++	if (!query) return -ENOMEM;
++	mutex_init(&query->lock);
++	query->net = get_net(pde_data(inode));
++	file->private_data = query;
++	return 0;
++}
++
++static int ct_ip_query_release(struct inode *inode, struct file *file)
++{
++	struct ct_ip_query *query = file->private_data;
++
++	put_net(query->net);
++	kfree(query);
++	return 0;
++}
++
++static ssize_t ct_ip_query_read(struct file *file, char __user *buffer,
++				size_t count, loff_t *position)
++{
++	struct ct_ip_query *query = file->private_data;
++	ssize_t ret;
++
++	mutex_lock(&query->lock);
++	ret = simple_read_from_buffer(buffer, count, position,
++				      query->reply, query->len);
++	mutex_unlock(&query->lock);
++	return ret;
++}
++
++/* A single write can request several client addresses. Reads look up only
++ * those addresses; neither procfs nor rpcd enumerates conntrack entries.
++ */
++static ssize_t ct_ip_query_write(struct file *file, const char __user *buffer,
++				 size_t count, loff_t *position)
++{
++	struct ct_ip_query *query = file->private_data;
++	struct nf_conntrack_net *cnet = nf_ct_pernet(query->net);
++	char *input, *cursor, *line;
++	ssize_t result = count;
++
++	if (!count)
++		return 0;
++	if (count > PAGE_SIZE - 128)
++		return -E2BIG;
++	input = memdup_user_nul(buffer, count);
++	if (IS_ERR(input)) return PTR_ERR(input);
++	mutex_lock(&query->lock);
++	query->len = scnprintf(query->reply, sizeof(query->reply),
++			      "version=1 source=conntrack-ip\n");
++	cursor = input;
++	while ((line = strsep(&cursor, "\n"))) {
++		union nf_inet_addr addr = {};
++		const char *end;
++		u16 family;
++		u32 value;
++
++		if (!*line) continue;
++		if (in4_pton(line, -1, (u8 *)&addr.ip, -1, &end) && !*end)
++			family = NFPROTO_IPV4;
++		else if (in6_pton(line, -1, (u8 *)&addr.in6, -1, &end) && !*end)
++			family = NFPROTO_IPV6;
++		else { result = -EINVAL; break; }
++		value = ct_ip_get(cnet, &addr, family);
++		if (query->len + strlen(line) + 32 >= sizeof(query->reply)) {
++			result = -E2BIG;
++			break;
++		}
++		query->len += scnprintf(query->reply + query->len,
++					 sizeof(query->reply) - query->len,
++					 "ip=%s count=%u\n", line, value);
++	}
++	if (result < 0)
++		query->len = 0;
++	*position = 0;
++	mutex_unlock(&query->lock);
++	kfree(input);
++	return result;
++}
++
++static const struct proc_ops ct_ip_query_ops = {
++	.proc_open = ct_ip_query_open,
++	.proc_read = ct_ip_query_read,
++	.proc_write = ct_ip_query_write,
++	.proc_release = ct_ip_query_release,
++};
++
++static int ct_quota_init(struct net *net)
++{
++	struct nf_conntrack_net *cnet = nf_ct_pernet(net);
++	unsigned int i;
++
++	cnet->client_ip_buckets = kvcalloc(CT_IP_BUCKETS,
++					 sizeof(*cnet->client_ip_buckets), GFP_KERNEL);
++	if (!cnet->client_ip_buckets) return -ENOMEM;
++	for (i = 0; i < CT_IP_BUCKETS; i++) {
++		INIT_HLIST_HEAD(&cnet->client_ip_buckets[i].head);
++		spin_lock_init(&cnet->client_ip_buckets[i].lock);
++	}
++	if (!proc_create_data("nf_conntrack_ip_count", 0600, net->proc_net,
++			      &ct_ip_query_ops, net)) goto fail;
++	if (!proc_create_data("nf_conntrack_client_limits", 0600, net->proc_net,
++			      &ct_quota_ops, net)) {
++		remove_proc_entry("nf_conntrack_ip_count", net->proc_net);
++		goto fail;
++	}
++	return 0;
++fail:
++	kvfree(cnet->client_ip_buckets);
++	cnet->client_ip_buckets = NULL;
++	return -ENOMEM;
++}
++
++static void ct_quota_exit(struct net *net)
++{
++	struct nf_conntrack_net *cnet = nf_ct_pernet(net);
++	struct ct_ip_count *entry;
++	struct hlist_node *tmp;
++	unsigned int i;
++
++	remove_proc_entry("nf_conntrack_ip_count", net->proc_net);
++	remove_proc_entry("nf_conntrack_client_limits", net->proc_net);
++	/* The conntrack table for this namespace has drained. */
++	kvfree(xchg(&nf_ct_pernet(net)->client_quota, NULL));
++	for (i = 0; i < CT_IP_BUCKETS; i++)
++		hlist_for_each_entry_safe(entry, tmp, &cnet->client_ip_buckets[i].head, node) {
++			hlist_del(&entry->node);
++			kfree(entry);
++		}
++	kvfree(cnet->client_ip_buckets);
++}
++
++#else
++static inline bool ct_client_admit(struct nf_conn *ct) { return true; }
++static inline void ct_client_release(struct nf_conn *ct) {}
++
++static inline int ct_quota_init(struct net *net) { return 0; }
++static inline void ct_quota_exit(struct net *net) {}
++#endif

@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/dts-v1/;
+
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+#include "zx279133-xgpon-onu.dtsi"
+
+/ {
+	model = "STAR SG350H";
+	compatible = "star,sg350h", "zte,sg351-sg350-v1.1", "zte,zx279133";
+
+	aliases {
+		/* diag.sh blinks this lamp during preinit/upgrade and leaves
+		 * it solid once userspace is up. */
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
+
+	/*
+	 * Front-panel lamps, all active low (OEM "SG351 / V6.0" profile):
+	 *   power gpio0.13   pon gpio3.15   los gpio2.2   net gpio1.8
+	 * PON / LOS / INTERNET are driven by zte-pond via :{pon,los,net}.
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led_power: power {
+			gpios = <&gpio0 13 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_POWER;
+			default-state = "on";
+			retain-state-shutdown;
+		};
+
+		led_pon {
+			gpios = <&gpio3 15 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "pon";
+			default-state = "off";
+		};
+
+		led_los {
+			gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_RED>;
+			function = "los";
+			default-state = "off";
+		};
+
+		led_net {
+			gpios = <&gpio1 8 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "net";
+			default-state = "off";
+		};
+
+		/* One lamp per socket, bound to its own root port for usbport. */
+		led_usb1 {
+			gpios = <&gpio2 3 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "usb1";
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb2_port1>;
+			default-state = "off";
+		};
+
+		led_usb2 {
+			gpios = <&gpio2 6 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "usb2";
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb3_port1>;
+			default-state = "off";
+		};
+	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		button-reset {
+			label = "reset";
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+	};
+
+	soc {
+		/* Preserve OEM U-Boot bdinfo contract ("SG351", "V6.0", id 0x80003). */
+		bdinfo@0 {
+			compatible = "zxic,zx279133-board", "zxic,zx-board";
+			board_info_id = <0x80003>;
+			board_info_name = "SG351", "V6.0";
+			uni_info = <0x0 0x1 0x0 0x1 0x0 0x0 0x1 0x5
+			            0x1 0x5 0x0 0x0 0x0 0x1 0x0 0x1
+			            0x1 0x6 0x0 0x2 0x0 0x0 0x0 0x1
+			            0x0 0x1 0x1 0x6 0x0 0x2 0x0 0x0
+			            0x0 0x1 0x0 0x0 0x0 0x1 0x0>;
+			enet_info = <0x0 0x1 0x0 0x1 0x1 0x3 0x0 0x1
+			             0x0 0x1 0x1 0x2 0x0 0x1 0x0 0x1
+			             0x1 0x1 0x0 0x1 0x0 0x1 0x1 0x0>;
+		};
+	};
+
+	/*
+	 * Concatenate the two non-contiguous reclaimable NAND spans into a
+	 * single 211 MiB (0x0d300000) shared "ubi" MTD partition ("linux,ubi",
+	 * hosting dynamic ubi0:rootfs SquashFS + ubi0:rootfs_data UBIFS overlay
+	 * while kernel1 @ 0x02200000 stores the pure 0x99999999 FIT kernel):
+	 *  - ubiconcat0: 32 MiB  @ 0x00200000 (reclaimed OEM kernel0)
+	 *  - ubiconcat1: 179 MiB @ 0x04c00000 (merged usercfg..plugin_data)
+	 * Boot-mode gated via zxic,boot-ctrl (0x10e10170 [1:0]):
+	 *  - 1 = Parallel Denali NAND (&nand)
+	 *  - 3 = SPI-NAND (&spifc)
+	 */
+	ubi-concat {
+		compatible = "mtd-concat";
+		zte,boot-mode-mask = <0x3>;
+		zte,boot-mode-match = <0x1>;
+		devices = <&ubiconcat0 &ubiconcat1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x00000000 0x0d300000>;
+			};
+		};
+	};
+
+	ubi-concat-spi {
+		compatible = "mtd-concat";
+		zte,boot-mode-mask = <0x3>;
+		zte,boot-mode-match = <0x3>;
+		devices = <&spi_ubiconcat0 &spi_ubiconcat1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x00000000 0x0d300000>;
+			};
+		};
+	};
+};
+
+&mdio1 {
+	status = "okay";
+
+	gpy211c: ethernet-phy@7 {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0x7>;
+		zte,led0-active-low;
+	};
+};
+
+&nppt {
+	label = "lan1";
+	phy-handle = <&gpy211c>;
+};
+
+&direct_ge_ports {
+	port@1 {
+		label = "lan2";
+	};
+
+	port@2 {
+		label = "lan3";
+	};
+
+	port@3 {
+		label = "lan4";
+	};
+};
+
+&pon_port {
+	txp-gpios = <&gpio0 9 GPIO_ACTIVE_LOW>;
+	opsd-gpios = <&gpio2 1 GPIO_ACTIVE_HIGH>;
+};
+
+&nand {
+	zte,boot-mode-mask = <0x3>;
+	zte,boot-mode-match = <0x1>;
+	status = "okay";
+
+	nand@0 {
+		reg = <0>;
+		/* Omit nand-ecc-strength so Denali auto-matches 4-bit/8-bit ECC. */
+		nand-ecc-step-size = <512>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "boot";
+				reg = <0x00000000 0x00200000>;
+				read-only;
+			};
+
+			/*
+			 * Reclaimed OEM kernel0 (32 MiB). Stock zxboot scans
+			 * kernel0 for 0x99999999 magic, skips UBI ("UBI#"),
+			 * and boots kernel1 @ 0x02200000 regardless of
+			 * BootImageNum.
+			 */
+			ubiconcat0: partition@200000 {
+				label = "ubiconcat0";
+				reg = <0x00200000 0x02000000>;
+			};
+
+			partition@2200000 {
+				label = "kernel1";
+				reg = <0x02200000 0x02000000>;
+			};
+
+			/*
+			 * Immutable OEM metadata: UpModeInfo/BootImageNum at
+			 * +0x0 and ZXICVID (0x00080002 -> #conf@00080002) at
+			 * +0x580000.
+			 */
+			partition@4200000 {
+				label = "others";
+				reg = <0x04200000 0x00600000>;
+				read-only;
+			};
+
+			partition@4800000 {
+				label = "parameter tags";
+				reg = <0x04800000 0x00400000>;
+				read-only;
+			};
+
+			/*
+			 * Merged OEM usercfg (8M) + middleware (4M) + wlan (4M)
+			 * + phoneapp0/1 (4M) + osgi0/1 (60M) + plugin_data (99M)
+			 * = 179 MiB contiguous second UBI span.
+			 */
+			ubiconcat1: partition@4c00000 {
+				label = "ubiconcat1";
+				reg = <0x04c00000 0x0b300000>;
+			};
+
+			partition@ff00000 {
+				label = "GN25L95_datas";
+				reg = <0x0ff00000 0x00100000>;
+				read-only;
+			};
+		};
+	};
+};
+
+/*
+ * SPI-NAND hardware variant (0x10e10170 [1:0] == 3). Keep pinctrl-names as
+ * "active" rather than "default" because spifc_pins (p3-9..12, p4-0..1) share
+ * pins with parallel NAND; zx_sfc_probe() selects "active" only after the
+ * boot-mode strap confirms SPI-NAND.
+ */
+&spifc {
+	pinctrl-names = "active";
+	pinctrl-0 = <&spifc_pins>;
+	zte,boot-mode-mask = <0x3>;
+	zte,boot-mode-match = <0x3>;
+	spi-max-frequency = <50000000>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <50000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "boot";
+				reg = <0x00000000 0x00200000>;
+				read-only;
+			};
+
+			spi_ubiconcat0: partition@200000 {
+				label = "ubiconcat0";
+				reg = <0x00200000 0x02000000>;
+			};
+
+			partition@2200000 {
+				label = "kernel1";
+				reg = <0x02200000 0x02000000>;
+			};
+
+			partition@4200000 {
+				label = "others";
+				reg = <0x04200000 0x00600000>;
+				read-only;
+			};
+
+			partition@4800000 {
+				label = "parameter tags";
+				reg = <0x04800000 0x00400000>;
+				read-only;
+			};
+
+			spi_ubiconcat1: partition@4c00000 {
+				label = "ubiconcat1";
+				reg = <0x04c00000 0x0b300000>;
+			};
+
+			partition@ff00000 {
+				label = "GN25L95_datas";
+				reg = <0x0ff00000 0x00100000>;
+				read-only;
+			};
+		};
+	};
+};
+
+&usb2 {
+	status = "okay";
+};

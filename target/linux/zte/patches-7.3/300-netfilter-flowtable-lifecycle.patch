@@ -1,20 +1,21 @@
 Subject: [PATCH] netfilter: flowtable: track hardware lifecycle and fallback
 
-Carry hardware direction state, refusal/backoff, teardown and aggregate
-accounting interfaces while retaining flowtable connection ownership.
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 
 --- a/include/net/flow_offload.h
 +++ b/include/net/flow_offload.h
-@@ -541,6 +541,18 @@
+@@ -541,6 +541,20 @@
  	return flow_rule_has_control_flags(match.mask->flags, extack);
  }
  
 +/* An opaque accounting domain supplied by a flowtable, never a flow identity.
-+ * Ordered interface paths and encapsulation overhead keep groups distinct.
++ * Ordered endpoints and encapsulation devices keep group attribution exact.
 + */
 +struct flow_stats_scope {
 +	const void *owner;
 +	const void *domain;
++	const void *src;
++	const void *dst;
 +	u32 path[4];
 +	void (*get)(const struct flow_stats_scope *scope);
 +	void (*put)(const struct flow_stats_scope *scope);
@@ -24,7 +25,7 @@ accounting interfaces while retaining flowtable connection ownership.
  struct flow_stats {
  	u64	pkts;
  	u64	bytes;
-@@ -681,6 +693,8 @@
+@@ -681,6 +695,8 @@
  	FLOW_CLS_STATS,
  	FLOW_CLS_TMPLT_CREATE,
  	FLOW_CLS_TMPLT_DESTROY,
@@ -33,7 +34,7 @@ accounting interfaces while retaining flowtable connection ownership.
  };
  
  struct flow_cls_common_offload {
-@@ -692,9 +706,11 @@
+@@ -692,9 +708,11 @@
  };
  
  struct flow_cls_offload {
@@ -59,24 +60,51 @@ accounting interfaces while retaining flowtable connection ownership.
  #include <linux/if_pppox.h>
  #include <linux/ppp_defs.h>
  
-+struct nf_flow_summary;
++struct nf_flow_client;
 +struct file;
 +struct seq_file;
  struct nf_flowtable;
  struct nf_flow_rule;
  struct flow_offload;
-@@ -81,6 +85,10 @@
+@@ -73,6 +77,10 @@
+ 	NF_FLOWTABLE_COUNTER		= 0x2,	/* NFT_FLOWTABLE_COUNTER */
+ };
+ 
++enum nf_flowtable_state {
++	NF_FLOWTABLE_CLOSING = 0,
++};
++
+ struct nf_flowtable {
+ 	unsigned int			flags;		/* readonly in datapath */
+ 	int				priority;	/* control path (padding hole) */
+@@ -81,9 +89,14 @@
  	struct list_head		list;		/* slowpath parts */
  	const struct nf_flowtable_type	*type;
  	struct delayed_work		gc_work;
-+#ifdef CONFIG_NF_FLOW_TABLE_SUMMARY
-+	u64 stats_polled_ms;
-+	bool stats_aggregate;
++#ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
++	u64 clients_polled_ms;
++	bool clients_aggregate_stats;
 +#endif
  	struct flow_block		flow_block;
  	struct rw_semaphore		flow_block_lock; /* Guards flow_block */
  	possible_net_t			net;
-@@ -164,6 +172,7 @@
++	unsigned long			state;
+ };
+ 
+ static inline bool nf_flowtable_hw_offload(struct nf_flowtable *flowtable)
+@@ -91,6 +104,11 @@
+ 	return flowtable->flags & NF_FLOWTABLE_HW_OFFLOAD;
+ }
+ 
++static inline bool nf_flowtable_closing(const struct nf_flowtable *flowtable)
++{
++	return test_bit(NF_FLOWTABLE_CLOSING, &flowtable->state);
++}
++
+ enum flow_offload_tuple_dir {
+ 	FLOW_OFFLOAD_DIR_ORIGINAL = IP_CT_DIR_ORIGINAL,
+ 	FLOW_OFFLOAD_DIR_REPLY = IP_CT_DIR_REPLY,
+@@ -164,6 +182,7 @@
  		};
  		struct {
  			u32		ifidx;
@@ -84,7 +112,15 @@ accounting interfaces while retaining flowtable connection ownership.
  			u8		h_source[ETH_ALEN];
  			u8		h_dest[ETH_ALEN];
  		} out;
-@@ -196,6 +205,28 @@
+@@ -186,6 +205,7 @@
+ 	NF_FLOW_PENDING,
+ 	NF_FLOW_HW,
+ 	NF_FLOW_HW_DYING,
++	NF_FLOW_WANT_DEL,
+ 	NF_FLOW_HW_DEAD,
+ 	NF_FLOW_HW_BIDIRECTIONAL,
+ 	NF_FLOW_HW_ESTABLISHED,
+@@ -196,6 +216,28 @@
  	NF_FLOW_OFFLOAD_ROUTE,
  };
  
@@ -113,7 +149,7 @@ accounting interfaces while retaining flowtable connection ownership.
  struct flow_offload {
  	struct flow_offload_tuple_rhash		tuplehash[FLOW_OFFLOAD_DIR_MAX];
  	struct nf_conn				*ct;
-@@ -203,8 +234,24 @@
+@@ -203,8 +245,26 @@
  	u16					type;
  	u32					timeout;
  	struct rcu_head				rcu_head;
@@ -121,12 +157,14 @@ accounting interfaces while retaining flowtable connection ownership.
 +	spinlock_t				hw_lock;
 +	struct nf_flow_hw_dir			hw[FLOW_OFFLOAD_DIR_MAX];
 +	u8					hw_mask;
-+#ifdef CONFIG_NF_FLOW_TABLE_SUMMARY
++#ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
 +	/* Independent of timeout: software forwarding must not defer HW repair. */
 +	u64 hw_stats_next;
-+	struct nf_flow_summary *summary;
-+	bool summary_active;
-+	bool summary_hw;
++	struct nf_flow_client *client[FLOW_OFFLOAD_DIR_MAX];
++	struct nf_flow_client *client_ip[FLOW_OFFLOAD_DIR_MAX];
++	u8 client_hw_mask;
++	bool client_active;
++	bool client_hw_slot;
 +#endif
  };
  
@@ -138,7 +176,7 @@ accounting interfaces while retaining flowtable connection ownership.
  #define NF_FLOW_TIMEOUT (30 * HZ)
  #define nf_flowtable_time_stamp	(u32)jiffies
  
-@@ -318,6 +365,13 @@
+@@ -318,6 +378,13 @@
  	return dst_check(tuple->dst_cache, tuple->dst_cookie);
  }
  
@@ -152,42 +190,63 @@ accounting interfaces while retaining flowtable connection ownership.
  struct flow_offload_tuple_rhash *flow_offload_lookup(struct nf_flowtable *flow_table,
  						     struct flow_offload_tuple *tuple);
  void nf_flow_table_gc_run(struct nf_flowtable *flow_table);
-@@ -427,6 +481,29 @@
+@@ -427,7 +494,49 @@
  #define NF_FLOW_TABLE_STAT_DEC_ATOMIC(net, count)	\
  	this_cpu_dec((net)->ft.stat->count)
  
-+#ifdef CONFIG_NF_FLOW_TABLE_SUMMARY
-+int nf_flow_summary_bind(struct nf_flowtable *table, struct flow_offload *flow);
-+void nf_flow_summary_hw(struct flow_offload *flow, u8 mask);
-+void nf_flow_summary_deactivate(struct flow_offload *flow);
-+void nf_flow_summary_release(struct flow_offload *flow);
-+void nf_flow_summary_scope_get(const void *owner);
-+void nf_flow_summary_scope_put(const void *owner);
-+struct net *nf_flow_summary_scope_net(const void *owner);
-+int nf_flow_summary_init_net(struct net *net);
-+void nf_flow_summary_free_net(struct net *net);
++#ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
++int nf_flow_clients_bind(struct nf_flowtable *table, struct flow_offload *flow);
++int nf_flow_clients_reserve(struct flow_offload *flow);
++int nf_flow_clients_limits_show(struct seq_file *seq, void *v);
++int nf_flow_clients_limits_write(struct file *file, char *buf, size_t count);
++void nf_flow_clients_hw(struct flow_offload *flow, u8 hw_mask);
++void nf_flow_clients_deactivate(struct flow_offload *flow);
++void nf_flow_clients_release(struct flow_offload *flow);
++void *nf_flow_clients_scope_owner(struct net *net);
++void nf_flow_clients_scope_get(const void *owner);
++void nf_flow_clients_scope_put(const void *owner);
++struct net *nf_flow_clients_scope_net(const void *owner);
++void nf_flow_clients_account_scope(const void *source, const void *dest, u64 bytes);
++void nf_flow_clients_account(struct flow_offload *flow, int dir, u64 bytes, bool hw);
++int nf_flow_clients_init_net(struct net *net);
++void nf_flow_clients_free_net(struct net *net);
++void nf_flow_clients_sample(struct net *net, u64 elapsed_ms);
++void nf_flow_clients_summary(struct seq_file *seq, struct net *net);
 +int nf_flow_summary_seq_show(struct seq_file *seq, void *v);
++void nf_flow_clients_show(struct seq_file *seq, struct net *net);
++u32 nf_flow_clients_errors(struct net *net);
++void nf_flow_clients_stats_error(struct flow_offload *flow);
++void nf_flow_clients_batch_error(struct net *net);
++int nf_flow_clients_seq_show(struct seq_file *seq, void *v);
 +bool nf_flow_offload_stats_aggregate(struct nf_flowtable *table);
 +void nf_flow_offload_stats_force(struct nf_flowtable *table, struct flow_offload *flow);
 +void nf_flow_offload_stats_flush(void);
 +#else
-+static inline int nf_flow_summary_bind(struct nf_flowtable *t, struct flow_offload *f) { return 0; }
-+static inline void nf_flow_summary_hw(struct flow_offload *f, u8 mask) {}
-+static inline void nf_flow_summary_deactivate(struct flow_offload *f) {}
-+static inline void nf_flow_summary_release(struct flow_offload *f) {}
-+static inline int nf_flow_summary_init_net(struct net *n) { return 0; }
-+static inline void nf_flow_summary_free_net(struct net *n) {}
++static inline int nf_flow_clients_bind(struct nf_flowtable *t, struct flow_offload *f) { return 0; }
++static inline int nf_flow_clients_reserve(struct flow_offload *f) { return 0; }
++static inline void nf_flow_clients_hw(struct flow_offload *f, u8 hw_mask) {}
++static inline void nf_flow_clients_deactivate(struct flow_offload *f) {}
++static inline void nf_flow_clients_stats_error(struct flow_offload *f) {}
++static inline void nf_flow_clients_release(struct flow_offload *f) {}
++static inline void nf_flow_clients_account(struct flow_offload *f, int d, u64 b, bool h) {}
++static inline int nf_flow_clients_init_net(struct net *n) { return 0; }
++static inline void nf_flow_clients_free_net(struct net *n) {}
 +#endif
 +
  #ifdef CONFIG_NF_FLOW_TABLE_PROCFS
++int nf_flow_hw_seq_show(struct seq_file *seq, void *v);
++void nf_flow_offload_hw_show(struct seq_file *seq, struct nf_flowtable *table,
++			     struct flow_offload *flow);
  int nf_flow_table_init_proc(struct net *net);
  void nf_flow_table_fini_proc(struct net *net);
+ #else
 --- a/include/net/netns/flow_table.h
 +++ b/include/net/netns/flow_table.h
-@@ -2,13 +2,19 @@
+@@ -2,13 +2,25 @@
  #ifndef __NETNS_FLOW_TABLE_H
  #define __NETNS_FLOW_TABLE_H
  
++#include <linux/mutex.h>
 +
  struct nf_flow_table_stat {
  	unsigned int count_wq_add;
@@ -195,12 +254,17 @@ accounting interfaces while retaining flowtable connection ownership.
  	unsigned int count_wq_stats;
  };
  
-+struct nf_flow_summary;
++struct nf_flow_clients;
 +
  struct netns_ft {
  	struct nf_flow_table_stat __percpu *stat;
-+#ifdef CONFIG_NF_FLOW_TABLE_SUMMARY
-+	struct nf_flow_summary *summary;
++#ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
++	struct nf_flow_clients *clients;
++	struct mutex clients_sample_lock;
++	u64 clients_sampled_ms;
++	u64 clients_sequence;
++	u64 clients_elapsed_ms;
++	u32 clients_errors;
 +#endif
  };
  #endif
@@ -232,11 +296,17 @@ accounting interfaces while retaining flowtable connection ownership.
  		if (route->tuple[!dir].in.num_tuns) {
  			flow_tuple->dst_cache = dst;
  			flow_tuple->dst_cookie =
-@@ -267,6 +272,7 @@
+@@ -262,11 +267,12 @@
+ 	struct flow_offload *flow = container_of(rcu_head, struct flow_offload, rcu_head);
+ 
+ 	nf_ct_put(flow->ct);
+-	kfree(flow);
++	kmem_cache_free(flow_offload_cachep, flow);
+ }
  
  void flow_offload_free(struct flow_offload *flow)
  {
-+	nf_flow_summary_release(flow);
++	nf_flow_clients_release(flow);
  	switch (flow->type) {
  	case NF_FLOW_OFFLOAD_ROUTE:
  		flow_offload_route_release(flow);
@@ -244,13 +314,21 @@ accounting interfaces while retaining flowtable connection ownership.
  {
  	int err;
  
-+	err = nf_flow_summary_bind(flow_table, flow);
++	err = nf_flow_clients_bind(flow_table, flow);
 +	if (err)
 +		return err;
  	flow->timeout = nf_flowtable_time_stamp + flow_offload_get_timeout(flow);
  
  	err = rhashtable_insert_fast(&flow_table->rhashtable,
-@@ -383,6 +392,75 @@
+@@ -375,6 +384,7 @@
+ 		return;
+ 
+ 	if (likely(!nf_flowtable_hw_offload(flow_table)) ||
++	    nf_flowtable_closing(flow_table) ||
+ 	    test_bit(NF_FLOW_CLOSING, &flow->flags))
+ 		return;
+ 
+@@ -383,6 +393,75 @@
  }
  EXPORT_SYMBOL_GPL(flow_offload_refresh);
  
@@ -326,31 +404,31 @@ accounting interfaces while retaining flowtable connection ownership.
  static void flow_offload_del(struct nf_flowtable *flow_table,
  			     struct flow_offload *flow)
  {
-@@ -400,6 +478,7 @@
+@@ -400,6 +479,7 @@
  	clear_bit(IPS_OFFLOAD_BIT, &flow->ct->status);
  	if (!test_and_set_bit(NF_FLOW_TEARDOWN, &flow->flags))
  		flow_offload_fixup_ct(flow);
-+	nf_flow_summary_deactivate(flow);
++	nf_flow_clients_deactivate(flow);
  }
  EXPORT_SYMBOL_GPL(flow_offload_teardown);
  
-@@ -592,6 +671,8 @@
+@@ -592,6 +672,8 @@
  		nf_flow_table_extend_ct_timeout(flow->ct);
  	}
  
 +	if (teardown || test_bit(NF_FLOW_CLOSING, &flow->flags))
-+		nf_flow_summary_deactivate(flow);
++		nf_flow_clients_deactivate(flow);
  	if (teardown) {
  		if (test_bit(NF_FLOW_HW, &flow->flags)) {
  			if (!test_bit(NF_FLOW_HW_DYING, &flow->flags))
-@@ -606,7 +687,15 @@
+@@ -606,7 +688,15 @@
  		   !test_bit(NF_FLOW_HW_DYING, &flow->flags)) {
  		nf_flow_offload_del(flow_table, flow);
  	} else if (test_bit(NF_FLOW_HW, &flow->flags)) {
 -		nf_flow_offload_stats(flow_table, flow);
 +		/* Reuse the existing GC tick for due retries, even on idle peers. */
 +		nf_flow_offload_add(flow_table, flow);
-+#ifdef CONFIG_NF_FLOW_TABLE_SUMMARY
++#ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
 +		/* Reuse this GC traversal; proc readers must never walk flows. */
 +		if (data)
 +			nf_flow_offload_stats_force(flow_table, flow);
@@ -360,60 +438,221 @@ accounting interfaces while retaining flowtable connection ownership.
  	}
  }
  EXPORT_SYMBOL_GPL(nf_flow_table_iterate);
-@@ -618,11 +707,27 @@
- 
+@@ -619,9 +709,47 @@
  static void nf_flow_offload_work_gc(struct work_struct *work)
  {
--	struct nf_flowtable *flow_table;
-+	struct nf_flowtable *table = container_of(work, struct nf_flowtable, gc_work.work);
-+#ifdef CONFIG_NF_FLOW_TABLE_SUMMARY
-+	u64 now = ktime_to_ms(ktime_get_boottime());
-+	bool due = !table->stats_polled_ms || now - table->stats_polled_ms >= 3000;
+ 	struct nf_flowtable *flow_table;
++#ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
++	struct net *net;
++	u64 now;
++	bool sample;
++#endif
  
--	flow_table = container_of(work, struct nf_flowtable, gc_work.work);
--	nf_flow_table_gc_run(flow_table);
--	queue_delayed_work(system_power_efficient_wq, &flow_table->gc_work, HZ);
-+	/* Only shared hardware/interface counters use the existing GC cadence.
-+	 * HW/SW connection totals are updated on lifecycle changes, not sampled.
-+	 */
-+	if (due)
-+		table->stats_aggregate = nf_flow_offload_stats_aggregate(table);
-+	nf_flow_table_iterate(table, nf_flow_offload_gc_step,
-+			      due && !table->stats_aggregate ? table : NULL);
-+	if (due) {
-+		table->stats_polled_ms = now;
-+		if (!table->stats_aggregate)
+ 	flow_table = container_of(work, struct nf_flowtable, gc_work.work);
++#ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
++	net = read_pnet(&flow_table->net);
++	now = ktime_to_ms(ktime_get_boottime());
++	sample = !flow_table->clients_polled_ms ||
++		 now - flow_table->clients_polled_ms >= 3000;
++	if (sample)
++		flow_table->clients_aggregate_stats =
++			nf_flow_offload_stats_aggregate(flow_table);
++	nf_flow_table_iterate(flow_table, nf_flow_offload_gc_step,
++			      sample && !flow_table->clients_aggregate_stats ?
++			      flow_table : NULL);
++	if (sample) {
++		flow_table->clients_polled_ms = now;
++		/* Do not hold flowtable_lock: cleanup can flush this GC work
++		 * while holding that lock. Only serialize the per-net snapshot.
++		 */
++		if (!flow_table->clients_aggregate_stats)
 +			nf_flow_offload_stats_flush();
++		mutex_lock(&net->ft.clients_sample_lock);
++		now = ktime_to_ms(ktime_get_boottime());
++		if (!net->ft.clients_sequence ||
++		    now - net->ft.clients_sampled_ms >= 3000) {
++			net->ft.clients_elapsed_ms = net->ft.clients_sequence ?
++				now - net->ft.clients_sampled_ms : 0;
++			nf_flow_clients_sample(net, net->ft.clients_elapsed_ms);
++			net->ft.clients_sampled_ms = now;
++			net->ft.clients_sequence++;
++			net->ft.clients_errors = nf_flow_clients_errors(net);
++		}
++		mutex_unlock(&net->ft.clients_sample_lock);
 +	}
 +#else
-+	nf_flow_table_gc_run(table);
+ 	nf_flow_table_gc_run(flow_table);
 +#endif
-+	queue_delayed_work(system_power_efficient_wq, &table->gc_work, HZ);
+ 	queue_delayed_work(system_power_efficient_wq, &flow_table->gc_work, HZ);
  }
  
- static void nf_flow_nat_port_tcp(struct sk_buff *skb, unsigned int thoff,
-@@ -718,6 +823,9 @@
+@@ -718,6 +846,10 @@
  	int err;
  
  	INIT_DELAYED_WORK(&flowtable->gc_work, nf_flow_offload_work_gc);
-+#ifdef CONFIG_NF_FLOW_TABLE_SUMMARY
-+	flowtable->stats_polled_ms = 0;
++	flowtable->state = 0;
++#ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
++	flowtable->clients_polled_ms = 0;
 +#endif
  	flow_block_init(&flowtable->flow_block);
  	init_rwsem(&flowtable->flow_block_lock);
  
-@@ -788,14 +896,22 @@
+@@ -753,12 +885,36 @@
+ 		flow_offload_teardown(flow);
+ }
+ 
++static void nf_flow_table_do_count(struct nf_flowtable *flow_table,
++				   struct flow_offload *flow, void *data)
++{
++	unsigned int *count = data;
++
++	(*count)++;
++}
++
++static void nf_flow_table_do_force_del(struct nf_flowtable *flow_table,
++				       struct flow_offload *flow, void *data)
++{
++	flow_offload_del(flow_table, flow);
++}
++
+ void nf_flow_table_gc_cleanup(struct nf_flowtable *flowtable,
+ 			      struct net_device *dev)
+ {
+ 	nf_flow_table_iterate(flowtable, nf_flow_table_do_cleanup, dev);
+ 	flush_delayed_work(&flowtable->gc_work);
+ 	nf_flow_table_offload_flush(flowtable);
++	if (nf_flowtable_hw_offload(flowtable) &&
++	    !nf_flowtable_closing(flowtable)) {
++		mod_delayed_work(system_power_efficient_wq,
++				 &flowtable->gc_work, 0);
++		flush_delayed_work(&flowtable->gc_work);
++		nf_flow_table_offload_flush(flowtable);
++		mod_delayed_work(system_power_efficient_wq,
++				 &flowtable->gc_work, 0);
++		flush_delayed_work(&flowtable->gc_work);
++	}
+ }
+ 
+ void nf_flow_table_cleanup(struct net_device *dev)
+@@ -774,28 +930,126 @@
+ 
+ void nf_flow_table_free(struct nf_flowtable *flow_table)
+ {
++	unsigned int remaining;
++	int retries = 0;
++
+ 	mutex_lock(&flowtable_lock);
++	set_bit(NF_FLOWTABLE_CLOSING, &flow_table->state);
+ 	list_del(&flow_table->list);
+ 	mutex_unlock(&flowtable_lock);
++	smp_mb__after_atomic();
+ 
+ 	cancel_delayed_work_sync(&flow_table->gc_work);
+ 	nf_flow_table_offload_flush(flow_table);
+-	/* ... no more pending work after this stage ... */
++	/* A pre-closing worker may have re-armed gc_work before observing
++	 * NF_FLOWTABLE_CLOSING; cancel once more after all queues drain.
++	 */
++	cancel_delayed_work_sync(&flow_table->gc_work);
++	/* ... no more periodic GC or add/stats work after this stage ... */
+ 	nf_flow_table_iterate(flow_table, nf_flow_table_do_cleanup, NULL);
+-	nf_flow_table_gc_run(flow_table);
+-	nf_flow_table_offload_flush_cleanup(flow_table);
++	do {
++		nf_flow_table_gc_run(flow_table);
++		if (nf_flowtable_hw_offload(flow_table))
++			nf_flow_table_offload_flush_cleanup(flow_table);
++		remaining = 0;
++		nf_flow_table_iterate(flow_table, nf_flow_table_do_count,
++				      &remaining);
++		if (!remaining)
++			break;
++		nf_flow_table_offload_flush(flow_table);
++		if (++retries >= 16) {
++			nf_flow_table_iterate(flow_table,
++					      nf_flow_table_do_force_del, NULL);
++			break;
++		}
++		cond_resched();
++	} while (1);
++	nf_flow_table_offload_flush(flow_table);
++	cancel_delayed_work_sync(&flow_table->gc_work);
+ 	rhashtable_destroy(&flow_table->rhashtable);
  }
  EXPORT_SYMBOL_GPL(nf_flow_table_free);
  
++#ifdef CONFIG_NF_FLOW_TABLE_PROCFS
++static void
++nf_flow_hw_seq_dump(struct nf_flowtable *table, struct flow_offload *flow, void *data)
++{
++	nf_flow_offload_hw_show(data, table, flow);
++}
++
++int nf_flow_hw_seq_show(struct seq_file *seq, void *v)
++{
++	struct net *net = seq_file_single_net(seq);
++	struct nf_flowtable *table;
++
++	seq_puts(seq, "version=1 retry_unit=ms directions=original,reply\n");
++	mutex_lock(&flowtable_lock);
++	list_for_each_entry(table, &flowtables, list) {
++		if (net_eq(read_pnet(&table->net), net))
++			nf_flow_table_iterate(table, nf_flow_hw_seq_dump, seq);
++	}
++	mutex_unlock(&flowtable_lock);
++	return 0;
++}
++#endif
++
++#ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
++int nf_flow_summary_seq_show(struct seq_file *seq, void *v)
++{
++	struct net *net = seq_file_single_net(seq);
++
++	mutex_lock(&net->ft.clients_sample_lock);
++	seq_printf(seq, "version=1 source=flowtable sample=%llu interval_ms=3000 "
++		   "status=%s ", net->ft.clients_sequence,
++		   net->ft.clients_errors ? "partial" :
++		   net->ft.clients_elapsed_ms ? "ok" : "warming");
++	nf_flow_clients_summary(seq, net);
++	mutex_unlock(&net->ft.clients_sample_lock);
++	return 0;
++}
++
++int nf_flow_clients_seq_show(struct seq_file *seq, void *v)
++{
++	/* proc_create_net_single stores struct net directly in private. */
++	struct net *net = seq_file_single_net(seq);
++	u64 now;
++	u32 errors;
++
++	/* Read cached device aggregates only. GC owns periodic HW collection. */
++	mutex_lock(&net->ft.clients_sample_lock);
++	now = ktime_to_ms(ktime_get_boottime());
++	errors = net->ft.clients_errors;
++	seq_printf(seq, "version=1 source=flowtable coverage=offloaded ip_accounting=1 "
++		   "sample=%llu interval_ms=3000 elapsed_ms=%llu "
++		   "sampled_uptime_ms=%llu age_ms=%llu status=%s errors=%u\n",
++		   net->ft.clients_sequence, net->ft.clients_elapsed_ms,
++		   net->ft.clients_sampled_ms, now - net->ft.clients_sampled_ms,
++		   errors ? "partial" : net->ft.clients_elapsed_ms ? "ok" : "warming",
++		   errors);
++	nf_flow_clients_show(seq, net);
++	mutex_unlock(&net->ft.clients_sample_lock);
++	return 0;
++}
++#endif
 +
  static int nf_flow_table_init_net(struct net *net)
  {
++#ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
++	mutex_init(&net->ft.clients_sample_lock);
++#endif
  	net->ft.stat = alloc_percpu(struct nf_flow_table_stat);
 -	return net->ft.stat ? 0 : -ENOMEM;
 +	if (!net->ft.stat)
 +		return -ENOMEM;
-+	if (nf_flow_summary_init_net(net)) {
++	if (nf_flow_clients_init_net(net)) {
 +		free_percpu(net->ft.stat);
 +		return -ENOMEM;
 +	}
@@ -422,26 +661,28 @@ accounting interfaces while retaining flowtable connection ownership.
  
  static void nf_flow_table_fini_net(struct net *net)
  {
-+	nf_flow_summary_free_net(net);
++	nf_flow_clients_free_net(net);
  	free_percpu(net->ft.stat);
  }
  
 --- a/net/netfilter/nf_flow_table_ip.c
 +++ b/net/netfilter/nf_flow_table_ip.c
-@@ -512,6 +512,9 @@
+@@ -512,6 +512,10 @@
  
  	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
  		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
++	nf_flow_clients_account(flow, dir, skb->len, false);
 +	/* Sending through the upper device counts there, receiving does not. */
 +	if (tuplehash->tuple.encap_num)
 +		nf_flow_encap_rx_acct(flow, dir, 1, skb->len);
  
  	return 1;
  }
-@@ -1108,6 +1111,9 @@
+@@ -1108,6 +1112,10 @@
  
  	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
  		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
++	nf_flow_clients_account(flow, dir, skb->len, false);
 +	/* Sending through the upper device counts there, receiving does not. */
 +	if (tuplehash->tuple.encap_num)
 +		nf_flow_encap_rx_acct(flow, dir, 1, skb->len);
@@ -450,20 +691,34 @@ accounting interfaces while retaining flowtable connection ownership.
  }
 --- a/net/netfilter/nf_flow_table_offload.c
 +++ b/net/netfilter/nf_flow_table_offload.c
-@@ -16,6 +16,12 @@
+@@ -1,5 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ #include <linux/kernel.h>
++#include <linux/jhash.h>
++#include <linux/seq_file.h>
+ #include <linux/init.h>
+ #include <linux/module.h>
+ #include <linux/netfilter.h>
+@@ -16,9 +18,16 @@
  #include <net/netfilter/nf_conntrack_tuple.h>
  
  #define NF_FLOW_RULE_ACTION_MAX	24
 +#define NF_FLOW_HW_RETRY_MAX_SHIFT 5
-+
+ 
+-static struct workqueue_struct *nf_flow_offload_add_wq;
+-static struct workqueue_struct *nf_flow_offload_del_wq;
 +struct nf_flow_hw_result {
 +	int error;
 +	char reason[NF_FLOW_HW_REASON_LEN];
 +};
++
++#define NF_FLOW_OFFLOAD_SHARDS	4
++
++static struct workqueue_struct *nf_flow_offload_shard_wq[NF_FLOW_OFFLOAD_SHARDS];
+ static struct workqueue_struct *nf_flow_offload_stats_wq;
  
- static struct workqueue_struct *nf_flow_offload_add_wq;
- static struct workqueue_struct *nf_flow_offload_del_wq;
-@@ -123,6 +129,7 @@
+ struct flow_offload_work {
+@@ -123,6 +132,7 @@
  	if (tuple->encap_num > 0 && !(tuple->in_vlan_ingress & BIT(0)) &&
  	    tuple->encap[0].proto == htons(ETH_P_8021Q)) {
  		NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_VLAN, vlan);
@@ -471,7 +726,7 @@ accounting interfaces while retaining flowtable connection ownership.
  		nf_flow_rule_vlan_match(&key->vlan, &mask->vlan,
  					tuple->encap[0].id,
  					tuple->encap[0].proto);
-@@ -134,12 +141,14 @@
+@@ -134,12 +144,14 @@
  		if (vlan_encap) {
  			NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_CVLAN,
  					  cvlan);
@@ -486,7 +741,43 @@ accounting interfaces while retaining flowtable connection ownership.
  			nf_flow_rule_vlan_match(&key->vlan, &mask->vlan,
  						tuple->encap[1].id,
  						tuple->encap[1].proto);
-@@ -797,7 +806,8 @@
+@@ -794,25 +806,74 @@
+ }
+ EXPORT_SYMBOL_GPL(nf_flow_rule_route_ipv6);
+ 
++struct nf_flow_rule_scratch {
++	atomic_t busy;
++	struct nf_flow_rule flow_rule;
++	u8 rule_buf[struct_size_t(struct flow_rule, action.entries,
++				  NF_FLOW_RULE_ACTION_MAX)]
++		__aligned(__alignof__(struct flow_rule));
++};
++
++static struct nf_flow_rule_scratch __percpu *nf_flow_rule_scratch;
++
++static void nf_flow_rule_free(struct nf_flow_rule *flow_rule)
++{
++	if (likely(nf_flow_rule_scratch)) {
++		struct nf_flow_rule_scratch *s =
++			raw_cpu_ptr(nf_flow_rule_scratch);
++		int cpu;
++
++		if (likely(flow_rule == &s->flow_rule)) {
++			atomic_set_release(&s->busy, 0);
++			return;
++		}
++		for_each_possible_cpu(cpu) {
++			s = per_cpu_ptr(nf_flow_rule_scratch, cpu);
++			if (flow_rule == &s->flow_rule) {
++				atomic_set_release(&s->busy, 0);
++				return;
++			}
++		}
++	}
++	kfree(flow_rule->rule);
++	kfree(flow_rule);
++}
++
  static struct nf_flow_rule *
  nf_flow_offload_rule_alloc(struct net *net,
  			   const struct flow_offload_work *offload,
@@ -496,15 +787,45 @@ accounting interfaces while retaining flowtable connection ownership.
  {
  	const struct nf_flowtable *flowtable = offload->flowtable;
  	const struct flow_offload_tuple *tuple, *other_tuple;
-@@ -806,6 +816,7 @@
- 	struct nf_flow_rule *flow_rule;
+ 	struct flow_offload *flow = offload->flow;
++	struct nf_flow_rule_scratch *scratch;
+ 	struct dst_entry *other_dst = NULL;
+-	struct nf_flow_rule *flow_rule;
++	struct nf_flow_rule *flow_rule = NULL;
  	int err = -ENOMEM;
  
+-	flow_rule = kzalloc_obj(*flow_rule);
+-	if (!flow_rule)
+-		goto err_flow;
+-
+-	flow_rule->rule = flow_rule_alloc(NF_FLOW_RULE_ACTION_MAX);
+-	if (!flow_rule->rule)
+-		goto err_flow_rule;
 +	strscpy(result->reason, "cannot allocate hardware rule", sizeof(result->reason));
- 	flow_rule = kzalloc_obj(*flow_rule);
- 	if (!flow_rule)
- 		goto err_flow;
-@@ -824,12 +835,22 @@
++	if (likely(nf_flow_rule_scratch)) {
++		scratch = raw_cpu_ptr(nf_flow_rule_scratch);
++		if (likely(atomic_cmpxchg(&scratch->busy, 0, 1) == 0)) {
++			flow_rule = &scratch->flow_rule;
++			memset(flow_rule, 0, sizeof(*flow_rule));
++			flow_rule->rule = (struct flow_rule *)scratch->rule_buf;
++			memset(flow_rule->rule, 0, sizeof(*flow_rule->rule));
++		}
++	}
++	if (unlikely(!flow_rule)) {
++		flow_rule = kzalloc_obj(*flow_rule);
++		if (!flow_rule)
++			goto err_flow;
++
++		flow_rule->rule = flow_rule_alloc(NF_FLOW_RULE_ACTION_MAX);
++		if (!flow_rule->rule) {
++			kfree(flow_rule);
++			goto err_flow;
++		}
++	}
+ 
+ 	flow_rule->rule->match.dissector = &flow_rule->match.dissector;
+ 	flow_rule->rule->match.mask = &flow_rule->match.mask;
+@@ -824,21 +885,30 @@
  		other_dst = other_tuple->dst_cache;
  
  	err = nf_flow_rule_match(&flow_rule->match, tuple, other_dst);
@@ -529,9 +850,11 @@ accounting interfaces while retaining flowtable connection ownership.
  
  	return flow_rule;
  
-@@ -838,7 +859,8 @@
- err_flow_rule:
- 	kfree(flow_rule);
+ err_flow_match:
+-	kfree(flow_rule->rule);
+-err_flow_rule:
+-	kfree(flow_rule);
++	nf_flow_rule_free(flow_rule);
  err_flow:
 -	return NULL;
 +	result->error = err;
@@ -539,16 +862,21 @@ accounting interfaces while retaining flowtable connection ownership.
  }
  
  static void __nf_flow_offload_destroy(struct nf_flow_rule *flow_rule)
-@@ -857,33 +879,57 @@
- 	kfree(flow_rule);
+@@ -853,37 +923,61 @@
+ 
+ 		dev_put(entry->dev);
+ 	}
+-	kfree(flow_rule->rule);
+-	kfree(flow_rule);
++	nf_flow_rule_free(flow_rule);
  }
  
 -static void nf_flow_offload_destroy(struct nf_flow_rule *flow_rule[])
-+#ifdef CONFIG_NF_FLOW_TABLE_SUMMARY
++#ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
 +static void nf_flow_stats_scope_get(const struct flow_stats_scope *scope)
  {
 -	int i;
-+	nf_flow_summary_scope_get(scope->owner);
++	nf_flow_clients_scope_get(scope->owner);
 +	__module_get(THIS_MODULE);
 +}
  
@@ -556,7 +884,7 @@ accounting interfaces while retaining flowtable connection ownership.
 -		__nf_flow_offload_destroy(flow_rule[i]);
 +static void nf_flow_stats_scope_put(const struct flow_stats_scope *scope)
 +{
-+	nf_flow_summary_scope_put(scope->owner);
++	nf_flow_clients_scope_put(scope->owner);
 +	module_put(THIS_MODULE);
  }
  
@@ -573,9 +901,10 @@ accounting interfaces while retaining flowtable connection ownership.
 -						  FLOW_OFFLOAD_DIR_ORIGINAL);
 -	if (!flow_rule[0])
 -		return -ENOMEM;
-+	/* Shared bytes only update bypassed PPP/macvlan interface counters. */
++	/* Aggregate endpoint bytes never enter an arbitrary Conntrack record. */
++	nf_flow_clients_account_scope(scope->src, scope->dst, bytes);
 +	rcu_read_lock();
-+	net = nf_flow_summary_scope_net(scope->owner);
++	net = nf_flow_clients_scope_net(scope->owner);
 +	if (!net)
 +		goto unlock;
 +	for (d = 0; d < 2; d++) {
@@ -615,7 +944,7 @@ accounting interfaces while retaining flowtable connection ownership.
  
  static void nf_flow_offload_init(struct flow_cls_offload *cls_flow,
  				 __be16 proto, int priority,
-@@ -898,140 +944,346 @@
+@@ -898,140 +992,391 @@
  	cls_flow->cookie = (unsigned long)tuple;
  }
  
@@ -697,7 +1026,7 @@ accounting interfaces while retaining flowtable connection ownership.
 +		set_bit(IPS_HW_OFFLOAD_BIT, &flow->ct->status);
 +	else
 +		clear_bit(IPS_HW_OFFLOAD_BIT, &flow->ct->status);
-+	nf_flow_summary_hw(flow, mask);
++	nf_flow_clients_hw(flow, mask);
 +}
 +
 +static const char *nf_flow_hw_error_message(int error)
@@ -747,23 +1076,29 @@ accounting interfaces while retaining flowtable connection ownership.
  			     &flow->tuplehash[dir].tuple, &extack);
  	if (cmd == FLOW_CLS_REPLACE)
  		cls_flow.rule = flow_rule->rule;
-+#ifdef CONFIG_NF_FLOW_TABLE_SUMMARY
-+	/* An independently referenced accounting context does not pin netns.
-+	 * Sharing is per flowtable and interface path, never per client or flow.
++#ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
++	/* Endpoint records live until netns teardown; drivers only compare tokens.
++	 * Do not group different flowtables, endpoint directions or PPP devices.
 +	 */
-+	cls_flow.stats_scope.owner = flow->summary;
-+	cls_flow.stats_scope.domain = flowtable;
-+	cls_flow.stats_scope.get = nf_flow_stats_scope_get;
-+	cls_flow.stats_scope.put = nf_flow_stats_scope_put;
-+	cls_flow.stats_scope.account = nf_flow_stats_scope_account;
-+	for (int d = 0; d < FLOW_OFFLOAD_DIR_MAX; d++) {
-+		const struct flow_offload_tuple *t = &flow->tuplehash[d ^ dir].tuple;
++	cls_flow.stats_scope.src = flow->client_ip[!dir] ?: flow->client[!dir];
++	cls_flow.stats_scope.dst = flow->client_ip[dir] ?: flow->client[dir];
++	if (cls_flow.stats_scope.src || cls_flow.stats_scope.dst) {
++		int d;
 +
-+		if (t->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT) {
-+			cls_flow.stats_scope.path[d * 2] = t->out.ifidx;
-+			cls_flow.stats_scope.path[d * 2 + 1] = t->out.encap_ifidx;
-+		} else if (t->xmit_type == FLOW_OFFLOAD_XMIT_NEIGH) {
-+			cls_flow.stats_scope.path[d * 2] = t->dst_cache->dev->ifindex;
++		cls_flow.stats_scope.owner = nf_flow_clients_scope_owner(read_pnet(&flowtable->net));
++		cls_flow.stats_scope.domain = flowtable;
++		cls_flow.stats_scope.get = nf_flow_stats_scope_get;
++		cls_flow.stats_scope.put = nf_flow_stats_scope_put;
++		cls_flow.stats_scope.account = nf_flow_stats_scope_account;
++		for (d = 0; d < FLOW_OFFLOAD_DIR_MAX; d++) {
++			const struct flow_offload_tuple *t = &flow->tuplehash[d ^ dir].tuple;
++
++			if (t->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT) {
++				cls_flow.stats_scope.path[d * 2] = t->out.ifidx;
++				cls_flow.stats_scope.path[d * 2 + 1] = t->out.encap_ifidx;
++			} else if (t->xmit_type == FLOW_OFFLOAD_XMIT_NEIGH) {
++				cls_flow.stats_scope.path[d * 2] = t->dst_cache->dev->ifindex;
++			}
 +		}
 +	}
 +#endif
@@ -861,6 +1196,7 @@ accounting interfaces while retaining flowtable connection ownership.
 +		return;
 +	if (offload->flowtable->flags & NF_FLOWTABLE_COUNTER)
 +		nf_ct_acct_add(offload->flow->ct, dir, stats->pkts, stats->bytes);
++	nf_flow_clients_account(offload->flow, dir, stats->bytes, true);
 +	nf_flow_encap_tx_acct(offload->flow, dir, stats->pkts, stats->bytes);
 +	nf_flow_encap_rx_acct(offload->flow, dir, stats->pkts, stats->bytes);
  }
@@ -877,7 +1213,7 @@ accounting interfaces while retaining flowtable connection ownership.
 +	struct nf_flow_hw_result result;
 +	struct nf_flow_rule *rule;
 +	struct flow_stats stats;
-+	int dir;
++	int dir, ret;
 +
 +	if (test_bit(NF_FLOW_TEARDOWN, &flow->flags) ||
 +	    test_bit(NF_FLOW_CLOSING, &flow->flags) ||
@@ -901,6 +1237,22 @@ accounting interfaces while retaining flowtable connection ownership.
 -	if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags))
 -		flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_REPLY);
 -	set_bit(NF_FLOW_HW_DEAD, &offload->flow->flags);
++	/* Existing software flows may retry HW admission; never oversubscribe.
++	 * New over-limit candidates are already dropped synchronously by ADD.
++	 */
++	ret = nf_flow_clients_reserve(flow);
++	if (ret == -ENOENT)
++		return;
++	if (ret) {
++		memset(&result, 0, sizeof(result));
++		result.error = ret;
++		strscpy(result.reason, "client NPU connection limit reached",
++			sizeof(result.reason));
++		for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++)
++			if (flow->hw[dir].state != NF_FLOW_HW_INSTALLED)
++				nf_flow_hw_record(flow, dir, &result, true);
++		return;
++	}
 +	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
 +		if (dir == FLOW_OFFLOAD_DIR_REPLY &&
 +		    !test_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags))
@@ -950,6 +1302,20 @@ accounting interfaces while retaining flowtable connection ownership.
 -	if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags))
 -		flow_offload_tuple_stats(offload, FLOW_OFFLOAD_DIR_REPLY,
 -					 &stats[1]);
+-
+-	lastused = max_t(u64, stats[0].lastused, stats[1].lastused);
+-	offload->flow->timeout = max_t(u64, offload->flow->timeout,
+-				       lastused + flow_offload_get_timeout(offload->flow));
+-
+-	if (offload->flowtable->flags & NF_FLOWTABLE_COUNTER) {
+-		if (stats[0].pkts)
+-			nf_ct_acct_add(offload->flow->ct,
+-				       FLOW_OFFLOAD_DIR_ORIGINAL,
+-				       stats[0].pkts, stats[0].bytes);
+-		if (stats[1].pkts)
+-			nf_ct_acct_add(offload->flow->ct,
+-				       FLOW_OFFLOAD_DIR_REPLY,
+-				       stats[1].pkts, stats[1].bytes);
 +	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
 +		/* A software-only direction is not a missing hardware counter. */
 +		if (!(READ_ONCE(flow->hw_mask) & BIT(dir)))
@@ -968,25 +1334,38 @@ accounting interfaces while retaining flowtable connection ownership.
 +		/* A disappearing rule is normal; a final valid sample may follow it. */
 +		if (ret != -ENOENT || !stats[dir].used_hw_stats_valid)
 +			memset(&stats[dir], 0, sizeof(stats[dir]));
++		if (ret != -ENOENT)
++			nf_flow_clients_stats_error(flow);
 +		/* ENOENT confirms absence; I/O errors do not prove rule removal. */
 +		if (ret == -ENOENT)
 +			nf_flow_hw_record(flow, dir, &result, false);
 +	}
 +	nf_flow_hw_sync(flow);
- 
- 	lastused = max_t(u64, stats[0].lastused, stats[1].lastused);
- 	offload->flow->timeout = max_t(u64, offload->flow->timeout,
- 				       lastused + flow_offload_get_timeout(offload->flow));
- 
--	if (offload->flowtable->flags & NF_FLOWTABLE_COUNTER) {
--		if (stats[0].pkts)
--			nf_ct_acct_add(offload->flow->ct,
--				       FLOW_OFFLOAD_DIR_ORIGINAL,
--				       stats[0].pkts, stats[0].bytes);
--		if (stats[1].pkts)
--			nf_ct_acct_add(offload->flow->ct,
--				       FLOW_OFFLOAD_DIR_REPLY,
--				       stats[1].pkts, stats[1].bytes);
++
++	{
++		u64 best_lastused = 0;
++		bool have_lastused = false;
++
++		for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
++			if (!stats[dir].lastused)
++				continue;
++			if (!have_lastused ||
++			    time_after64(stats[dir].lastused, best_lastused)) {
++				best_lastused = stats[dir].lastused;
++				have_lastused = true;
++			}
++		}
++		if (have_lastused) {
++			u32 cand = (u32)best_lastused +
++				   flow_offload_get_timeout(offload->flow);
++			u32 cur = READ_ONCE(offload->flow->timeout);
++
++			if ((s32)(cand - cur) > 0)
++				WRITE_ONCE(offload->flow->timeout, cand);
++		}
++		(void)lastused;
+ 	}
++
 +	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++)
 +		flow_offload_stats_account(offload, dir, &stats[dir]);
 +}
@@ -1022,14 +1401,54 @@ accounting interfaces while retaining flowtable connection ownership.
 +		}
 +		WRITE_ONCE(flow->hw[dir].retry_at, 0);
 +		spin_unlock_bh(&flow->hw_lock);
- 	}
++	}
 +	nf_flow_hw_sync(flow);
 +	/* Software teardown is complete; quarantined resources belong to driver. */
 +	set_bit(NF_FLOW_HW_DEAD, &flow->flags);
  }
  
  static void flow_offload_work_handler(struct work_struct *work)
-@@ -1116,6 +1368,14 @@
+@@ -1063,16 +1408,37 @@
+ 	kfree(offload);
+ }
+ 
++static unsigned int nf_flow_offload_shard(const struct flow_offload *flow)
++{
++	const struct flow_offload_tuple *t =
++		&flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple;
++	u32 v = ((u32)t->l3proto << 16) ^ t->l4proto ^
++		((__force u16)t->src_port ^ (__force u16)t->dst_port);
++
++	if (t->l3proto == NFPROTO_IPV4) {
++		v ^= (__force u32)(t->src_v4.s_addr ^ t->dst_v4.s_addr);
++	} else if (t->l3proto == NFPROTO_IPV6) {
++		v ^= (__force u32)(t->src_v6.s6_addr32[0] ^ t->dst_v6.s6_addr32[0] ^
++				   t->src_v6.s6_addr32[1] ^ t->dst_v6.s6_addr32[1] ^
++				   t->src_v6.s6_addr32[2] ^ t->dst_v6.s6_addr32[2] ^
++				   t->src_v6.s6_addr32[3] ^ t->dst_v6.s6_addr32[3]);
++	}
++	return jhash_1word(v, 0x46545751U) & (NF_FLOW_OFFLOAD_SHARDS - 1);
++}
++
+ static void flow_offload_queue_work(struct flow_offload_work *offload)
+ {
+ 	struct net *net = read_pnet(&offload->flowtable->net);
++	unsigned int shard;
+ 
+ 	if (offload->cmd == FLOW_CLS_REPLACE) {
++		shard = nf_flow_offload_shard(offload->flow);
+ 		NF_FLOW_TABLE_STAT_INC_ATOMIC(net, count_wq_add);
+-		queue_work(nf_flow_offload_add_wq, &offload->work);
++		queue_work(nf_flow_offload_shard_wq[shard], &offload->work);
+ 	} else if (offload->cmd == FLOW_CLS_DESTROY) {
++		shard = nf_flow_offload_shard(offload->flow);
+ 		NF_FLOW_TABLE_STAT_INC_ATOMIC(net, count_wq_del);
+-		queue_work(nf_flow_offload_del_wq, &offload->work);
++		queue_work(nf_flow_offload_shard_wq[shard], &offload->work);
+ 	} else {
+ 		NF_FLOW_TABLE_STAT_INC_ATOMIC(net, count_wq_stats);
+ 		queue_work(nf_flow_offload_stats_wq, &offload->work);
+@@ -1116,6 +1482,14 @@
  {
  	struct flow_offload_work *offload;
  
@@ -1044,22 +1463,46 @@ accounting interfaces while retaining flowtable connection ownership.
  	offload = nf_flow_offload_work_alloc(flowtable, flow, FLOW_CLS_REPLACE);
  	if (!offload)
  		return;
-@@ -1150,19 +1410,91 @@
+@@ -1138,10 +1512,18 @@
+ {
+ 	struct flow_offload_work *offload;
+ 
++	if (test_bit(NF_FLOW_HW_DYING, &flow->flags) ||
++	    test_bit(NF_FLOW_HW_DEAD, &flow->flags))
++		return;
++
++	set_bit(NF_FLOW_WANT_DEL, &flow->flags);
++	smp_mb__after_atomic();
++
+ 	offload = nf_flow_offload_work_alloc(flowtable, flow, FLOW_CLS_DESTROY);
+ 	if (!offload)
+ 		return;
+ 
++	clear_bit(NF_FLOW_WANT_DEL, &flow->flags);
+ 	set_bit(NF_FLOW_HW_DYING, &flow->flags);
+ 	flow_offload_queue_work(offload);
+ }
+@@ -1150,32 +1532,182 @@
  			   struct flow_offload *flow)
  {
  	struct flow_offload_work *offload;
-+#ifdef CONFIG_NF_FLOW_TABLE_SUMMARY
++#ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
 +	u64 now = get_jiffies_64(), interval = 0;
 +#endif
  	__s32 delta;
  
 -	delta = nf_flow_timeout_delta(flow->timeout);
 -	if ((delta >= (9 * flow_offload_get_timeout(flow)) / 10))
-+	if (!nf_flow_offload_has_hw(flow))
++	if (nf_flowtable_closing(flowtable) ||
++	    test_bit(NF_FLOW_TEARDOWN, &flow->flags) ||
++	    test_bit(NF_FLOW_WANT_DEL, &flow->flags) ||
++	    test_bit(NF_FLOW_HW_DYING, &flow->flags) ||
++	    test_bit(NF_FLOW_HW_DEAD, &flow->flags) ||
++	    !nf_flow_offload_has_hw(flow))
  		return;
  
-+#ifdef CONFIG_NF_FLOW_TABLE_SUMMARY
-+	if (flowtable->stats_aggregate) {
++#ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
++	if (flowtable->clients_aggregate_stats) {
 +		u64 next = READ_ONCE(flow->hw_stats_next);
 +		unsigned long timeout = flow_offload_get_timeout(flow);
 +
@@ -1089,19 +1532,22 @@ accounting interfaces while retaining flowtable connection ownership.
  	if (!offload)
  		return;
 -
-+#ifdef CONFIG_NF_FLOW_TABLE_SUMMARY
++#ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
 +	if (interval)
 +		WRITE_ONCE(flow->hw_stats_next, now + interval);
 +#endif
  	flow_offload_queue_work(offload);
  }
  
-+#ifdef CONFIG_NF_FLOW_TABLE_SUMMARY
++#ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
 +bool nf_flow_offload_stats_aggregate(struct nf_flowtable *table)
 +{
 +	struct flow_cls_offload cls = { .command = FLOW_CLS_STATS_AGGREGATE };
 +	struct flow_block_cb *cb;
 +	bool supported = true, found = false;
++
++	if (nf_flowtable_closing(table))
++		return false;
 +
 +	cls.stats_scope.domain = table;
 +	down_read(&table->flow_block_lock);
@@ -1113,7 +1559,8 @@ accounting interfaces while retaining flowtable connection ownership.
 +		found = true;
 +		supported &= cls.aggregate_stats_supported;
 +		/* A failed supported batch must not create a per-rule read storm. */
-+		(void)ret;
++		if (ret < 0 && cls.aggregate_stats_supported)
++			nf_flow_clients_batch_error(read_pnet(&table->net));
 +	}
 +	up_read(&table->flow_block_lock);
 +	return found && supported;
@@ -1139,53 +1586,205 @@ accounting interfaces while retaining flowtable connection ownership.
  void nf_flow_table_offload_flush_cleanup(struct nf_flowtable *flowtable)
  {
  	if (nf_flowtable_hw_offload(flowtable)) {
-@@ -1171,6 +1503,7 @@
+-		flush_workqueue(nf_flow_offload_del_wq);
++		unsigned int i;
++
++		for (i = 0; i < NF_FLOW_OFFLOAD_SHARDS; i++)
++			flush_workqueue(nf_flow_offload_shard_wq[i]);
+ 		nf_flow_table_gc_run(flowtable);
  	}
  }
  
++#ifdef CONFIG_NF_FLOW_TABLE_PROCFS
++static const char *nf_flow_hw_state_name(u8 state)
++{
++	switch (state) {
++	case NF_FLOW_HW_INSTALLED:
++		return "installed";
++	case NF_FLOW_HW_RETRY:
++		return "retry";
++	case NF_FLOW_HW_UNSUPPORTED:
++		return "unsupported";
++	case NF_FLOW_HW_REMOVED:
++		return "removed";
++	case NF_FLOW_HW_QUARANTINED:
++		return "quarantined";
++	default:
++		return "untried";
++	}
++}
++
++void nf_flow_offload_hw_show(struct seq_file *seq, struct nf_flowtable *table,
++			     struct flow_offload *flow)
++{
++	struct nf_flow_hw_dir hw[FLOW_OFFLOAD_DIR_MAX];
++	const struct flow_offload_tuple *tuple;
++	bool requested = test_bit(NF_FLOW_HW, &flow->flags);
++	u8 mask;
++	int dir;
++
++	spin_lock_bh(&flow->hw_lock);
++	memcpy(hw, flow->hw, sizeof(hw));
++	mask = flow->hw_mask;
++	spin_unlock_bh(&flow->hw_lock);
++	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
++		bool eligible = requested && (!dir ||
++			test_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags));
++		s32 delta = nf_flow_timeout_delta(hw[dir].retry_at);
++		u32 retry_ms = hw[dir].state == NF_FLOW_HW_RETRY && delta > 0 ?
++				jiffies_to_msecs(delta) : 0;
++
++		tuple = &flow->tuplehash[dir].tuple;
++		seq_printf(seq, "priority=%d dir=%s iif=%d family=%u proto=%u ",
++			   table->priority, dir ? "reply" : "original",
++			   tuple->iifidx, tuple->l3proto, tuple->l4proto);
++		if (tuple->l3proto == NFPROTO_IPV4)
++			seq_printf(seq, "src=%pI4 dst=%pI4 ",
++				   &tuple->src_v4, &tuple->dst_v4);
++		else if (tuple->l3proto == NFPROTO_IPV6)
++			seq_printf(seq, "src=%pI6c dst=%pI6c ",
++				   &tuple->src_v6, &tuple->dst_v6);
++		seq_printf(seq, "sport=%u dport=%u hw_mask=%u state=%s errno=%d stats_errno=%d attempts=%u failures=%u retry_ms=%u pending=%d dying=%d closing=%d teardown=%d reason=\"",
++			   ntohs(tuple->src_port), ntohs(tuple->dst_port), mask,
++			   eligible ? nf_flow_hw_state_name(hw[dir].state) : "disabled",
++			   hw[dir].error, hw[dir].stats_error, hw[dir].attempts,
++			   hw[dir].failures, retry_ms,
++			   test_bit(NF_FLOW_PENDING, &flow->flags),
++			   test_bit(NF_FLOW_HW_DYING, &flow->flags),
++			   test_bit(NF_FLOW_CLOSING, &flow->flags),
++			   test_bit(NF_FLOW_TEARDOWN, &flow->flags));
++		seq_escape(seq, hw[dir].reason, "\\\"\n\r\t");
++		seq_puts(seq, "\"\n");
++	}
++}
++#endif
 +
  void nf_flow_table_offload_flush(struct nf_flowtable *flowtable)
  {
  	if (nf_flowtable_hw_offload(flowtable)) {
-@@ -1279,6 +1612,16 @@
+-		flush_workqueue(nf_flow_offload_add_wq);
+-		flush_workqueue(nf_flow_offload_del_wq);
++		unsigned int i;
++
++		for (i = 0; i < NF_FLOW_OFFLOAD_SHARDS; i++)
++			flush_workqueue(nf_flow_offload_shard_wq[i]);
+ 		flush_workqueue(nf_flow_offload_stats_wq);
+ 	}
+ }
+@@ -1279,6 +1811,14 @@
  	if (!nf_flowtable_hw_offload(flowtable))
  		return nf_flow_offload_xdp_setup(flowtable, dev, cmd);
  
 +	/*
 +	 * Drain while callbacks still exist: the last UNBIND otherwise makes
-+	 * final DESTROY/STATS unreachable. Invalidate the table conservatively;
-+	 * other surviving devices can admit new flows normally.
++	 * final DESTROY/STATS unreachable. Serialize via gc_work inside
++	 * nf_flow_table_gc_cleanup() rather than calling nf_flow_table_gc_run()
++	 * concurrently with gc_work.
 +	 */
-+	if (cmd == FLOW_BLOCK_UNBIND) {
++	if (cmd == FLOW_BLOCK_UNBIND)
 +		nf_flow_table_gc_cleanup(flowtable, NULL);
-+		nf_flow_table_gc_run(flowtable);
-+		nf_flow_table_offload_flush(flowtable);
-+	}
  	if (dev->netdev_ops->ndo_setup_tc)
  		err = nf_flow_table_offload_cmd(&bo, flowtable, dev, cmd,
  						&extack);
-@@ -1305,7 +1648,7 @@
- 		goto err_del_wq;
+@@ -1294,33 +1834,45 @@
+ 
+ int nf_flow_table_offload_init(void)
+ {
+-	nf_flow_offload_add_wq  = alloc_workqueue("nf_ft_offload_add",
+-						  WQ_UNBOUND | WQ_SYSFS, 0);
+-	if (!nf_flow_offload_add_wq)
++	unsigned int i;
++
++	nf_flow_rule_scratch = alloc_percpu(struct nf_flow_rule_scratch);
++	if (!nf_flow_rule_scratch)
+ 		return -ENOMEM;
+ 
+-	nf_flow_offload_del_wq  = alloc_workqueue("nf_ft_offload_del",
+-						  WQ_UNBOUND | WQ_SYSFS, 0);
+-	if (!nf_flow_offload_del_wq)
+-		goto err_del_wq;
++	for (i = 0; i < NF_FLOW_OFFLOAD_SHARDS; i++) {
++		nf_flow_offload_shard_wq[i] =
++			alloc_ordered_workqueue("nf_ft_hw_%u", WQ_SYSFS, i);
++		if (!nf_flow_offload_shard_wq[i])
++			goto err_shard_wq;
++	}
  
  	nf_flow_offload_stats_wq  = alloc_workqueue("nf_ft_offload_stats",
 -						    WQ_UNBOUND | WQ_SYSFS, 0);
 +						    WQ_UNBOUND | WQ_SYSFS, 1);
  	if (!nf_flow_offload_stats_wq)
- 		goto err_stats_wq;
+-		goto err_stats_wq;
++		goto err_shard_wq;
  
+ 	return 0;
+ 
+-err_stats_wq:
+-	destroy_workqueue(nf_flow_offload_del_wq);
+-err_del_wq:
+-	destroy_workqueue(nf_flow_offload_add_wq);
++err_shard_wq:
++	while (i--) {
++		destroy_workqueue(nf_flow_offload_shard_wq[i]);
++		nf_flow_offload_shard_wq[i] = NULL;
++	}
++	free_percpu(nf_flow_rule_scratch);
++	nf_flow_rule_scratch = NULL;
+ 	return -ENOMEM;
+ }
+ 
+ void nf_flow_table_offload_exit(void)
+ {
+-	destroy_workqueue(nf_flow_offload_add_wq);
+-	destroy_workqueue(nf_flow_offload_del_wq);
++	unsigned int i;
++
++	for (i = 0; i < NF_FLOW_OFFLOAD_SHARDS; i++) {
++		destroy_workqueue(nf_flow_offload_shard_wq[i]);
++		nf_flow_offload_shard_wq[i] = NULL;
++	}
+ 	destroy_workqueue(nf_flow_offload_stats_wq);
++	free_percpu(nf_flow_rule_scratch);
++	nf_flow_rule_scratch = NULL;
+ }
 --- a/net/netfilter/nf_flow_table_procfs.c
 +++ b/net/netfilter/nf_flow_table_procfs.c
-@@ -71,10 +71,23 @@
+@@ -71,10 +71,51 @@
  	pde = proc_create_net("nf_flowtable", 0444, net->proc_net_stat,
  			      &nf_flow_table_cpu_seq_ops,
  			      sizeof(struct seq_net_private));
 -	return pde ? 0 : -ENOMEM;
 +	if (!pde)
 +		return -ENOMEM;
-+#ifdef CONFIG_NF_FLOW_TABLE_SUMMARY
++	pde = proc_create_net_single("nf_flowtable_hw", 0400, net->proc_net,
++				     nf_flow_hw_seq_show, NULL);
++	if (!pde) {
++		remove_proc_entry("nf_flowtable", net->proc_net_stat);
++		return -ENOMEM;
++	}
++#ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
++	pde = proc_create_net_single("nf_flowtable_clients", 0400, net->proc_net,
++				     nf_flow_clients_seq_show, NULL);
++	if (!pde) {
++		remove_proc_entry("nf_flowtable_hw", net->proc_net);
++		remove_proc_entry("nf_flowtable", net->proc_net_stat);
++		return -ENOMEM;
++	}
++	pde = proc_create_net_single_write("nf_flowtable_client_limits", 0600,
++					 net->proc_net, nf_flow_clients_limits_show,
++					 nf_flow_clients_limits_write, NULL);
++	if (!pde) {
++		remove_proc_entry("nf_flowtable_clients", net->proc_net);
++		remove_proc_entry("nf_flowtable_hw", net->proc_net);
++		remove_proc_entry("nf_flowtable", net->proc_net_stat);
++		return -ENOMEM;
++	}
 +	pde = proc_create_net_single("nf_flowtable_summary", 0400, net->proc_net,
 +				     nf_flow_summary_seq_show, NULL);
 +	if (!pde) {
++		remove_proc_entry("nf_flowtable_client_limits", net->proc_net);
++		remove_proc_entry("nf_flowtable_clients", net->proc_net);
++		remove_proc_entry("nf_flowtable_hw", net->proc_net);
 +		remove_proc_entry("nf_flowtable", net->proc_net_stat);
 +		return -ENOMEM;
 +	}
@@ -1195,8 +1794,11 @@ accounting interfaces while retaining flowtable connection ownership.
  
  void nf_flow_table_fini_proc(struct net *net)
  {
++	remove_proc_entry("nf_flowtable_hw", net->proc_net);
  	remove_proc_entry("nf_flowtable", net->proc_net_stat);
-+#ifdef CONFIG_NF_FLOW_TABLE_SUMMARY
++#ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
++	remove_proc_entry("nf_flowtable_clients", net->proc_net);
++	remove_proc_entry("nf_flowtable_client_limits", net->proc_net);
 +	remove_proc_entry("nf_flowtable_summary", net->proc_net);
 +#endif
  }

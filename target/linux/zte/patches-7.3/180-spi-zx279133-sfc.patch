@@ -1,7 +1,102 @@
 Subject: [PATCH] spi: add ZX279133 flash controller
 
-Add the SPI flash controller and its device-tree binding.
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 
+--- a/Documentation/devicetree/bindings/spi/zte,zx279133-sfc.yaml
++++ b/Documentation/devicetree/bindings/spi/zte,zx279133-sfc.yaml
+@@ -0,0 +1,92 @@
++# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/spi/zte,zx279133-sfc.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: ZTE ZX279133 SPI flash controller
++
++maintainers:
++  - cnjn <1779895255@qq.com>
++
++description: |
++  The ZX279133 serial flash controller is a single-chip-select SPI-MEM
++  controller used by the board's SPI-NAND. The controller has a 64-byte FIFO
++  and supports single-bit command phases with single, dual, or quad address
++  and data phases.
++
++allOf:
++  - $ref: spi-controller.yaml#
++
++properties:
++  compatible:
++    const: zte,zx279133-sfc
++
++  reg:
++    maxItems: 1
++
++  interrupts:
++    maxItems: 1
++
++  clocks:
++    minItems: 2
++    maxItems: 2
++
++  clock-names:
++    items:
++      - const: pclk
++      - const: wclk
++
++  resets:
++    maxItems: 1
++
++  zte,spi-chipselect:
++    description:
++      Phandle to the LSP syscon, register offset, and mask used to select the
++      controller chip-select. The single board device uses bit 29 of offset
++      0x2c and selects chip-select zero.
++    $ref: /schemas/types.yaml#/definitions/phandle-array
++    items:
++      - items:
++          - description: phandle to the LSP syscon
++          - description: chip-select register offset
++          - description: chip-select mask
++
++  spi-max-frequency:
++    description: Maximum SPI clocking speed of the controller in Hz.
++    $ref: /schemas/types.yaml#/definitions/uint32
++
++required:
++  - compatible
++  - reg
++  - interrupts
++  - clocks
++  - clock-names
++  - resets
++  - zte,spi-chipselect
++  - spi-max-frequency
++
++unevaluatedProperties: false
++
++examples:
++  - |
++    spi@10d0f000 {
++        compatible = "zte,zx279133-sfc";
++        reg = <0x10d0f000 0x1000>;
++        interrupts = <33>;
++        clocks = <&sfc_clk 0>, <&sfc_clk 1>;
++        clock-names = "pclk", "wclk";
++        resets = <&sfc_clk 0>;
++        zte,spi-chipselect = <&sfc_clk 0x2c 0x20000000>;
++        spi-max-frequency = <100000000>;
++        #address-cells = <1>;
++        #size-cells = <0>;
++
++        flash@0 {
++            compatible = "spi-nand";
++            reg = <0>;
++            spi-max-frequency = <100000000>;
++        };
++    };
++
++...
 --- a/drivers/spi/Kconfig
 +++ b/drivers/spi/Kconfig
 @@ -1320,6 +1320,17 @@
@@ -32,9 +127,9 @@ Add the SPI flash controller and its device-tree binding.
  obj-$(CONFIG_SPI_ZYNQ_QSPI)		+= spi-zynq-qspi.o
  obj-$(CONFIG_SPI_ZYNQMP_GQSPI)		+= spi-zynqmp-gqspi.o
  obj-$(CONFIG_SPI_AMD)			+= spi-amd.o spi-amd-pci.o
---- /dev/null
+--- a/drivers/spi/spi-zx279133-sfc.c
 +++ b/drivers/spi/spi-zx279133-sfc.c
-@@ -0,0 +1,490 @@
+@@ -0,0 +1,546 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
@@ -50,6 +145,7 @@ Add the SPI flash controller and its device-tree binding.
 +#include <linux/module.h>
 +#include <linux/mutex.h>
 +#include <linux/of.h>
++#include <linux/pinctrl/consumer.h>
 +#include <linux/platform_device.h>
 +#include <linux/regmap.h>
 +#include <linux/reset.h>
@@ -406,9 +502,40 @@ Add the SPI flash controller and its device-tree binding.
 +	return IRQ_HANDLED;
 +}
 +
++static int zx_sfc_boot_mode_matches(struct device *dev)
++{
++	u32 mask, match, val;
++	struct regmap *boot_ctrl;
++	int ret;
++
++	if (of_property_read_u32(dev->of_node, "zte,boot-mode-mask", &mask))
++		return 0;
++
++	ret = of_property_read_u32(dev->of_node, "zte,boot-mode-match",
++				   &match);
++	if (ret)
++		return dev_err_probe(dev, ret, "missing zte,boot-mode-match\n");
++
++	boot_ctrl = syscon_regmap_lookup_by_compatible("zxic,boot-ctrl");
++	if (IS_ERR(boot_ctrl))
++		return dev_err_probe(dev, PTR_ERR(boot_ctrl),
++				     "failed to get boot-ctrl syscon\n");
++
++	ret = regmap_read(boot_ctrl, 0, &val);
++	if (ret)
++		return ret;
++
++	if ((val & mask) != (match & mask))
++		return -ENODEV;
++
++	return 0;
++}
++
 +static int zx_sfc_probe(struct platform_device *pdev)
 +{
 +	struct device *dev = &pdev->dev;
++	struct pinctrl *pinctrl;
++	struct pinctrl_state *active_state;
 +	struct spi_controller *ctlr;
 +	struct zx279133_sfc *sfc;
 +	unsigned int chipselect_args[2];
@@ -416,6 +543,30 @@ Add the SPI flash controller and its device-tree binding.
 +	u32 max_freq;
 +	int irq;
 +	int ret;
++
++	ret = zx_sfc_boot_mode_matches(dev);
++	if (ret)
++		return ret;
++
++	/*
++	 * Dual-flash boards defer SPIFC pin muxing to an "active" pinctrl
++	 * state because spifc_pins share pins with parallel NAND. Select it
++	 * only after the boot-mode strap confirms SPI-NAND.
++	 */
++	pinctrl = devm_pinctrl_get(dev);
++	if (IS_ERR(pinctrl)) {
++		if (PTR_ERR(pinctrl) != -ENODEV)
++			return dev_err_probe(dev, PTR_ERR(pinctrl),
++					     "failed to get pinctrl\n");
++	} else {
++		active_state = pinctrl_lookup_state(pinctrl, "active");
++		if (!IS_ERR(active_state)) {
++			ret = pinctrl_select_state(pinctrl, active_state);
++			if (ret)
++				return dev_err_probe(dev, ret,
++						     "failed to select active pinctrl state\n");
++		}
++	}
 +
 +	ctlr = devm_spi_alloc_host(dev, sizeof(*sfc));
 +	if (!ctlr)
@@ -525,98 +676,3 @@ Add the SPI flash controller and its device-tree binding.
 +
 +MODULE_DESCRIPTION("ZTE ZX279133 SPI flash controller");
 +MODULE_LICENSE("GPL");
---- /dev/null
-+++ b/Documentation/devicetree/bindings/spi/zte,zx279133-sfc.yaml
-@@ -0,0 +1,92 @@
-+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
-+%YAML 1.2
-+---
-+$id: http://devicetree.org/schemas/spi/zte,zx279133-sfc.yaml#
-+$schema: http://devicetree.org/meta-schemas/core.yaml#
-+
-+title: ZTE ZX279133 SPI flash controller
-+
-+maintainers:
-+  - cnjn <1779895255@qq.com>
-+
-+description: |
-+  The ZX279133 serial flash controller is a single-chip-select SPI-MEM
-+  controller used by the board's SPI-NAND. The controller has a 64-byte FIFO
-+  and supports single-bit command phases with single, dual, or quad address
-+  and data phases.
-+
-+allOf:
-+  - $ref: spi-controller.yaml#
-+
-+properties:
-+  compatible:
-+    const: zte,zx279133-sfc
-+
-+  reg:
-+    maxItems: 1
-+
-+  interrupts:
-+    maxItems: 1
-+
-+  clocks:
-+    minItems: 2
-+    maxItems: 2
-+
-+  clock-names:
-+    items:
-+      - const: pclk
-+      - const: wclk
-+
-+  resets:
-+    maxItems: 1
-+
-+  zte,spi-chipselect:
-+    description:
-+      Phandle to the LSP syscon, register offset, and mask used to select the
-+      controller chip-select. The single board device uses bit 29 of offset
-+      0x2c and selects chip-select zero.
-+    $ref: /schemas/types.yaml#/definitions/phandle-array
-+    items:
-+      - items:
-+          - description: phandle to the LSP syscon
-+          - description: chip-select register offset
-+          - description: chip-select mask
-+
-+  spi-max-frequency:
-+    description: Maximum SPI clocking speed of the controller in Hz.
-+    $ref: /schemas/types.yaml#/definitions/uint32
-+
-+required:
-+  - compatible
-+  - reg
-+  - interrupts
-+  - clocks
-+  - clock-names
-+  - resets
-+  - zte,spi-chipselect
-+  - spi-max-frequency
-+
-+unevaluatedProperties: false
-+
-+examples:
-+  - |
-+    spi@10d0f000 {
-+        compatible = "zte,zx279133-sfc";
-+        reg = <0x10d0f000 0x1000>;
-+        interrupts = <33>;
-+        clocks = <&sfc_clk 0>, <&sfc_clk 1>;
-+        clock-names = "pclk", "wclk";
-+        resets = <&sfc_clk 0>;
-+        zte,spi-chipselect = <&sfc_clk 0x2c 0x20000000>;
-+        spi-max-frequency = <100000000>;
-+        #address-cells = <1>;
-+        #size-cells = <0>;
-+
-+        flash@0 {
-+            compatible = "spi-nand";
-+            reg = <0>;
-+            spi-max-frequency = <100000000>;
-+        };
-+    };
-+
-+...

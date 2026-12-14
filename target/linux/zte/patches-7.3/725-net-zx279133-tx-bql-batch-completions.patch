@@ -1,0 +1,92 @@
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -2516,6 +2516,24 @@
+ 		zx279133_idm_tx_flush_queue_locked(eth, i);
+ }
+ 
++/*
++ * Report TX completions once per reclaim round, as netdev_tx_completed_queue()
++ * requires: reporting every packet separately hides a fully drained queue from
++ * dql_completed(), so BQL never sees the queue empty and its byte limit stays
++ * at the two-frame minimum.  A queue shared by two flows is then stopped after
++ * three frames and only restarted by the next completion, which this driver
++ * polls from the send path, RX NAPI and a 10 ms work item.
++ */
++static void zx279133_idm_tx_complete_bql(struct net_device *ndev,
++					 unsigned int queue, u32 bytes,
++					 u32 packets)
++{
++	if (!bytes || queue >= ndev->num_tx_queues)
++		return;
++	netdev_tx_completed_queue(netdev_get_tx_queue(ndev, queue),
++				  packets, bytes);
++}
++
+ unsigned int zx279133_idm_tx_reclaim_queue_locked(struct zx279133_eth *eth,
+ 						  unsigned int queue)
+ {
+@@ -2524,8 +2542,13 @@
+ 	u16 done = readl(eth->base + ZX279133_IDM_BASE + done_reg) & 0xffff;
+ 	u16 completed = done - tx->done;
+ 	u16 reclaimed;
+-	u32 bytes[2] = {};
+-	u16 packets[2] = {};
++	struct {
++		struct net_device *ndev;
++		u32 bytes;
++		u32 packets;
++	} bql[8] = {};
++	unsigned int bql_next = 0;
++	unsigned int b;
+ 	u16 xsk_completed = 0;
+ 
+ 	eth->tx_reclaim_polls++;
+@@ -2545,17 +2568,28 @@
+ 
+ 		if (slot->skb) {
+ 			struct net_device *ndev = slot->ndev;
+-			unsigned int owner = ndev != eth->ndev;
+ 
+ 			if (slot->dma_mapped)
+ 				dma_unmap_single(eth->dev, slot->dma, slot->len,
+ 						 DMA_TO_DEVICE);
+ 			if (ndev) {
+ 				dev_sw_netstats_tx_add(ndev, 1, slot->len);
+-				netdev_tx_completed_queue(netdev_get_tx_queue(ndev, queue),
+-							  1, slot->len);
+-				bytes[owner] += slot->len;
+-				packets[owner]++;
++				for (b = 0; b < ARRAY_SIZE(bql); b++)
++					if (bql[b].ndev == ndev)
++						break;
++				if (b == ARRAY_SIZE(bql)) {
++					b = bql_next++ & (ARRAY_SIZE(bql) - 1);
++					if (bql[b].ndev)
++						zx279133_idm_tx_complete_bql(
++							bql[b].ndev, queue,
++							bql[b].bytes,
++							bql[b].packets);
++					bql[b].ndev = ndev;
++					bql[b].bytes = 0;
++					bql[b].packets = 0;
++				}
++				bql[b].bytes += slot->len;
++				bql[b].packets++;
+ 			}
+ 			dev_consume_skb_any(slot->skb);
+ 		} else if (slot->xdpf) {
+@@ -2577,6 +2611,12 @@
+ 		tx->pending--;
+ 	}
+ 
++	for (b = 0; b < ARRAY_SIZE(bql); b++)
++		if (bql[b].ndev)
++			zx279133_idm_tx_complete_bql(bql[b].ndev, queue,
++						     bql[b].bytes,
++						     bql[b].packets);
++
+ 	tx->completed += reclaimed;
+ 	if (xsk_completed)
+ 		xsk_tx_completed(eth->xsk_pool, xsk_completed);

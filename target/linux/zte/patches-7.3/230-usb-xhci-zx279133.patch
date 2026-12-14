@@ -1,184 +1,10 @@
 Subject: [PATCH] usb: xhci: support the ZX279133 controller
 
-Add the controller-specific xHCI platform handling and binding.
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 
---- a/drivers/usb/host/xhci-plat.c
-+++ b/drivers/usb/host/xhci-plat.c
-@@ -124,8 +124,15 @@
- 	.quirks = XHCI_RESET_ON_RESUME | XHCI_SUSPEND_RESUME_CLKS,
- };
- 
-+static const struct xhci_plat_priv xhci_plat_zx279133 = {
-+	.extra_clk_name = "cci",
-+};
-+
- static const struct of_device_id usb_xhci_of_match[] = {
- 	{
-+		.compatible = "zte,zx279133-xhci",
-+		.data = &xhci_plat_zx279133,
-+	}, {
- 		.compatible = "generic-xhci",
- 	}, {
- 		.compatible = "xhci-platform",
-@@ -153,6 +160,20 @@
- MODULE_DEVICE_TABLE(of, usb_xhci_of_match);
- #endif
- 
-+static int xhci_plat_enable_extra_clk(struct xhci_hcd *xhci)
-+{
-+	struct xhci_plat_priv *priv = xhci_to_priv(xhci);
-+
-+	return clk_prepare_enable(priv->extra_clk);
-+}
-+
-+static void xhci_plat_disable_extra_clk(struct xhci_hcd *xhci)
-+{
-+	struct xhci_plat_priv *priv = xhci_to_priv(xhci);
-+
-+	clk_disable_unprepare(priv->extra_clk);
-+}
-+
- int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const struct xhci_plat_priv *priv_match)
- {
- 	const struct hc_driver	*driver;
-@@ -162,7 +183,7 @@
- 	struct usb_hcd		*hcd, *usb3_hcd;
- 	int			ret;
- 	int			irq;
--	struct xhci_plat_priv	*priv = NULL;
-+	struct xhci_plat_priv	*priv;
- 	const struct of_device_id *of_match;
- 
- 	if (usb_disabled())
-@@ -203,6 +224,9 @@
- 	hcd->rsrc_len = resource_size(res);
- 
- 	xhci = hcd_to_xhci(hcd);
-+	priv = hcd_to_xhci_priv(hcd);
-+	if (priv_match)
-+		*priv = *priv_match;
- 
- 	xhci->allow_single_roothub = 1;
- 
-@@ -222,6 +246,17 @@
- 		goto put_hcd;
- 	}
- 
-+	if (priv->extra_clk_name) {
-+		priv->extra_clk = devm_clk_get(&pdev->dev,
-+					       priv->extra_clk_name);
-+		if (IS_ERR(priv->extra_clk)) {
-+			ret = dev_err_probe(&pdev->dev, PTR_ERR(priv->extra_clk),
-+					    "failed to get %s clock\n",
-+					    priv->extra_clk_name);
-+			goto put_hcd;
-+		}
-+	}
-+
- 	xhci->reset = devm_reset_control_array_get_optional_shared(&pdev->dev);
- 	if (IS_ERR(xhci->reset)) {
- 		ret = PTR_ERR(xhci->reset);
-@@ -232,19 +267,17 @@
- 	if (ret)
- 		goto put_hcd;
- 
-+	ret = xhci_plat_enable_extra_clk(xhci);
-+	if (ret)
-+		goto err_reset;
-+
- 	ret = clk_prepare_enable(xhci->reg_clk);
- 	if (ret)
--		goto err_reset;
-+		goto disable_extra_clk;
- 
- 	ret = clk_prepare_enable(xhci->clk);
- 	if (ret)
- 		goto disable_reg_clk;
--
--	if (priv_match) {
--		priv = hcd_to_xhci_priv(hcd);
--		/* Just copy data for now */
--		*priv = *priv_match;
--	}
- 
- 	device_set_wakeup_capable(&pdev->dev, true);
- 
-@@ -379,6 +412,9 @@
- disable_reg_clk:
- 	clk_disable_unprepare(xhci->reg_clk);
- 
-+disable_extra_clk:
-+	xhci_plat_disable_extra_clk(xhci);
-+
- err_reset:
- 	reset_control_assert(xhci->reset);
- 
-@@ -457,6 +493,7 @@
- 
- 	clk_disable_unprepare(clk);
- 	clk_disable_unprepare(reg_clk);
-+	xhci_plat_disable_extra_clk(xhci);
- 	reset_control_assert(xhci->reset);
- 	usb_put_hcd(hcd);
- 
-@@ -489,6 +526,7 @@
- 	if (!device_may_wakeup(dev) && (xhci->quirks & XHCI_SUSPEND_RESUME_CLKS)) {
- 		clk_disable_unprepare(xhci->clk);
- 		clk_disable_unprepare(xhci->reg_clk);
-+		xhci_plat_disable_extra_clk(xhci);
- 	}
- 
- 	return 0;
-@@ -521,13 +559,20 @@
- 	int ret;
- 
- 	if (!device_may_wakeup(dev) && (xhci->quirks & XHCI_SUSPEND_RESUME_CLKS)) {
--		ret = clk_prepare_enable(xhci->clk);
-+		ret = xhci_plat_enable_extra_clk(xhci);
- 		if (ret)
- 			return ret;
-+
-+		ret = clk_prepare_enable(xhci->clk);
-+		if (ret) {
-+			xhci_plat_disable_extra_clk(xhci);
-+			return ret;
-+		}
- 
- 		ret = clk_prepare_enable(xhci->reg_clk);
- 		if (ret) {
- 			clk_disable_unprepare(xhci->clk);
-+			xhci_plat_disable_extra_clk(xhci);
- 			return ret;
- 		}
- 	}
-@@ -554,6 +599,7 @@
- 	if (!device_may_wakeup(dev) && (xhci->quirks & XHCI_SUSPEND_RESUME_CLKS)) {
- 		clk_disable_unprepare(xhci->clk);
- 		clk_disable_unprepare(xhci->reg_clk);
-+		xhci_plat_disable_extra_clk(xhci);
- 	}
- 
- 	return ret;
---- a/drivers/usb/host/xhci-plat.h
-+++ b/drivers/usb/host/xhci-plat.h
-@@ -9,11 +9,14 @@
- #define _XHCI_PLAT_H
- 
- struct device;
-+struct clk;
- struct platform_device;
- struct usb_hcd;
- 
- struct xhci_plat_priv {
- 	const char *firmware_name;
-+	const char *extra_clk_name;
-+	struct clk *extra_clk;
- 	unsigned long long quirks;
- 	bool power_lost;
- 	unsigned sideband_at_suspend:1;
---- /dev/null
+--- a/Documentation/devicetree/bindings/usb/zte,zx279133-xhci.yaml
 +++ b/Documentation/devicetree/bindings/usb/zte,zx279133-xhci.yaml
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,89 @@
 +# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +%YAML 1.2
 +---
@@ -200,7 +26,11 @@ Add the controller-specific xHCI platform handling and binding.
 +
 +properties:
 +  compatible:
-+    const: zte,zx279133-xhci
++    oneOf:
++      - const: zte,zx279133-xhci
++      - items:
++          - const: zte,zx279132-xhci
++          - const: zte,zx279133-xhci
 +
 +  reg:
 +    maxItems: 1
@@ -219,6 +49,27 @@ Add the controller-specific xHCI platform handling and binding.
 +      - const: core
 +      - const: reg
 +      - const: cci
++
++  resets:
++    maxItems: 1
++    description: Shared TOPCRM USB subsystem reset line
++
++  zte,usb-top:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: Phandle to the USB subsystem top control syscon (0x15000000)
++
++  zte,usb-phy:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: Phandle to this controller's USB PHY syscon (0x15004000 or 0x1500c000)
++
++  zte,usb-cci:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: Optional phandle to the ZX279133 CCI-400 S2 snoop control syscon (0x01903000)
++
++  zte,usb-port:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    enum: [0, 1]
++    description: USB subsystem port index (0 for 0x15008000, 1 for 0x15010000)
 +
 +  dma-coherent: true
 +
@@ -243,3 +94,680 @@ Add the controller-specific xHCI platform handling and binding.
 +    };
 +
 +...
+--- a/drivers/usb/host/xhci-plat.c
++++ b/drivers/usb/host/xhci-plat.c
+@@ -9,8 +9,13 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/delay.h>
+ #include <linux/dma-mapping.h>
++#include <linux/iopoll.h>
++#include <linux/mfd/syscon.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/regmap.h>
+ #include <linux/pci.h>
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+@@ -124,8 +129,470 @@
+ 	.quirks = XHCI_RESET_ON_RESUME | XHCI_SUSPEND_RESUME_CLKS,
+ };
+ 
++/* ZTE ZX279133 / ZX279132 USB subsystem wrapper (0x15000000) & PHY glue */
++#define ZX_USB_TOP_PORT0_CLK_RST	0x00
++#define ZX_USB_TOP_PORT0_PHY_CTRL	0x04
++#define ZX_USB_TOP_PORT1_CLK_RST	0x08
++#define ZX_USB_TOP_PORT1_PHY_CTRL	0x0c
++#define ZX_USB_TOP_PORT0_AUX		0x10
++#define ZX_USB_TOP_MODE			0x14
++#define ZX_USB_TOP_AXI0			0x1c
++#define ZX_USB_TOP_AXI1			0x20
++
++#define ZX_USB_CLK_RST_ENABLE		0x07U
++#define ZX_USB_CLK_RST_CAL_LO		0x03U
++#define ZX_USB_PHY_CTRL_STEP1		0x70U
++#define ZX_USB_PHY_CTRL_STEP2		0x72U
++#define ZX_USB_PHY_CTRL_STEP3		0x0cU
++#define ZX_USB_PHY_CTRL_STEP4		0x0dU
++#define ZX_USB_PHY_CTRL_READY_MASK	0x7fU
++#define ZX_USB_MODE_ZX133_MASK		0x1fU
++#define ZX_USB_MODE_ZX133_VAL		0x07U
++#define ZX_USB_MODE_ZX132_VAL		0x03U
++#define ZX_USB_AXI_NONCOHERENT_VAL	0x00020002U
++#define ZX_USB_AXI_COHERENT_VAL		0x20022002U
++
++#define ZX_USB_CCI_S2_SNOOP_EN		BIT(0)
++#define ZX_USB_CCI_S2_ENABLE		0x40000001U
++
++#define ZX_USB_XHCI_WRAPPER_OFF		0x20b0
++#define ZX_USB_XHCI_WRAPPER_BIT		BIT(26)
++
++#define ZX_USB_PHY_TRIM_OFF		0x14
++#define ZX_USB_PHY_TRIM_ZX133_BIT	BIT(6)
++#define ZX_USB_PHY_CAL_IDX_OFF		0x2c
++#define ZX_USB_PHY_CAL_LOOPS		0x6faU
++
++static DEFINE_MUTEX(zx279133_usb_init_lock);
++static unsigned long zx279133_usb_active_mask;
++static unsigned long zx279133_usb_port_ready;
++static bool zx279133_usb_did_top_reset;
++
++static const struct {
++	u32 off;
++	u32 val;
++} zx279132_usb_phy_cal_seq[] = {
++	{ 0x48, 0x010f0f00U },
++	{ 0x50, 0x0000a304U },
++	{ 0x54, 0x00000006U },
++	{ 0x6c, 0x00800100U },
++	{ 0x70, 0x005a005cU },
++	{ 0x74, 0x000e0300U },
++	{ 0x78, 0x04000000U },
++	{ 0x7c, 0x02000000U },
++	{ 0x80, 0x0008c890U },
++	{ 0x94, 0x12420804U },
++};
++
++static void xhci_zx279132_phy_calibrate(struct regmap *usb_top,
++					struct regmap *usb_phy)
++{
++	u32 i;
++
++	for (i = 0; i < ZX_USB_PHY_CAL_LOOPS; i++) {
++		regmap_write(usb_top, ZX_USB_TOP_PORT0_CLK_RST,
++			     ZX_USB_CLK_RST_CAL_LO);
++		regmap_write(usb_phy, ZX_USB_PHY_CAL_IDX_OFF, i);
++		regmap_write(usb_top, ZX_USB_TOP_PORT0_CLK_RST,
++			     ZX_USB_CLK_RST_ENABLE);
++	}
++
++	regmap_write(usb_top, ZX_USB_TOP_PORT0_CLK_RST, ZX_USB_CLK_RST_CAL_LO);
++	regmap_write(usb_phy, ZX_USB_PHY_CAL_IDX_OFF, 0);
++
++	for (i = 0; i < ARRAY_SIZE(zx279132_usb_phy_cal_seq); i++)
++		regmap_write(usb_phy, zx279132_usb_phy_cal_seq[i].off,
++			     zx279132_usb_phy_cal_seq[i].val);
++
++	regmap_update_bits(usb_phy, ZX_USB_PHY_TRIM_OFF, BIT(3), BIT(3));
++	regmap_update_bits(usb_phy, ZX_USB_PHY_TRIM_OFF,
++			   BIT(5) | BIT(6), BIT(5) | BIT(6));
++}
++
++static void xhci_zx279133_set_wrapper_bit(struct usb_hcd *hcd)
++{
++	u32 val;
++
++	if (hcd->rsrc_len >= ZX_USB_XHCI_WRAPPER_OFF + 4) {
++		val = readl(hcd->regs + ZX_USB_XHCI_WRAPPER_OFF);
++		if (!(val & ZX_USB_XHCI_WRAPPER_BIT)) {
++			writel(val | ZX_USB_XHCI_WRAPPER_BIT,
++			       hcd->regs + ZX_USB_XHCI_WRAPPER_OFF);
++			/* Flush posted MMIO write before xHCI DMA/ring ops */
++			readl(hcd->regs + ZX_USB_XHCI_WRAPPER_OFF);
++		}
++	}
++}
++
++static void xhci_zx279133_plat_start(struct usb_hcd *hcd)
++{
++	if (!usb_hcd_is_primary_hcd(hcd))
++		return;
++
++	/* Re-assert wrapper bit in case xhci_reset() (USBCMD.HCRST) cleared it */
++	xhci_zx279133_set_wrapper_bit(hcd);
++}
++
++static void xhci_zx279133_force_noncoherent(struct device *dev,
++					    struct usb_hcd *hcd)
++{
++	dev_clear_dma_coherent(dev);
++	dev_clear_dma_skip_sync(dev);
++	if (hcd->self.sysdev && hcd->self.sysdev != dev) {
++		dev_clear_dma_coherent(hcd->self.sysdev);
++		dev_clear_dma_skip_sync(hcd->self.sysdev);
++	}
++}
++
++static void xhci_zx279133_quiesce_before_axi_switch(struct device *dev,
++						    struct usb_hcd *hcd,
++						    u32 port)
++{
++	struct xhci_op_regs __iomem *op_regs =
++		hcd->regs + (readl(hcd->regs) & HC_LENGTH);
++	u32 cmd = readl(&op_regs->command);
++	u32 sts = 0;
++
++	if (!(cmd & CMD_RUN))
++		return;
++
++	writel(cmd & ~(CMD_RUN | XHCI_IRQS), &op_regs->command);
++	if (readl_poll_timeout_atomic(&op_regs->status, sts, sts & STS_HALT,
++				      100, XHCI_MAX_HALT_USEC))
++		dev_warn(dev, "USB%u timed out halting before AXI mode switch (sts=0x%x)\n",
++			 port, sts);
++}
++
++static int xhci_zx279133_resume_quirk(struct usb_hcd *hcd)
++{
++	struct xhci_plat_priv *priv = hcd_to_xhci_priv(hcd);
++	u32 clk_rst_off, clk_rst = 0;
++
++	if (!priv->zx_active)
++		return 0;
++	if (!priv->zx_is_132 && priv->zx_usb_phy)
++		regmap_update_bits(priv->zx_usb_phy, ZX_USB_PHY_TRIM_OFF,
++				   ZX_USB_PHY_TRIM_ZX133_BIT,
++				   ZX_USB_PHY_TRIM_ZX133_BIT);
++	if (priv->zx_usb_top) {
++		if (priv->zx_axi_val)
++			regmap_write(priv->zx_usb_top, priv->zx_axi_off,
++				     priv->zx_axi_val);
++		clk_rst_off = priv->zx_port ? ZX_USB_TOP_PORT1_CLK_RST :
++					      ZX_USB_TOP_PORT0_CLK_RST;
++		if (!regmap_read(priv->zx_usb_top, clk_rst_off, &clk_rst) &&
++		    (clk_rst & ZX_USB_CLK_RST_ENABLE) == ZX_USB_CLK_RST_ENABLE)
++			xhci_zx279133_set_wrapper_bit(hcd);
++	}
++	return 0;
++}
++
++static int xhci_zx279133_post_resume_quirk(struct usb_hcd *hcd)
++{
++	/* Re-assert wrapper bit in case xhci_resume() triggered a reset */
++	xhci_zx279133_set_wrapper_bit(hcd);
++	return 0;
++}
++
++static void xhci_zx279133_ensure_coherency(struct device *dev,
++					   struct usb_hcd *hcd,
++					   struct regmap *usb_top,
++					   struct regmap *usb_phy,
++					   struct regmap *usb_cci,
++					   u32 port, u32 axi_off,
++					   bool is_zx279132)
++{
++	struct xhci_plat_priv *priv = hcd_to_xhci_priv(hcd);
++	bool coherent = dev_dma_coherent(dev);
++	u32 axi_cur = 0, axi_target, cci_cur = 0;
++
++	/* Ensure xHCI wrapper (+0x20b0 BIT(26)) is active before xhci_gen_setup */
++	xhci_zx279133_set_wrapper_bit(hcd);
++
++	/* Ensure ZX279133 PHY trim (+0x14 BIT(6)) is active */
++	if (!is_zx279132 && usb_phy)
++		regmap_update_bits(usb_phy, ZX_USB_PHY_TRIM_OFF,
++				   ZX_USB_PHY_TRIM_ZX133_BIT,
++				   ZX_USB_PHY_TRIM_ZX133_BIT);
++
++	/*
++	 * If DT requests dma-coherent on ZX279133/ZX279132, verify CCI-400 S2
++	 * snoop control (0x01903000) is actually enabled. On ZX279133s Secure
++	 * Boot (EL1, e.g. F7005MV3), 0x01903000 is Secure-locked (RAZ/WI:
++	 * 0x0 -> 0x0) and running SuperSpeed Bulk-IN under dma-coherent +
++	 * 0x20022002 wedges endpoints into stop-endpoint timeout ('HC died',
++	 * #167). Force non-coherent DMA whenever CCI S2 cannot be verified.
++	 */
++	if (coherent) {
++		bool cci_verified = false;
++
++		if (!is_zx279132 && usb_cci) {
++			regmap_read(usb_cci, 0, &cci_cur);
++			if (cci_cur & ZX_USB_CCI_S2_SNOOP_EN) {
++				cci_verified = true;
++			} else {
++				u32 cci_verify = 0;
++
++				regmap_write(usb_cci, 0, ZX_USB_CCI_S2_ENABLE);
++				regmap_read(usb_cci, 0, &cci_verify);
++				if (cci_verify & ZX_USB_CCI_S2_SNOOP_EN) {
++					cci_verified = true;
++					dev_info(dev, "USB%u enabled CCI S2 snoop (0x%x -> 0x%x)\n",
++						 port, cci_cur, cci_verify);
++				} else {
++					dev_info(dev, "USB%u CCI S2 snoop unavailable in EL1 (0x%x -> 0x%x), falling back to non-coherent DMA\n",
++						 port, cci_cur, cci_verify);
++				}
++			}
++		} else {
++			dev_info(dev, "USB%u unverified dma-coherent DT without CCI S2, forcing non-coherent DMA\n",
++				 port);
++		}
++
++		if (!cci_verified) {
++			xhci_zx279133_force_noncoherent(dev, hcd);
++			coherent = false;
++		}
++	}
++
++	/*
++	 * Match USB AXI DMA attributes (0x1500001c/0x15000020) to Linux DMA
++	 * coherency: 0x20022002 (shareable/coherent) only when hardware CCI
++	 * snoop is verified, or 0x00020002 (OEM EL1 non-coherent, sg351 @
++	 * 0x48fa4) for software-managed non-coherent DMA (MT_NORMAL_NC rings
++	 * + dc cvac/ivac), bypassing CCI-400 S2 completely.
++	 */
++	axi_target = coherent ? ZX_USB_AXI_COHERENT_VAL :
++				ZX_USB_AXI_NONCOHERENT_VAL;
++	regmap_read(usb_top, axi_off, &axi_cur);
++	if (axi_cur != axi_target) {
++		u32 axi_verify = 0;
++
++		xhci_zx279133_quiesce_before_axi_switch(dev, hcd, port);
++		regmap_write(usb_top, axi_off, axi_target);
++		regmap_read(usb_top, axi_off, &axi_verify);
++		dev_info(dev, "USB%u configured %s AXI DMA (0x%x -> 0x%x)\n",
++			 port, coherent ? "coherent" : "non-coherent",
++			 axi_cur, axi_verify);
++	}
++
++	priv->zx_usb_top = usb_top;
++	priv->zx_usb_phy = usb_phy;
++	priv->zx_axi_off = axi_off;
++	priv->zx_axi_val = axi_target;
++	priv->zx_is_132 = is_zx279132;
++}
++
++static int xhci_zx279133_pre_hcd_init_common(struct platform_device *pdev,
++					     struct usb_hcd *hcd,
++					     bool is_zx279132)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *np = dev->of_node;
++	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
++	struct xhci_plat_priv *priv = hcd_to_xhci_priv(hcd);
++	struct regmap *usb_top, *usb_phy = NULL, *usb_cci = NULL;
++	u32 port, clk_rst_off, phy_ctrl_off, axi_off;
++	u32 clk_rst = 0, phy_ctrl = 0, aux = 0, mode = 0, axi0 = 0, axi1 = 0;
++	u32 mode_req, v0, v1, val;
++	bool is_warm;
++	int ret;
++
++	if (!np)
++		return 0;
++
++	usb_top = syscon_regmap_lookup_by_phandle(np, "zte,usb-top");
++	if (IS_ERR(usb_top)) {
++		ret = PTR_ERR(usb_top);
++		if (ret == -ENOENT || ret == -ENODEV || ret == -ENOTSUPP)
++			return 0;
++		return ret;
++	}
++
++	usb_phy = syscon_regmap_lookup_by_phandle(np, "zte,usb-phy");
++	if (IS_ERR(usb_phy))
++		usb_phy = NULL;
++
++	if (!is_zx279132) {
++		usb_cci = syscon_regmap_lookup_by_phandle(np, "zte,usb-cci");
++		if (IS_ERR(usb_cci))
++			usb_cci = NULL;
++	}
++
++	if (of_property_read_u32(np, "zte,usb-port", &port))
++		port = (hcd->rsrc_start == 0x15010000) ? 1 : 0;
++	if (port > 1)
++		return -EINVAL;
++
++	clk_rst_off = port ? ZX_USB_TOP_PORT1_CLK_RST : ZX_USB_TOP_PORT0_CLK_RST;
++	phy_ctrl_off = port ? ZX_USB_TOP_PORT1_PHY_CTRL : ZX_USB_TOP_PORT0_PHY_CTRL;
++	axi_off = port ? ZX_USB_TOP_AXI1 : ZX_USB_TOP_AXI0;
++	mode_req = is_zx279132 ? ZX_USB_MODE_ZX132_VAL : ZX_USB_MODE_ZX133_VAL;
++
++	mutex_lock(&zx279133_usb_init_lock);
++
++	regmap_read(usb_top, clk_rst_off, &clk_rst);
++	regmap_read(usb_top, phy_ctrl_off, &phy_ctrl);
++	regmap_read(usb_top, ZX_USB_TOP_PORT0_AUX, &aux);
++	regmap_read(usb_top, ZX_USB_TOP_MODE, &mode);
++	regmap_read(usb_top, ZX_USB_TOP_AXI0, &axi0);
++	regmap_read(usb_top, ZX_USB_TOP_AXI1, &axi1);
++
++	is_warm = ((clk_rst & ZX_USB_CLK_RST_ENABLE) == ZX_USB_CLK_RST_ENABLE) &&
++		  ((phy_ctrl & ZX_USB_PHY_CTRL_READY_MASK) == ZX_USB_PHY_CTRL_READY_MASK) &&
++		  ((mode & mode_req) == mode_req);
++
++	if (is_warm && (!zx279133_usb_did_top_reset ||
++			(zx279133_usb_port_ready & BIT(port)))) {
++		dev_dbg(dev,
++			"USB%u already warm from bootloader (rst=0x%x phy=0x%x aux=0x%x mode=0x%x axi=0x%x/0x%x)\n",
++			port, clk_rst, phy_ctrl, aux, mode, axi0, axi1);
++		xhci_zx279133_ensure_coherency(dev, hcd, usb_top, usb_phy,
++					       usb_cci, port, axi_off,
++					       is_zx279132);
++		zx279133_usb_port_ready |= BIT(port);
++		zx279133_usb_active_mask |= BIT(port);
++		priv->zx_port = port;
++		priv->zx_active = true;
++		mutex_unlock(&zx279133_usb_init_lock);
++		return 0;
++	}
++
++	dev_info(dev,
++		 "USB%u cold/gated (rst=0x%x phy=0x%x aux=0x%x mode=0x%x axi=0x%x/0x%x), running cold-boot init\n",
++		 port, clk_rst, phy_ctrl, aux, mode, axi0, axi1);
++
++	/*
++	 * When no controller is live yet, pulse the shared TOPCRM USB reset
++	 * (0x10e10060 BIT(7)) so USB-TOP registers cleared by U-Boot
++	 * usb_close() (including port0 aux 0x15000010) return to POR state.
++	 */
++	if (!zx279133_usb_active_mask && !zx279133_usb_did_top_reset) {
++		if (xhci->reset) {
++			ret = reset_control_assert(xhci->reset);
++			if (ret)
++				goto out_unlock;
++			usleep_range(1600, 2000);
++			ret = reset_control_deassert(xhci->reset);
++			if (ret)
++				goto out_unlock;
++			usleep_range(100, 200);
++		}
++		zx279133_usb_did_top_reset = true;
++		zx279133_usb_port_ready = 0;
++
++		regmap_read(usb_top, ZX_USB_TOP_MODE, &val);
++		if (is_zx279132)
++			val |= ZX_USB_MODE_ZX132_VAL;
++		else
++			val = (val & ~ZX_USB_MODE_ZX133_MASK) | ZX_USB_MODE_ZX133_VAL;
++		regmap_write(usb_top, ZX_USB_TOP_MODE, val);
++		usleep_range(1600, 2000);
++	} else if ((mode & mode_req) != mode_req) {
++		regmap_read(usb_top, ZX_USB_TOP_MODE, &val);
++		if (is_zx279132)
++			val |= ZX_USB_MODE_ZX132_VAL;
++		else
++			val = (val & ~ZX_USB_MODE_ZX133_MASK) | ZX_USB_MODE_ZX133_VAL;
++		regmap_write(usb_top, ZX_USB_TOP_MODE, val);
++		usleep_range(1600, 2000);
++	}
++
++	/* Staged PHY power/POR/PLL release (matches OEM U-Boot init) */
++	regmap_read(usb_top, phy_ctrl_off, &v0);
++	regmap_write(usb_top, phy_ctrl_off, v0 | ZX_USB_PHY_CTRL_STEP1);
++	usleep_range(1600, 2000);
++
++	if (is_zx279132 && usb_phy &&
++	    (port == 0 || !(zx279133_usb_active_mask & BIT(0))))
++		xhci_zx279132_phy_calibrate(usb_top, usb_phy);
++
++	regmap_write(usb_top, phy_ctrl_off, v0 | ZX_USB_PHY_CTRL_STEP2);
++	usleep_range(1600, 2000);
++
++	regmap_read(usb_top, phy_ctrl_off, &v1);
++	regmap_write(usb_top, phy_ctrl_off, v1 | ZX_USB_PHY_CTRL_STEP3);
++	msleep(16);
++	regmap_write(usb_top, phy_ctrl_off, v1 | ZX_USB_PHY_CTRL_STEP4);
++	msleep(16);
++
++	/* Release local USB controller clock/reset gate before xHCI MMIO */
++	regmap_write(usb_top, clk_rst_off, ZX_USB_CLK_RST_ENABLE);
++	usleep_range(100, 200);
++
++	xhci_zx279133_ensure_coherency(dev, hcd, usb_top, usb_phy, usb_cci,
++				       port, axi_off, is_zx279132);
++
++	zx279133_usb_port_ready |= BIT(port);
++	zx279133_usb_active_mask |= BIT(port);
++	priv->zx_port = port;
++	priv->zx_active = true;
++	ret = 0;
++
++out_unlock:
++	mutex_unlock(&zx279133_usb_init_lock);
++	return ret;
++}
++
++static int xhci_zx279133_pre_hcd_init(struct platform_device *pdev,
++				      struct usb_hcd *hcd)
++{
++	return xhci_zx279133_pre_hcd_init_common(pdev, hcd, false);
++}
++
++static int xhci_zx279132_pre_hcd_init(struct platform_device *pdev,
++				      struct usb_hcd *hcd)
++{
++	return xhci_zx279133_pre_hcd_init_common(pdev, hcd, true);
++}
++
++static void xhci_zx279133_post_hcd_remove(struct platform_device *pdev,
++					  struct usb_hcd *hcd)
++{
++	struct xhci_plat_priv *priv = hcd_to_xhci_priv(hcd);
++
++	mutex_lock(&zx279133_usb_init_lock);
++	if (priv->zx_active) {
++		zx279133_usb_active_mask &= ~BIT(priv->zx_port);
++		priv->zx_active = false;
++		if (!zx279133_usb_active_mask) {
++			zx279133_usb_did_top_reset = false;
++			zx279133_usb_port_ready = 0;
++		}
++	}
++	mutex_unlock(&zx279133_usb_init_lock);
++}
++
++static const struct xhci_plat_priv xhci_plat_zx279133 = {
++	.extra_clk_name = "cci",
++	.quirks = XHCI_TRB_OVERFETCH | XHCI_NO_SOFT_RETRY |
++		  XHCI_SG_TRB_CACHE_SIZE_QUIRK,
++	.plat_start = xhci_zx279133_plat_start,
++	.pre_hcd_init = xhci_zx279133_pre_hcd_init,
++	.post_hcd_remove = xhci_zx279133_post_hcd_remove,
++	.resume_quirk = xhci_zx279133_resume_quirk,
++	.post_resume_quirk = xhci_zx279133_post_resume_quirk,
++};
++
++static const struct xhci_plat_priv xhci_plat_zx279132 = {
++	.extra_clk_name = "cci",
++	.quirks = XHCI_TRB_OVERFETCH | XHCI_NO_SOFT_RETRY |
++		  XHCI_SG_TRB_CACHE_SIZE_QUIRK,
++	.plat_start = xhci_zx279133_plat_start,
++	.pre_hcd_init = xhci_zx279132_pre_hcd_init,
++	.post_hcd_remove = xhci_zx279133_post_hcd_remove,
++	.resume_quirk = xhci_zx279133_resume_quirk,
++	.post_resume_quirk = xhci_zx279133_post_resume_quirk,
++};
++
+ static const struct of_device_id usb_xhci_of_match[] = {
+ 	{
++		.compatible = "zte,zx279132-xhci",
++		.data = &xhci_plat_zx279132,
++	}, {
++		.compatible = "zte,zx279133-xhci",
++		.data = &xhci_plat_zx279133,
++	}, {
+ 		.compatible = "generic-xhci",
+ 	}, {
+ 		.compatible = "xhci-platform",
+@@ -153,6 +620,20 @@
+ MODULE_DEVICE_TABLE(of, usb_xhci_of_match);
+ #endif
+ 
++static int xhci_plat_enable_extra_clk(struct xhci_hcd *xhci)
++{
++	struct xhci_plat_priv *priv = xhci_to_priv(xhci);
++
++	return clk_prepare_enable(priv->extra_clk);
++}
++
++static void xhci_plat_disable_extra_clk(struct xhci_hcd *xhci)
++{
++	struct xhci_plat_priv *priv = xhci_to_priv(xhci);
++
++	clk_disable_unprepare(priv->extra_clk);
++}
++
+ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const struct xhci_plat_priv *priv_match)
+ {
+ 	const struct hc_driver	*driver;
+@@ -162,7 +643,7 @@
+ 	struct usb_hcd		*hcd, *usb3_hcd;
+ 	int			ret;
+ 	int			irq;
+-	struct xhci_plat_priv	*priv = NULL;
++	struct xhci_plat_priv	*priv;
+ 	const struct of_device_id *of_match;
+ 
+ 	if (usb_disabled())
+@@ -203,6 +684,9 @@
+ 	hcd->rsrc_len = resource_size(res);
+ 
+ 	xhci = hcd_to_xhci(hcd);
++	priv = hcd_to_xhci_priv(hcd);
++	if (priv_match)
++		*priv = *priv_match;
+ 
+ 	xhci->allow_single_roothub = 1;
+ 
+@@ -222,6 +706,17 @@
+ 		goto put_hcd;
+ 	}
+ 
++	if (priv->extra_clk_name) {
++		priv->extra_clk = devm_clk_get(&pdev->dev,
++					       priv->extra_clk_name);
++		if (IS_ERR(priv->extra_clk)) {
++			ret = dev_err_probe(&pdev->dev, PTR_ERR(priv->extra_clk),
++					    "failed to get %s clock\n",
++					    priv->extra_clk_name);
++			goto put_hcd;
++		}
++	}
++
+ 	xhci->reset = devm_reset_control_array_get_optional_shared(&pdev->dev);
+ 	if (IS_ERR(xhci->reset)) {
+ 		ret = PTR_ERR(xhci->reset);
+@@ -232,18 +727,22 @@
+ 	if (ret)
+ 		goto put_hcd;
+ 
+-	ret = clk_prepare_enable(xhci->reg_clk);
++	ret = xhci_plat_enable_extra_clk(xhci);
+ 	if (ret)
+ 		goto err_reset;
+ 
++	ret = clk_prepare_enable(xhci->reg_clk);
++	if (ret)
++		goto disable_extra_clk;
++
+ 	ret = clk_prepare_enable(xhci->clk);
+ 	if (ret)
+ 		goto disable_reg_clk;
+ 
+-	if (priv_match) {
+-		priv = hcd_to_xhci_priv(hcd);
+-		/* Just copy data for now */
+-		*priv = *priv_match;
++	if (priv->pre_hcd_init) {
++		ret = priv->pre_hcd_init(pdev, hcd);
++		if (ret)
++			goto disable_clk;
+ 	}
+ 
+ 	device_set_wakeup_capable(&pdev->dev, true);
+@@ -374,11 +873,16 @@
+ 	usb_phy_shutdown(hcd->usb_phy);
+ 
+ disable_clk:
++	if (priv->post_hcd_remove)
++		priv->post_hcd_remove(pdev, hcd);
+ 	clk_disable_unprepare(xhci->clk);
+ 
+ disable_reg_clk:
+ 	clk_disable_unprepare(xhci->reg_clk);
+ 
++disable_extra_clk:
++	xhci_plat_disable_extra_clk(xhci);
++
+ err_reset:
+ 	reset_control_assert(xhci->reset);
+ 
+@@ -436,6 +940,7 @@
+ {
+ 	struct usb_hcd	*hcd = platform_get_drvdata(dev);
+ 	struct xhci_hcd	*xhci = hcd_to_xhci(hcd);
++	struct xhci_plat_priv *priv = hcd_to_xhci_priv(hcd);
+ 	struct clk *clk = xhci->clk;
+ 	struct clk *reg_clk = xhci->reg_clk;
+ 	struct usb_hcd *shared_hcd = xhci->shared_hcd;
+@@ -457,7 +962,10 @@
+ 
+ 	clk_disable_unprepare(clk);
+ 	clk_disable_unprepare(reg_clk);
++	xhci_plat_disable_extra_clk(xhci);
+ 	reset_control_assert(xhci->reset);
++	if (priv->post_hcd_remove)
++		priv->post_hcd_remove(dev, hcd);
+ 	usb_put_hcd(hcd);
+ 
+ 	pm_runtime_disable(&dev->dev);
+@@ -489,6 +997,7 @@
+ 	if (!device_may_wakeup(dev) && (xhci->quirks & XHCI_SUSPEND_RESUME_CLKS)) {
+ 		clk_disable_unprepare(xhci->clk);
+ 		clk_disable_unprepare(xhci->reg_clk);
++		xhci_plat_disable_extra_clk(xhci);
+ 	}
+ 
+ 	return 0;
+@@ -521,13 +1030,20 @@
+ 	int ret;
+ 
+ 	if (!device_may_wakeup(dev) && (xhci->quirks & XHCI_SUSPEND_RESUME_CLKS)) {
+-		ret = clk_prepare_enable(xhci->clk);
++		ret = xhci_plat_enable_extra_clk(xhci);
+ 		if (ret)
+ 			return ret;
+ 
++		ret = clk_prepare_enable(xhci->clk);
++		if (ret) {
++			xhci_plat_disable_extra_clk(xhci);
++			return ret;
++		}
++
+ 		ret = clk_prepare_enable(xhci->reg_clk);
+ 		if (ret) {
+ 			clk_disable_unprepare(xhci->clk);
++			xhci_plat_disable_extra_clk(xhci);
+ 			return ret;
+ 		}
+ 	}
+@@ -554,6 +1070,7 @@
+ 	if (!device_may_wakeup(dev) && (xhci->quirks & XHCI_SUSPEND_RESUME_CLKS)) {
+ 		clk_disable_unprepare(xhci->clk);
+ 		clk_disable_unprepare(xhci->reg_clk);
++		xhci_plat_disable_extra_clk(xhci);
+ 	}
+ 
+ 	return ret;
+--- a/drivers/usb/host/xhci-plat.h
++++ b/drivers/usb/host/xhci-plat.h
+@@ -9,14 +9,27 @@
+ #define _XHCI_PLAT_H
+ 
+ struct device;
++struct clk;
+ struct platform_device;
++struct regmap;
+ struct usb_hcd;
+ 
+ struct xhci_plat_priv {
+ 	const char *firmware_name;
++	const char *extra_clk_name;
++	struct clk *extra_clk;
+ 	unsigned long long quirks;
+ 	bool power_lost;
++	bool zx_active;
++	bool zx_is_132;
++	u8 zx_port;
++	u32 zx_axi_off;
++	u32 zx_axi_val;
++	struct regmap *zx_usb_top;
++	struct regmap *zx_usb_phy;
+ 	unsigned sideband_at_suspend:1;
++	int (*pre_hcd_init)(struct platform_device *, struct usb_hcd *);
++	void (*post_hcd_remove)(struct platform_device *, struct usb_hcd *);
+ 	void (*plat_start)(struct usb_hcd *);
+ 	int (*init_quirk)(struct usb_hcd *);
+ 	int (*suspend_quirk)(struct usb_hcd *);

@@ -1,0 +1,85 @@
+#!/bin/sh /etc/rc.common
+
+START=96
+STOP=10
+USE_PROCD=1
+
+BIN=/usr/libexec/zte-miniolt/xpondrvARM32.bin
+LIBDIR=/usr/libexec/zte-miniolt/lib
+LOADER=/lib/ld-linux.so.3
+WORKDIR=/var/run/zte-miniolt
+OSSTMP=/var/osstmp
+EXTRA_COMMANDS="ready"
+EXTRA_HELP="	ready	Check if companion mini-OLT runtime files and SerDes are ready"
+
+find_miniolt_sysfs() {
+	local d
+	for d in /sys/bus/spi/drivers/zx279201/*; do
+		[ -r "$d/miniolt_serdes" ] && {
+			printf '%s' "$d"
+			return 0
+		}
+	done
+	return 1
+}
+
+miniolt_serdes_ready() {
+	local dir state
+	dir="$(find_miniolt_sysfs)" || return 1
+	state="$(cat "$dir/miniolt_serdes" 2>/dev/null)" || return 1
+	case "$state" in
+		'enabled=1 pll_locked=1 '*) return 0 ;;
+	esac
+	return 1
+}
+
+miniolt_check_prereqs() {
+	find_miniolt_sysfs >/dev/null || return 1
+	[ -x "$BIN" ] || return 1
+	[ -x "$LOADER" ] || return 1
+	[ -c /dev/peripheral ] || return 1
+	[ -d /sys/class/net/mini-olt ] || return 1
+	miniolt_serdes_ready || return 1
+	return 0
+}
+
+ready() {
+	miniolt_check_prereqs
+}
+
+start_service() {
+	local enabled
+	find_miniolt_sysfs >/dev/null || return 0
+	if [ "$1" != "manual" ]; then
+		enabled="$(uci -q get zte-miniolt.main.enabled || echo 0)"
+		[ "$enabled" = "1" ] || return 0
+	fi
+	if ! miniolt_check_prereqs; then
+		logger -t zte-miniolt "prerequisites not ready; mini-OLT not started"
+		return 1
+	fi
+
+	mkdir -p "$WORKDIR" "$OSSTMP"
+	ip link set dev mini-olt up >/dev/null 2>&1 || true
+
+	procd_open_instance
+	procd_set_param command "$BIN"
+	procd_set_param env LD_LIBRARY_PATH="$LIBDIR"
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() {
+	[ -d /sys/class/net/mini-olt ] && ip link set dev mini-olt down >/dev/null 2>&1 || true
+}
+
+reload_service() {
+	stop
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger "zte-miniolt"
+}

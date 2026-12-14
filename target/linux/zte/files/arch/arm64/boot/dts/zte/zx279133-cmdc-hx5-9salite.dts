@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/dts-v1/;
+
+/*
+ * Device Tree for CMDC HX5-9saLite (ZXIC ZX279133, OEM board "F627" HW V6.0)
+ *
+ *  - SoC:      ZTE ZXIC ZX279133 (dual Cortex-A53) + 512 MiB DDR3
+ *  - Flash:    256 MiB parallel Denali NAND or SPI-NAND (boot-mode gated); the
+ *              OEM partition map is byte-identical to the STAR SG350H reference
+ *              design, so the same 32 MiB zxboot `kernel1` pure-FIT slot
+ *              @ 0x02200000 and the same 211 MiB concatenated shared UBI
+ *              (0x0d300000) are reused on both flash variants.
+ *  - Ethernet: 1x 2.5GbE Realtek RTL8226 / RTL8221B (clause 45, MDIO1
+ *              address 5) on XMAC0/XPCS0 (UNI SerDes 2500BASE-X), plus 3x
+ *              1GbE on the internal GE PHYs 0xb..0xd (MDIO0, SMAC1..3).
+ *  - Optical:  XG-PON BOSA, "UX3361" calibration batch (UX3361.ini on the
+ *              GN25L95_datas JFFS2 partition).
+ *
+ * Board-specific differences from STAR SG350H:
+ *
+ *  1. The 2.5G PHY is a Realtek RTL8226 (RTL8221B-compatible clause-45 PHY)
+ *     at MDIO1 address 5 -- the live PHY answers C45 there with Realtek ID
+ *     0x001cc849, while the SG350H's Maxlinear GPY211C (MDIO1 address 7,
+ *     clause 22) does not respond. zxboot builds the FIT configuration name
+ *     from the per-unit SOFT VID stored at others+0x400000, so
+ *     DEVICE_DTS_CONFIG in pon-onus.mk emits a node for every id seen in the
+ *     field (0x00180491, 0x00180191) plus their unpadded and fallback forms.
+ *
+ *  2. gpio0.9 is the front-panel power LED here, not a BOSA TX power enable,
+ *     and gpio2.1 is not wired to a BOSA signal-detect line; neither
+ *     `txp-gpios` nor `opsd-gpios` is declared on `&pon_port`. The laser stays
+ *     controlled by the PON MAC burst enable (pon_ben on p2-2), matching OEM.
+ *
+ *  3. The 2.5G lamp is driven by LED0 of the Realtek PHY (see the leds child
+ *     of ethernet-phy@5 below), and the PON / LOS / NET lamps (HL1 / HL5 /
+ *     HL2) are plain SoC GPIOs described in the `leds` node; `zte-pond`
+ *     discovers and drives them natively via /dev/zte-pon.
+ */
+
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+#include "zx279133-xgpon-onu.dtsi"
+
+/ {
+	model = "CMDC HX5-9saLite";
+	compatible = "cmdc,hx5-9salite", "zte,zx279133";
+
+	aliases {
+		/*
+		 * /etc/diag.sh blinks the boot LED during preinit, then turns it
+		 * off and turns the running LED on (solid) once userspace is up.
+		 * Both must name the same lamp, otherwise the flash would end on
+		 * one LED and the steady light would come from another.
+		 */
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		button-reset {
+			label = "reset";
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+	};
+
+	/*
+	 * Front-panel status lamps, straight out of the OEM device tree (the
+	 * board DTBs appended to the OEM kernel at mtd03/mtd06 carry a `leds`
+	 * node with led_pon / led_los / led_wan), translated through the
+	 * gpio-ranges of this SoC:
+	 *
+	 *   HL1 PON (green) -> gpio3 line 15 -> pin 59 -> p4-3
+	 *   HL5 LOS (red)   -> gpio2 line  2 -> pin 30 -> p2-5
+	 *   HL2 NET (green) -> gpio1 line  8 -> pin 24 -> p1-9
+	 *
+	 * All three are active low and idle high (OEM `default-state` "off").
+	 * None of them is a pin-function output: the ZX279133 pinmux on this
+	 * board only offers gpio/spifc/pwm/i2c0/pon_ben, so gpio-leds provides
+	 * the classdevs and `zte-pond` drives the PON/LOS/NET semantics
+	 * natively (LOS blink on fiber loss / !ds_synced, PON blink while
+	 * ranging, solid on O5, NET on service_ready).
+	 *
+	 * The power lamp is led_power = gpio0 line 9, active low and on by
+	 * default (`txp-gpios` is omitted on this board, so gpio0.9 is free;
+	 * pon_i2c uses gpio0.7/8, not 9/10). The OEM tree also carries a
+	 * led_power2 on gpio0 line 10, but that line is muxed to the PWM
+	 * controller (p0-9, claimed by 14f10000.pwm), so it is not usable as a
+	 * GPIO LED and is not modelled here.
+	 *
+	 * The Ethernet socket lamps (2..4) live in the same node further down;
+	 * they are plain `netdev`-trigger LEDs auto-discovered by 01_leds.
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led_power: led-power {
+			gpios = <&gpio0 9 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "power";
+			default-state = "on";
+		};
+
+		led-pon {
+			gpios = <&gpio3 15 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "pon";
+			default-state = "off";
+		};
+
+		led-los {
+			gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_RED>;
+			function = "los";
+			default-state = "off";
+		};
+
+		led-net {
+			gpios = <&gpio1 8 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "net";
+			default-state = "off";
+		};
+
+		/*
+		 * Front-panel socket lamps 2..4. Lamp 1 is the 2.5G port and is
+		 * driven by RTL8221B LED0 (see the ethernet-phy@5 leds child),
+		 * not by a SoC pin.
+		 *
+		 * The OEM tree describes four lamps as led_lan0..3 on
+		 * p4-6..p4-9, but on this board the wired pins are offset by one
+		 * towards the end of the bank: measured pin by pin, one pin low
+		 * at a time, p4-6 -> no lamp, p4-7 -> lamp 2, p4-8 -> lamp 3,
+		 * p4-9 -> lamp 4. p4-6 is therefore left undescribed on purpose
+		 * -- getting this wrong reads as "one socket lights the lamp of
+		 * its neighbour" and, because the unclaimed lamp keeps the PHY's
+		 * own low-active LED output, as "one cable lights two lamps".
+		 *
+		 * The port number is carried by `function` ("lan2".."lan4") and
+		 * the colour by `color`, so the classdevs come out as
+		 * "green:lan2" and friends, which /etc/board.d/01_leds
+		 * discovers automatically. Do not add a `label` here: a label
+		 * short-circuits led_parse_fwnode_props() and drops colour
+		 * metadata.
+		 */
+		led-lan2 {
+			gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan2";
+			default-state = "off";
+		};
+
+		led-lan3 {
+			gpios = <&gpio4 4 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan3";
+			default-state = "off";
+		};
+
+		led-lan4 {
+			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan4";
+			default-state = "off";
+		};
+	};
+
+	soc {
+		/*
+		 * Preserve the OEM bdinfo contract: id 0x80001 and name
+		 * "F627" / "V6.0" are what this unit reports, while the
+		 * port_info/enet_info/outerphy_desc block is the shared F627
+		 * reference description. Mainline ignores the vendor cells, but
+		 * zte-pon-tools falls back to board_info_name for the hardware
+		 * revision string, so keep them verbatim.
+		 */
+		bdinfo@0 {
+			compatible = "zxic,zx279133-board", "zxic,zx-board";
+			board_info_id = <0x80001>;
+			board_info_name = "F627", "V6.0";
+			port_info = <0x0 0x4 0x0 0x5 0x1 0x2 0x2 0x1 0x0 0x1
+				     0x0 0x0 0x0 0x1 0x0>;
+			enet_info = <0x0 0x1 0x0 0x1 0x1 0x0 0x0 0x1
+				     0x0 0x1 0x1 0x1 0x0 0x1 0x0 0x1
+				     0x1 0x2 0x0 0x1 0x0 0x1 0x1 0x3
+				     0x0 0x7 0x8 0x1 0x7 0x4>;
+			optical_info_scheme = <0x08>;
+			optical_info_vendor = "GN28L95";
+			outerphy_desc_mode = <0x0 0x05 0x0>;
+			outerphy_desc_name = "", "phy_RTL8226", "";
+		};
+	};
+
+	/*
+	 * Concatenate the two non-contiguous reclaimable NAND spans into a
+	 * single 211 MiB (0x0d300000) shared "ubi" MTD partition ("linux,ubi",
+	 * hosting the dynamic ubi0:rootfs SquashFS + ubi0:rootfs_data UBIFS
+	 * overlay), while kernel1 @ 0x02200000 stores the pure-FIT kernel:
+	 *  - ubiconcat0: 32 MiB  @ 0x00200000 (reclaimed OEM kernel0)
+	 *  - ubiconcat1: 179 MiB @ 0x04c00000 (merged usercfg..plugin_data)
+	 * Boot-mode gated via zxic,boot-ctrl (0x10e10170 [1:0]):
+	 *  - 1 = Parallel Denali NAND (&nand)
+	 *  - 3 = SPI-NAND (&spifc)
+	 * Both hardware variants are described: the parallel Denali NAND and,
+	 * further below, the SPI-NAND sibling (zte,boot-mode-match = <0x3>),
+	 * since HX5-9saLite units ship with either a parallel NAND or a 256 MiB
+	 * SPI-NAND. Only the matching pair of nodes probes on a given unit.
+	 */
+	ubi-concat {
+		compatible = "mtd-concat";
+		zte,boot-mode-mask = <0x3>;
+		zte,boot-mode-match = <0x1>;
+		devices = <&ubiconcat0 &ubiconcat1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x00000000 0x0d300000>;
+			};
+		};
+	};
+
+	/*
+	 * SPI-NAND hardware variant (strap 0x10e10170 [1:0] == 3). Same OEM
+	 * partition map and the same 211 MiB concatenated UBI, only the
+	 * underlying controller differs.
+	 */
+	ubi-concat-spi {
+		compatible = "mtd-concat";
+		zte,boot-mode-mask = <0x3>;
+		zte,boot-mode-match = <0x3>;
+		devices = <&spi_ubiconcat0 &spi_ubiconcat1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x00000000 0x0d300000>;
+			};
+		};
+	};
+};
+
+/*
+ * 2.5G RJ45 port. Same MDIO1 bus the SG350H uses, but a Realtek RTL8226 /
+ * RTL8221B answering clause 45 at address 5 instead of the GPY211C's
+ * clause-22 binding. No PHY reset GPIO is described: gpio0.7 and gpio0.8 are
+ * the optical management I2C pads (pon_i2c) on this board, not a PHY reset
+ * line, and zxboot releases the PHY before the kernel handoff.
+ */
+&mdio1 {
+	status = "okay";
+
+	rtl8221b: ethernet-phy@5 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <0x5>;
+
+		/*
+		 * The front-panel 2.5G lamp is wired to LED0 of this PHY, not to
+		 * a SoC GPIO. The rtl822x driver keeps the PHY LED registers
+		 * cleared until a trigger claims the LED, so without this node
+		 * the lamp stays dark no matter what the link is doing.
+		 *
+		 * LED0 was measured, not guessed: driving one classdev at a time,
+		 * only the one backed by VND2 0xd032 blinks the lamp; 0xd034 and
+		 * 0xd036 drive nothing on this board, so they are left
+		 * undescribed.
+		 *
+		 * The port number is carried by `function` ("lan1") and colour by
+		 * `color`, so /etc/board.d/01_leds discovers this PHY LED
+		 * automatically and configures hardware-offloaded per-speed mode.
+		 */
+		leds {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			led@0 {
+				reg = <0>;
+				color = <LED_COLOR_ID_GREEN>;
+				function = "lan1";
+			};
+		};
+	};
+};
+
+&nppt {
+	label = "lan1";
+	phy-handle = <&rtl8221b>;
+};
+
+/*
+ * The OEM tree brings up both xHCI blocks -- 15008000 and 15010000 are both
+ * `okay` there -- but the shared xgpon-onu dtsi only enables the latter.
+ * On this board the other socket hangs off the 15008000 controller, so it
+ * never probes and looks dead. Nothing else is needed: same driver, same
+ * three clocks, and no VBUS regulator or USB PHY node in the OEM tree.
+ */
+&usb2 {
+	status = "okay";
+};
+
+&direct_ge_ports {
+	port@1 {
+		label = "lan2";
+	};
+
+	port@2 {
+		label = "lan3";
+	};
+
+	port@3 {
+		label = "lan4";
+	};
+};
+
+&nand {
+	zte,boot-mode-mask = <0x3>;
+	zte,boot-mode-match = <0x1>;
+	status = "okay";
+
+	nand@0 {
+		reg = <0>;
+		/* Omit nand-ecc-strength so Denali auto-matches 4-bit/8-bit ECC. */
+		nand-ecc-step-size = <512>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "boot";
+				reg = <0x00000000 0x00200000>;
+				read-only;
+			};
+
+			/*
+			 * Reclaimed OEM kernel0 (32 MiB). Stock zxboot scans
+			 * kernel0 for 0x99999999 magic, skips UBI ("UBI#"),
+			 * and boots kernel1 @ 0x02200000 regardless of
+			 * BootImageNum.
+			 */
+			ubiconcat0: partition@200000 {
+				label = "ubiconcat0";
+				reg = <0x00200000 0x02000000>;
+			};
+
+			partition@2200000 {
+				label = "kernel1";
+				reg = <0x02200000 0x02000000>;
+			};
+
+			/*
+			 * Immutable OEM metadata:
+			 *  +0x000000 "UpModeInfo=0x00000040,BootImageNum=0x00000000,..."
+			 *  +0x400000 "ZXICVID" 0x00180491 (per unit: 0x00180191 also seen)
+			 *            -> FIT #conf@<SOFT VID>
+			 */
+			partition@4200000 {
+				label = "others";
+				reg = <0x04200000 0x00600000>;
+				read-only;
+			};
+
+			/* TAGH0201 factory tags: base MAC, SN, hardware version. */
+			partition@4800000 {
+				label = "parameter tags";
+				reg = <0x04800000 0x00400000>;
+				read-only;
+			};
+
+			/*
+			 * Merged OEM usercfg (8M) + middleware (4M) + wlan (4M)
+			 * + phoneapp0/1 (4M) + osgi0/1 (90M) + plugin_data (69M)
+			 * = 179 MiB contiguous second UBI span.
+			 */
+			ubiconcat1: partition@4c00000 {
+				label = "ubiconcat1";
+				reg = <0x04c00000 0x0b300000>;
+			};
+
+			/* JFFS2 BOSA calibration batch (UX3361.ini here). */
+			partition@ff00000 {
+				label = "GN25L95_datas";
+				reg = <0x0ff00000 0x00100000>;
+				read-only;
+			};
+		};
+	};
+};
+
+/*
+ * SPI-NAND hardware variant (boot-mode strap 0x10e10170 [1:0] == 3).
+ *
+ * Some HX5-9saLite units (OEM "F627") ship with a 256 MiB SPI-NAND (observed:
+ * Fudan Micro, 128 KiB blocks / 2 KiB pages) instead of the parallel Denali
+ * chip described above. On those units &nand stays disabled (its gate requires
+ * strap 1), so without this node the kernel comes up with zero MTD partitions
+ * and sysupgrade aborts with
+ *   "unsupported ZTE board layout (no kernel1, kernel+ubi, or zte-fwslot)".
+ *
+ * The partition map is identical to the parallel-NAND node, so kernel1, the
+ * read-only OEM areas and the concatenated 211 MiB UBI all land at the same
+ * offsets; only the controller and the concat source devices differ.
+ *
+ * pinctrl-names must stay "active" and not "default": spifc_pins share pads
+ * with the parallel NAND interface, and zx_sfc_probe() only claims them once
+ * the boot-mode strap has confirmed SPI-NAND.
+ */
+&spifc {
+	pinctrl-names = "active";
+	pinctrl-0 = <&spifc_pins>;
+	zte,boot-mode-mask = <0x3>;
+	zte,boot-mode-match = <0x3>;
+	spi-max-frequency = <50000000>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <50000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "boot";
+				reg = <0x00000000 0x00200000>;
+				read-only;
+			};
+
+			/* Reclaimed OEM kernel0 (32 MiB), same as the parallel node. */
+			spi_ubiconcat0: partition@200000 {
+				label = "ubiconcat0";
+				reg = <0x00200000 0x02000000>;
+			};
+
+			partition@2200000 {
+				label = "kernel1";
+				reg = <0x02200000 0x02000000>;
+			};
+
+			partition@4200000 {
+				label = "others";
+				reg = <0x04200000 0x00600000>;
+				read-only;
+			};
+
+			partition@4800000 {
+				label = "parameter tags";
+				reg = <0x04800000 0x00400000>;
+				read-only;
+			};
+
+			spi_ubiconcat1: partition@4c00000 {
+				label = "ubiconcat1";
+				reg = <0x04c00000 0x0b300000>;
+			};
+
+			partition@ff00000 {
+				label = "GN25L95_datas";
+				reg = <0x0ff00000 0x00100000>;
+				read-only;
+			};
+		};
+	};
+};

@@ -1,0 +1,485 @@
+From: Fall Fall <fallfx@outlook.com>
+Subject: [PATCH] net: zx279133: fix RTL8221B C45 resume/inband SerDes arming and XMAC0 XPCS0 sync
+
+Address the remaining RTL8221B-VB-CG / XMAC0 / XPCS0 / Uni-SerDes bring-up
+and re-attach bugs uncovered on ZTE ZXHN G7615V2 (Issues #105 c2, #164):
+
+1. drivers/net/phy/realtek/realtek_main.c:
+   - phy_attach_direct() and mdio_bus_phy_resume() invoke phy_init_hw()
+     (rtl822xb_config_init) BEFORE phy_resume(). On every link down->up
+     after genphy_c45_pma_suspend(), RTL8221B-VB-CG is still in PMAPMD
+     MDIO_CTRL1_LPOWER=1, causing 30.0x7580 to read 0x941f (SerDes off),
+     30.0x6a04/0x6f10/0x6f11 Gen2 tuning writes to be dropped (reading back
+     0x0403/0xd433), and rtl822xb_zte_arm_serdes() to stall for 2s polling
+     31.0xa434 BIT(2) (-ETIMEDOUT). Wake C45 PMAPMD LPOWER (+ 20ms settle)
+     before programming SerDes registers on ZTE ZX279132/ZX279133.
+   - Allow 30.0x7580 == 0x1f (SerDes off when copper link is down, matching
+     OEM plat_132.ko:phy_rlt8226_init_check which only flags HiSGMII 0x12
+     or 0x697a == 3) in ctrl3_ok so already-armed PHYs (30.0x75b5[3:0] == 8)
+     skip redundant PHY_HOLD loops on re-attach, and use read_poll_timeout()
+     directly (200ms) instead of phy_read_mmd_poll_timeout() so idle copper
+     never emits spurious error spam.
+   - Because rtl822x_inband_caps(2500BASEX) returns only LINK_INBAND_DISABLE,
+     phylink skips phy_config_inband() on initial 2500BASE-X attach. Program
+     LINK_INBAND_DISABLE (SDS 0x02 = 0x71d0) explicitly in
+     rtl822xb_config_init() when attached in 2500BASE-X so RTL8221B/RTL8226B
+     matches XPCS's out-of-band (BMCR_ANENABLE=0) polarity before any mode
+     switch.
+
+2. drivers/net/ethernet/zte/zx279133-mac.c:
+   - In zx279133_xpcs_2500basex_quirk(), clear SGMII / 2G5_EN state on both
+     VEND2 and PCS VR_XS_PCS_DIG_CTRL1 BEFORE programming PCS type 0x0e and
+     pulsing PMAPMD LOW_POWER (matching OEM plat_132.ko:xpcs_2p5gbase_x_conf
+     via xpcs_prepare_for_switch_mode / xpcs_exit_sgmii_mode), and wait
+     briefly for XPCS PSEQ_STATE == Power_Good (4) after deasserting
+     LOW_POWER.
+   - In zx279133_xmac_post_uni_rearm(), when serdes_rearm_needed is false on
+     ZX279133 XMAC0 (!zx201_tagging), check NPPT+0x84 BIT(0)
+     (xmac_get_nppt_glb_link_status) for up to 20ms instead of returning
+     blindly: healthy links take the zero-bounce fast path, while cold-boot
+     or PHY LPOWER down->up transitions where XPCS0 <-> Uni-SerDes failed to
+     re-sync automatically fall through to re-arm Uni-SerDes (matching OEM
+     plat_132.ko:phy_rlt8226_check) and warn with XPCS VEND2 registers if
+     0x84 BIT(0) still stays 0.
+
+3. drivers/net/ethernet/zte/zx279133.h:
+   - Fix ZX279133_XMAC_STAT_TX_GOOD from 0x20b0 (MMC_XGMAC_TX_MULTI_PKT_G,
+     multicast-only) to 0x2230 (MMC_XGMAC_TX_PKT_G, word 0x88c * 4).
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -158,6 +158,7 @@
+ #define RTL822X_VND1_SERDES_CTRL3_MODE_MASK		GENMASK(5, 0)
+ #define RTL822X_VND1_SERDES_CTRL3_MODE_SGMII			0x02
+ #define RTL822X_VND1_SERDES_CTRL3_MODE_2500BASEX		0x16
++#define RTL822X_VND1_SERDES_CTRL3_MODE_OFF			0x1f
+ 
+ #define RTL822X_VND1_SERDES_CMD			0x7587
+ #define  RTL822X_VND1_SERDES_CMD_WRITE		BIT(1)
+@@ -2334,10 +2335,7 @@
+ 	return 0;
+ }
+ 
+-static int rtl822x_config_init(struct phy_device *phydev)
+-{
+-	return rtl822x_set_serdes_option_mode(phydev, true);
+-}
++static int rtl822x_config_inband(struct phy_device *phydev, unsigned int modes);
+ 
+ static int rtl822xb_zte_arm_serdes(struct phy_device *phydev, u16 serdes_mode,
+ 				   bool force)
+@@ -2355,14 +2353,15 @@
+ 
+ 	ctrl3_mode = ctrl3 & RTL822X_VND1_SERDES_CTRL3_MODE_MASK;
+ 	ctrl3_ok = ctrl3_mode == RTL822X_VND1_SERDES_CTRL3_MODE_2500BASEX ||
++		   ctrl3_mode == RTL822X_VND1_SERDES_CTRL3_MODE_OFF ||
+ 		   (serdes_mode == RTL822X_VND1_SERDES_OPTION_MODE_2500BASEX_SGMII &&
+ 		    ctrl3_mode == RTL822X_VND1_SERDES_CTRL3_MODE_SGMII);
+ 
+ 	/*
+-	 * Skip the loopback-latch handshake only when the SerDes option did not
+-	 * change, 30.0x75b5[3:0] is already armed (8), and 30.0x7580 is already
+-	 * in an active mode valid for serdes_mode (catching HiSGMII 0x12 and
+-	 * uninitialized/off states per OEM phy_rlt8226_init_check).
++	 * Skip the loopback-latch handshake when the SerDes option did not
++	 * change, 30.0x75b5[3:0] is already armed (8), and 30.0x7580 is either
++	 * in a valid mode for serdes_mode or 0x1f (normal SerDes-off state when
++	 * copper is down; OEM phy_rlt8226_init_check only flags HiSGMII 0x12).
+ 	 */
+ 	if (!force && (dly & 0x000f) == 0x0008 && ctrl3_ok)
+ 		return 0;
+@@ -2378,9 +2377,18 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	/* Poll PHY hold status (31.0xa434 BIT(2)) up to 2s; always release hold. */
+-	ret = phy_read_mmd_poll_timeout(phydev, MDIO_MMD_VEND2, 0xa434, val,
+-					val & BIT(2), 10000, 2000000, false);
++	/*
++	 * Poll PHY hold status (31.0xa434 BIT(2)) briefly; always release hold.
++	 * Use read_poll_timeout() directly so an idle copper link does not log
++	 * a spurious error via phy_read_mmd_poll_timeout() (OEM
++	 * phy_rlt8226_serdes_setting_flow toggles BIT(14) without aborting).
++	 */
++	ret = read_poll_timeout(phy_read_mmd, val,
++				val < 0 || (val & BIT(2)),
++				10000, 200000, false,
++				phydev, MDIO_MMD_VEND2, 0xa434);
++	if (val < 0)
++		ret = val;
+ 
+ 	hold_ret = phy_modify_mmd(phydev, MDIO_MMD_VEND2, 0xa400, BIT(14), 0);
+ 	if (hold_ret < 0)
+@@ -2412,30 +2420,51 @@
+ 	return phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x6f11, 0x8020);
+ }
+ 
+-static int rtl822xb_config_init(struct phy_device *phydev)
++static int rtl822x_zte_config_init(struct phy_device *phydev, bool gen1)
+ {
++	bool is_zte = of_machine_is_compatible("zte,zx279132") ||
++		      of_machine_is_compatible("zte,zx279133");
+ 	int old_opt = -EINVAL;
+ 	int ret;
+ 
+-	if (of_machine_is_compatible("zte,zx279132") ||
+-	    of_machine_is_compatible("zte,zx279133"))
++	/*
++	 * phy_attach_direct() calls phy_init_hw() before phy_resume(). After a
++	 * link down (genphy_c45_pma_suspend), PMAPMD MDIO_CTRL1_LPOWER is still
++	 * set here, which drops SerDes tuning writes (0x6a04/0x6f10/0x6f11)
++	 * and keeps 30.0x7580 in 0x941f. Wake the C45 PMA before programming
++	 * SerDes registers so tuning sticks and phy_resume() becomes a no-op.
++	 */
++	if (is_zte) {
++		if (phydev->is_c45) {
++			int ctrl1 = phy_read_mmd(phydev, MDIO_MMD_PMAPMD,
++						 MDIO_CTRL1);
++
++			if (ctrl1 < 0)
++				return ctrl1;
++			if (ctrl1 & MDIO_CTRL1_LPOWER) {
++				ret = genphy_c45_pma_resume(phydev);
++				if (ret < 0)
++					return ret;
++				msleep(20);
++			}
++		}
+ 		old_opt = phy_read_mmd(phydev, MDIO_MMD_VEND1,
+ 				       RTL822X_VND1_SERDES_OPTION);
++	}
+ 
+-	ret = rtl822x_set_serdes_option_mode(phydev, false);
++	ret = rtl822x_set_serdes_option_mode(phydev, gen1);
+ 	if (ret < 0)
+ 		return ret;
+ 
+ 	/*
+ 	 * On ZTE ZX279132/ZX279133 cold boot (and boards without a dedicated
+-	 * PHY reset GPIO such as G7615/G7615V2), RTL8221B/RTL8226B host-side
+-	 * SerDes stays silent or stuck in HiSGMII until 30.0x75b5[3:0] == 8
+-	 * is latched via the OEM PHY_HOLD (31.0xa400 BIT(14)) handshake.
++	 * PHY reset GPIO such as G7615/G7615V2), RTL8226/RTL8226B/RTL8221B
++	 * host-side SerDes stays silent or stuck in HiSGMII until
++	 * 30.0x75b5[3:0] == 8 is latched via OEM PHY_HOLD (31.0xa400 BIT(14)).
+ 	 * Preserve the SerDes option mode chosen above so 2500BASE-X-only
+ 	 * rate-adapter boards (e.g. G7615AV5 behind ZX279201A) stay intact.
+ 	 */
+-	if ((of_machine_is_compatible("zte,zx279132") ||
+-	     of_machine_is_compatible("zte,zx279133")) &&
++	if (is_zte &&
+ 	    (test_bit(PHY_INTERFACE_MODE_2500BASEX, phydev->possible_interfaces) ||
+ 	     test_bit(PHY_INTERFACE_MODE_SGMII, phydev->possible_interfaces))) {
+ 		int new_opt = phy_read_mmd(phydev, MDIO_MMD_VEND1,
+@@ -2453,11 +2482,35 @@
+ 		ret = rtl822xb_zte_arm_serdes(phydev, mode, opt_changed);
+ 		if (ret < 0)
+ 			return ret;
++
++		if (phydev->interface == PHY_INTERFACE_MODE_2500BASEX ||
++		    phydev->interface == PHY_INTERFACE_MODE_SGMII) {
++			/*
++			 * Disable SerDes in-band AN (SDS 0x02=0x71d0) right
++			 * after waking LPOWER so both initial 2500BASE-X
++			 * bring-up and same-mode SGMII ifdown/ifup match
++			 * XPCS's out-of-band (BMCR_ANENABLE=0) polarity.
++			 */
++			ret = rtl822x_config_inband(phydev,
++						    LINK_INBAND_DISABLE);
++			if (ret < 0)
++				return ret;
++		}
+ 	}
+ 
+ 	return 0;
+ }
+ 
++static int rtl822x_config_init(struct phy_device *phydev)
++{
++	return rtl822x_zte_config_init(phydev, true);
++}
++
++static int rtl822xb_config_init(struct phy_device *phydev)
++{
++	return rtl822x_zte_config_init(phydev, false);
++}
++
+ static int rtl822x_config_inband(struct phy_device *phydev, unsigned int modes)
+ {
+ 	return rtl822x_serdes_write(phydev, RTL822X_VND1_SERDES_ADDR_AUTONEG,
+@@ -4486,6 +4539,7 @@
+ 		.config_init	= rtl822x_config_init,
+ 		.inband_caps	= rtl822x_inband_caps,
+ 		.config_inband	= rtl822x_config_inband,
++		.get_rate_matching = rtl822xb_get_rate_matching,
+ 		.read_status	= rtl822xb_c45_read_status,
+ 		.suspend	= genphy_c45_pma_suspend,
+ 		.resume		= rtlgen_c45_resume,
+@@ -4494,7 +4548,6 @@
+ 	}, {
+ 		.match_phy_device = rtl8221b_cg_c22_match_phy_device,
+ 		.name		= "RTL8226B-CG_RTL8221B-CG 2.5Gbps PHY (C22)",
+-		.soft_reset	= genphy_soft_reset,
+ 		.get_features	= rtl822x_get_features,
+ 		.config_aneg	= rtl822x_config_aneg,
+ 		.config_init	= rtl822xb_config_init,
+--- a/drivers/net/ethernet/zte/zx279133-mac.c
++++ b/drivers/net/ethernet/zte/zx279133-mac.c
+@@ -80,6 +80,7 @@
+  */
+ #define ZX279133_XPCS_VR_MII_DIG_CTRL1	0x8000
+ #define ZX279133_XPCS_VR_MII_AN_CTRL	0x8001
++#define ZX279133_XPCS_VR_MII_AN_INTR_STS 0x8002
+ #define ZX279133_XPCS_VR_MII_LINK_TIMER	0x800a
+ #define ZX279133_XPCS_VR_XS_PCS_DIG_CTRL1 0x8000
+ #define ZX279133_XPCS_VR_XS_PCS_XAUI_CTRL 0x8004
+@@ -325,6 +326,7 @@
+ 
+ static int zx279133_xpcs_2500basex_quirk(struct zx279133_eth *eth)
+ {
++	int val;
+ 	int ret;
+ 
+ 	ret = zx279133_xpcs_init(eth);
+@@ -332,6 +334,33 @@
+ 		return ret;
+ 
+ 	/*
++	 * Vendor xpcs_prepare_for_switch_mode() -> xpcs_exit_sgmii_mode():
++	 * clear any previous SGMII or xpcs_config_2500basex() 2G5_EN state
++	 * before programming PCS type 0xe and pulsing PMA low power.
++	 */
++	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2, MII_BMCR,
++				   BMCR_ANENABLE, 0);
++	if (ret)
++		return ret;
++	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2,
++				   ZX279133_XPCS_VR_MII_AN_CTRL,
++				   ZX279133_XPCS_AN_INTR_EN |
++				   ZX279133_XPCS_SGMII_LINK_STS, 0);
++	if (ret)
++		return ret;
++	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2,
++				   ZX279133_XPCS_VR_MII_DIG_CTRL1,
++				   ZX279133_XPCS_MAC_AUTO_SW |
++				   ZX279133_XPCS_2G5_EN, 0);
++	if (ret)
++		return ret;
++	ret = zx279133_xpcs_modify(eth, MDIO_MMD_PCS,
++				   ZX279133_XPCS_VR_XS_PCS_DIG_CTRL1,
++				   ZX279133_XPCS_2G5_EN, 0);
++	if (ret)
++		return ret;
++
++	/*
+ 	 * Vendor xpcs_2p5gbase_x_conf(): program PCS type 0xe and pulse
+ 	 * PMA low power. The fixed VEND2 image is the live vendor-Linux
+ 	 * 2.5G state after the mode-3-to-mode-4 transition.
+@@ -345,7 +374,7 @@
+ 		return ret;
+ 	ret = zx279133_xpcs_modify(eth, MDIO_MMD_PMAPMD, MII_BMCR,
+ 				   ZX279133_XPCS_LOW_POWER,
+-				  ZX279133_XPCS_LOW_POWER);
++				   ZX279133_XPCS_LOW_POWER);
+ 	if (ret)
+ 		return ret;
+ 	usleep_range(859, 959);
+@@ -354,26 +383,35 @@
+ 	if (ret)
+ 		return ret;
+ 
++	read_poll_timeout(zx279133_xpcs_read, val,
++			  val < 0 ||
++			  FIELD_GET(ZX279133_XPCS_PSEQ_MASK, val) ==
++			  ZX279133_XPCS_PSEQ_IDLE,
++			  859, 20000, false, eth, MDIO_MMD_PCS,
++			  ZX279133_XPCS_VR_XS_PCS_DIG_STS);
++	if (val < 0)
++		return val;
++
+ 	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2, MII_BMCR,
+ 				   BMCR_ANENABLE | BMCR_SPEED1000 | BMCR_SPEED100 |
+-				  BMCR_FULLDPLX,
+-				  BMCR_SPEED1000 | BMCR_FULLDPLX);
++				   BMCR_FULLDPLX,
++				   BMCR_SPEED1000 | BMCR_FULLDPLX);
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2,
+ 				   ZX279133_XPCS_VR_MII_DIG_CTRL1,
+-				  ZX279133_XPCS_MAC_AUTO_SW |
+-				  ZX279133_XPCS_2G5_EN | BIT(13), BIT(13));
++				   ZX279133_XPCS_MAC_AUTO_SW |
++				   ZX279133_XPCS_2G5_EN | BIT(13), BIT(13));
+ 	if (ret)
+ 		return ret;
+ 
+ 	return zx279133_xpcs_modify(eth, MDIO_MMD_VEND2,
+-				      ZX279133_XPCS_VR_MII_AN_CTRL,
+-				      ZX279133_XPCS_AN_INTR_EN |
+-				      ZX279133_XPCS_SGMII_LINK_STS |
+-				      ZX279133_XPCS_PCS_MODE_MASK,
+-				      eth->is_zx279132 ? 0 :
+-				      FIELD_PREP(ZX279133_XPCS_PCS_MODE_MASK, 2));
++				    ZX279133_XPCS_VR_MII_AN_CTRL,
++				    ZX279133_XPCS_AN_INTR_EN |
++				    ZX279133_XPCS_SGMII_LINK_STS |
++				    ZX279133_XPCS_PCS_MODE_MASK,
++				    eth->is_zx279132 ? 0 :
++				    FIELD_PREP(ZX279133_XPCS_PCS_MODE_MASK, 2));
+ }
+ 
+ int zx279133_xpcs_set_bypass(struct zx279133_eth *eth, bool enabled)
+@@ -591,26 +629,31 @@
+ 	if (!eth->serdes)
+ 		return 0;
+ 
++	if (!eth->is_zx279132 &&
++	    (eth->primary_xmac_index != 0 || eth->zx201_tagging))
++		return 0;
++
++	/*
++	 * OEM sg351/np_133.ko:xmac_{sgmii,2pt5gbase_x}_conf() and
++	 * plat_132.ko:phy_rlt8226_check verify NPPT_GLB_LINK_STATUS (0x84
++	 * BIT(primary_xmac_index): BIT(0) on ZX279133 XMAC0, BIT(1) on
++	 * ZX279132 XMAC1). When no SerDes mode switch is pending and XPCS is
++	 * already linked, take the zero-bounce fast path; otherwise re-arm
++	 * Uni-SerDes to recover XPCS/SerDes RX/TX lock.
++	 */
++	if (!eth->serdes_rearm_needed) {
++		readl_poll_timeout(eth->base + 0x84, xmac_link,
++				   xmac_link & BIT(eth->primary_xmac_index),
++				   1000, 20000);
++		if (xmac_link & BIT(eth->primary_xmac_index))
++			return 0;
++	}
++
+ 	if (eth->is_zx279132) {
+ 		link_timeout_us = 1000000;
+ 	} else {
+-		/*
+-		 * OEM sg351/np_133.ko:xmac_{sgmii,2pt5gbase_x}_conf() always
+-		 * runs uni_serdes_init() after xpcs_*_mode_conf(), XMAC
+-		 * programming, and byPassEnableSet(1) + 2 ms delay. Under
+-		 * phylink, mac_prepare() powers on Uni SerDes BEFORE
+-		 * xpcs_pre_config() (xpcs_soft_reset) and mac_link_up()
+-		 * (xpcs_*_quirk), leaving XPCS0/Uni-SerDes RX out of sync on
+-		 * the first link-up after a SerDes interface switch (e.g.
+-		 * 2500BASE-X -> SGMII). Re-arm Uni SerDes here once after a
+-		 * mode switch to match the OEM silicon ordering.
+-		 */
+-		if (!eth->serdes_rearm_needed || eth->primary_xmac_index != 0 ||
+-		    eth->zx201_tagging)
+-			return 0;
+-
+ 		usleep_range(2000, 2500);
+-		link_timeout_us = 50000;
++		link_timeout_us = 200000;
+ 	}
+ 
+ 	if (eth->serdes_powered) {
+@@ -631,9 +674,23 @@
+ 	readl_poll_timeout(eth->base + 0x84, xmac_link,
+ 			   xmac_link & BIT(eth->primary_xmac_index),
+ 			   1000, link_timeout_us);
+-	dev_dbg(eth->dev, "%s XMAC%u %s post-uni link=%#x\n",
+-		eth->is_zx279132 ? "ZX279132" : "ZX279133",
+-		eth->primary_xmac_index, mode, xmac_link);
++	if (!(xmac_link & BIT(eth->primary_xmac_index))) {
++		dev_warn(eth->dev,
++			 "XMAC%u %s XPCS link down after Uni-SerDes rearm (0x84=%#x vend2 bmcr=%#x bmsr=%#x dig1=%#x an_ctrl=%#x an_sts=%#x)\n",
++			 eth->primary_xmac_index, mode, xmac_link,
++			 zx279133_xpcs_read(eth, MDIO_MMD_VEND2, MII_BMCR),
++			 zx279133_xpcs_read(eth, MDIO_MMD_VEND2, MII_BMSR),
++			 zx279133_xpcs_read(eth, MDIO_MMD_VEND2,
++					    ZX279133_XPCS_VR_MII_DIG_CTRL1),
++			 zx279133_xpcs_read(eth, MDIO_MMD_VEND2,
++					    ZX279133_XPCS_VR_MII_AN_CTRL),
++			 zx279133_xpcs_read(eth, MDIO_MMD_VEND2,
++					    ZX279133_XPCS_VR_MII_AN_INTR_STS));
++	} else {
++		dev_dbg(eth->dev, "%s XMAC%u %s post-uni link=%#x\n",
++			eth->is_zx279132 ? "ZX279132" : "ZX279133",
++			eth->primary_xmac_index, mode, xmac_link);
++	}
+ 	return 0;
+ }
+ 
+@@ -735,6 +792,15 @@
+ 	if (ret)
+ 		goto out_restore_gate;
+ 
++	/*
++	 * Program the PHY's actual SGMII in-band AN polarity before
++	 * post_uni_rearm() polls NPPT_GLB_LINK_STATUS (0x84), so in-band AN
++	 * PHYs (e.g. ZX279051) complete CL37 AN during rearm without timing out.
++	 */
++	ret = zx279133_xpcs_apply_sgmii_vend2(eth, speed, duplex, sgmii_an);
++	if (ret)
++		goto out_restore_gate;
++
+ 	zx279133_xmac_program(eth, speed_code, duplex);
+ 
+ 	ret = zx279133_xmac_post_uni_rearm(eth, "sgmii");
+@@ -804,6 +870,29 @@
+ 	zx279133_wan_port_schedule_sync(eth);
+ }
+ 
++static bool zx279133_phy_needs_sgmii_an(unsigned int mode,
++					struct phy_device *phy)
++{
++	if (phylink_autoneg_inband(mode))
++		return true;
++	if (!phy || !phy->drv)
++		return true;
++	/*
++	 * PHYs implementing config_inband() (e.g. GPY211C, RTL8221B/8226B)
++	 * disable SGMII in-band AN under MLO_AN_PHY.
++	 */
++	if (phy->drv->config_inband)
++		return false;
++	/*
++	 * Motorcomm YT8821 disables SerDes AN in yt8821_serdes_init() without
++	 * implementing config_inband(); keep XPCS AN disabled to match it.
++	 */
++	if ((phy->phy_id & 0xfffffff0U) == 0x4f51ea10U)
++		return false;
++	/* PHYs without config_inband() (e.g. ZX279051) keep SGMII AN enabled. */
++	return true;
++}
++
+ static void zx279133_mac_link_up(struct phylink_config *config,
+ 				 struct phy_device *phy, unsigned int mode,
+ 				phy_interface_t interface, int speed, int duplex,
+@@ -826,16 +915,9 @@
+ 			goto out_unlock;
+ 		}
+ 
+-		/*
+-		 * PHYs implementing config_inband() (e.g. GPY211C, RTL8221B)
+-		 * disable SGMII in-band AN under MLO_AN_PHY; match their
+-		 * polarity on XPCS while keeping AN enabled for PHYs without
+-		 * config_inband() (e.g. SR1010 ZX279051) or MLO_AN_INBAND.
+-		 */
+ 		ret = zx279133_xmac_sgmii_init(eth, speed, duplex,
+-					       phylink_autoneg_inband(mode) ||
+-					       !(phy && phy->drv &&
+-						 phy->drv->config_inband));
++					       zx279133_phy_needs_sgmii_an(mode,
++								   phy));
+ 		if (ret) {
+ 			dev_err(eth->dev,
+ 				"SGMII XMAC initialization failed: %d\n", ret);
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -678,7 +678,7 @@
+  */
+ #define ZX279133_XMAC_STAT_TX_OCTETS	0x2050
+ #define ZX279133_XMAC_STAT_TX_FRAMES	0x2070
+-#define ZX279133_XMAC_STAT_TX_GOOD	0x20b0
++#define ZX279133_XMAC_STAT_TX_GOOD	0x2230
+ #define ZX279133_XMAC_STAT_RX_FRAMES	0x2400
+ #define ZX279133_XMAC_STAT_RX_OCTETS	0x2420
+ 

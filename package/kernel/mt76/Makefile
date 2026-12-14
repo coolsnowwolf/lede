@@ -46,6 +46,7 @@ PKG_MAINTAINER:=Felix Fietkau <nbd@nbd.name>
 PKG_USE_NINJA:=0
 PKG_BUILD_PARALLEL:=1
 
+PKG_PREPARED_DEPENDS += CONFIG_TARGET_zte
 PKG_CONFIG_DEPENDS += \
 	CONFIG_PACKAGE_kmod-mt76-usb \
 	CONFIG_PACKAGE_kmod-mt76x02-common \
@@ -65,6 +66,11 @@ include $(INCLUDE_DIR)/cmake.mk
 
 CMAKE_SOURCE_DIR:=$(PKG_BUILD_DIR)/tools
 CMAKE_BINARY_DIR:=$(PKG_BUILD_DIR)/tools
+
+define Build/Patch
+	$(call Build/Patch/Default)
+	$(if $(CONFIG_TARGET_zte),$(call PatchDir,$(PKG_BUILD_DIR),$(CURDIR)/patches-zte,zte/))
+endef
 
 define KernelPackage/mt76-default
   SUBMENU:=Wireless Drivers
@@ -264,7 +270,7 @@ endef
 define KernelPackage/mt7915e
   $(KernelPackage/mt76-default)
   TITLE:=MediaTek MT7915e wireless driver
-  DEPENDS+=@PCI_SUPPORT +kmod-mt76-connac +kmod-hwmon-core +kmod-thermal +@DRIVER_11AX_SUPPORT +@KERNEL_RELAY
+  DEPENDS+=@PCI_SUPPORT +kmod-mt76-connac +kmod-hwmon-core +kmod-thermal +@DRIVER_11AX_SUPPORT +@KERNEL_RELAY +TARGET_zte:kmod-zte-npu
   FILES:= $(PKG_BUILD_DIR)/mt7915/mt7915e.ko
   AUTOLOAD:=$(call AutoProbe,mt7915e)
 endef
@@ -506,6 +512,10 @@ ifdef CONFIG_PACKAGE_kmod-mt7663u
 endif
 ifdef CONFIG_PACKAGE_kmod-mt7915e
   PKG_MAKE_FLAGS += CONFIG_MT7915E=m
+  ifdef CONFIG_TARGET_zte
+    PKG_MAKE_FLAGS += CONFIG_MT7915_ZTE_WOE=y
+    NOSTDINC_FLAGS += -DCONFIG_MT7915_ZTE_WOE
+  endif
   ifdef CONFIG_TARGET_mediatek_filogic
     PKG_MAKE_FLAGS += CONFIG_MT798X_WMAC=y
     NOSTDINC_FLAGS += -DCONFIG_MT798X_WMAC

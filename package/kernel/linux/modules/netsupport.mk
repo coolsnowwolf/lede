@@ -236,6 +236,7 @@ $(eval $(call KernelPackage,ipsec))
 IPSEC4-m = \
 	ipv4/ah4 \
 	ipv4/esp4 \
+	$(if $(CONFIG_TARGET_zte),ipv4/esp4_offload) \
 	ipv4/ipcomp \
 	ipv4/xfrm4_tunnel
 
@@ -248,7 +249,7 @@ define KernelPackage/ipsec4
 	CONFIG_INET_ESP \
 	CONFIG_INET_IPCOMP \
 	CONFIG_INET_XFRM_TUNNEL \
-	CONFIG_INET_ESP_OFFLOAD=n
+	CONFIG_INET_ESP_OFFLOAD=$(if $(CONFIG_TARGET_zte),m,n)
   FILES:=$(foreach mod,$(IPSEC4-m),$(LINUX_DIR)/net/$(mod).ko)
   AUTOLOAD:=$(call AutoLoad,32,$(notdir $(IPSEC4-m)))
 endef
@@ -268,6 +269,7 @@ $(eval $(call KernelPackage,ipsec4))
 IPSEC6-m = \
 	ipv6/ah6 \
 	ipv6/esp6 \
+	$(if $(CONFIG_TARGET_zte),ipv6/esp6_offload) \
 	ipv6/ipcomp6 \
 	ipv6/xfrm6_tunnel
 
@@ -280,7 +282,7 @@ define KernelPackage/ipsec6
 	CONFIG_INET6_ESP \
 	CONFIG_INET6_IPCOMP \
 	CONFIG_INET6_XFRM_TUNNEL \
-	CONFIG_INET6_ESP_OFFLOAD=n
+	CONFIG_INET6_ESP_OFFLOAD=$(if $(CONFIG_TARGET_zte),m,n)
   FILES:=$(foreach mod,$(IPSEC6-m),$(LINUX_DIR)/net/$(mod).ko)
   AUTOLOAD:=$(call AutoLoad,32,$(notdir $(IPSEC6-m)))
 endef
@@ -508,9 +510,17 @@ $(eval $(call KernelPackage,gre6))
 define KernelPackage/tun
   SUBMENU:=$(NETWORK_SUPPORT_MENU)
   TITLE:=Universal TUN/TAP driver
+  DEPENDS:=+TARGET_zte:kmod-npu-tun
   KCONFIG:=CONFIG_TUN
   FILES:=$(LINUX_DIR)/drivers/net/tun.ko
   AUTOLOAD:=$(call AutoLoad,30,tun)
+endef
+
+# On ZTE, kmod-npu-tun owns the patched tun.ko and its autoload entry.
+define KernelPackage/tun/zte
+  KCONFIG:=
+  FILES:=
+  AUTOLOAD:=
 endef
 
 define KernelPackage/tun/description

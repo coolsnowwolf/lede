@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Canonical ZX279132 Reference Device Tree for ZTE ZXHN G7615 V1
+ * (CU/CT/CMCC & CMCC FTTR HX5-FM1Pro, project-132SG)
+ *
+ * Verified against Syzygy M6.16-OPEN U-Boot (prod-single-104), OEM CU
+ * (V2.0.5P1N11, vid=57) + CT (V2.0.0P1N55, vid=91/141) SPI-NAND backups, and
+ * CMCC G7615 / FTTR HX5-FM1Pro (vid=155) board GPIO & pinmux tables:
+ *  - SoC:      ZTE ZXIC ZX279132 (28nm 4x Cortex-A53 @ 250..1100 MHz, pvt@600100)
+ *  - Memory:   512 MiB DDR @ 0x80000000:
+ *                * 0x8f800000..0x8fa00000  ipsec_reserved     2 MiB (BTTL SEC)
+ *                * 0x91000000..0x93000000  se_ddr_reserved   32 MiB (unified PON NPU SE-DDR)
+ *                * 0x93000000..0x95000000  woe_ddr_reserved  32 MiB (Wi-Fi WOE offload)
+ *                * 0x9ef80000..0xa0000000  secmon_reserved 16.5 MiB (EL3 patch=9ef80000)
+ *  - Flash:    256 MiB SPI-NAND on &spifc @ 104 MHz (Syzygy prod-single-104 layout:
+ *              0x00000000..0x00d00000 13 MiB factory-locked RO calibration region
+ *              [u-boot 3M + others 2M + parameter tags 2M + wlan 2M + wlan_ext 4M],
+ *              12 MiB FIT kernel @ 0x00d00000 + 1 MiB RO bootmeta @ 0x01900000 +
+ *              104 MiB single-volume rootfs UBI @ 0x01a00000 +
+ *              125 MiB dedicated rootfs_data overlay UBI @ 0x08200000 +
+ *              1 MiB RO bbt_reserved @ 0x0ff00000).
+ *              NOTE: pins 52..57 (p3-9..p3-14, gpio3.4..9) carry &spifc SPI-NAND
+ *              CLK/CS/SIO0..3 and are marked valid=0 in OEM SPI-NAND GpioInfoTbl;
+ *              never bind parallel-NAND template GPIOs 52..54 on G7615.
+ *  - Wi-Fi:    MediaTek MT7976CN + MT7916AN AX3000 DBDC on dual-HIF PCIe0 (Gen1,
+ *              14c3:790a) + PCIe1 (Gen2, 14c3:7906) with 0-CPU WOE hardware offload
+ *  - Ethernet: 1x 2.5GbE Realtek RTL8221B (C45 @ MDIO0 PHY 1 -> XMAC1/XPCS1/Uni-SerDes Lane 1 -> lan1;
+ *              hardware reset on gpio2.4 is released high by U-Boot and intentionally
+ *              not pulsed on ifup to avoid 3..4 s link renegotiation)
+ *              3x 1GbE   Internal GE PHYs 0xb..0xd (@ MDIO0 -> SMAC1..3 -> lan2..lan4)
+ *  - Optical:  Multi-protocol (XG-PON / GPON / XGS-PON / 1G-EPON / 10G-EPON) &
+ *              multi-BOSA adaptive optical interface on hardware &i2c0 (p4-14/p4-15;
+ *              &i2c1 on p0-9/p0-10 is permanently locked for A53 Vcore Buck PWM),
+ *              txp-gpios = gpio2.2 (active-low), opsd-gpios = gpio2.1 (active-high),
+ *              pon_ben = p2-3
+ *  - USB:      Dual non-coherent USB 3.0 xHCI (&usb2 @ 0x15008000 + &usb3 @ 0x15010000)
+ *  - Front UI: 12x active-low GPIO LEDs + 3x active-low GPIO keys (reset/wps/wlan)
+ */
+/dts-v1/;
+
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+#include "zx279132-xgpon-onu.dtsi"
+
+/ {
+	model = "ZTE ZXHN G7615";
+	compatible = "zte,g7615", "zte,g7615-cu", "zte,g7615-ct",
+		     "zte,g7615-cmcc", "zte,hx5-fm1pro", "zte,zx279132";
+
+	aliases {
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
+
+	reserved-memory {
+		/*
+		 * Keep se_ddr_reserved uniformly at 0x91000000 (inherited from
+		 * zx279132-xgpon-onu.dtsi) across all PON models, and carve out
+		 * 32 MiB at 0x93000000 for Wi-Fi WOE offload (woe@19200000).
+		 */
+		woe_ddr_reserved: buffer@93000000 {
+			reg = <0x0 0x93000000 0x0 0x02000000>;
+			no-map;
+		};
+	};
+
+	soc {
+		/*
+		 * Fallback hardware metadata for zte-pon-tools (CU vid=57 / CT vid=91,141).
+		 * Keep vendor-neutral (no hardcoded optical_info_vendor) so BOSA
+		 * auto-detection in zte-pon-calibrate / zte-ponctl remains authoritative.
+		 */
+		bdinfo@0 {
+			compatible = "zxic,zx279133-board", "zxic,zx-board";
+			board_info_id = <0x39>;
+			board_info_name = "G7615", "V1.3";
+			outerphy_desc_name = "", "phy_RTL8226", "";
+		};
+	};
+
+	/*
+	 * All 12 front-panel active-low LEDs verified from OEM vid=57/91/141 GPIO
+	 * descriptors (1:1 linear mapping on 16+16+16+16+8 gpio0..gpio4). Keep
+	 * unhyphenated "lan1".."lan4" and "power"/"pon"/"los"/"net" function names
+	 * so 01_leds and zte-pond bind them automatically.
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led_power: led-power {
+			gpios = <&gpio3 2 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "power";
+			default-state = "on";
+		};
+
+		led-pon {
+			gpios = <&gpio1 13 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "pon";
+		};
+
+		led-los {
+			gpios = <&gpio1 14 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_RED>;
+			function = "los";
+		};
+
+		led-net {
+			gpios = <&gpio1 7 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "net";
+		};
+
+		led-lan1 {
+			gpios = <&gpio2 5 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan1";
+		};
+
+		led-lan2 {
+			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan2";
+		};
+
+		led-lan3 {
+			gpios = <&gpio4 6 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan3";
+		};
+
+		led-lan4 {
+			gpios = <&gpio4 7 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan4";
+		};
+
+		led-usb {
+			gpios = <&gpio4 1 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_USB;
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb2_port1>, <&usb3_port1>;
+		};
+
+		led-wlan {
+			gpios = <&gpio2 15 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WLAN;
+			linux,default-trigger = "phy0tpt";
+		};
+
+		led-wps {
+			gpios = <&gpio2 6 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WPS;
+		};
+
+		led-phone {
+			gpios = <&gpio0 13 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "phone";
+		};
+	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		reset {
+			label = "reset";
+			linux,code = <KEY_RESTART>;
+			gpios = <&gpio1 10 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+
+		wps {
+			label = "wps";
+			linux,code = <KEY_WPS_BUTTON>;
+			gpios = <&gpio1 4 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+
+		wlan {
+			label = "wlan";
+			linux,code = <KEY_RFKILL>;
+			gpios = <&gpio0 1 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+	};
+};
+
+&i2c0 {
+	status = "okay";
+};
+
+&usb2 {
+	status = "okay";
+};
+
+&mdio0 {
+	rtl8221b: ethernet-phy@1 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <0x1>;
+	};
+};
+
+&mdio1 {
+	status = "disabled";
+};
+
+&nppt {
+	label = "lan1";
+	phy-handle = <&rtl8221b>;
+};
+
+&direct_ge_ports {
+	port@1 {
+		label = "lan2";
+	};
+
+	port@2 {
+		label = "lan3";
+	};
+
+	port@3 {
+		label = "lan4";
+	};
+};
+
+&pon_port {
+	txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+	opsd-gpios = <&gpio2 1 GPIO_ACTIVE_HIGH>;
+};
+
+&spifc {
+	spi-max-frequency = <104000000>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <104000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+
+		/*
+		 * Syzygy (U-Boot 2025.01-m6.16, M6.16-OPEN) prod-single-104 layout:
+		 *  - 0x00000000..0x00d00000 (13 MiB RO): factory-locked bootloader
+		 *    and CU/CT/CMCC/HX5-FM1Pro calibration partitions:
+		 *      * CU (vid=57) & CMCC / HX5-FM1Pro (vid=155):
+		 *          paramtag+bob in "parameter tags" (0x500000),
+		 *          MT7916 caldata in "wlan" (0x700000)
+		 *      * CT (vid=91/141):
+		 *          paramtag+bob in "wlan" (0x700000),
+		 *          MT7916 caldata+paramtag in "wlan_ext" (0x900000)
+		 *  - 0x00d00000..0x01900000 (12 MiB): 64-bit FIT kernel (conf@132SG)
+		 *  - 0x01900000..0x01a00000 (1 MiB RO): Syzygy bootmeta status block
+		 *  - 0x01a00000..0x08200000 (104 MiB): single-volume ubi0:rootfs SquashFS
+		 *  - 0x08200000..0x0ff00000 (125 MiB): dedicated ubi1:rootfs_data UBIFS
+		 *  - 0x0ff00000..0x10000000 (1 MiB RO): SPI-NAND BBT reserve
+		 */
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "u-boot";
+				reg = <0x00000000 0x00300000>;
+				read-only;
+			};
+
+			partition@300000 {
+				label = "others";
+				reg = <0x00300000 0x00200000>;
+				read-only;
+			};
+
+			partition@500000 {
+				label = "parameter tags";
+				reg = <0x00500000 0x00200000>;
+				read-only;
+			};
+
+			partition@700000 {
+				label = "wlan";
+				reg = <0x00700000 0x00200000>;
+				read-only;
+			};
+
+			partition@900000 {
+				label = "wlan_ext";
+				reg = <0x00900000 0x00400000>;
+				read-only;
+			};
+
+			partition@d00000 {
+				label = "kernel";
+				reg = <0x00d00000 0x00c00000>;
+			};
+
+			partition@1900000 {
+				label = "bootmeta";
+				reg = <0x01900000 0x00100000>;
+				read-only;
+			};
+
+			partition@1a00000 {
+				compatible = "linux,ubi";
+				label = "rootfs";
+				reg = <0x01a00000 0x06800000>;
+			};
+
+			partition@8200000 {
+				label = "rootfs_data";
+				reg = <0x08200000 0x07d00000>;
+			};
+
+			partition@ff00000 {
+				label = "bbt_reserved";
+				reg = <0x0ff00000 0x00100000>;
+				read-only;
+			};
+		};
+	};
+};
+
+&msi0 {
+	status = "okay";
+};
+
+&pcie0 {
+	status = "okay";
+};
+
+&msi1 {
+	status = "okay";
+};
+
+&pcie1 {
+	status = "okay";
+};
+
+&msi2 {
+	status = "disabled";
+};
+
+&pcie2 {
+	status = "disabled";
+};
+
+&woe {
+	memory-region = <&woe_ddr_reserved>;
+	status = "okay";
+};

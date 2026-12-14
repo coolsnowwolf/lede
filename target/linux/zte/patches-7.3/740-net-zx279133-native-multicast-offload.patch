@@ -1,0 +1,1899 @@
+From: ZWRT <dev@openwrt.org>
+Subject: [PATCH] net: zte: zx279133: add native L2 bridge multicast NPU offload (SDT 0x0a/0x0b + SDT 0x03 + DUP[0] + SDT 0x0d)
+
+Enable zero-microcode-change hardware L2 bridge multicast forwarding and
+multi-port replication on ZX279133 and ZX279132 using the native two-stage
+pipeline (SDT 0x0a/0x0b -> SDT 0x03 + DUP[0] -> SDT 0x0d VLAN edit), plus
+generalized ZCAM key allocation (<= 48B) and zcam_lock serialization.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/ethernet/zte/zx279133-mcast.h
++++ b/drivers/net/ethernet/zte/zx279133-mcast.h
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ZX279133_MCAST_H
++#define _ZX279133_MCAST_H
++
++#include <linux/types.h>
++
++struct device;
++struct net_device;
++struct seq_file;
++struct zx279133_eth;
++struct zte_nppt;
++struct zx279133_mcast_manager;
++
++#define ZX279133_MCAST_MAX_GROUPS	64U
++#define ZX279133_MCAST_MAX_PORTS	16U
++#define ZX279133_MCAST_GROUP_BASE	1024U
++#define ZX279133_MCAST_GROUP_STRIDE	ZX279133_MCAST_MAX_PORTS
++
++struct zx279133_mcast_manager *
++zx279133_mcast_create(struct zte_nppt *np, struct device *dev);
++int zx279133_mcast_start(struct zx279133_mcast_manager *mcast);
++void zx279133_mcast_quiesce(struct zx279133_mcast_manager *mcast);
++void zx279133_mcast_destroy(struct zx279133_mcast_manager *mcast);
++void zx279133_mcast_schedule_sync(struct zx279133_mcast_manager *mcast);
++int zx279133_mcast_reap_locked(struct zx279133_mcast_manager *mcast, bool ready);
++void zx279133_mcast_show(struct zx279133_mcast_manager *mcast, struct seq_file *s);
++void zx279133_nppt_mcast_show(struct zx279133_eth *eth, struct seq_file *s);
++struct zx279133_eth *zx279133_nppt_eth(struct zte_nppt *np);
++
++int zx279133_np_mcast_group_write(struct zx279133_eth *eth,
++				  u16 group_id_start,
++				  const u32 *ports, u8 port_count);
++int zx279133_np_mcast_group_clear(struct zx279133_eth *eth,
++				  u16 group_id_start);
++int zx279133_mcast_classify_netdev(struct zx279133_eth *eth,
++				   struct net_device *dev,
++				   u8 *hw_port, bool *is_wan,
++				   bool *is_pon,
++				   struct net_device **base_dev);
++
++#endif /* _ZX279133_MCAST_H */
+--- a/drivers/net/ethernet/zte/zx279133-mcast.c
++++ b/drivers/net/ethernet/zte/zx279133-mcast.c
+@@ -0,0 +1,1301 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * ZX279133 / ZX279132 native L2 bridge multicast NPU hardware offload (Route 2A).
++ *
++ * Uses the silicon's native two-stage multicast pipeline with zero PPU microcode
++ * modifications:
++ *   Stage 1: SDT 0x0a (IPv4, 256b) / SDT 0x0b (IPv6, 512b) multi-hash lookup
++ *            keyed by (outer_vid, sip, dip), returning (port_count, group_id_start)
++ *            into SDT 0x03 (SDT_NO_GROUPID) + DUP[0] (PC 1802) replication.
++ *   Stage 2: SDT 0x0d (SDT_NO_ACL, 512b) keyed by (out_port, in_vid), applying
++ *            per-port VLAN translation (keep / strip outer op=5 / replace op=3 /
++ *            push op=1) before L0843 wired/DSA hardware egress.
++ *
++ * Safety invariants:
++ *   - WAN/PON-ingress -> wired LAN-egress L2 bridges only (PRO[lan, 0x4b] stays
++ *     CPU-trapped: split-horizon guaranteed, zero impact on LAN mDNS/SSDP/SR1010
++ *     vport 59..62 unhit action).
++ *   - Control / link-local groups, local host joins (host_joined or dev->mc for
++ *     zte-iptv-msd / udpxy), IGMPv3/MLDv2 source-filtered groups, bridges with
++ *     downstream multicast routers, bridges with igmp_snooping=0, and groups
++ *     with non-wired or ZX279201 companion (56/57) ports cleanly miss SDT 0x0a/0x0b
++ *     and fall back to the Linux bridge on CPU.
++ */
++
++#include <linux/delay.h>
++#include <linux/etherdevice.h>
++#include <linux/if_bridge.h>
++#include <linux/if_vlan.h>
++#include <linux/in.h>
++#include <linux/in6.h>
++#include <linux/inetdevice.h>
++#include <linux/moduleparam.h>
++#include <linux/mutex.h>
++#include <linux/netdevice.h>
++#include <linux/rtnetlink.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/sort.h>
++#include <linux/unaligned.h>
++#include <linux/workqueue.h>
++#include <linux/zte_nppt_offload.h>
++#include <net/addrconf.h>
++#include <net/ip.h>
++#include <net/ipv6.h>
++#include <net/switchdev.h>
++
++#include "zx279133.h"
++#include "zx279133-mcast.h"
++
++#define ZX279133_MCAST_MAX_ACLS		128U
++#define ZX279133_MCAST_SYNC_DELAY_MS	25U
++#define ZX279133_MCAST_AUDIT_DELAY_MS	2000U
++
++/* Width-2 (256b) table IDs 2/3 for IPv4 (*,G)/(S,G); Width-3 (512b) 1/2/3 for IPv6 & ACL */
++#define ZX279133_MCAST_TID_V4_STAR	2U
++#define ZX279133_MCAST_TID_V4_SG	3U
++#define ZX279133_MCAST_TID_V6_STAR	1U
++#define ZX279133_MCAST_TID_V6_SG	2U
++#define ZX279133_MCAST_TID_ACL		3U
++
++struct zx279133_mcast_key {
++	bool is_ipv6;
++	bool is_sg;
++	u16 in_vid;
++	union {
++		__be32 ip4;
++		struct in6_addr ip6;
++	} dst;
++	union {
++		__be32 ip4;
++		struct in6_addr ip6;
++	} src;
++};
++
++struct zx279133_mcast_target {
++	u8 hw_port;
++	u16 out_vid;
++};
++
++struct zx279133_mcast_desired {
++	struct zx279133_mcast_key key;
++	u8 port_count;
++	struct zx279133_mcast_target targets[ZX279133_MCAST_MAX_PORTS];
++};
++
++struct zx279133_mcast_acl_entry {
++	bool active;
++	u8 out_port;
++	u16 in_vid;
++	u16 out_vid;
++	u32 refcnt;
++	u8 zblock;
++	u8 zcell;
++	u8 zaddr;
++};
++
++struct zx279133_mcast_hw_group {
++	bool active;
++	struct zx279133_mcast_key key;
++	u8 port_count;
++	struct zx279133_mcast_target targets[ZX279133_MCAST_MAX_PORTS];
++	u8 bank;
++	u16 group_id_start;
++	u8 zblock;
++	u8 zcell;
++	u8 zaddr;
++};
++
++struct zx279133_mcast_manager {
++	struct zte_nppt *np;
++	struct device *dev;
++	struct mutex lock;
++	struct delayed_work sync_work;
++	struct notifier_block switchdev_nb;
++	struct notifier_block netdev_nb;
++	bool registered;
++	bool stopping;
++
++	struct zx279133_mcast_acl_entry acls[ZX279133_MCAST_MAX_ACLS];
++	struct zx279133_mcast_hw_group groups[ZX279133_MCAST_MAX_GROUPS];
++
++	u32 active_groups;
++	u32 active_acls;
++	u64 sync_runs;
++	u64 installs;
++	u64 updates;
++	u64 removals;
++	u64 skipped_ctrl;
++	u64 skipped_host;
++	u64 skipped_topo;
++	u64 hw_errors;
++};
++
++static bool mcast_offload = true;
++static DEFINE_MUTEX(zx279133_mcast_global_lock);
++static struct zx279133_mcast_manager *zx279133_mcast_global;
++
++static int zx279133_mcast_param_set(const char *val, const struct kernel_param *kp)
++{
++	int ret = param_set_bool(val, kp);
++
++	if (!ret) {
++		mutex_lock(&zx279133_mcast_global_lock);
++		if (zx279133_mcast_global)
++			zx279133_mcast_schedule_sync(zx279133_mcast_global);
++		mutex_unlock(&zx279133_mcast_global_lock);
++	}
++	return ret;
++}
++
++static const struct kernel_param_ops zx279133_mcast_param_ops = {
++	.set = zx279133_mcast_param_set,
++	.get = param_get_bool,
++};
++module_param_cb(mcast_offload, &zx279133_mcast_param_ops, &mcast_offload, 0644);
++MODULE_PARM_DESC(mcast_offload,
++		 "Enable ZX279133/ZX279132 native L2 bridge multicast NPU offload (default: 1)");
++
++static bool zx279133_mcast_key_equal(const struct zx279133_mcast_key *a,
++				     const struct zx279133_mcast_key *b)
++{
++	if (a->is_ipv6 != b->is_ipv6 || a->is_sg != b->is_sg ||
++	    a->in_vid != b->in_vid)
++		return false;
++	if (!a->is_ipv6)
++		return a->dst.ip4 == b->dst.ip4 &&
++		       (!a->is_sg || a->src.ip4 == b->src.ip4);
++	return ipv6_addr_equal(&a->dst.ip6, &b->dst.ip6) &&
++	       (!a->is_sg || ipv6_addr_equal(&a->src.ip6, &b->src.ip6));
++}
++
++static int zx279133_mcast_target_cmp(const void *pa, const void *pb)
++{
++	const struct zx279133_mcast_target *a = pa;
++	const struct zx279133_mcast_target *b = pb;
++
++	if (a->hw_port != b->hw_port)
++		return (int)a->hw_port - (int)b->hw_port;
++	return (int)a->out_vid - (int)b->out_vid;
++}
++
++static bool zx279133_mcast_targets_equal(const struct zx279133_mcast_hw_group *g,
++					 const struct zx279133_mcast_desired *d)
++{
++	if (g->port_count != d->port_count)
++		return false;
++	return memcmp(g->targets, d->targets,
++		      g->port_count * sizeof(g->targets[0])) == 0;
++}
++
++static bool zx279133_mcast_v4_allowed(__be32 dip)
++{
++	if (!ipv4_is_multicast(dip))
++		return false;
++	/* Reject 224.0.0.0/24 (IGMP/OSPF/VRRP/mDNS) and 239.255.255.250 (SSDP) */
++	if (ipv4_is_local_multicast(dip) || dip == htonl(0xeffffffaU))
++		return false;
++	return true;
++}
++
++static bool zx279133_mcast_v6_allowed(const struct in6_addr *dip)
++{
++	u8 scope;
++
++	if (!ipv6_addr_is_multicast(dip))
++		return false;
++	scope = dip->s6_addr[1] & 0x0fU;
++	/* Reject interface-local (ff01::) and link-local (ff02:: MLD/NDP/mDNS) */
++	if (scope <= 0x02U)
++		return false;
++	/* Reject site-local SSDP (ff05::c) */
++	if (dip->s6_addr[0] == 0xffU && dip->s6_addr[1] == 0x05U &&
++	    dip->s6_addr[15] == 0x0cU &&
++	    !memchr_inv(&dip->s6_addr[2], 0, 13))
++		return false;
++	return true;
++}
++
++static bool zx279133_mcast_dev_has_mc(struct net_device *dev, const u8 *mc_mac)
++{
++	struct netdev_hw_addr *ha;
++	bool found = false;
++
++	if (!dev)
++		return false;
++	netif_addr_lock_bh(dev);
++	netdev_for_each_mc_addr(ha, dev) {
++		if (ether_addr_equal(ha->addr, mc_mac)) {
++			found = true;
++			break;
++		}
++	}
++	netif_addr_unlock_bh(dev);
++	return found;
++}
++
++static u16 zx279133_mcast_pon_wire_vid(struct net_device *dev, u16 host_vid,
++				       bool *is_mcast_only)
++{
++	int (*info_hook)(u16, u8, bool, struct zte_pon_l2br_port_info *);
++	struct zte_pon_l2br_port_info pinfo = {};
++	u8 pcp = 0;
++	int hret;
++
++	if (is_mcast_only)
++		*is_mcast_only = false;
++	if (is_vlan_dev(dev))
++		pcp = (vlan_dev_get_egress_qos_mask(dev, 0) &
++		       VLAN_PRIO_MASK) >> VLAN_PRIO_SHIFT;
++	info_hook = READ_ONCE(zx279133_pon_l2br_info_hook);
++	if (!info_hook)
++		return host_vid;
++	hret = info_hook(host_vid, pcp, pcp != 0, &pinfo);
++	if (hret)
++		return host_vid;
++	if (is_mcast_only)
++		*is_mcast_only = pinfo.mcast_only;
++	if (pinfo.pon_untagged)
++		return 0;
++	if (pinfo.wire_vid >= 1 && pinfo.wire_vid < VLAN_VID_MASK)
++		return pinfo.wire_vid;
++	return host_vid;
++}
++
++/* ==================== Hardware ZCAM & SDT 0x0d ACL Builders ==================== */
++
++static int zx279133_mcast_acl_write_hw(struct zte_nppt *np,
++				       struct zx279133_mcast_acl_entry *acl,
++				       bool valid)
++{
++	u32 table[16] = {};
++	u8 *bytes = (u8 *)table;
++	u8 key32[32] = {};
++	u32 r40 = 0, r41 = 0;
++
++	if (!valid)
++		return zte_nppt_zcam_write(np, acl->zblock, acl->zcell,
++					   acl->zaddr, table, ARRAY_SIZE(table));
++
++	put_unaligned_le16(acl->in_vid & 0x0fffU, &key32[12]);
++	key32[29] = acl->out_port & 0x3fU;
++
++	if (acl->in_vid == acl->out_vid) {
++		r40 = 0U; /* opcode 0: transparent */
++	} else if (acl->in_vid != 0 && acl->out_vid == 0) {
++		r40 = 5U << 12; /* opcode 5: strip outer VLAN tag */
++	} else if (acl->in_vid != 0 && acl->out_vid != 0) {
++		r40 = BIT(20) | (3U << 12); /* opcode 3 + BIT(20): replace outer VID */
++		r41 = (0x8100U << 16) | (acl->out_vid & 0x0fffU);
++	} else {
++		r40 = 1U << 12; /* opcode 1: push outer VLAN tag */
++		r41 = (0x8100U << 16) | (acl->out_vid & 0x0fffU);
++	}
++
++	/* bytes[15..18]=r43(0=PERMIT), [19..22]=r42(0), [23..26]=r41, [27..30]=r40 */
++	put_unaligned_le32(r41, &bytes[23]);
++	put_unaligned_le32(r40, &bytes[27]);
++	memcpy(&bytes[31], key32, sizeof(key32));
++	bytes[63] = 0x80U | (3U << 5) | ZX279133_MCAST_TID_ACL; /* 0xe3 */
++
++	return zte_nppt_zcam_write(np, acl->zblock, acl->zcell,
++				   acl->zaddr, table, ARRAY_SIZE(table));
++}
++
++static struct zx279133_mcast_acl_entry *
++zx279133_mcast_acl_get_locked(struct zx279133_mcast_manager *mcast,
++			      u8 out_port, u16 in_vid, u16 out_vid)
++{
++	struct zx279133_mcast_acl_entry *free_slot = NULL;
++	u8 key32[32] = {};
++	u8 zb = 0, zc = 0, za = 0;
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < ZX279133_MCAST_MAX_ACLS; i++) {
++		struct zx279133_mcast_acl_entry *a = &mcast->acls[i];
++
++		if (!a->active) {
++			if (!free_slot)
++				free_slot = a;
++			continue;
++		}
++		if (a->out_port == out_port && a->in_vid == in_vid) {
++			if (a->out_vid != out_vid)
++				return ERR_PTR(-EEXIST);
++			a->refcnt++;
++			return a;
++		}
++	}
++	if (!free_slot)
++		return ERR_PTR(-ENOSPC);
++
++	put_unaligned_le16(in_vid & 0x0fffU, &key32[12]);
++	key32[29] = out_port & 0x3fU;
++
++	ret = zte_nppt_zcam_alloc_key(mcast->np, key32, sizeof(key32),
++				      ZX279133_MCAST_TID_ACL, &zb, &zc, &za);
++	if (ret)
++		return ERR_PTR(ret);
++
++	free_slot->out_port = out_port;
++	free_slot->in_vid = in_vid;
++	free_slot->out_vid = out_vid;
++	free_slot->zblock = zb;
++	free_slot->zcell = zc;
++	free_slot->zaddr = za;
++	free_slot->refcnt = 1;
++
++	ret = zx279133_mcast_acl_write_hw(mcast->np, free_slot, true);
++	if (ret) {
++		zte_nppt_zcam_release(mcast->np, zb, zc, za);
++		memset(free_slot, 0, sizeof(*free_slot));
++		mcast->hw_errors++;
++		return ERR_PTR(ret);
++	}
++	free_slot->active = true;
++	mcast->active_acls++;
++	return free_slot;
++}
++
++static void zx279133_mcast_acl_put_locked(struct zx279133_mcast_manager *mcast,
++					  u8 out_port, u16 in_vid, bool hw_ready)
++{
++	unsigned int i;
++
++	for (i = 0; i < ZX279133_MCAST_MAX_ACLS; i++) {
++		struct zx279133_mcast_acl_entry *a = &mcast->acls[i];
++
++		if (!a->active || a->out_port != out_port || a->in_vid != in_vid)
++			continue;
++		if (a->refcnt > 1) {
++			a->refcnt--;
++			return;
++		}
++		if (hw_ready)
++			(void)zx279133_mcast_acl_write_hw(mcast->np, a, false);
++		zte_nppt_zcam_release(mcast->np, a->zblock, a->zcell, a->zaddr);
++		memset(a, 0, sizeof(*a));
++		if (mcast->active_acls > 0)
++			mcast->active_acls--;
++		return;
++	}
++}
++
++static void zx279133_mcast_build_key_v4(const struct zx279133_mcast_key *k,
++					u8 key16[16])
++{
++	memset(key16, 0, 16);
++	put_unaligned_le32(ntohl(k->dst.ip4), &key16[6]);
++	if (k->is_sg)
++		put_unaligned_le32(ntohl(k->src.ip4), &key16[10]);
++	put_unaligned_le16(k->in_vid & 0x0fffU, &key16[14]);
++}
++
++static void zx279133_mcast_build_key_v6(const struct zx279133_mcast_key *k,
++					u8 key48[48])
++{
++	unsigned int i;
++
++	memset(key48, 0, 48);
++	for (i = 0; i < 16; i++)
++		key48[14 + i] = k->dst.ip6.s6_addr[15 - i];
++	if (k->is_sg) {
++		for (i = 0; i < 16; i++)
++			key48[30 + i] = k->src.ip6.s6_addr[15 - i];
++	}
++	put_unaligned_le16(k->in_vid & 0x0fffU, &key48[46]);
++}
++
++static int zx279133_mcast_group_write_zcam(struct zte_nppt *np,
++					   const struct zx279133_mcast_hw_group *g,
++					   bool valid)
++{
++	u32 table[16] = {};
++	u8 *bytes = (u8 *)table;
++	u32 r37, r36;
++
++	if (!valid)
++		return zte_nppt_zcam_write(np, g->zblock, g->zcell, g->zaddr,
++					   table, g->key.is_ipv6 ? 16U : 8U);
++
++	r37 = ((u32)(g->port_count & 0x3ffU)) << 22;
++	r36 = ((g->key.is_sg ? 1U : 0U) << 26) |
++	      (((u32)(g->group_id_start & 0xffffU)) << 9);
++
++	put_unaligned_le32(r37, &bytes[7]);
++	put_unaligned_le32(r36, &bytes[11]);
++
++	if (!g->key.is_ipv6) {
++		u8 key16[16];
++
++		zx279133_mcast_build_key_v4(&g->key, key16);
++		memcpy(&bytes[15], key16, sizeof(key16));
++		bytes[31] = 0x80U | (2U << 5) |
++			    (g->key.is_sg ? ZX279133_MCAST_TID_V4_SG :
++					    ZX279133_MCAST_TID_V4_STAR);
++		return zte_nppt_zcam_write(np, g->zblock, g->zcell, g->zaddr,
++					   table, 8U);
++	} else {
++		u8 key48[48];
++
++		zx279133_mcast_build_key_v6(&g->key, key48);
++		memcpy(&bytes[15], key48, sizeof(key48));
++		bytes[63] = 0x80U | (3U << 5) |
++			    (g->key.is_sg ? ZX279133_MCAST_TID_V6_SG :
++					    ZX279133_MCAST_TID_V6_STAR);
++		return zte_nppt_zcam_write(np, g->zblock, g->zcell, g->zaddr,
++					   table, 16U);
++	}
++}
++
++static inline u16 zx279133_mcast_bank_gid(unsigned int slot, u8 bank)
++{
++	return (u16)(ZX279133_MCAST_GROUP_BASE +
++		     ((slot * 2U + (bank & 1U)) * ZX279133_MCAST_GROUP_STRIDE));
++}
++
++static int zx279133_mcast_write_sdt3(struct zx279133_eth *eth, u16 gid_start,
++				     const struct zx279133_mcast_target *targets,
++				     u8 port_count)
++{
++	u32 ports[ZX279133_MCAST_MAX_PORTS] = {};
++	unsigned int i;
++
++	for (i = 0; i < port_count && i < ZX279133_MCAST_MAX_PORTS; i++)
++		ports[i] = targets[i].hw_port;
++	return zx279133_np_mcast_group_write(eth, gid_start, ports, port_count);
++}
++
++static void zx279133_mcast_remove_group_locked(struct zx279133_mcast_manager *mcast,
++					       struct zx279133_eth *eth,
++					       unsigned int slot, bool hw_ready)
++{
++	struct zx279133_mcast_hw_group *g = &mcast->groups[slot];
++	unsigned int i;
++
++	if (!g->active)
++		return;
++	if (hw_ready) {
++		(void)zx279133_mcast_group_write_zcam(mcast->np, g, false);
++		usleep_range(10, 20);
++		if (eth)
++			(void)zx279133_np_mcast_group_clear(eth, g->group_id_start);
++	}
++	zte_nppt_zcam_release(mcast->np, g->zblock, g->zcell, g->zaddr);
++	for (i = 0; i < g->port_count; i++)
++		zx279133_mcast_acl_put_locked(mcast, g->targets[i].hw_port,
++					      g->key.in_vid, hw_ready);
++	memset(g, 0, sizeof(*g));
++	if (mcast->active_groups > 0)
++		mcast->active_groups--;
++	mcast->removals++;
++}
++
++static int zx279133_mcast_install_group_locked(struct zx279133_mcast_manager *mcast,
++					       struct zx279133_eth *eth,
++					       const struct zx279133_mcast_desired *d)
++{
++	struct zx279133_mcast_hw_group *g = NULL;
++	unsigned int slot = ZX279133_MCAST_MAX_GROUPS;
++	unsigned int i, acl_ok = 0;
++	u8 zb = 0, zc = 0, za = 0;
++	u16 gid_start;
++	int ret;
++
++	for (i = 0; i < ZX279133_MCAST_MAX_GROUPS; i++) {
++		if (!mcast->groups[i].active) {
++			slot = i;
++			g = &mcast->groups[i];
++			break;
++		}
++	}
++	if (!g)
++		return -ENOSPC;
++
++	/* Stage 2 ACLs MUST be active before Stage 1 SDT 0x0a/0x0b can hit */
++	for (i = 0; i < d->port_count; i++) {
++		struct zx279133_mcast_acl_entry *acl;
++
++		acl = zx279133_mcast_acl_get_locked(mcast, d->targets[i].hw_port,
++						    d->key.in_vid,
++						    d->targets[i].out_vid);
++		if (IS_ERR(acl)) {
++			ret = PTR_ERR(acl);
++			goto err_acls;
++		}
++		acl_ok++;
++	}
++
++	gid_start = zx279133_mcast_bank_gid(slot, 0);
++	ret = zx279133_mcast_write_sdt3(eth, gid_start, d->targets, d->port_count);
++	if (ret)
++		goto err_acls;
++
++	if (!d->key.is_ipv6) {
++		u8 key16[16];
++		u8 sel = d->key.is_sg ? ZX279133_MCAST_TID_V4_SG :
++					ZX279133_MCAST_TID_V4_STAR;
++
++		zx279133_mcast_build_key_v4(&d->key, key16);
++		ret = zte_nppt_zcam_alloc_key(mcast->np, key16, sizeof(key16),
++					      sel, &zb, &zc, &za);
++	} else {
++		u8 key48[48];
++		u8 sel = d->key.is_sg ? ZX279133_MCAST_TID_V6_SG :
++					ZX279133_MCAST_TID_V6_STAR;
++
++		zx279133_mcast_build_key_v6(&d->key, key48);
++		ret = zte_nppt_zcam_alloc_key(mcast->np, key48, sizeof(key48),
++					      sel, &zb, &zc, &za);
++	}
++	if (ret)
++		goto err_sdt3;
++
++	g->key = d->key;
++	g->port_count = d->port_count;
++	memcpy(g->targets, d->targets, d->port_count * sizeof(g->targets[0]));
++	g->bank = 0;
++	g->group_id_start = gid_start;
++	g->zblock = zb;
++	g->zcell = zc;
++	g->zaddr = za;
++
++	ret = zx279133_mcast_group_write_zcam(mcast->np, g, true);
++	if (ret) {
++		zte_nppt_zcam_release(mcast->np, zb, zc, za);
++		memset(g, 0, sizeof(*g));
++		mcast->hw_errors++;
++		goto err_sdt3;
++	}
++
++	g->active = true;
++	mcast->active_groups++;
++	mcast->installs++;
++	return 0;
++
++err_sdt3:
++	(void)zx279133_np_mcast_group_clear(eth, gid_start);
++err_acls:
++	while (acl_ok--)
++		zx279133_mcast_acl_put_locked(mcast, d->targets[acl_ok].hw_port,
++					      d->key.in_vid, true);
++	return ret;
++}
++
++static int zx279133_mcast_update_group_locked(struct zx279133_mcast_manager *mcast,
++					      struct zx279133_eth *eth,
++					      unsigned int slot,
++					      const struct zx279133_mcast_desired *d)
++{
++	struct zx279133_mcast_hw_group *g = &mcast->groups[slot];
++	struct zx279133_mcast_target old_targets[ZX279133_MCAST_MAX_PORTS];
++	u8 old_cnt = g->port_count;
++	u8 new_bank = g->bank ^ 1U;
++	u16 old_gid = g->group_id_start;
++	u16 new_gid = zx279133_mcast_bank_gid(slot, new_bank);
++	unsigned int i, acl_ok = 0;
++	int ret;
++
++	memcpy(old_targets, g->targets, old_cnt * sizeof(old_targets[0]));
++
++	/* Acquire new ACL refs first (existing unchanged ports simply refcnt++) */
++	for (i = 0; i < d->port_count; i++) {
++		struct zx279133_mcast_acl_entry *acl;
++
++		acl = zx279133_mcast_acl_get_locked(mcast, d->targets[i].hw_port,
++						    d->key.in_vid,
++						    d->targets[i].out_vid);
++		if (IS_ERR(acl)) {
++			ret = PTR_ERR(acl);
++			goto err_acls;
++		}
++		acl_ok++;
++	}
++
++	/* Double-buffered SDT 3 bank swap for glitch-free member add/remove */
++	ret = zx279133_mcast_write_sdt3(eth, new_gid, d->targets, d->port_count);
++	if (ret)
++		goto err_acls;
++
++	g->port_count = d->port_count;
++	memcpy(g->targets, d->targets, d->port_count * sizeof(g->targets[0]));
++	g->bank = new_bank;
++	g->group_id_start = new_gid;
++
++	ret = zx279133_mcast_group_write_zcam(mcast->np, g, true);
++	if (ret) {
++		g->port_count = old_cnt;
++		memcpy(g->targets, old_targets, old_cnt * sizeof(old_targets[0]));
++		g->bank = new_bank ^ 1U;
++		g->group_id_start = old_gid;
++		(void)zx279133_np_mcast_group_clear(eth, new_gid);
++		mcast->hw_errors++;
++		goto err_acls;
++	}
++
++	usleep_range(10, 20);
++	(void)zx279133_np_mcast_group_clear(eth, old_gid);
++	for (i = 0; i < old_cnt; i++)
++		zx279133_mcast_acl_put_locked(mcast, old_targets[i].hw_port,
++					      g->key.in_vid, true);
++	mcast->updates++;
++	return 0;
++
++err_acls:
++	while (acl_ok--)
++		zx279133_mcast_acl_put_locked(mcast, d->targets[acl_ok].hw_port,
++					      d->key.in_vid, true);
++	return ret;
++}
++
++/* ==================== Bridge Topology & MDB Discovery (RTNL) ==================== */
++
++static bool zx279133_mcast_desired_exists(const struct zx279133_mcast_desired *list,
++					  unsigned int count,
++					  const struct zx279133_mcast_key *k)
++{
++	unsigned int i;
++
++	for (i = 0; i < count; i++)
++		if (zx279133_mcast_key_equal(&list[i].key, k))
++			return true;
++	return false;
++}
++
++static bool zx279133_mcast_acl_conflicts_desired(const struct zx279133_mcast_desired *list,
++						 unsigned int count,
++						 u8 out_port, u16 in_vid, u16 out_vid)
++{
++	unsigned int i, j;
++
++	for (i = 0; i < count; i++) {
++		if (list[i].key.in_vid != in_vid)
++			continue;
++		for (j = 0; j < list[i].port_count; j++) {
++			if (list[i].targets[j].hw_port == out_port &&
++			    list[i].targets[j].out_vid != out_vid)
++				return true;
++		}
++	}
++	return false;
++}
++
++static void zx279133_mcast_collect_bridge_rtnl(struct zx279133_mcast_manager *mcast,
++					       struct zx279133_eth *eth,
++					       struct net_device *br,
++					       struct br_mdb_snapshot_entry *snap,
++					       struct zx279133_mcast_desired *desired,
++					       unsigned int *desired_cnt)
++{
++	struct net_device *sl;
++	struct net_device *uc_wan_dev = NULL, *mc_wan_dev = NULL;
++	struct net_device *ingress_dev;
++	bool uc_wan_is_pon = false, mc_wan_is_pon = false, ingress_is_pon;
++	u16 uc_wan_vid = 0, mc_wan_vid = 0, unfiltered_in_vid;
++	unsigned int uc_wan_cnt = 0, mc_wan_cnt = 0;
++	bool vlan_filt;
++	int snap_cnt, idx;
++
++	if (!netif_running(br) || !br_multicast_enabled(br))
++		return;
++
++	vlan_filt = br_vlan_enabled(br);
++	if (vlan_filt) {
++		u16 br_proto = 0;
++
++		if (br_vlan_get_proto(br, &br_proto) || br_proto != ETH_P_8021Q)
++			return;
++	}
++
++	/* Step 1: Identify the unique WAN/PON multicast ingress port of this bridge */
++	for_each_netdev(&init_net, sl) {
++		struct net_device *base_dev = NULL;
++		u8 hw_port = 0;
++		bool is_wan = false, is_pon = false;
++
++		if (netdev_master_upper_dev_get(sl) != br)
++			continue;
++		if (!netif_running(sl) || br_port_flag_is_set(sl, BR_ISOLATED) ||
++		    br_port_get_stp_state(sl) != BR_STATE_FORWARDING)
++			continue;
++		if (zx279133_mcast_classify_netdev(eth, sl, &hw_port,
++						   &is_wan, &is_pon, &base_dev))
++			continue;
++		if (!is_wan)
++			continue;
++
++		if (vlan_filt) {
++			/* VLAN-filtered bridge: WAN/PON port must be un-subinterfaced base */
++			if (is_vlan_dev(sl))
++				return;
++			uc_wan_cnt++;
++			uc_wan_dev = sl;
++			uc_wan_is_pon = is_pon;
++		} else {
++			u16 host_vid = 0;
++			bool mcast_only = false;
++
++			if (is_vlan_dev(sl)) {
++				if (vlan_dev_vlan_proto(sl) != htons(ETH_P_8021Q))
++					return;
++				host_vid = vlan_dev_vlan_id(sl);
++				if (host_vid < 1 || host_vid >= VLAN_VID_MASK)
++					return;
++			}
++			if (is_pon) {
++				u16 wvid = zx279133_mcast_pon_wire_vid(sl, host_vid,
++								       &mcast_only);
++				if (!br_port_flag_is_set(sl, BR_LEARNING))
++					mcast_only = true;
++				if (mcast_only) {
++					mc_wan_cnt++;
++					mc_wan_dev = sl;
++					mc_wan_is_pon = true;
++					mc_wan_vid = wvid;
++				} else {
++					uc_wan_cnt++;
++					uc_wan_dev = sl;
++					uc_wan_is_pon = true;
++					uc_wan_vid = wvid;
++				}
++			} else {
++				uc_wan_cnt++;
++				uc_wan_dev = sl;
++				uc_wan_is_pon = false;
++				uc_wan_vid = host_vid;
++			}
++		}
++	}
++
++	if (mc_wan_cnt > 1 || (mc_wan_cnt == 0 && uc_wan_cnt != 1))
++		return;
++
++	ingress_dev = mc_wan_cnt == 1 ? mc_wan_dev : uc_wan_dev;
++	ingress_is_pon = mc_wan_cnt == 1 ? mc_wan_is_pon : uc_wan_is_pon;
++	unfiltered_in_vid = mc_wan_cnt == 1 ? mc_wan_vid : uc_wan_vid;
++
++	snap_cnt = br_mdb_snapshot(br, snap, ZX279133_MCAST_MAX_GROUPS);
++	if (snap_cnt <= 0)
++		return;
++
++	for (idx = 0; idx < snap_cnt && *desired_cnt < ZX279133_MCAST_MAX_GROUPS; idx++) {
++		const struct br_mdb_snapshot_entry *e = &snap[idx];
++		struct zx279133_mcast_desired cand = {};
++		u8 mc_mac[ETH_ALEN];
++		u16 in_vid = unfiltered_in_vid;
++		unsigned int p;
++		bool bad = false;
++
++		if (e->addr.proto == htons(ETH_P_IP)) {
++			if (!zx279133_mcast_v4_allowed(e->addr.dst.ip4)) {
++				mcast->skipped_ctrl++;
++				continue;
++			}
++			if (br_multicast_has_router_adjacent(ingress_dev, ETH_P_IP)) {
++				mcast->skipped_topo++;
++				continue;
++			}
++			cand.key.is_ipv6 = false;
++			cand.key.dst.ip4 = e->addr.dst.ip4;
++			if (e->addr.src.ip4) {
++				cand.key.is_sg = true;
++				cand.key.src.ip4 = e->addr.src.ip4;
++			}
++			ip_eth_mc_map(e->addr.dst.ip4, mc_mac);
++		}
++#if IS_ENABLED(CONFIG_IPV6)
++		else if (e->addr.proto == htons(ETH_P_IPV6)) {
++			if (!zx279133_mcast_v6_allowed(&e->addr.dst.ip6)) {
++				mcast->skipped_ctrl++;
++				continue;
++			}
++			if (br_multicast_has_router_adjacent(ingress_dev, ETH_P_IPV6)) {
++				mcast->skipped_topo++;
++				continue;
++			}
++			cand.key.is_ipv6 = true;
++			cand.key.dst.ip6 = e->addr.dst.ip6;
++			if (!ipv6_addr_any(&e->addr.src.ip6)) {
++				cand.key.is_sg = true;
++				cand.key.src.ip6 = e->addr.src.ip6;
++			}
++			ipv6_eth_mc_map(&e->addr.dst.ip6, mc_mac);
++		}
++#endif
++		else {
++			mcast->skipped_ctrl++;
++			continue;
++		}
++
++		/* Local host / zte-iptv-msd / udpxy coexistence: fall back to CPU */
++		if (e->host_joined ||
++		    zx279133_mcast_dev_has_mc(br, mc_mac) ||
++		    zx279133_mcast_dev_has_mc(ingress_dev, mc_mac)) {
++			mcast->skipped_host++;
++			continue;
++		}
++
++		/* Preserve IGMPv3/MLDv2 per-port source filters and oversized groups */
++		if (e->has_src_filter || e->port_overflow || e->port_count == 0) {
++			mcast->skipped_topo++;
++			continue;
++		}
++
++		if (vlan_filt) {
++			struct bridge_vlan_info vinfo;
++
++			if (e->addr.vid < 1 || e->addr.vid >= VLAN_VID_MASK) {
++				mcast->skipped_topo++;
++				continue;
++			}
++			if (br_vlan_get_info(ingress_dev, e->addr.vid, &vinfo)) {
++				mcast->skipped_topo++;
++				continue;
++			}
++			if (vinfo.flags & BRIDGE_VLAN_INFO_PVID) {
++				if (!(vinfo.flags & BRIDGE_VLAN_INFO_UNTAGGED)) {
++					mcast->skipped_topo++;
++					continue;
++				}
++				in_vid = 0;
++			} else if (ingress_is_pon) {
++				in_vid = zx279133_mcast_pon_wire_vid(ingress_dev,
++								     e->addr.vid,
++								     NULL);
++			} else {
++				in_vid = e->addr.vid;
++			}
++		}
++
++		cand.key.in_vid = in_vid;
++
++		if (zx279133_mcast_desired_exists(desired, *desired_cnt, &cand.key)) {
++			mcast->skipped_topo++;
++			continue;
++		}
++
++		/* Resolve every member port to a verified wired hardware LAN port */
++		for (p = 0; p < e->port_count; p++) {
++			struct net_device *pdev = __dev_get_by_index(&init_net,
++								     e->port_ifindexes[p]);
++			struct net_device *base_dev = NULL;
++			u8 hw_port = 0;
++			bool is_wan = false, is_pon = false;
++			u16 out_vid = 0;
++			bool dup = false;
++			unsigned int k;
++
++			if (!pdev || pdev == ingress_dev)
++				continue;
++			if (!netif_running(pdev) ||
++			    br_port_flag_is_set(pdev, BR_ISOLATED) ||
++			    br_port_get_stp_state(pdev) != BR_STATE_FORWARDING) {
++				bad = true;
++				break;
++			}
++			if (zx279133_mcast_classify_netdev(eth, pdev, &hw_port,
++							   &is_wan, &is_pon,
++							   &base_dev)) {
++				/* Non-wired (Wi-Fi / USB / ZX279201 56/57 / veth): fallback */
++				bad = true;
++				break;
++			}
++			if (is_wan || is_pon) {
++				/* Do not hairpin back to another WAN/PON port */
++				bad = true;
++				break;
++			}
++
++			if (vlan_filt) {
++				struct bridge_vlan_info lvinfo;
++
++				if (is_vlan_dev(pdev) ||
++				    br_vlan_get_info(pdev, e->addr.vid, &lvinfo)) {
++					bad = true;
++					break;
++				}
++				out_vid = (lvinfo.flags & BRIDGE_VLAN_INFO_UNTAGGED) ?
++					  0U : e->addr.vid;
++			} else if (is_vlan_dev(pdev)) {
++				if (vlan_dev_vlan_proto(pdev) != htons(ETH_P_8021Q)) {
++					bad = true;
++					break;
++				}
++				out_vid = vlan_dev_vlan_id(pdev);
++				if (out_vid < 1 || out_vid >= VLAN_VID_MASK) {
++					bad = true;
++					break;
++				}
++			}
++
++			for (k = 0; k < cand.port_count; k++) {
++				if (cand.targets[k].hw_port == hw_port) {
++					if (cand.targets[k].out_vid != out_vid)
++						bad = true;
++					dup = true;
++					break;
++				}
++			}
++			if (bad)
++				break;
++			if (dup)
++				continue;
++
++			if (zx279133_mcast_acl_conflicts_desired(desired, *desired_cnt,
++								 hw_port, in_vid,
++								 out_vid)) {
++				bad = true;
++				break;
++			}
++
++			cand.targets[cand.port_count].hw_port = hw_port;
++			cand.targets[cand.port_count].out_vid = out_vid;
++			cand.port_count++;
++		}
++
++		if (bad || cand.port_count == 0) {
++			mcast->skipped_topo++;
++			continue;
++		}
++
++		sort(cand.targets, cand.port_count, sizeof(cand.targets[0]),
++		     zx279133_mcast_target_cmp, NULL);
++		desired[(*desired_cnt)++] = cand;
++	}
++}
++
++static void zx279133_mcast_sync_work(struct work_struct *work)
++{
++	struct zx279133_mcast_manager *mcast =
++		container_of(work, struct zx279133_mcast_manager, sync_work.work);
++	struct zx279133_mcast_desired *desired = NULL;
++	struct br_mdb_snapshot_entry *snap = NULL;
++	struct zx279133_eth *eth;
++	unsigned int desired_cnt = 0;
++	unsigned int i, j;
++	bool enabled;
++
++	if (READ_ONCE(mcast->stopping))
++		return;
++
++	enabled = READ_ONCE(mcast_offload);
++
++	if (enabled) {
++		desired = kvcalloc(ZX279133_MCAST_MAX_GROUPS, sizeof(*desired),
++				   GFP_KERNEL);
++		snap = kvcalloc(ZX279133_MCAST_MAX_GROUPS, sizeof(*snap),
++				GFP_KERNEL);
++		if (!desired || !snap)
++			goto out_free;
++
++		/*
++		 * Phase 1: Snapshot bridge MDB topology under RTNL ONLY.
++		 * Release RTNL before taking zte_nppt_begin() so RTNL and
++		 * np->access / eth->datapath_lock never nest.
++		 */
++		rtnl_lock();
++		eth = zx279133_nppt_eth(mcast->np);
++		if (eth && READ_ONCE(eth->hardware_prepared)) {
++			struct net_device *dev;
++
++			for_each_netdev(&init_net, dev) {
++				if (!netif_is_bridge_master(dev))
++					continue;
++				zx279133_mcast_collect_bridge_rtnl(mcast, eth, dev,
++								   snap, desired,
++								   &desired_cnt);
++			}
++		}
++		rtnl_unlock();
++	}
++
++	/* Phase 2: Reconcile hardware SDT 0x0d / SDT 0x03 / SDT 0x0a/0x0b */
++	if (zte_nppt_begin(mcast->np))
++		goto out_free;
++
++	mutex_lock(&mcast->lock);
++	eth = zx279133_nppt_eth(mcast->np);
++	mcast->sync_runs++;
++
++	if (READ_ONCE(mcast->stopping) || !READ_ONCE(mcast_offload))
++		desired_cnt = 0;
++
++	/* 2a. Remove obsolete groups first to free ZCAM/ACL slots */
++	for (i = 0; i < ZX279133_MCAST_MAX_GROUPS; i++) {
++		bool keep = false;
++
++		if (!mcast->groups[i].active)
++			continue;
++		for (j = 0; j < desired_cnt; j++) {
++			if (zx279133_mcast_key_equal(&mcast->groups[i].key,
++						     &desired[j].key)) {
++				keep = true;
++				break;
++			}
++		}
++		if (!keep)
++			zx279133_mcast_remove_group_locked(mcast, eth, i, true);
++	}
++
++	/* 2b. Update changed groups (double-buffered) and install new groups */
++	for (j = 0; j < desired_cnt; j++) {
++		int match = -1;
++
++		for (i = 0; i < ZX279133_MCAST_MAX_GROUPS; i++) {
++			if (mcast->groups[i].active &&
++			    zx279133_mcast_key_equal(&mcast->groups[i].key,
++						     &desired[j].key)) {
++				match = (int)i;
++				break;
++			}
++		}
++		if (match >= 0) {
++			if (!zx279133_mcast_targets_equal(&mcast->groups[match],
++							  &desired[j])) {
++				if (zx279133_mcast_update_group_locked(mcast, eth,
++								       match,
++								       &desired[j]))
++					zx279133_mcast_remove_group_locked(mcast, eth,
++									   match, true);
++			}
++		} else {
++			(void)zx279133_mcast_install_group_locked(mcast, eth,
++								  &desired[j]);
++		}
++	}
++
++	/*
++	 * While groups are offloaded in hardware, periodically re-audit dev->mc
++	 * on ingress interfaces so a local zte-iptv-msd/udpxy socket joining
++	 * pon.<vid> directly triggers immediate graceful fallback to CPU.
++	 */
++	if (mcast->active_groups > 0 && !READ_ONCE(mcast->stopping))
++		mod_delayed_work(system_wq, &mcast->sync_work,
++				 msecs_to_jiffies(ZX279133_MCAST_AUDIT_DELAY_MS));
++
++	mutex_unlock(&mcast->lock);
++	zte_nppt_end(mcast->np);
++
++out_free:
++	kvfree(snap);
++	kvfree(desired);
++}
++
++void zx279133_mcast_schedule_sync(struct zx279133_mcast_manager *mcast)
++{
++	if (!mcast || READ_ONCE(mcast->stopping))
++		return;
++	mod_delayed_work(system_wq, &mcast->sync_work,
++			 msecs_to_jiffies(ZX279133_MCAST_SYNC_DELAY_MS));
++}
++
++int zx279133_mcast_reap_locked(struct zx279133_mcast_manager *mcast, bool ready)
++{
++	struct zx279133_eth *eth;
++	unsigned int i;
++
++	if (!mcast)
++		return 0;
++	mutex_lock(&mcast->lock);
++	if (!ready) {
++		int ret = mcast->active_groups ? -EBUSY : 0;
++
++		mutex_unlock(&mcast->lock);
++		return ret;
++	}
++	eth = zx279133_nppt_eth(mcast->np);
++	for (i = 0; i < ZX279133_MCAST_MAX_GROUPS; i++)
++		zx279133_mcast_remove_group_locked(mcast, eth, i, true);
++	mutex_unlock(&mcast->lock);
++	return 0;
++}
++
++static int zx279133_mcast_switchdev_event(struct notifier_block *nb,
++					  unsigned long event, void *ptr)
++{
++	struct zx279133_mcast_manager *mcast =
++		container_of(nb, struct zx279133_mcast_manager, switchdev_nb);
++	struct switchdev_notifier_port_obj_info *obj = ptr;
++	struct switchdev_notifier_port_attr_info *attr = ptr;
++	bool trigger = false;
++
++	if (READ_ONCE(mcast->stopping))
++		return NOTIFY_DONE;
++
++	if (event == SWITCHDEV_PORT_OBJ_ADD || event == SWITCHDEV_PORT_OBJ_DEL) {
++		switch (obj->obj->id) {
++		case SWITCHDEV_OBJ_ID_PORT_MDB:
++		case SWITCHDEV_OBJ_ID_HOST_MDB:
++		case SWITCHDEV_OBJ_ID_PORT_VLAN:
++			trigger = true;
++			break;
++		default:
++			break;
++		}
++	} else if (event == SWITCHDEV_PORT_ATTR_SET) {
++		switch (attr->attr->id) {
++		case SWITCHDEV_ATTR_ID_BRIDGE_MC_DISABLED:
++		case SWITCHDEV_ATTR_ID_BRIDGE_MROUTER:
++		case SWITCHDEV_ATTR_ID_PORT_MROUTER:
++		case SWITCHDEV_ATTR_ID_BRIDGE_VLAN_FILTERING:
++		case SWITCHDEV_ATTR_ID_BRIDGE_VLAN_PROTOCOL:
++		case SWITCHDEV_ATTR_ID_PORT_STP_STATE:
++		case SWITCHDEV_ATTR_ID_PORT_BRIDGE_FLAGS:
++			trigger = true;
++			break;
++		default:
++			break;
++		}
++	}
++
++	if (trigger)
++		zx279133_mcast_schedule_sync(mcast);
++	/* Observe only; never interfere with RTL8372N DSA or bridge MDB handling */
++	return NOTIFY_DONE;
++}
++
++static int zx279133_mcast_netdev_event(struct notifier_block *nb,
++				       unsigned long event, void *ptr)
++{
++	struct zx279133_mcast_manager *mcast =
++		container_of(nb, struct zx279133_mcast_manager, netdev_nb);
++	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
++
++	if (READ_ONCE(mcast->stopping) || !dev)
++		return NOTIFY_DONE;
++
++	switch (event) {
++	case NETDEV_UP:
++	case NETDEV_DOWN:
++	case NETDEV_CHANGEUPPER:
++	case NETDEV_UNREGISTER:
++		if (netif_is_bridge_master(dev) || netif_is_bridge_port(dev) ||
++		    is_vlan_dev(dev))
++			zx279133_mcast_schedule_sync(mcast);
++		break;
++	default:
++		break;
++	}
++	return NOTIFY_DONE;
++}
++
++struct zx279133_mcast_manager *
++zx279133_mcast_create(struct zte_nppt *np, struct device *dev)
++{
++	struct zx279133_mcast_manager *mcast;
++
++	mcast = kzalloc(sizeof(*mcast), GFP_KERNEL);
++	if (!mcast)
++		return ERR_PTR(-ENOMEM);
++	mcast->np = np;
++	mcast->dev = dev;
++	mutex_init(&mcast->lock);
++	INIT_DELAYED_WORK(&mcast->sync_work, zx279133_mcast_sync_work);
++	mcast->switchdev_nb.notifier_call = zx279133_mcast_switchdev_event;
++	mcast->netdev_nb.notifier_call = zx279133_mcast_netdev_event;
++	return mcast;
++}
++
++int zx279133_mcast_start(struct zx279133_mcast_manager *mcast)
++{
++	int ret;
++
++	if (!mcast)
++		return 0;
++	ret = register_switchdev_blocking_notifier(&mcast->switchdev_nb);
++	if (ret)
++		return ret;
++	ret = register_netdevice_notifier(&mcast->netdev_nb);
++	if (ret) {
++		unregister_switchdev_blocking_notifier(&mcast->switchdev_nb);
++		return ret;
++	}
++	mcast->registered = true;
++	mutex_lock(&zx279133_mcast_global_lock);
++	zx279133_mcast_global = mcast;
++	mutex_unlock(&zx279133_mcast_global_lock);
++	zx279133_mcast_schedule_sync(mcast);
++	return 0;
++}
++
++void zx279133_mcast_quiesce(struct zx279133_mcast_manager *mcast)
++{
++	if (!mcast)
++		return;
++	WRITE_ONCE(mcast->stopping, true);
++	mutex_lock(&zx279133_mcast_global_lock);
++	if (zx279133_mcast_global == mcast)
++		zx279133_mcast_global = NULL;
++	mutex_unlock(&zx279133_mcast_global_lock);
++	if (mcast->registered) {
++		unregister_netdevice_notifier(&mcast->netdev_nb);
++		unregister_switchdev_blocking_notifier(&mcast->switchdev_nb);
++		mcast->registered = false;
++	}
++	cancel_delayed_work_sync(&mcast->sync_work);
++	if (!zte_nppt_begin(mcast->np)) {
++		zx279133_mcast_reap_locked(mcast, true);
++		zte_nppt_end(mcast->np);
++	} else {
++		zx279133_mcast_reap_locked(mcast, false);
++	}
++}
++
++void zx279133_mcast_destroy(struct zx279133_mcast_manager *mcast)
++{
++	if (!mcast)
++		return;
++	mutex_destroy(&mcast->lock);
++	kfree(mcast);
++}
++
++void zx279133_mcast_show(struct zx279133_mcast_manager *mcast, struct seq_file *s)
++{
++	unsigned int i, j;
++
++	if (!mcast) {
++		seq_puts(s, "mcast_offload: unavailable\n");
++		return;
++	}
++
++	mutex_lock(&mcast->lock);
++	seq_printf(s, "enabled=%u active_groups=%u active_acls=%u\n",
++		   READ_ONCE(mcast_offload) ? 1U : 0U,
++		   mcast->active_groups, mcast->active_acls);
++	seq_printf(s, "syncs=%llu installs=%llu updates=%llu removals=%llu errors=%llu\n",
++		   mcast->sync_runs, mcast->installs, mcast->updates,
++		   mcast->removals, mcast->hw_errors);
++	seq_printf(s, "skipped: ctrl=%llu host=%llu topo=%llu\n",
++		   mcast->skipped_ctrl, mcast->skipped_host, mcast->skipped_topo);
++
++	for (i = 0; i < ZX279133_MCAST_MAX_GROUPS; i++) {
++		const struct zx279133_mcast_hw_group *g = &mcast->groups[i];
++
++		if (!g->active)
++			continue;
++		if (!g->key.is_ipv6) {
++			if (g->key.is_sg)
++				seq_printf(s, "  [%02u] ipv4 (%pI4,%pI4)",
++					   i, &g->key.src.ip4, &g->key.dst.ip4);
++			else
++				seq_printf(s, "  [%02u] ipv4 (*,%pI4)",
++					   i, &g->key.dst.ip4);
++		} else {
++			if (g->key.is_sg)
++				seq_printf(s, "  [%02u] ipv6 (%pI6c,%pI6c)",
++					   i, &g->key.src.ip6, &g->key.dst.ip6);
++			else
++				seq_printf(s, "  [%02u] ipv6 (*,%pI6c)",
++					   i, &g->key.dst.ip6);
++		}
++		seq_printf(s, " in_vid=%u gid=%u cnt=%u zcam=(%u,%u,%u) ports=[",
++			   g->key.in_vid, g->group_id_start, g->port_count,
++			   g->zblock, g->zcell, g->zaddr);
++		for (j = 0; j < g->port_count; j++)
++			seq_printf(s, "%s%u(v%u)", j ? "," : "",
++				   g->targets[j].hw_port, g->targets[j].out_vid);
++		seq_puts(s, "]\n");
++	}
++	mutex_unlock(&mcast->lock);
++}
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -10,7 +10,7 @@
+ obj-$(CONFIG_ZTE_ZX279133_ETH) += npu.o
+ npu-y := zx279133-main.o zx279133-tm.o zx279133-np.o zx279133-idm.o \
+ 	       zx279133-mac.o zx279133-netdev.o zx279133-offload-api.o \
+-	       zx279133-ptp.o zx279133-usb.o
++	       zx279133-ptp.o zx279133-usb.o zx279133-mcast.o
+ 
+ npu-y += zx279133-host.o zx279133-native.o zx279133-meter.o zx279133-qos.o \
+ 	 zx279133-seddr.o zx279133-wifi.o zx279133-woe.o zx279133-qca-woe.o \
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1419,6 +1419,8 @@
+ 	struct mutex np_ind_lock;
+ 	/* Atomic leaf lock + per-bit nesting refcounts for NPPT+0xb8 & PPS+0x1c */
+ 	spinlock_t gate_lock;
++	/* Serializes SE ZCAM indirect register accesses across host/flow/mcast */
++	spinlock_t zcam_lock;
+ 	u16 nppt_gate_ref[32];
+ 	u16 pps_agclk_ref[32];
+ 	/* Serializes read-modify-write of shared WANID table entries. */
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -1709,6 +1709,7 @@
+ 	mutex_init(&eth->datapath_lock);
+ 	mutex_init(&eth->np_ind_lock);
+ 	spin_lock_init(&eth->gate_lock);
++	spin_lock_init(&eth->zcam_lock);
+ 	mutex_init(&eth->wanid_lock);
+ 	for (i = 0; i < ARRAY_SIZE(eth->clocks); i++)
+ 		eth->clocks[i].id = zx279133_clock_names[i];
+--- a/drivers/net/ethernet/zte/zx279133-host.h
++++ b/drivers/net/ethernet/zte/zx279133-host.h
+@@ -19,6 +19,9 @@
+ int zx279133_hosts_reap(struct zx279133_host_manager *manager, bool ready);
+ void zx279133_hosts_reset_result(struct zx279133_host_manager *manager, int ret);
+ int zx279133_hosts_ready(struct zx279133_host_manager *manager);
++int zx279133_hosts_zcam_alloc_key(struct zx279133_host_manager *manager,
++				  const u8 *key, size_t key_len, u8 selector,
++				  u8 *block, u8 *cell, u8 *addr);
+ int zx279133_hosts_zcam_alloc(struct zx279133_host_manager *manager,
+ 			      const u8 *key, u8 selector,
+ 			      u8 *block, u8 *cell, u8 *addr);
+--- a/drivers/net/ethernet/zte/zx279133-host.c
++++ b/drivers/net/ethernet/zte/zx279133-host.c
+@@ -128,19 +128,22 @@
+ 	return crc;
+ }
+ 
+-static int zx279133_hosts_zcam_alloc_raw(struct zx279133_host_manager *manager,
+-					 const u8 *key, u8 selector,
+-					 u8 *zblock, u8 *zcell, u8 *zaddr)
++static int zx279133_hosts_zcam_alloc_key_raw(struct zx279133_host_manager *manager,
++					     const u8 *key, size_t key_len,
++					     u8 selector, u8 *zblock,
++					     u8 *zcell, u8 *zaddr)
+ {
+ 	u8 hash_input[49] = {};
+ 	unsigned int slot;
+ 	u16 crc;
+ 	int block, cell;
+ 
++	if (!key || !key_len || key_len > sizeof(hash_input) - 1U)
++		return -EINVAL;
+ 	if (READ_ONCE(manager->zcam_hw_error))
+ 		return -EIO;
+ 	hash_input[0] = selector;
+-	memcpy(hash_input + 1, key, ZX279133_FAST_KEY_SIZE);
++	memcpy(hash_input + 1, key, key_len);
+ 	for (block = 0; block < ZX279133_ZCAM_BLOCKS; block++) {
+ 		crc = zx279133_crc16(block & 1 ? 0x8005 : 0x1021,
+ 				     hash_input, sizeof(hash_input));
+@@ -157,16 +160,34 @@
+ 	return -ENOSPC;
+ }
+ 
+-int zx279133_hosts_zcam_alloc(struct zx279133_host_manager *manager,
+-			      const u8 *key, u8 selector,
+-			      u8 *zblock, u8 *zcell, u8 *zaddr)
++static int zx279133_hosts_zcam_alloc_raw(struct zx279133_host_manager *manager,
++					 const u8 *key, u8 selector,
++					 u8 *zblock, u8 *zcell, u8 *zaddr)
++{
++	return zx279133_hosts_zcam_alloc_key_raw(manager, key,
++						 ZX279133_FAST_KEY_SIZE,
++						 selector, zblock, zcell, zaddr);
++}
++
++int zx279133_hosts_zcam_alloc_key(struct zx279133_host_manager *manager,
++				  const u8 *key, size_t key_len, u8 selector,
++				  u8 *zblock, u8 *zcell, u8 *zaddr)
+ {
+ 	if (atomic_read(&manager->sync_pending))
+ 		return -EAGAIN;
+ 	if (READ_ONCE(manager->sync_error))
+ 		return -EIO;
+-	return zx279133_hosts_zcam_alloc_raw(manager, key, selector,
+-					     zblock, zcell, zaddr);
++	return zx279133_hosts_zcam_alloc_key_raw(manager, key, key_len, selector,
++						 zblock, zcell, zaddr);
++}
++
++int zx279133_hosts_zcam_alloc(struct zx279133_host_manager *manager,
++			      const u8 *key, u8 selector,
++			      u8 *zblock, u8 *zcell, u8 *zaddr)
++{
++	return zx279133_hosts_zcam_alloc_key(manager, key,
++					     ZX279133_FAST_KEY_SIZE,
++					     selector, zblock, zcell, zaddr);
+ }
+ 
+ int zx279133_hosts_ready(struct zx279133_host_manager *manager)
+--- a/include/linux/zte_nppt_offload.h
++++ b/include/linux/zte_nppt_offload.h
+@@ -152,6 +152,8 @@
+ struct zte_nppt_host *zte_nppt_host_get(struct zte_nppt *np, const u8 *mac, u16 port);
+ int zte_nppt_host_put(struct zte_nppt *np, struct zte_nppt_host *host);
+ void zte_nppt_hosts_show(struct zte_nppt *np, struct seq_file *s);
++int zte_nppt_zcam_alloc_key(struct zte_nppt *np, const u8 *key, size_t key_len,
++			    u8 selector, u8 *block, u8 *cell, u8 *addr);
+ int zte_nppt_zcam_alloc(struct zte_nppt *np, const u8 *key, u8 selector,
+ 			u8 *block, u8 *cell, u8 *addr);
+ void zte_nppt_zcam_release(struct zte_nppt *np, u8 block, u8 cell, u8 addr);
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -23,6 +23,7 @@
+ #include <linux/zte_nppt_woe.h>
+ 
+ #include "zx279133.h"
++#include "zx279133-mcast.h"
+ #include "zx279133-native.h"
+ #include "zx279133-rx-hash.h"
+ #include "zx279133-rx-hash-ipv6.h"
+@@ -2029,6 +2030,13 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(zx279133_l2br_debug);
+ 
++static int zx279133_mcast_debug_show(struct seq_file *s, void *unused)
++{
++	zx279133_nppt_mcast_show(s->private, s);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(zx279133_mcast_debug);
++
+ static void zx279133_wanid_debugfs_remove(void *data)
+ {
+ 	debugfs_remove(data);
+@@ -2036,7 +2044,7 @@
+ 
+ int zx279133_wanid_debugfs_init(struct zx279133_eth *eth)
+ {
+-	struct dentry *dentry, *tm_dentry, *l2_dentry;
++	struct dentry *dentry, *tm_dentry, *l2_dentry, *mc_dentry;
+ 	int ret;
+ 
+ 	dentry = debugfs_create_file("zx279133-wanid", 0400, NULL, eth,
+@@ -2056,9 +2064,17 @@
+ 
+ 	l2_dentry = debugfs_create_file("zx279133-l2br", 0400, NULL, eth,
+ 					&zx279133_l2br_debug_fops);
++	ret = devm_add_action_or_reset(eth->dev,
++				       zx279133_wanid_debugfs_remove,
++				       l2_dentry);
++	if (ret)
++		return ret;
++
++	mc_dentry = debugfs_create_file("zx279133-mcast", 0400, NULL, eth,
++					&zx279133_mcast_debug_fops);
+ 	return devm_add_action_or_reset(eth->dev,
+ 					zx279133_wanid_debugfs_remove,
+-					l2_dentry);
++					mc_dentry);
+ }
+ #endif
+ 
+@@ -3900,7 +3916,115 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	return zx279133_se_parser_write(eth, 0x8630, &index, 1);
++	ret = zx279133_se_parser_write(eth, 0x8630, &index, 1);
++	if (ret)
++		return ret;
++
++	/* Native L2 multicast SE multi-hash configs:
++	 *   SDT 0x0a (0x8600): cfg 1 (*,G) tid=2 + cfg 2 (S,G) tid=3 (256b)
++	 *   SDT 0x0b (0x8610): cfg 3 (*,G) tid=1 + cfg 4 (S,G) tid=2 (512b)
++	 *   SDT 0x0d (0x8620): cfg 5 (out_port, outer_vid) tid=3 (512b ACL)
++	 */
++	{
++		static const u32 cfg_mc4_star[13] = {
++			0x00000000U, 0xffff0000U, 0x0000ffffU, 0x0fff0000U,
++			0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
++			0x00000544U,
++		};
++		static const u32 cfg_mc4_sg[13] = {
++			0x00000000U, 0xffff0000U, 0xffffffffU, 0x0fffffffU,
++			0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
++			0x00000744U,
++		};
++		static const u32 cfg_mc6_star[13] = {
++			0x00000000U, 0x00000000U, 0x00000000U, 0xffff0000U,
++			0xffffffffU, 0xffffffffU, 0xffffffffU, 0x0000ffffU,
++			0x00000000U, 0x00000000U, 0x00000000U, 0x0fff0000U,
++			0x000003e0U,
++		};
++		static const u32 cfg_mc6_sg[13] = {
++			0x00000000U, 0x00000000U, 0x00000000U, 0xffff0000U,
++			0xffffffffU, 0xffffffffU, 0xffffffffU, 0xffffffffU,
++			0xffffffffU, 0xffffffffU, 0xffffffffU, 0x0fffffffU,
++			0x000005e0U,
++		};
++		static const u32 cfg_acl_port_vid[13] = {
++			0x00000000U, 0x00000000U, 0x00000000U, 0x00000fffU,
++			0x00000000U, 0x00000000U, 0x00000000U, 0x00003f00U,
++			0x00000000U, 0x00000000U, 0x00000000U, 0x00000000U,
++			0x000007c2U,
++		};
++		u32 idx_mc4 = 0x00010200U;
++		u32 idx_mc6 = 0x00010600U;
++		u32 idx_acl = 0x00008a00U;
++
++		ret = zx279133_se_parser_write(eth, 0x8801, cfg_mc4_star, 13);
++		if (ret)
++			return ret;
++		ret = zx279133_se_parser_write(eth, 0x8802, cfg_mc4_sg, 13);
++		if (ret)
++			return ret;
++		ret = zx279133_se_parser_write(eth, 0x8600, &idx_mc4, 1);
++		if (ret)
++			return ret;
++		ret = zx279133_se_parser_write(eth, 0x8803, cfg_mc6_star, 13);
++		if (ret)
++			return ret;
++		ret = zx279133_se_parser_write(eth, 0x8804, cfg_mc6_sg, 13);
++		if (ret)
++			return ret;
++		ret = zx279133_se_parser_write(eth, 0x8610, &idx_mc6, 1);
++		if (ret)
++			return ret;
++		ret = zx279133_se_parser_write(eth, 0x8805, cfg_acl_port_vid, 13);
++		if (ret)
++			return ret;
++		ret = zx279133_se_parser_write(eth, 0x8620, &idx_acl, 1);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++int zx279133_np_mcast_group_write(struct zx279133_eth *eth,
++				  u16 group_id_start,
++				  const u32 *ports, u8 port_count)
++{
++	u32 base_blk;
++	unsigned int b, j;
++	int ret;
++
++	if (!eth || (group_id_start & 3U) ||
++	    group_id_start < ZX279133_MCAST_GROUP_BASE ||
++	    (u32)group_id_start + ZX279133_MCAST_GROUP_STRIDE > 16384U ||
++	    port_count > ZX279133_MCAST_MAX_PORTS)
++		return -EINVAL;
++
++	/* SDT 0x03 (SDT_NO_GROUPID): 16384 x 32b at post_qmg(17170) */
++	base_blk = zx279133_eram_post_qmg_block(eth, 17170U) +
++		   (group_id_start >> 2);
++	for (b = 0; b < ZX279133_MCAST_GROUP_STRIDE / 4U; b++) {
++		u32 node[4] = {};
++
++		for (j = 0; j < 4U; j++) {
++			unsigned int idx = b * 4U + j;
++
++			if (ports && idx < port_count)
++				node[j] = ports[idx];
++		}
++		ret = zx279133_smmu0_write(eth, (base_blk + b) << 7, node, 4,
++					   ZX279133_SMMU0_CMD_WRITE);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++int zx279133_np_mcast_group_clear(struct zx279133_eth *eth,
++				  u16 group_id_start)
++{
++	return zx279133_np_mcast_group_write(eth, group_id_start, NULL, 0);
+ }
+ 
+ static int zx279133_se_plcr_write(struct zx279133_eth *eth, u32 addr,
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -23,6 +23,7 @@
+ #include <net/dsa_zx279133_rtl8372n.h>
+ #include "zx279133.h"
+ #include "zx279133-host.h"
++#include "zx279133-mcast.h"
+ #include "zx279133-native.h"
+ #include "zx279133-meter.h"
+ 
+@@ -59,6 +60,7 @@
+ 	atomic_t rx_flows;
+ 	bool rx_attached;
+ 	struct zx279133_host_manager *hosts;
++	struct zx279133_mcast_manager *mcast;
+ 	struct zx279133_meter_pool *meters;
+ 	struct list_head vlans;
+ 	/* Configuration admission survives flow retirement and hardware reset. */
+@@ -89,6 +91,8 @@
+ 
+ 	WARN_ON(!list_empty(&np->vlans));
+ 	kfree(np->vlan_originals);
++	if (np->mcast)
++		zx279133_mcast_destroy(np->mcast);
+ 	if (np->hosts)
+ 		zx279133_hosts_destroy(np->hosts);
+ 	zx279133_meter_destroy(np->meters);
+@@ -397,6 +401,12 @@
+ 			-EBUSY : zx279133_meter_drain(np->meters, eth);
+ 	if (!ret)
+ 		zx279133_seddr_flow_qos_reset(eth);
++	if (np->mcast) {
++		int mcast_ret = zx279133_mcast_reap_locked(np->mcast,
++							   eth->hardware_prepared);
++		if (!ret)
++			ret = mcast_ret;
++	}
+ 	zx279133_hosts_reset_result(np->hosts, ret);
+ 	np->generation++;
+ 	up_read(&np->driver_lock);
+@@ -460,17 +470,52 @@
+ 			up_read(&np->driver_lock);
+ 		}
+ 	}
+-	mutex_unlock(&eth->datapath_lock);
+-	mutex_unlock(&np->access);
++	{
++		bool resync_mcast = eth->hardware_prepared && np->mcast;
++
++		mutex_unlock(&eth->datapath_lock);
++		mutex_unlock(&np->access);
++		if (resync_mcast)
++			zx279133_mcast_schedule_sync(np->mcast);
++	}
+ 	return ret;
+ }
+ 
++struct zx279133_eth *zx279133_nppt_eth(struct zte_nppt *np)
++{
++	return np ? READ_ONCE(np->eth) : NULL;
++}
++
++void zx279133_nppt_mcast_show(struct zx279133_eth *eth, struct seq_file *s)
++{
++	struct zte_nppt *np = eth ? READ_ONCE(eth->flow_offload) : NULL;
++
++	if (!np) {
++		seq_puts(s, "mcast_offload: unavailable\n");
++		return;
++	}
++	if (zte_nppt_try_begin(np)) {
++		seq_puts(s, "mcast_offload: busy\n");
++		return;
++	}
++	zx279133_mcast_show(np->mcast, s);
++	zte_nppt_end(np);
++}
++
+ int zte_nppt_flow_ready(struct zte_nppt *np)
+ {
+ 	return zx279133_hosts_ready(np->hosts);
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_flow_ready);
+ 
++int zte_nppt_zcam_alloc_key(struct zte_nppt *np, const u8 *key, size_t key_len,
++			    u8 selector, u8 *block, u8 *cell, u8 *addr)
++{
++	return zx279133_hosts_zcam_alloc_key(np->hosts, key, key_len, selector,
++					     block, cell, addr);
++}
++EXPORT_SYMBOL_GPL(zte_nppt_zcam_alloc_key);
++
+ int zte_nppt_zcam_alloc(struct zte_nppt *np, const u8 *key, u8 selector,
+ 			u8 *block, u8 *cell, u8 *addr)
+ {
+@@ -898,11 +943,93 @@
+ EXPORT_SYMBOL_GPL(zte_nppt_dev_vlan_port_pon);
+ EXPORT_SYMBOL_GPL(zte_nppt_dev_port);
+ 
++int zx279133_mcast_classify_netdev(struct zx279133_eth *eth,
++				   struct net_device *dev,
++				   u8 *hw_port, bool *is_wan,
++				   bool *is_pon,
++				   struct net_device **base_dev)
++{
++	struct net_device *real_dev = dev;
++	u8 wifi_vp = 0;
++	bool wifi_wan = false;
++
++	if (!eth || !dev || !hw_port || !is_wan || !is_pon)
++		return -EINVAL;
++	if (is_vlan_dev(real_dev)) {
++		if (vlan_dev_vlan_proto(real_dev) != htons(ETH_P_8021Q))
++			return -EOPNOTSUPP;
++		real_dev = vlan_dev_real_dev(real_dev);
++		if (!real_dev || is_vlan_dev(real_dev))
++			return -EOPNOTSUPP;
++	}
++	if (zx279133_usb_dev_owned(eth, real_dev))
++		return -EOPNOTSUPP;
++	if (!zx279133_wifi_dev_vport(eth, real_dev, &wifi_vp, &wifi_wan))
++		return -EOPNOTSUPP;
++
++	if (eth->multi_port_mode) {
++		struct net_device *base = NULL;
++		u8 p = 0;
++
++		if (zx279133_multi_dev_hw_port(eth, real_dev, &p, &base) ||
++		    base != real_dev)
++			return -EOPNOTSUPP;
++		/* Exclude ZX279201 companion ports (56/57) until SDT 0x35 is wired */
++		if (eth->zx201_tagging &&
++		    (base == eth->ndev ||
++		     base == rcu_access_pointer(eth->companion_lan_ndev) ||
++		     base == rcu_access_pointer(eth->miniolt_ndev)))
++			return -EOPNOTSUPP;
++		if (base_dev)
++			*base_dev = base;
++		if (eth->has_pon_port && base == READ_ONCE(eth->pon_ndev)) {
++			*hw_port = p;
++			*is_wan = true;
++			*is_pon = true;
++			return 0;
++		}
++		if (p < 1 || p > 6)
++			return -EOPNOTSUPP;
++		*hw_port = p;
++		*is_wan = !!(READ_ONCE(eth->multi_wan_ports) & BIT(p));
++		*is_pon = false;
++		return 0;
++	}
++
++	if (real_dev == eth->ndev) {
++		if (base_dev)
++			*base_dev = real_dev;
++		*hw_port = zx279133_tx_port;
++		*is_wan = true;
++		*is_pon = false;
++		return 0;
++	}
++	if (eth->lan_ndev &&
++	    dev_get_iflink(real_dev) == eth->lan_ndev->ifindex) {
++		u16 vid = 0;
++
++		if (zx279133_flow_lan_vid(eth, real_dev, &vid))
++			return -EOPNOTSUPP;
++		if (vid < ZX279133_LAN_TRANSPORT_VID_MIN ||
++		    vid > ZX279133_LAN_TRANSPORT_VID_MAX)
++			return -EOPNOTSUPP;
++		if (base_dev)
++			*base_dev = real_dev;
++		*hw_port = (u8)vid;
++		*is_wan = !!(READ_ONCE(eth->lan_wan_vports) &
++			     BIT(vid - ZX279133_LAN_TRANSPORT_VID_MIN));
++		*is_pon = false;
++		return 0;
++	}
++	return -EOPNOTSUPP;
++}
++
+ static int zx279133_zcam_access(struct zte_nppt *np,
+ 				u8 zblock, u8 zcell, u8 zaddr,
+ 				const u32 *src, u32 *dst, unsigned int words)
+ {
+ 	struct zx279133_eth *eth = np->eth;
++	unsigned long flags;
+ 	u32 agclk, cmd, status;
+ 	int i, ret;
+ 
+@@ -911,11 +1038,12 @@
+ 		return -EINVAL;
+ 
+ 	agclk = zx279133_pps_agclk_get(eth, ZX279133_SE_HASH_AGCLK);
++	spin_lock_irqsave(&eth->zcam_lock, flags);
+ 
+ 	ret = readl_poll_timeout_atomic(eth->pps_base + ZX279133_SE_ALG_WR_DONE,
+ 					status, status & BIT(0), 1, 1000);
+ 	if (ret)
+-		goto out_restore_clock;
++		goto out_unlock;
+ 
+ 	cmd = zaddr | (zblock >> 1) << 12 | (zblock & 1) << 11 |
+ 		zcell << 8 | ((BIT(words / 4) - 1) & 0xf) << 16;
+@@ -935,7 +1063,8 @@
+ 			dst[i] = readl(eth->pps_base + ZX279133_SE_ALG_RD_DATA +
+ 				       4 * (15 - i));
+ 
+-out_restore_clock:
++out_unlock:
++	spin_unlock_irqrestore(&eth->zcam_lock, flags);
+ 	zx279133_pps_agclk_put(eth, agclk);
+ 
+ 	return ret;
+@@ -4373,6 +4502,7 @@
+ 	int ret;
+ 
+ 	/* Stop event producers before taking locks needed by the event worker. */
++	zx279133_mcast_quiesce(np->mcast);
+ 	zx279133_hosts_quiesce(np->hosts);
+ 	down_write(&np->eth_lock);
+ 	mutex_lock(&zte_nppt_devices_lock);
+@@ -4426,6 +4556,18 @@
+ 	ret = zx279133_hosts_start(np->hosts);
+ 	if (ret)
+ 		goto fail;
++	np->mcast = zx279133_mcast_create(np, eth->dev);
++	if (IS_ERR(np->mcast)) {
++		ret = PTR_ERR(np->mcast);
++		np->mcast = NULL;
++		zx279133_hosts_quiesce(np->hosts);
++		goto fail;
++	}
++	ret = zx279133_mcast_start(np->mcast);
++	if (ret) {
++		zx279133_hosts_quiesce(np->hosts);
++		goto fail;
++	}
+ 	mutex_lock(&zte_nppt_devices_lock);
+ 	list_for_each_entry(quarantined, &zte_nppt_quarantined, list) {
+ 		if (dev_fwnode(quarantined->dev) == dev_fwnode(eth->dev)) {
+@@ -4448,6 +4590,7 @@
+ out_unlock:
+ 	mutex_unlock(&zte_nppt_devices_lock);
+ 	if (ret) {
++		zx279133_mcast_quiesce(np->mcast);
+ 		zx279133_hosts_quiesce(np->hosts);
+ 		goto fail;
+ 	}

@@ -27,11 +27,15 @@ PKG_LICENSE:=Apache-2.0
 PKG_LICENSE_FILES:=LICENSE.txt
 PKG_MAINTAINER:=Eneas U de Queiroz <cotequeiroz@gmail.com>
 PKG_CPE_ID:=cpe:/a:openssl:openssl
+PKG_PREPARED_DEPENDS += CONFIG_TARGET_zte
+PKG_BUILD_DEPENDS += TARGET_zte:zx-sec-ctl
 PKG_CONFIG_DEPENDS:= \
 	CONFIG_OPENSSL_ENGINE \
 	CONFIG_OPENSSL_ENGINE_BUILTIN \
 	CONFIG_OPENSSL_ENGINE_BUILTIN_AFALG \
 	CONFIG_OPENSSL_ENGINE_BUILTIN_DEVCRYPTO \
+	CONFIG_OPENSSL_ENGINE_BUILTIN_DEVCRYPTO_KMOD \
+	CONFIG_OPENSSL_ENGINE_DEVCRYPTO_KMOD \
 	CONFIG_OPENSSL_ENGINE_BUILTIN_PADLOCK \
 	CONFIG_OPENSSL_NO_DEPRECATED \
 	CONFIG_OPENSSL_OPTIMIZE_SPEED \
@@ -92,7 +96,7 @@ $(call Package/openssl/Default)
   SUBMENU:=SSL
   DEPENDS:=+OPENSSL_WITH_COMPRESSION:zlib \
 	   +OPENSSL_ENGINE_BUILTIN_AFALG:kmod-crypto-user \
-	   +OPENSSL_ENGINE_BUILTIN_DEVCRYPTO:kmod-cryptodev \
+	   +OPENSSL_ENGINE_BUILTIN_DEVCRYPTO_KMOD:kmod-cryptodev \
 	   +OPENSSL_ENGINE_BUILTIN_PADLOCK:kmod-crypto-hw-padlock \
 	   +(arm||armeb||mips||mipsel||powerpc||arc):libatomic
   TITLE+= (libraries)
@@ -189,7 +193,7 @@ define Package/libopenssl-devcrypto
   $(call Package/openssl/Default)
   $(call Package/openssl/engine/Default)
   TITLE:=/dev/crypto hardware acceleration engine
-  DEPENDS += +PACKAGE_libopenssl-devcrypto:kmod-cryptodev @!OPENSSL_ENGINE_BUILTIN
+  DEPENDS += +OPENSSL_ENGINE_DEVCRYPTO_KMOD:kmod-cryptodev @!OPENSSL_ENGINE_BUILTIN
 endef
 
 define Package/libopenssl-devcrypto/description
@@ -244,6 +248,10 @@ endif
 
 ifndef CONFIG_OPENSSL_WITH_TLS13
   OPENSSL_OPTIONS += no-tls1_3
+endif
+
+ifdef CONFIG_TARGET_zte
+  OPENSSL_OPTIONS += enable-ktls
 endif
 
 ifndef CONFIG_OPENSSL_WITH_ARIA

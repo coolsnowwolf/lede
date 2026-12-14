@@ -1,8 +1,10 @@
-Subject: [PATCH] net: zte: add the flowtable rule translator
+Subject: [PATCH] net: zte: add ZX279133 flowtable offload frontend (VLAN, PPPoE, NAT66, SQM, PON T-CONT)
 
---- /dev/null
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/ethernet/zte/zx279133-client-limits.h
 +++ b/drivers/net/ethernet/zte/zx279133-client-limits.h
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,294 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* Explicit per-MAC policy, not a connection table. Called with supplier
 + * begin/end and translator lock held; no packet hook, worker or timer.
@@ -129,8 +131,12 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +		ret = zte_nppt_mac_global_get(o->np, &o->mac_global_saved);
 +		if (ret)
 +			goto rollback;
++		ret = zte_nppt_mac_global_set(o->np, true);
++		if (ret)
++			goto rollback;
 +		__module_get(THIS_MODULE);
 +		o->mac_global_owned = true;
++	} else {
 +		ret = zte_nppt_mac_global_set(o->np, true);
 +		if (ret)
 +			goto rollback;
@@ -150,9 +156,14 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +{
 +	unsigned int i;
 +
-+	for (i = 0; i < ZX279133_CLIENT_LIMITS; i++)
-+		if (o->clients[i].used && !o->clients[i].programmed)
-+			o->clients[i].error = zx279133_client_apply(o, &o->clients[i], i);
++	for (i = 0; i < ZX279133_CLIENT_LIMITS; i++) {
++		if (o->clients[i].used && !o->clients[i].programmed) {
++			int err = zx279133_client_apply(o, &o->clients[i], i);
++
++			o->clients[i].error =
++				(err == -ENOENT || err == -EAGAIN) ? 0 : err;
++		}
++	}
 +}
 +
 +static int zx279133_clients_clear(struct zx279133_flow_offload *o, bool hardware)
@@ -288,9 +299,9 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +	}
 +	return apply_ret;
 +}
---- /dev/null
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload.c
-@@ -0,0 +1,2231 @@
+@@ -0,0 +1,2903 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* ZTE ZX279133 NPPT IPv4/IPv6 flow-table offload. */
 +
@@ -314,7 +325,13 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +#include <linux/unaligned.h>
 +#include <linux/xarray.h>
 +
++#include <linux/inetdevice.h>
++#include <linux/workqueue.h>
++
 +#include <net/flow_offload.h>
++#include <net/ip_tunnels.h>
++#include <net/ipv6.h>
++#include <net/netfilter/nf_flow_table.h>
 +#include <net/pkt_cls.h>
 +
 +#include <linux/kref.h>
@@ -327,7 +344,7 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +/* Admission and the NPU cold-load key layout are enabled together by the
 + * platform package. Capability detection remains mandatory for every rule.
 + */
-+static bool vlan_offload;
++static bool vlan_offload = true;
 +module_param(vlan_offload, bool, 0644);
 +MODULE_PARM_DESC(vlan_offload, "Admit single-tag LAN/WAN IPv4 rules when the NPU VID keys are active");
 +module_param_named(experimental_vlan, vlan_offload, bool, 0644);
@@ -357,6 +374,31 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +static bool experimental_police;
 +module_param(experimental_police, bool, 0644);
 +MODULE_PARM_DESC(experimental_police, "Allow new experimental byte police rules; delete rules before disabling");
++static bool experimental_nat66;
++module_param(experimental_nat66, bool, 0644);
++MODULE_PARM_DESC(experimental_nat66, "Allow experimental <= /64 prefix NAT66 hardware offload; delete rules before disabling");
++static bool nat66_require_csum_neutral = true;
++module_param(nat66_require_csum_neutral, bool, 0644);
++MODULE_PARM_DESC(nat66_require_csum_neutral, "Require RFC 6296 checksum-neutral IPv6 rewrite when experimental_nat66 is enabled");
++static bool nat66_trace;
++module_param(nat66_trace, bool, 0644);
++MODULE_PARM_DESC(nat66_trace, "Trace NAT66 address rewrite actions");
++static bool tun_4in6_offload = true;
++module_param(tun_4in6_offload, bool, 0644);
++MODULE_PARM_DESC(tun_4in6_offload, "Admit IPv4-in-IPv6 (DS-Lite/IPIP6/MAP-E) hardware offload rules");
++static bool experimental_4in6_pppoe;
++module_param(experimental_4in6_pppoe, bool, 0644);
++MODULE_PARM_DESC(experimental_4in6_pppoe, "Allow stacked PPPoE + 4in6 hardware offload rules");
++
++static bool zx279133_tun_4in6_enabled(struct zte_nppt *np)
++{
++	struct zte_nppt_info info;
++
++	zte_nppt_get_info(np, &info);
++	return READ_ONCE(tun_4in6_offload) &&
++		(info.capabilities & ZTE_NPPT_CAP_TUN_4IN6);
++}
++
 +/* CPU133 board calibration: 344064000 / 62500 * 8 = 44040.192.
 + * Round the quantum up so CIR rounding never raises the requested wire rate.
 + * Verified with 300/600/1200/1400-byte UDP and a separate CIR454 holdout.
@@ -407,19 +449,63 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +	u8 meter_bucket;
 +	u16 vlan_tci;
 +	u8 traffic_class;
++	u8 egress_queue;
++	u8 pon_tcont;
 +	bool vlan_push;
 +	bool traffic_class_set;
++	bool egress_queue_set;
 +};
++
++/* Choose a queue once for each directional hardware flow rule. */
++static u8 zx279133_sqm_queue(const struct zx279133_flow_data *data,
++			     bool ipv6, u8 ip_proto)
++{
++	struct {
++		union {
++			__be32 v4;
++			struct in6_addr v6;
++		} src, dst;
++		__be16 src_port, dst_port;
++		u8 ip_proto, ipv6;
++	} key = {};
++	u32 hash;
++
++	key.ip_proto = ip_proto;
++	key.ipv6 = ipv6;
++	key.src_port = data->tuple.src_port;
++	key.dst_port = data->tuple.dst_port;
++	if (ipv6) {
++		key.src.v6 = data->src_v6;
++		key.dst.v6 = data->dst_v6;
++	} else {
++		key.src.v4 = data->tuple.src_addr;
++		key.dst.v4 = data->tuple.dst_addr;
++	}
++
++	/* flow_cls_offload carries one directed tuple per flowtable callback. */
++	hash = jhash(&key, sizeof(key), 0x53514d31);
++	return 1 + hash % 7;
++}
 +
 +/* Parsed rule identity; compare fields, never structure padding. */
 +struct zx279133_flow_spec {
 +	struct zx279133_flow_data data;
 +	struct zx279133_flow_tuple xlate;
++	struct in6_addr xlate_src_v6;
++	struct in6_addr xlate_dst_v6;
++	u32 nat66_words[4];
++	u32 nat66_dip_adj;
++	u32 tun_sipv6[4];
++	u32 tun_dipv6[4];
++	u32 tun_hl[2];
 +	enum zx279133_flow_port ingress;
 +	enum zx279133_flow_port egress;
++	u16 egress_mtu;
 +	u16 gemport;
 +	u16 pppoe_sid;
 +	u8 ip_proto;
++	u8 tun_4in6;
++	u8 nat_users;
 +	bool ipv6;
 +};
 +
@@ -452,6 +538,7 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +	u16 stat;
 +	u8 wanid;
 +	struct zte_nppt_host *host;
++	possible_net_t net;
 +	/* The flowtable the entry came from. */
 +	const struct flow_block *fblock;
 +	bool flowtable;
@@ -462,6 +549,8 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +	bool stale;
 +	bool has_stat;
 +	bool has_age;
++	u8 nat_users;
++	u8 tun_4in6;
 +	bool snat;
 +	bool pppoe;
 +	bool wan_vlan;
@@ -523,8 +612,32 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +	struct zx279133_client_limit clients[ZX279133_CLIENT_LIMITS];
 +	bool mac_global_owned;
 +	bool mac_global_saved;
-+
++	struct list_head instance_node;
++	struct delayed_work addr_work;
++	spinlock_t addr_lock;
++	__be32 dead_v4[8];
++	u8 dead_v4_count;
++	bool dead_v4_overflow;
 +};
++
++static DEFINE_MUTEX(zx279133_offload_instances_lock);
++static LIST_HEAD(zx279133_offload_instances);
++
++static bool zx279133_ipv4_local_active(struct net *net, __be32 addr)
++{
++	struct net_device *dev;
++	bool active = false;
++
++	if (!addr || ipv4_is_zeronet(addr) || ipv4_is_loopback(addr) ||
++	    ipv4_is_multicast(addr) || ipv4_is_lbcast(addr))
++		return false;
++	rcu_read_lock();
++	dev = __ip_dev_find(net, addr, false);
++	if (dev && (dev->flags & IFF_UP))
++		active = true;
++	rcu_read_unlock();
++	return active;
++}
 +
 +static bool experimental_mac_limits;
 +module_param(experimental_mac_limits, bool, 0644);
@@ -584,10 +697,30 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +	return 0;
 +}
 +
++/* Branchless 16-entry MSB-first nibble table for polynomial 0x04c11db7. */
++static const u32 zx279133_crc32_04c11db7_nib[16] = {
++	0x00000000U, 0x04c11db7U, 0x09823b6eU, 0x0d4326d9U,
++	0x130476dcU, 0x17c56b6bU, 0x1a864db2U, 0x1e475005U,
++	0x2608edb8U, 0x22c9f00fU, 0x2f8ad6d6U, 0x2b4bcb61U,
++	0x350c9b64U, 0x31cd86d3U, 0x3c8ea00aU, 0x384fbdbdU,
++};
++
 +static u32 zx279133_crc32(u32 poly, const u8 *data, size_t len)
 +{
 +	u32 crc = 0;
 +	int bit;
++
++	if (likely(poly == ZX279133_HASH_CRC32_POLY)) {
++		while (len--) {
++			u8 b = data[len];
++
++			crc = (crc << 4) ^
++			      zx279133_crc32_04c11db7_nib[(crc >> 28) ^ (b >> 4)];
++			crc = (crc << 4) ^
++			      zx279133_crc32_04c11db7_nib[(crc >> 28) ^ (b & 0xfU)];
++		}
++		return crc;
++	}
 +
 +	while (len--) {
 +		crc ^= (u32)data[len] << 24;
@@ -612,9 +745,9 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +		return -ENOSPC;
 +	entry->in_ddr = true;
 +	if (!offload->ddr_entries)
-+		dev_info(offload->dev,
-+			 "SDT14 fast-flow overflow entered DDR bulk 0 at bucket %u\n",
-+			 entry->ddr_bucket);
++		dev_dbg(offload->dev,
++			"SDT14 fast-flow overflow entered DDR bulk 0 at bucket %u\n",
++			entry->ddr_bucket);
 +	offload->ddr_entries++;
 +
 +	return 0;
@@ -744,17 +877,15 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +	put_unaligned_le16(vid, key);
 +}
 +
-+#define ZX279133_IPV6_CRC_POLY		0x04c11db7
-+
 +static u32 zx279133_ipv6_crc32(u32 crc, const u8 *data, size_t len)
 +{
-+	int bit;
-+
 +	while (len--) {
-+		crc ^= (u32)*data++ << 24;
-+		for (bit = 0; bit < 8; bit++)
-+			crc = crc & BIT(31) ?
-+				(crc << 1) ^ ZX279133_IPV6_CRC_POLY : crc << 1;
++		u8 b = *data++;
++
++		crc = (crc << 4) ^
++		      zx279133_crc32_04c11db7_nib[(crc >> 28) ^ (b >> 4)];
++		crc = (crc << 4) ^
++		      zx279133_crc32_04c11db7_nib[(crc >> 28) ^ (b & 0xfU)];
 +	}
 +
 +	return crc;
@@ -787,22 +918,21 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 + * tuple with source and destination exchanged.
 + */
 +static void zx279133_fast_reply_key_build(u8 *key,
-+					  const struct zx279133_flow_data *data,
-+					  const struct zx279133_flow_tuple *xlate,
-+					  u8 ip_proto, bool ipv6, u16 vid)
++					  const struct zx279133_flow_spec *spec,
++					  u16 vid)
 +{
 +	struct zx279133_flow_data reply = {};
 +
-+	reply.tuple.src_addr = xlate->dst_addr;
-+	reply.tuple.dst_addr = xlate->src_addr;
-+	reply.tuple.src_port = xlate->dst_port;
-+	reply.tuple.dst_port = xlate->src_port;
-+	if (ipv6) {
-+		reply.src_v6 = data->dst_v6;
-+		reply.dst_v6 = data->src_v6;
-+		zx279133_fast_key_build_v6(key, &reply, ip_proto);
++	reply.tuple.src_addr = spec->xlate.dst_addr;
++	reply.tuple.dst_addr = spec->xlate.src_addr;
++	reply.tuple.src_port = spec->xlate.dst_port;
++	reply.tuple.dst_port = spec->xlate.src_port;
++	if (spec->ipv6) {
++		reply.src_v6 = spec->xlate_dst_v6;
++		reply.dst_v6 = spec->xlate_src_v6;
++		zx279133_fast_key_build_v6(key, &reply, spec->ip_proto);
 +	} else {
-+		zx279133_fast_key_build(key, &reply.tuple, ip_proto);
++		zx279133_fast_key_build(key, &reply.tuple, spec->ip_proto);
 +		zx279133_fast_key_vid(key, vid);
 +	}
 +}
@@ -821,26 +951,44 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +}
 +
 +static void zx279133_fast_response_build(u8 *fast,
-+					 const struct zx279133_flow_data *data,
-+					 const struct zx279133_flow_tuple *xlate,
-+					 enum zx279133_flow_port ingress,
-+					 enum zx279133_flow_port egress,
-+					 u16 gemport, u16 ikey, u16 stat,
++					 const struct zx279133_flow_spec *spec,
++					 u16 ikey, u16 stat,
 +					 bool has_stat, bool pppoe, u8 wanid)
 +{
++	const struct zx279133_flow_data *data = &spec->data;
++	const struct zx279133_flow_tuple *xlate = &spec->xlate;
++	enum zx279133_flow_port ingress = spec->ingress;
 +	int i;
 +
 +	/* The response stores MAC addresses and IPv4 values least-significant
 +	 * byte first, exactly as np.ko's fast_hashinfo_set() emits them.
 +	 */
++	/*
++	 * mcode_intel.bin (np.ko:fast_hashinfo_set @ 0xa6ce4, PC 4544..4569):
++	 * PON upstream fastpath flows encode 9-bit queue ((tcont_idx << 3) | qid)
++	 * across fast[28] and fast[29] BIT(0) so traffic schedules onto the
++	 * OMCI-assigned business T-CONT while preserving 3-bit SQM/PCP priority.
++	 */
 +	memset(fast, 0, ZX279133_FAST_DATA_SIZE);
-+	if (pppoe)
-+		put_unaligned(4, (u32 *)(fast + 16));
++	{
++		u16 qid9 = data->egress_queue & GENMASK(2, 0);
++
++		if (spec->egress == ZX279133_FLOW_PORT_WAN && data->pon_tcont)
++			qid9 |= ((u16)(data->pon_tcont & GENMASK(5, 0))) << 3;
++		fast[28] = qid9 & 0xff;
++		fast[29] |= (qid9 >> 8) & BIT(0);
++	}
++	{
++		u32 half_delta = (pppoe ? 4U : 0U) +
++				 (spec->tun_4in6 ? 20U : 0U);
++
++		put_unaligned(half_delta, (u32 *)(fast + 16));
++	}
 +	put_unaligned(stat, (u16 *)(fast + 2));
 +	for (i = 0; i < ETH_ALEN; i++)
 +		fast[8 + i] = data->eth.h_dest[ETH_ALEN - 1 - i];
 +
-+	put_unaligned(gemport, (u16 *)(fast + 20));
++	put_unaligned(spec->gemport, (u16 *)(fast + 20));
 +	/* Bits 4:0 select the WANID entry that supplies the source MAC. */
 +	fast[23] = wanid;
 +	put_unaligned(ikey, (u16 *)(fast + 26));
@@ -849,17 +997,9 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +	fast[30] = BIT(5) | BIT(4) | BIT(3);
 +	if (ingress == ZX279133_FLOW_PORT_LAN) {
 +		/*
-+		 * The LAN entry program has already removed the RTL8372N
-+		 * transport tag. In the default response only a PPPoE push changes
-+		 * its length (eight bytes, stored halved); a requested user VLAN
-+		 * push is applied below.
-+		 * wan_mode (bit 1) sends it out the WAN path, where the push
-+		 * takes the session from the WANID entry and the frame leaves
-+		 * by the port at byte 20, a LAN port too. Without it the egress
-+		 * port is cleared and the frame is lost, whichever port it is
-+		 * for.
++		 * wan_mode (bit 1) sends upstream frames out the WAN UOPC path,
++		 * where PPPoE / 4in6 headers take parameters from WANID.
 +		 */
-+		put_unaligned(pppoe ? 4 : 0, (u32 *)(fast + 16));
 +		fast[29] |= BIT(1);
 +	}
 +	/*
@@ -877,11 +1017,19 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +		fast[29] |= BIT(6);
 +	}
 +
-+	if (xlate->src_addr != data->tuple.src_addr)
++	if (spec->nat_users & ZX279133_WANID_USER_SNAT6) {
++		put_unaligned(spec->nat66_dip_adj, (u32 *)(fast + 4));
 +		fast[29] |= BIT(7);
-+	if (xlate->dst_addr != data->tuple.dst_addr) {
-+		zx279133_put_ipv4(fast + 4, xlate->dst_addr);
++	} else if (spec->nat_users & ZX279133_WANID_USER_DNAT6) {
++		put_unaligned(spec->nat66_dip_adj, (u32 *)(fast + 4));
 +		fast[30] |= BIT(0);
++	} else if (!spec->ipv6) {
++		if (xlate->src_addr != data->tuple.src_addr)
++			fast[29] |= BIT(7);
++		if (xlate->dst_addr != data->tuple.dst_addr) {
++			zx279133_put_ipv4(fast + 4, xlate->dst_addr);
++			fast[30] |= BIT(0);
++		}
 +	}
 +	/*
 +	 * The port on the WAN side is always written, as np.ko does. Between
@@ -1014,6 +1162,151 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +	return 0;
 +}
 +
++static int zx279133_flow_mangle_ipv6(const struct flow_action_entry *act,
++				     struct in6_addr *src_v6,
++				     struct in6_addr *dst_v6)
++{
++	u8 *base;
++	u32 cur;
++
++	if (act->mangle.offset >= offsetof(struct ipv6hdr, saddr) &&
++	    act->mangle.offset <= offsetof(struct ipv6hdr, saddr) + 12)
++		base = src_v6->s6_addr +
++		       (act->mangle.offset - offsetof(struct ipv6hdr, saddr));
++	else if (act->mangle.offset >= offsetof(struct ipv6hdr, daddr) &&
++		 act->mangle.offset <= offsetof(struct ipv6hdr, daddr) + 12)
++		base = dst_v6->s6_addr +
++		       (act->mangle.offset - offsetof(struct ipv6hdr, daddr));
++	else
++		return -EOPNOTSUPP;
++
++	if (act->mangle.val & act->mangle.mask)
++		return -EOPNOTSUPP;
++	memcpy(&cur, base, sizeof(cur));
++	cur = (cur & act->mangle.mask) | act->mangle.val;
++	memcpy(base, &cur, sizeof(cur));
++	return 0;
++}
++
++static u16 zx279133_ipv6_sum16(const struct in6_addr *addr)
++{
++	u32 sum = 0;
++	int i;
++
++	for (i = 0; i < 8; i++)
++		sum += get_unaligned_be16(&addr->s6_addr[2 * i]);
++	sum = (sum & 0xffff) + (sum >> 16);
++	sum = (sum & 0xffff) + (sum >> 16);
++	return sum == 0xffff ? 0 : sum;
++}
++
++/*
++ * Match np.ko fast_modifyinfo_nat66() + dslite_info_set():
++ * SDT 0x14 (SNAT6) and SDT 0x15 (DNAT6) store [mask_lo, mask_hi,
++ * pfx_lo, pfx_hi] for a <= /64 prefix, while fast[4..7] carries
++ * prefoffset | (adjustment << 16) for one 16-bit halfword.
++ * Arbitrary 128-bit IID rewrites (such as multi-host masq6) exceed this
++ * hardware contract and fall back cleanly to nf_flow_table software NAT66.
++ */
++static int zx279133_nat66_encode(const struct in6_addr *orig,
++				 const struct in6_addr *xlate,
++				 u32 words[4], u32 *dip_adj,
++				 struct netlink_ext_ack *extack)
++{
++	u32 mask_hi, mask_lo, pfx_hi, pfx_lo;
++	int diff_idx = -1;
++	u16 prefoffset;
++	u16 adj_word;
++	int i;
++
++	for (i = 4; i < 8; i++) {
++		if (get_unaligned_be16(&orig->s6_addr[2 * i]) ==
++		    get_unaligned_be16(&xlate->s6_addr[2 * i]))
++			continue;
++		if (diff_idx >= 0) {
++			NL_SET_ERR_MSG_MOD(extack,
++				"NPPT NAT66 supports <= /64 prefix rewrite, not full 128-bit IID NAPT66");
++			return -EOPNOTSUPP;
++		}
++		diff_idx = i;
++	}
++
++	if (READ_ONCE(nat66_require_csum_neutral) &&
++	    zx279133_ipv6_sum16(orig) != zx279133_ipv6_sum16(xlate)) {
++		NL_SET_ERR_MSG_MOD(extack,
++			"NPPT NAT66 requires RFC 6296 checksum-neutral address rewrite");
++		return -EOPNOTSUPP;
++	}
++
++	pfx_hi = get_unaligned_be32(&xlate->s6_addr[0]);
++	pfx_lo = get_unaligned_be32(&xlate->s6_addr[4]);
++	mask_hi = ~0U;
++
++	if (diff_idx >= 0) {
++		adj_word = get_unaligned_be16(&xlate->s6_addr[2 * diff_idx]);
++		if (adj_word == 0xffff) {
++			NL_SET_ERR_MSG_MOD(extack,
++				"NPPT NAT66 adjustment word cannot be 0xffff");
++			return -EOPNOTSUPP;
++		}
++		mask_lo = ~0U;
++		prefoffset = 2 * diff_idx;
++	} else if (get_unaligned_be16(&xlate->s6_addr[6]) != 0xffff) {
++		mask_lo = 0xffff0000U;
++		pfx_lo &= mask_lo;
++		prefoffset = 6;
++		adj_word = get_unaligned_be16(&xlate->s6_addr[6]);
++	} else {
++		mask_lo = ~0U;
++		prefoffset = 0;
++		adj_word = 0xffff;
++		for (i = 4; i < 8; i++) {
++			u16 cand = get_unaligned_be16(&xlate->s6_addr[2 * i]);
++
++			if (cand != 0xffff) {
++				prefoffset = 2 * i;
++				adj_word = cand;
++				break;
++			}
++		}
++		if (adj_word == 0xffff) {
++			NL_SET_ERR_MSG_MOD(extack,
++				"NPPT NAT66 /64 address lacks a non-0xffff halfword");
++			return -EOPNOTSUPP;
++		}
++	}
++
++	words[0] = mask_lo;
++	words[1] = mask_hi;
++	words[2] = pfx_lo;
++	words[3] = pfx_hi;
++	*dip_adj = prefoffset | ((u32)adj_word << 16);
++	return 0;
++}
++
++#define ZX279133_DSLITE_HL_HOPLIMIT	GENMASK(31, 24)
++#define ZX279133_DSLITE_HL_FLOWLABEL	GENMASK(31, 12)
++#define ZX279133_DSLITE_HL_TCLASS	GENMASK(11, 4)
++
++/* np.ko dslite_info_set / dslite_table_print reverse 32-bit word layout. */
++static inline void zx279133_encode_ipv6_words(const struct in6_addr *addr,
++					      u32 words[4])
++{
++	words[3] = get_unaligned_be32(&addr->s6_addr[0]);
++	words[2] = get_unaligned_be32(&addr->s6_addr[4]);
++	words[1] = get_unaligned_be32(&addr->s6_addr[8]);
++	words[0] = get_unaligned_be32(&addr->s6_addr[12]);
++}
++
++static inline void zx279133_encode_dslite_hl(u8 hoplimit, u8 tclass,
++					     u32 flowlabel, u32 hl_words[2])
++{
++	hl_words[0] = FIELD_PREP(ZX279133_DSLITE_HL_HOPLIMIT, hoplimit);
++	hl_words[1] = FIELD_PREP(ZX279133_DSLITE_HL_FLOWLABEL,
++				 flowlabel & 0xfffffU) |
++		      FIELD_PREP(ZX279133_DSLITE_HL_TCLASS, tclass);
++}
++
 +static int
 +zx279133_flow_mangle_class(const struct flow_action_entry *act,
 +			   struct zx279133_flow_data *data, bool ipv6,
@@ -1053,12 +1346,16 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +static int
 +zx279133_flow_parse(struct zx279133_flow_offload *offload,
 +		    struct net_device *bind_dev, struct flow_cls_offload *f,
-+		    struct zx279133_flow_data *data,
-+		    struct zx279133_flow_tuple *xlate,
-+		    enum zx279133_flow_port *ingress,
-+		    enum zx279133_flow_port *egress, u16 *gemport,
-+		    u8 *ip_proto, u16 *pppoe_sid, bool *ipv6)
++		    struct zx279133_flow_spec *spec)
 +{
++	struct zx279133_flow_data *data = &spec->data;
++	struct zx279133_flow_tuple *xlate = &spec->xlate;
++	enum zx279133_flow_port *ingress = &spec->ingress;
++	enum zx279133_flow_port *egress = &spec->egress;
++	u16 *gemport = &spec->gemport;
++	u16 *pppoe_sid = &spec->pppoe_sid;
++	u8 *ip_proto = &spec->ip_proto;
++	bool *ipv6 = &spec->ipv6;
 +	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
 +	struct flow_match_ipv4_addrs addrs;
 +	struct flow_match_ipv6_addrs addrs6;
@@ -1071,6 +1368,7 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +	struct net_device *idev;
 +	struct net_device *odev = NULL;
 +	bool vlan_inner_ipv4 = false;
++	bool nat66_rewrite = false;
 +	u16 igemport;
 +	int i, ret;
 +	const u64 supported_keys = BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
@@ -1101,13 +1399,15 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +		    vlan.key->vlan_tpid != htons(ETH_P_8021Q) ||
 +		    (vlan.mask->vlan_eth_type &&
 +		     (vlan.mask->vlan_eth_type != htons(0xffff) ||
-+		      vlan.key->vlan_eth_type != htons(ETH_P_IP)))) {
++		      (vlan.key->vlan_eth_type != htons(ETH_P_IP) &&
++		       vlan.key->vlan_eth_type != htons(ETH_P_PPP_SES))))) {
 +			NL_SET_ERR_MSG_MOD(f->common.extack,
 +				"NPPT VLAN offload requires active VID keys, exact nonzero VID, IPv4 and no PCP/DEI match");
 +			return -EOPNOTSUPP;
 +		}
 +		vlan_inner_ipv4 = vlan.mask->vlan_eth_type == htons(0xffff) &&
-+				  vlan.key->vlan_eth_type == htons(ETH_P_IP);
++				  (vlan.key->vlan_eth_type == htons(ETH_P_IP) ||
++				   vlan.key->vlan_eth_type == htons(ETH_P_PPP_SES));
 +	}
 +	if (rule->match.dissector->used_keys & ~supported_keys) {
 +		NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported NPPT match key");
@@ -1143,11 +1443,15 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +		rcu_read_lock();
 +		idev = dev_get_by_index_rcu(dev_net(bind_dev),
 +					    meta.key->ingress_ifindex);
-+		*ingress = zte_nppt_dev_port(offload->np, idev,
++		*ingress = zte_nppt_dev_vlan_port(offload->np, idev,
++						  data->vlan.tagged ?
++						  data->vlan.vid : 0,
 +						  &igemport);
 +		rcu_read_unlock();
 +	} else {
-+		*ingress = zte_nppt_dev_port(offload->np, idev,
++		*ingress = zte_nppt_dev_vlan_port(offload->np, idev,
++						  data->vlan.tagged ?
++						  data->vlan.vid : 0,
 +						  &igemport);
 +	}
 +	if (*ingress == ZX279133_FLOW_PORT_NONE) {
@@ -1194,6 +1498,8 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +		}
 +		data->src_v6 = addrs6.key->src;
 +		data->dst_v6 = addrs6.key->dst;
++		spec->xlate_src_v6 = data->src_v6;
++		spec->xlate_dst_v6 = data->dst_v6;
 +	} else {
 +		flow_rule_match_ipv4_addrs(rule, &addrs);
 +		if (addrs.mask->src != htonl(~0U) ||
@@ -1232,6 +1538,41 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +				return -EOPNOTSUPP;
 +			}
 +			*pppoe_sid = act->pppoe.sid;
++			break;
++		case FLOW_ACTION_TUNNEL_ENCAP:
++			if (*ipv6 || spec->tun_4in6 || !act->tunnel ||
++			    !(act->tunnel->mode & IP_TUNNEL_INFO_TX) ||
++			    ip_tunnel_info_af(act->tunnel) != AF_INET6 ||
++			    act->tunnel->options_len ||
++			    !ip_tunnel_flags_empty(act->tunnel->key.tun_flags) ||
++			    ipv6_addr_any(&act->tunnel->key.u.ipv6.src) ||
++			    ipv6_addr_any(&act->tunnel->key.u.ipv6.dst) ||
++			    !zx279133_tun_4in6_enabled(offload->np)) {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++					"NPPT tunnel encap supports fixed 40B IPv4-in-IPv6 only");
++				return -EOPNOTSUPP;
++			}
++			zx279133_encode_ipv6_words(&act->tunnel->key.u.ipv6.src,
++						   spec->tun_sipv6);
++			zx279133_encode_ipv6_words(&act->tunnel->key.u.ipv6.dst,
++						   spec->tun_dipv6);
++			zx279133_encode_dslite_hl(act->tunnel->key.ttl ?: 64,
++						  act->tunnel->key.tos,
++						  be32_to_cpu(act->tunnel->key.label) &
++						  0xfffffU,
++						  spec->tun_hl);
++			spec->tun_4in6 = ZX279133_WANID_4IN6_ENCAP;
++			spec->nat_users |= ZX279133_WANID_USER_4IN6;
++			break;
++		case FLOW_ACTION_TUNNEL_DECAP:
++			if (*ipv6 || spec->tun_4in6 ||
++			    !zx279133_tun_4in6_enabled(offload->np)) {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++					"NPPT tunnel decap supports IPv4-in-IPv6 only");
++				return -EOPNOTSUPP;
++			}
++			spec->tun_4in6 = ZX279133_WANID_4IN6_DECAP;
++			spec->nat_users |= ZX279133_WANID_USER_4IN6;
 +			break;
 +		case FLOW_ACTION_VLAN_PUSH:
 +			ret = zx279133_flow_vlan_push(act, data, f->common.extack);
@@ -1285,13 +1626,24 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +			data->police_set = true;
 +			break;
 +		case FLOW_ACTION_PRIORITY:
-+			NL_SET_ERR_MSG_MOD(f->common.extack,
-+					   "NPPT egress queue mapping is not implemented");
-+			return -EOPNOTSUPP;
++			if (data->egress_queue_set || act->priority > 7) {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++						   "NPPT egress queue priority must be 0..7");
++				return -EOPNOTSUPP;
++			}
++			data->egress_queue = act->priority;
++			data->egress_queue_set = true;
++			break;
 +		default:
 +			NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported flow action");
 +			return -EOPNOTSUPP;
 +		}
++	}
++
++	/* TCP/UDP flowtable callbacks arrive as independent direction rules. */
++	if (!data->egress_queue_set) {
++		data->egress_queue = zx279133_sqm_queue(data, *ipv6, *ip_proto);
++		data->egress_queue_set = true;
 +	}
 +
 +	if (!odev || !is_valid_ether_addr(data->eth.h_source) ||
@@ -1299,11 +1651,31 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +		NL_SET_ERR_MSG_MOD(f->common.extack, "missing redirect or Ethernet rewrite");
 +		return -EOPNOTSUPP;
 +	}
++	if (f->mtu) {
++		spec->egress_mtu = clamp_t(u32, f->mtu, 576U, 1996U);
++	} else {
++		u32 dev_mtu = READ_ONCE(odev->mtu);
++		u32 encap_hlen = (*pppoe_sid ? PPPOE_SES_HLEN : 0U) +
++				 (spec->tun_4in6 == ZX279133_WANID_4IN6_ENCAP ?
++				  sizeof(struct ipv6hdr) : 0U);
++		u32 l3_mtu = dev_mtu > encap_hlen ? dev_mtu - encap_hlen : ETH_MIN_MTU;
++		spec->egress_mtu = clamp_t(u32, l3_mtu, 576U, 1996U);
++	}
 +	/*
 +	 * Besides LAN <-> WAN, a flow may be routed between two LAN ports,
 +	 * as when one of them serves as a second WAN.
 +	 */
-+	*egress = zte_nppt_dev_port(offload->np, odev, gemport);
++	*egress = zte_nppt_dev_vlan_port_pon(
++		offload->np, odev, zx279133_vlan_egress_vid(data),
++		data->vlan_push ?
++			((data->vlan_tci & VLAN_PRIO_MASK) >> VLAN_PRIO_SHIFT) :
++			0,
++		gemport, &data->pon_tcont);
++	if (*egress == ZX279133_FLOW_PORT_WAN && !*gemport) {
++		NL_SET_ERR_MSG_MOD(f->common.extack,
++				   "waiting for PON XGEM datapath readiness");
++		return -EAGAIN;
++	}
 +	if (*egress == ZX279133_FLOW_PORT_NONE || !*gemport ||
 +	    (*ingress == ZX279133_FLOW_PORT_WAN &&
 +	     *egress == ZX279133_FLOW_PORT_WAN)) {
@@ -1314,8 +1686,22 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +		NL_SET_ERR_MSG_MOD(f->common.extack, "PPPoE push requires LAN ingress");
 +		return -EOPNOTSUPP;
 +	}
++	if (spec->tun_4in6 == ZX279133_WANID_4IN6_ENCAP &&
++	    (*ingress != ZX279133_FLOW_PORT_LAN ||
++	     *egress != ZX279133_FLOW_PORT_WAN)) {
++		NL_SET_ERR_MSG_MOD(f->common.extack,
++				   "NPPT 4in6 encap requires LAN-to-WAN path");
++		return -EOPNOTSUPP;
++	}
++	if (spec->tun_4in6 == ZX279133_WANID_4IN6_DECAP &&
++	    (*ingress != ZX279133_FLOW_PORT_WAN ||
++	     *egress != ZX279133_FLOW_PORT_LAN)) {
++		NL_SET_ERR_MSG_MOD(f->common.extack,
++				   "NPPT 4in6 decap requires WAN-to-LAN path");
++		return -EOPNOTSUPP;
++	}
 +	if (data->vlan.tagged &&
-+	    (*ipv6 || *pppoe_sid || *ingress == *egress ||
++	    (*ipv6 || *ingress == *egress ||
 +	     (*ingress == ZX279133_FLOW_PORT_WAN &&
 +	      !zx279133_wan_vlan_enabled(offload->np)))) {
 +		NL_SET_ERR_MSG_MOD(f->common.extack,
@@ -1323,13 +1709,13 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +		return -EOPNOTSUPP;
 +	}
 +	if (data->vlan_push &&
-+	    (!zte_nppt_is_wan(offload->np, odev) ||
-+	     *ingress != ZX279133_FLOW_PORT_LAN || *pppoe_sid) &&
-+	    !(zx279133_vlan_enabled(offload->np) && !*ipv6 && !*pppoe_sid &&
++	    (*egress != ZX279133_FLOW_PORT_WAN ||
++	     *ingress != ZX279133_FLOW_PORT_LAN) &&
++	    !(zx279133_vlan_enabled(offload->np) && !*ipv6 &&
 +	      *ingress == ZX279133_FLOW_PORT_WAN && *egress == ZX279133_FLOW_PORT_LAN &&
 +	      (data->vlan_tci & VLAN_VID_MASK))) {
 +		NL_SET_ERR_MSG_MOD(f->common.extack,
-+				   "NPPT VLAN push requires plain LAN-to-physical-WAN routing");
++				   "NPPT VLAN push requires LAN/WAN routing");
 +		return -EOPNOTSUPP;
 +	}
 +
@@ -1353,9 +1739,16 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +			if (*ipv6 && act->mangle.offset >= 8 &&
 +			    act->mangle.offset <= 36 &&
 +			    !(act->mangle.offset & 3)) {
-+				NL_SET_ERR_MSG_MOD(f->common.extack,
-+					"NPPT NAT66 address rewrite needs an extended response backend");
-+				return -EOPNOTSUPP;
++				if (nat66_trace)
++					pr_info("zx279133-nat66: cookie=%#llx offset=%u mask=%#x value=%#x\n",
++						(unsigned long long)f->cookie,
++						act->mangle.offset, act->mangle.mask,
++						act->mangle.val);
++				ret = zx279133_flow_mangle_ipv6(act,
++								&spec->xlate_src_v6,
++								&spec->xlate_dst_v6);
++				nat66_rewrite = true;
++				break;
 +			}
 +			ret = *ipv6 && !act->mangle.offset ?
 +				zx279133_flow_mangle_class(act, data, true,
@@ -1373,6 +1766,54 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +			NL_SET_ERR_MSG_WEAK_MOD(f->common.extack, "unsupported header rewrite");
 +			return ret;
 +		}
++	}
++
++	if (!*ipv6 && xlate->src_addr != data->tuple.src_addr) {
++		if (*ingress != ZX279133_FLOW_PORT_LAN || !xlate->src_addr ||
++		    ipv4_is_zeronet(xlate->src_addr) ||
++		    ipv4_is_loopback(xlate->src_addr) ||
++		    ipv4_is_multicast(xlate->src_addr) ||
++		    ipv4_is_lbcast(xlate->src_addr)) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++				"NPPT IPv4 SNAT requires a valid unicast source address on LAN ingress");
++			return -EOPNOTSUPP;
++		}
++		spec->nat_users |= ZX279133_WANID_USER_SNAT;
++	}
++
++	if (nat66_rewrite) {
++		bool snat6 = !ipv6_addr_equal(&data->src_v6, &spec->xlate_src_v6);
++		bool dnat6 = !ipv6_addr_equal(&data->dst_v6, &spec->xlate_dst_v6);
++		struct zte_nppt_info info;
++
++		if (!snat6 && !dnat6)
++			return 0;
++		if (!READ_ONCE(experimental_nat66)) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++				"NPPT NAT66 offload is disabled; set experimental_nat66=1 to enable");
++			return -EOPNOTSUPP;
++		}
++		zte_nppt_get_info(offload->np, &info);
++		if (!(info.capabilities & ZTE_NPPT_CAP_NAT66_PREFIX)) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++				"NPPT supplier does not advertise NAT66 prefix support");
++			return -EOPNOTSUPP;
++		}
++		if (snat6 && dnat6) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++				"NPPT cannot rewrite both IPv6 source and destination in one rule");
++			return -EOPNOTSUPP;
++		}
++		ret = zx279133_nat66_encode(snat6 ? &data->src_v6 : &data->dst_v6,
++					    snat6 ? &spec->xlate_src_v6 :
++						    &spec->xlate_dst_v6,
++					    spec->nat66_words,
++					    &spec->nat66_dip_adj,
++					    f->common.extack);
++		if (ret)
++			return ret;
++		spec->nat_users |= snat6 ? ZX279133_WANID_USER_SNAT6 :
++					   ZX279133_WANID_USER_DNAT6;
 +	}
 +
 +	return 0;
@@ -1429,7 +1870,20 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +	       a->data.vlan_push == b->data.vlan_push &&
 +	       a->data.traffic_class == b->data.traffic_class &&
 +	       a->data.traffic_class_set == b->data.traffic_class_set &&
++	       a->data.egress_queue == b->data.egress_queue &&
++	       a->data.pon_tcont == b->data.pon_tcont &&
++	       a->data.egress_queue_set == b->data.egress_queue_set &&
 +	       !memcmp(&a->xlate, &b->xlate, sizeof(a->xlate)) &&
++	       !memcmp(&a->xlate_src_v6, &b->xlate_src_v6, sizeof(a->xlate_src_v6)) &&
++	       !memcmp(&a->xlate_dst_v6, &b->xlate_dst_v6, sizeof(a->xlate_dst_v6)) &&
++	       !memcmp(a->nat66_words, b->nat66_words, sizeof(a->nat66_words)) &&
++	       a->nat66_dip_adj == b->nat66_dip_adj &&
++	       !memcmp(a->tun_sipv6, b->tun_sipv6, sizeof(a->tun_sipv6)) &&
++	       !memcmp(a->tun_dipv6, b->tun_dipv6, sizeof(a->tun_dipv6)) &&
++	       !memcmp(a->tun_hl, b->tun_hl, sizeof(a->tun_hl)) &&
++	       a->egress_mtu == b->egress_mtu &&
++	       a->tun_4in6 == b->tun_4in6 &&
++	       a->nat_users == b->nat_users &&
 +	       a->ingress == b->ingress && a->egress == b->egress &&
 +	       a->gemport == b->gemport && a->pppoe_sid == b->pppoe_sid &&
 +	       a->ip_proto == b->ip_proto && a->ipv6 == b->ipv6;
@@ -1448,6 +1902,8 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +
 +	if (entry->pppoe)
 +		frame += PPPOE_SES_HLEN;
++	if (entry->tun_4in6)
++		frame += sizeof(struct ipv6hdr);
 +	if (entry->wan_vlan)
 +		frame += VLAN_HLEN;
 +	frame *= packets;
@@ -1503,17 +1959,13 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +{
 +	struct net_device *bind_dev = block->ndev;
 +	struct zx279133_wanid_profile profile = {};
-+	struct zx279133_flow_tuple xlate;
-+	struct zx279133_flow_data data = {};
++	struct zx279133_flow_spec spec = {};
 +	struct zx279133_flow_entry *entry, *peer;
-+	enum zx279133_flow_port ingress, egress;
 +	u8 fast[ZX279133_FAST_DATA_SIZE];
 +	u32 ikey[ZX279133_FAST_IKEY_SIZE / sizeof(u32)];
 +	u32 table[ZX279133_ZCAM_ENTRY_SIZE / sizeof(u32)];
-+	bool ipv6, pppoe, full, snat;
 +	unsigned int table_words;
-+	u16 gemport, pppoe_sid = 0;
-+	u8 ip_proto;
++	bool pppoe, full;
 +	int ret;
 +
 +	ret = zte_nppt_flow_ready(offload->np);
@@ -1522,9 +1974,7 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +				   "NPPT topology synchronization pending or failed");
 +		return ret;
 +	}
-+	ret = zx279133_flow_parse(offload, bind_dev, f, &data, &xlate,
-+				  &ingress, &egress, &gemport, &ip_proto,
-+				  &pppoe_sid, &ipv6);
++	ret = zx279133_flow_parse(offload, bind_dev, f, &spec);
 +	if (ret) {
 +		int remove_ret = 0;
 +
@@ -1548,18 +1998,14 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +		NL_SET_ERR_MSG_MOD(f->common.extack, "cannot allocate NPPT flow state");
 +		return -ENOMEM;
 +	}
-+	if (ipv6)
-+		zx279133_fast_key_build_v6(entry->key, &data, ip_proto);
++	if (spec.ipv6)
++		zx279133_fast_key_build_v6(entry->key, &spec.data, spec.ip_proto);
 +	else
-+		zx279133_fast_key_build(entry->key, &data.tuple, ip_proto);
-+	if (data.vlan.tagged)
-+		zx279133_fast_key_vid(entry->key, data.vlan.vid);
-+	snat = !ipv6 && xlate.src_addr != data.tuple.src_addr;
-+	entry->spec = (struct zx279133_flow_spec) {
-+		.data = data, .xlate = xlate, .ingress = ingress, .egress = egress,
-+		.gemport = gemport, .pppoe_sid = pppoe_sid,
-+		.ip_proto = ip_proto, .ipv6 = ipv6,
-+	};
++		zx279133_fast_key_build(entry->key, &spec.data.tuple,
++					spec.ip_proto);
++	if (spec.data.vlan.tagged)
++		zx279133_fast_key_vid(entry->key, spec.data.vlan.vid);
++	entry->spec = spec;
 +#ifdef CONFIG_DEBUG_FS
 +	{
 +		struct zte_nppt_info info;
@@ -1569,17 +2015,27 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +		entry->debug_generation = info.generation;
 +	}
 +#endif
-+	entry->snat = snat;
++	entry->nat_users = spec.nat_users;
++	entry->tun_4in6 = spec.tun_4in6;
++	entry->snat = !!(spec.nat_users & ZX279133_WANID_USER_SNAT);
++	write_pnet(&entry->net, dev_net(bind_dev));
 +	entry->fblock = block->fblock;
 +	entry->flowtable = block->flowtable;
-+	entry->upstream = ingress == ZX279133_FLOW_PORT_LAN;
-+	entry->lan_routed = ingress == ZX279133_FLOW_PORT_LAN &&
-+			    egress == ZX279133_FLOW_PORT_LAN;
++	if (entry->snat && (spec.pppoe_sid || block->flowtable) &&
++	    !zx279133_ipv4_local_active(dev_net(bind_dev),
++					spec.xlate.src_addr)) {
++		NL_SET_ERR_MSG_MOD(f->common.extack,
++				   "NPPT IPv4 SNAT source address is not active");
++		kfree(entry);
++		return -EAGAIN;
++	}
++	entry->upstream = spec.ingress == ZX279133_FLOW_PORT_LAN;
++	entry->lan_routed = spec.ingress == ZX279133_FLOW_PORT_LAN &&
++			    spec.egress == ZX279133_FLOW_PORT_LAN;
 +	if (entry->upstream)
-+		zx279133_fast_reply_key_build(entry->reply_key, &data, &xlate,
-+					      ip_proto, ipv6,
++		zx279133_fast_reply_key_build(entry->reply_key, &entry->spec,
 +			zx279133_wan_vlan_enabled(offload->np) ?
-+			zx279133_vlan_egress_vid(&data) : 0);
++			zx279133_vlan_egress_vid(&spec.data) : 0);
 +
 +	mutex_lock(&offload->lock);
 +	peer = xa_load(&offload->flows, f->cookie);
@@ -1592,9 +2048,14 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +		}
 +		if (!peer->retired && peer->fblock == block->fblock &&
 +		    zx279133_flow_spec_equal(&peer->spec, &entry->spec)) {
-+			if (peer->refused)
-+				NL_SET_ERR_MSG_MOD(f->common.extack,
-+						   "PPPoE LAN route is unsupported");
++			if (peer->refused) {
++				if (peer->tun_4in6)
++					NL_SET_ERR_MSG_MOD(f->common.extack,
++						"stacked PPPoE + 4in6 offload is disabled");
++				else
++					NL_SET_ERR_MSG_MOD(f->common.extack,
++						"PPPoE LAN route is unsupported");
++			}
 +			ret = peer->refused ? -EOPNOTSUPP : 0;
 +			goto out_free;
 +		}
@@ -1615,30 +2076,37 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +	 * hit. Refuse it, but remember the flow, so that its other half,
 +	 * which comes in PPPoE, is refused too.
 +	 */
-+	if (entry->lan_routed && pppoe_sid) {
-+		NL_SET_ERR_MSG_MOD(f->common.extack, "PPPoE LAN route is unsupported");
++	if ((entry->lan_routed && spec.pppoe_sid) ||
++	    (spec.tun_4in6 && spec.pppoe_sid &&
++	     !READ_ONCE(experimental_4in6_pppoe))) {
++		if (spec.tun_4in6)
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "stacked PPPoE + 4in6 offload is disabled");
++		else
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "PPPoE LAN route is unsupported");
 +		entry->refused = true;
 +		entry->pppoe = true;
 +		ret = xa_err(xa_store(&offload->flows, f->cookie, entry,
 +				      GFP_KERNEL));
 +		if (ret) {
-+			NL_SET_ERR_MSG_MOD(f->common.extack, "cannot remember refused PPPoE peer");
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "cannot remember refused PPPoE peer");
 +			goto out_free;
 +		}
 +		entry->reply_indexed =
 +			!rhashtable_lookup_insert_fast(&offload->reply_flows,
 +						       &entry->reply_node,
 +						       zx279133_flow_reply_ht_params);
-+		entry = NULL;
-+		ret = -EOPNOTSUPP;
-+		goto out_free;
++		mutex_unlock(&offload->lock);
++		return -EOPNOTSUPP;
 +	}
 +	if (zx279133_flow_key_exists(offload, entry->key)) {
 +		NL_SET_ERR_MSG_MOD(f->common.extack, "NPPT tuple owned by another flow");
 +		ret = -EEXIST;
 +		goto out_free;
 +	}
-+	if (entry->upstream && (data.vlan.tagged || data.vlan_push) &&
++	if (entry->upstream && (spec.data.vlan.tagged || spec.data.vlan_push) &&
 +	    rhashtable_lookup_fast(&offload->reply_flows, entry->reply_key,
 +				  zx279133_flow_reply_ht_params)) {
 +		NL_SET_ERR_MSG_MOD(f->common.extack,
@@ -1647,7 +2115,7 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +		goto out_free;
 +	}
 +	if (entry->upstream) {
-+		pppoe = pppoe_sid;
++		pppoe = spec.pppoe_sid;
 +		/*
 +		 * The LAN entry program does not take a PPPoE header off
 +		 * either: the frames of a PPPoE session on a LAN port miss the
@@ -1682,9 +2150,15 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +						  f->common.extack);
 +		if (ret)
 +			goto out_free;
-+		if ((data.vlan.tagged || data.vlan_push ||
++		if (!!spec.tun_4in6 != !!peer->tun_4in6) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++				"NPPT 4in6 reverse action does not match upstream peer");
++			ret = -EOPNOTSUPP;
++			goto out_free;
++		}
++		if ((spec.data.vlan.tagged || spec.data.vlan_push ||
 +		     peer->spec.data.vlan.tagged || peer->spec.data.vlan_push) &&
-+		    !zx279133_flow_vlan_peer_matches(&data, &peer->spec.data,
++		    !zx279133_flow_vlan_peer_matches(&spec.data, &peer->spec.data,
 +					 zx279133_wan_vlan_enabled(offload->np))) {
 +			NL_SET_ERR_MSG_MOD(f->common.extack,
 +				"NPPT VLAN reverse action does not match upstream VID");
@@ -1692,19 +2166,26 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +			goto out_free;
 +		}
 +		pppoe = peer->pppoe;
++		if (pppoe && spec.tun_4in6 &&
++		    !READ_ONCE(experimental_4in6_pppoe)) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++				"stacked PPPoE + 4in6 offload is disabled");
++			ret = -EOPNOTSUPP;
++			goto out_free;
++		}
 +	}
 +	/* PPPoE pop stays out of the finite IKEY table in a full entry. */
 +	entry->pppoe = pppoe;
 +	/* Counters observe the WAN wire domain in both directions, including
 +	 * a downstream POP/REPLACE whose egress no longer carries that tag.
 +	 */
-+	entry->wan_vlan = ingress == ZX279133_FLOW_PORT_WAN ?
-+		data.vlan.tagged : egress == ZX279133_FLOW_PORT_WAN &&
-+		zx279133_vlan_egress_vid(&data);
++	entry->wan_vlan = spec.ingress == ZX279133_FLOW_PORT_WAN ?
++		spec.data.vlan.tagged : spec.egress == ZX279133_FLOW_PORT_WAN &&
++		zx279133_vlan_egress_vid(&spec.data);
 +	entry->full = pppoe && !entry->upstream;
 +	entry->has_age = true;
-+	if (data.vlan.tagged) {
-+		entry->vlan_in = zte_nppt_vlan_get(offload->np, data.vlan.vid);
++	if (spec.data.vlan.tagged) {
++		entry->vlan_in = zte_nppt_vlan_get(offload->np, spec.data.vlan.vid);
 +		if (IS_ERR(entry->vlan_in)) {
 +			ret = PTR_ERR(entry->vlan_in);
 +			entry->vlan_in = NULL;
@@ -1712,10 +2193,11 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +		}
 +	}
 +	if (zx279133_vlan_enabled(offload->np) &&
-+	    zx279133_vlan_egress_vid(&data) &&
-+	    (!data.vlan.tagged || zx279133_vlan_egress_vid(&data) != data.vlan.vid)) {
++	    zx279133_vlan_egress_vid(&spec.data) &&
++	    (!spec.data.vlan.tagged ||
++	     zx279133_vlan_egress_vid(&spec.data) != spec.data.vlan.vid)) {
 +		entry->vlan_out = zte_nppt_vlan_get(offload->np,
-+						 zx279133_vlan_egress_vid(&data));
++						 zx279133_vlan_egress_vid(&spec.data));
 +		if (IS_ERR(entry->vlan_out)) {
 +			ret = PTR_ERR(entry->vlan_out);
 +			entry->vlan_out = NULL;
@@ -1755,14 +2237,38 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +			goto out_release_age;
 +		}
 +	}
-+	ether_addr_copy(profile.mac, data.eth.h_source);
-+	if (snat)
-+		profile.sip = be32_to_cpu(xlate.src_addr);
++	ether_addr_copy(profile.mac, spec.data.eth.h_source);
++	/* Enforce L3 egress MTU on both upstream (0..15) and downstream (16..31). */
++	profile.mtu = spec.egress_mtu;
++	profile.nat_users = spec.nat_users;
++	if (spec.nat_users & ZX279133_WANID_USER_SNAT)
++		profile.sip = be32_to_cpu(spec.xlate.src_addr);
++	if (spec.nat_users & ZX279133_WANID_USER_SNAT6)
++		memcpy(profile.snat6, spec.nat66_words, sizeof(profile.snat6));
++	if (spec.nat_users & ZX279133_WANID_USER_DNAT6)
++		memcpy(profile.dnat6, spec.nat66_words, sizeof(profile.dnat6));
++	if (spec.tun_4in6) {
++		profile.tun_4in6 = spec.tun_4in6;
++		if (spec.tun_4in6 == ZX279133_WANID_4IN6_ENCAP) {
++			memcpy(profile.sipv6, spec.tun_sipv6,
++			       sizeof(profile.sipv6));
++			memcpy(profile.dipv6, spec.tun_dipv6,
++			       sizeof(profile.dipv6));
++			memcpy(profile.hl_words, spec.tun_hl,
++			       sizeof(profile.hl_words));
++		}
++	}
 +	if (pppoe && entry->upstream) {
 +		profile.pppoe = ZX279133_WANID_PPPOE_PUSH;
-+		profile.sid = pppoe_sid;
++		profile.sid = spec.pppoe_sid;
 +	} else if (pppoe) {
 +		profile.pppoe = ZX279133_WANID_PPPOE_POP;
++	}
++	if (entry->snat && (!entry->upstream || !profile.sip)) {
++		NL_SET_ERR_MSG_MOD(f->common.extack,
++				   "NPPT IPv4 SNAT requires nonzero WANID source IP");
++		ret = -EINVAL;
++		goto out_release_stat;
 +	}
 +	ret = zte_nppt_wanid_get(offload->np, !entry->upstream, &profile,
 +				 &entry->wanid);
@@ -1770,7 +2276,7 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +		NL_SET_ERR_MSG_MOD(f->common.extack, "cannot allocate NPPT WAN profile");
 +		goto out_release_stat;
 +	}
-+	if (data.police_set) {
++	if (spec.data.police_set) {
 +		struct zte_nppt_plcr_timing timing;
 +
 +		ret = zte_nppt_native_plcr_timing_get(offload->np, &timing);
@@ -1783,18 +2289,19 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +			ret = -EOPNOTSUPP;
 +			goto out_put_wanid;
 +		}
-+		ret = zte_nppt_meter_get(offload->np, &data.police, dev_net(block->ndev),
-+					 data.police_index, &entry->meter);
++		ret = zte_nppt_meter_get(offload->np, &spec.data.police,
++					 dev_net(block->ndev),
++					 spec.data.police_index, &entry->meter);
 +		if (ret) {
 +			NL_SET_ERR_MSG_MOD(f->common.extack, "NPPT policer allocation/programming failed");
 +			goto out_put_wanid;
 +		}
-+		data.meter_bucket = zte_nppt_meter_bucket(entry->meter);
-+		entry->spec.data.meter_bucket = data.meter_bucket;
++		spec.data.meter_bucket = zte_nppt_meter_bucket(entry->meter);
++		entry->spec.data.meter_bucket = spec.data.meter_bucket;
 +	}
-+	zx279133_fast_response_build(fast, &data, &xlate, ingress, egress,
-+				     gemport, entry->ikey, entry->stat,
-+				     entry->has_stat, pppoe, entry->wanid);
++	zx279133_fast_response_build(fast, &entry->spec, entry->ikey,
++				     entry->stat, entry->has_stat, pppoe,
++				     entry->wanid);
 +	if (full) {
 +		zx279133_fast_full_table_build(table, fast, entry->key,
 +					       entry->age);
@@ -1819,8 +2326,10 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +		xa_erase(&offload->flows, f->cookie);
 +		goto out_clear_ikey;
 +	}
-+	if (egress == ZX279133_FLOW_PORT_LAN) {
-+		entry->host = zte_nppt_host_get(offload->np, data.eth.h_dest, gemport);
++	if (spec.egress == ZX279133_FLOW_PORT_LAN) {
++		entry->host = zte_nppt_host_get(offload->np,
++						spec.data.eth.h_dest,
++						spec.gemport);
 +		if (IS_ERR(entry->host)) {
 +			ret = PTR_ERR(entry->host);
 +			entry->host = NULL;
@@ -1854,7 +2363,7 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +						  &entry->reply_node,
 +						  zx279133_flow_reply_ht_params);
 +		entry->reply_indexed = !ret;
-+		if (ret && data.vlan.tagged) {
++		if (ret && spec.data.vlan.tagged) {
 +			if (zx279133_flow_entry_hw_clear(offload, entry)) {
 +				entry->stale = true;
 +				__module_get(THIS_MODULE);
@@ -1887,7 +2396,7 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +			zte_nppt_meter_abandon(offload->np, entry->meter);
 +		entry->meter = NULL;
 +	}
-+	zte_nppt_wanid_put(offload->np, entry->wanid, snat);
++	zte_nppt_wanid_put(offload->np, entry->wanid, entry->nat_users);
 +out_release_stat:
 +	zx279133_stat_put(offload, entry);
 +out_release_age:
@@ -1897,10 +2406,14 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +		__clear_bit(entry->ikey, offload->ikey_used);
 +	zx279133_flow_slot_release(offload, entry);
 +out_free:
-+	if (entry->vlan_out && zte_nppt_vlan_put(offload->np, entry->vlan_out))
-+		zte_nppt_vlan_abandon(offload->np, entry->vlan_out);
-+	if (entry->vlan_in && zte_nppt_vlan_put(offload->np, entry->vlan_in))
-+		zte_nppt_vlan_abandon(offload->np, entry->vlan_in);
++	if (entry) {
++		if (entry->vlan_out &&
++		    zte_nppt_vlan_put(offload->np, entry->vlan_out))
++			zte_nppt_vlan_abandon(offload->np, entry->vlan_out);
++		if (entry->vlan_in &&
++		    zte_nppt_vlan_put(offload->np, entry->vlan_in))
++			zte_nppt_vlan_abandon(offload->np, entry->vlan_in);
++	}
 +	mutex_unlock(&offload->lock);
 +	kfree(entry);
 +	return ret;
@@ -2017,7 +2530,7 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +		zx279133_stat_merge(stats, &entry->final_stats);
 +		memset(&entry->final_stats, 0, sizeof(entry->final_stats));
 +	}
-+	zte_nppt_wanid_put(offload->np, entry->wanid, entry->snat);
++	zte_nppt_wanid_put(offload->np, entry->wanid, entry->nat_users);
 +	if (zte_nppt_host_put(offload->np, entry->host))
 +		dev_warn(offload->dev, "Host deletion failed; npu retained the slot\n");
 +	if (retire) {
@@ -2060,14 +2573,20 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +					      const struct flow_block *fblock)
 +{
 +	struct zx279133_flow_entry *entry;
++	struct zte_nppt_info info;
 +	unsigned long index;
 +
++	zte_nppt_get_info(offload->np, &info);
 +	mutex_lock(&offload->lock);
-+	xa_for_each(&offload->flows, index, entry)
-+		if (entry->fblock == fblock &&
-+		    zx279133_flow_entry_remove(offload, entry, index, NULL, false))
++	xa_for_each(&offload->flows, index, entry) {
++		if (entry->fblock != fblock)
++			continue;
++		if (!info.ready && !entry->refused && !entry->retired)
++			continue;
++		if (zx279133_flow_entry_remove(offload, entry, index, NULL, false))
 +			dev_warn(offload->dev,
 +				 "failed to clear hardware flow %lu\n", index);
++	}
 +	mutex_unlock(&offload->lock);
 +}
 +
@@ -2342,14 +2861,23 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +			continue;
 +		}
 +		if (entry->refused) {
-+			seq_printf(s, "%16phN lan refused pppoe\n", entry->key);
++			seq_printf(s, "%16phN %s refused pppoe tun4in6 %u\n",
++				   entry->key,
++				   entry->lan_routed ? "lan" : "up",
++				   entry->tun_4in6);
 +			continue;
 +		}
-+		seq_printf(s, "%16phN %s %s wanid %u pppoe %d snat %d age %u wan_vlan %d",
++		seq_printf(s, "%16phN %s %s wanid %u pppoe %d tun4in6 %u snat %d snat6 %d dnat6 %d age %u wan_vlan %d queue %u",
 +			   entry->key, entry->lan_routed ? "lan" :
 +			   entry->upstream ? "up" : "down",
 +			   entry->full ? "full" : "multi", entry->wanid,
-+			   entry->pppoe, entry->snat, entry->age, entry->wan_vlan);
++			   entry->pppoe, entry->tun_4in6, entry->snat,
++			   !!(entry->nat_users & ZX279133_WANID_USER_SNAT6),
++			   !!(entry->nat_users & ZX279133_WANID_USER_DNAT6),
++			   entry->age,
++			   entry->wan_vlan, entry->spec.data.egress_queue);
++		if (entry->spec.data.police_set)
++			seq_printf(s, " meter %u", entry->spec.data.meter_bucket);
 +		if (entry->in_ddr)
 +			seq_printf(s, " ddr %u", entry->ddr_bucket);
 +		else
@@ -2388,6 +2916,137 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +
 +#include "zx279133-offload-debug.h"
 +
++static void zx279133_offload_ft_resync_fn(struct work_struct *work)
++{
++	nf_flow_table_hw_resync(&init_net);
++}
++static DECLARE_WORK(zx279133_ft_resync_work, zx279133_offload_ft_resync_fn);
++
++static void zx279133_offload_addr_work(struct work_struct *work)
++{
++	struct zx279133_flow_offload *offload =
++		container_of(work, struct zx279133_flow_offload, addr_work.work);
++	__be32 dead[ARRAY_SIZE(offload->dead_v4)];
++	struct zx279133_flow_entry *entry;
++	unsigned long index;
++	bool overflow, retired = false;
++	u8 dead_cnt;
++	int ret;
++
++	if (READ_ONCE(offload->detached))
++		return;
++
++	ret = zte_nppt_try_begin(offload->np);
++	if (ret == -EAGAIN) {
++		if (!READ_ONCE(offload->detached))
++			mod_delayed_work(system_dfl_wq, &offload->addr_work,
++					 msecs_to_jiffies(10));
++		return;
++	}
++	if (ret)
++		return;
++	if (READ_ONCE(offload->detached)) {
++		zte_nppt_end(offload->np);
++		return;
++	}
++
++	spin_lock_bh(&offload->addr_lock);
++	dead_cnt = offload->dead_v4_count;
++	overflow = offload->dead_v4_overflow;
++	if (dead_cnt)
++		memcpy(dead, offload->dead_v4, dead_cnt * sizeof(dead[0]));
++	offload->dead_v4_count = 0;
++	offload->dead_v4_overflow = false;
++	spin_unlock_bh(&offload->addr_lock);
++
++	mutex_lock(&offload->lock);
++	xa_for_each(&offload->flows, index, entry) {
++		bool match = false;
++		u8 k;
++
++		if (entry->retired || entry->refused || entry->spec.ipv6)
++			continue;
++
++		for (k = 0; k < dead_cnt; k++) {
++			if (entry->spec.data.tuple.src_addr == dead[k] ||
++			    entry->spec.data.tuple.dst_addr == dead[k] ||
++			    entry->spec.xlate.src_addr == dead[k] ||
++			    entry->spec.xlate.dst_addr == dead[k]) {
++				match = true;
++				break;
++			}
++		}
++		if (!match && entry->snat && (entry->pppoe || entry->flowtable) &&
++		    !zx279133_ipv4_local_active(read_pnet(&entry->net),
++						entry->spec.xlate.src_addr))
++			match = true;
++		if (!match && overflow && !entry->upstream && entry->flowtable &&
++		    entry->spec.xlate.dst_addr != entry->spec.data.tuple.dst_addr &&
++		    !zx279133_ipv4_local_active(read_pnet(&entry->net),
++						entry->spec.data.tuple.dst_addr))
++			match = true;
++		if (!match)
++			continue;
++
++		if (!zx279133_flow_entry_remove(offload, entry, index, NULL, true))
++			retired = true;
++		else
++			dev_warn(offload->dev,
++				 "quarantined hardware flow %lu after IPv4 address change\n",
++				 index);
++	}
++	mutex_unlock(&offload->lock);
++	zte_nppt_end(offload->np);
++
++	if (retired)
++		nf_flow_table_hw_resync(&init_net);
++}
++
++static int zx279133_offload_inetaddr_event(struct notifier_block *nb,
++					   unsigned long event, void *ptr)
++{
++	struct in_ifaddr *ifa = ptr;
++	struct zx279133_flow_offload *offload;
++
++	if (!ifa || (event != NETDEV_DOWN && event != NETDEV_UP))
++		return NOTIFY_DONE;
++
++	mutex_lock(&zx279133_offload_instances_lock);
++	list_for_each_entry(offload, &zx279133_offload_instances, instance_node) {
++		if (READ_ONCE(offload->detached))
++			continue;
++		if (event == NETDEV_DOWN && ifa->ifa_local) {
++			u8 k;
++			bool seen = false;
++
++			spin_lock_bh(&offload->addr_lock);
++			for (k = 0; k < offload->dead_v4_count; k++) {
++				if (offload->dead_v4[k] == ifa->ifa_local) {
++					seen = true;
++					break;
++				}
++			}
++			if (!seen) {
++				if (offload->dead_v4_count <
++				    ARRAY_SIZE(offload->dead_v4))
++					offload->dead_v4[offload->dead_v4_count++] =
++						ifa->ifa_local;
++				else
++					offload->dead_v4_overflow = true;
++			}
++			spin_unlock_bh(&offload->addr_lock);
++		}
++		mod_delayed_work(system_dfl_wq, &offload->addr_work, 0);
++	}
++	mutex_unlock(&zx279133_offload_instances_lock);
++	schedule_work(&zx279133_ft_resync_work);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block zx279133_offload_inetaddr_nb = {
++	.notifier_call = zx279133_offload_inetaddr_event,
++};
++
 +static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
 +{
 +	struct zx279133_flow_offload *offload;
@@ -2413,6 +3072,9 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +		goto free;
 +	}
 +	mutex_init(&offload->lock);
++	spin_lock_init(&offload->addr_lock);
++	INIT_DELAYED_WORK(&offload->addr_work, zx279133_offload_addr_work);
++	INIT_LIST_HEAD(&offload->instance_node);
 +	xa_init(&offload->flows);
 +	hash_init(offload->stat_groups);
 +	ret = rhashtable_init(&offload->key_flows, &zx279133_flow_key_ht_params);
@@ -2425,6 +3087,9 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +	zte_nppt_get(np);
 +	zx279133_flows_debugfs_init(offload);
 +	zx279133_diag_init(offload);
++	mutex_lock(&zx279133_offload_instances_lock);
++	list_add_tail(&offload->instance_node, &zx279133_offload_instances);
++	mutex_unlock(&zx279133_offload_instances_lock);
 +	return offload;
 +keys:
 +	rhashtable_destroy(&offload->key_flows);
@@ -2455,7 +3120,10 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +
 +static int zx279133_offload_reset(void *priv)
 +{
-+	return zx279133_flow_entries_clear(priv, true, true);
++	int ret = zx279133_flow_entries_clear(priv, true, true);
++
++	schedule_work(&zx279133_ft_resync_work);
++	return ret;
 +}
 +
 +static int zx279133_offload_detach(void *priv)
@@ -2464,7 +3132,12 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +	struct zte_nppt_info info;
 +	unsigned int i;
 +
-+	offload->detached = true;
++	WRITE_ONCE(offload->detached, true);
++	mutex_lock(&zx279133_offload_instances_lock);
++	if (!list_empty(&offload->instance_node))
++		list_del_init(&offload->instance_node);
++	mutex_unlock(&zx279133_offload_instances_lock);
++	cancel_delayed_work_sync(&offload->addr_work);
 +	/* The supplier holds datapath_lock. No new hardware callbacks can start. */
 +	zte_nppt_get_info(offload->np, &info);
 +	zx279133_flow_entries_clear(offload, info.ready, false);
@@ -2510,21 +3183,31 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +
 +static int __init zx279133_fnoffload_init(void)
 +{
-+	return zte_nppt_register_client(&zx279133_offload_ops);
++	int ret;
++
++	ret = register_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
++	if (ret)
++		return ret;
++	ret = zte_nppt_register_client(&zx279133_offload_ops);
++	if (ret)
++		unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
++	return ret;
 +}
 +
 +static void __exit zx279133_fnoffload_exit(void)
 +{
++	unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
 +	zte_nppt_unregister_client(&zx279133_offload_ops);
++	cancel_work_sync(&zx279133_ft_resync_work);
 +}
 +
 +module_init(zx279133_fnoffload_init);
 +module_exit(zx279133_fnoffload_exit);
 +MODULE_DESCRIPTION("ZTE ZX279133 flowtable hardware rule translator");
 +MODULE_LICENSE("GPL");
---- /dev/null
+--- a/drivers/net/ethernet/zte/zx279133-policy.h
 +++ b/drivers/net/ethernet/zte/zx279133-policy.h
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,159 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _ZX279133_POLICY_H
 +#define _ZX279133_POLICY_H
@@ -2599,20 +3282,43 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +	fast[24] = p->tci;
 +	fast[25] = p->tci >> 8;
 +	/* Native response abs(delta)/2; POP sign is carried by the edit opcode. */
-+	fast[16] = p->edit == ZX_VLAN_REPLACE ? 0 : 2;
++	fast[16] += p->edit == ZX_VLAN_REPLACE ? 0 : 2;
 +	fast[17] = 0;
 +	fast[18] = 0;
 +	fast[19] = 0;
 +}
 +
-+static inline void zx279133_meter_response(u8 *fast, u8 bucket)
++/*
++ * D-07 (PC 10800..10807) zero-DDR-read PLCR-4K encoding across ALL 4 fastpath
++ * formats (Switch IPv4, Direct/PON IPv4, PPPoE full SDT14, 1/2-Pass IPv6):
++ *   - Legacy bucket 0..31 (PLCR 192..223): fast[19] BIT(7)=0, [6:2]=bucket
++ *   - Extended bucket >= 96 (PLCR 2100..4095, off11 = plcr_id - 2048):
++ *     fast[19] BIT(7)=1, fast[19][6:2]=off11[4:0] (SPR[28][30:26]),
++ *     fast[3][7:2]=off11[10:5] (SPR[29][31:26]; preserves fast[3][1:0]=stat[9:8])
++ */
++static inline void zx279133_meter_response_ext(u8 *fast, u16 bucket, u16 plcr_id)
 +{
-+	fast[19] = (fast[19] & ~0x7c) | (bucket & 31) << 2;
-+	fast[29] |= 0x20;
++	if (bucket < 32U || plcr_id < 2048U) {
++		fast[19] = (fast[19] & ~0xfcU) | ((bucket & 31U) << 2);
++		fast[3] &= 0x03U;
++	} else {
++		u16 off11 = (plcr_id - 2048U) & 0x7ffU;
++
++		fast[19] = (fast[19] & ~0xfcU) | 0x80U | ((off11 & 0x1fU) << 2);
++		fast[3] = (fast[3] & 0x03U) | (((off11 >> 5) & 0x3fU) << 2);
++	}
++	fast[29] |= 0x20U;
 +}
 +
-+/* Explicit experimental conversion, not an asserted hardware clock contract.
-+ * Round the programmed rate down, never silently exceed a Linux request.
++static inline void zx279133_meter_response(u8 *fast, u16 bucket)
++{
++	zx279133_meter_response_ext(fast, bucket, 192U + (bucket & 31U));
++}
++
++/* Explicit rate/burst token conversion: bytes_ps (bytes/s) * 8 -> wire bits/s
++ * divided by unit_bps (~44041 bps/token); burst (bytes) divided by burst_unit.
++ * Clamp non-zero sub-quantum rates (< ~45 kbps) to 1 token instead of failing
++ * with -ERANGE so low-rate policies remain enforced in hardware.
 + */
 +static inline int zx279133_police_tokens(u64 bytes_ps, u32 burst,
 +					 u32 unit_bps, u32 burst_unit,
@@ -2622,8 +3328,8 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +
 +	if (!unit_bps || !burst_unit || !bytes_ps || !burst || bytes_ps > (~0ULL >> 3))
 +		return -EINVAL;
-+	tokens = div_u64(bytes_ps * 8, unit_bps);
-+	if (!tokens || tokens > 0x3ffff || burst % burst_unit ||
++	tokens = max_t(u64, div_u64(bytes_ps * 8, unit_bps), 1ULL);
++	if (tokens > 0x3ffff || burst % burst_unit ||
 +	    burst / burst_unit > 0x7ffffff)
 +		return -ERANGE;
 +	*p = (struct zte_nppt_plcr_profile) {
@@ -2661,7 +3367,579 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +	return 0;
 +}
 +#endif
---- /dev/null
+--- a/drivers/net/ethernet/zte/zx279133-rx-hash.h
++++ b/drivers/net/ethernet/zte/zx279133-rx-hash.h
+@@ -0,0 +1,569 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _ZX279133_RX_HASH_H
++#define _ZX279133_RX_HASH_H
++
++#include <linux/types.h>
++
++/* Calibrated guarded IPv4 programs; firmware CRC32 0xef1d7647. */
++struct zx279133_rx_hash_program {
++	u16 hook;
++	u16 start;
++	u16 count;
++	u16 map_count;
++	struct {
++		u16 offset;
++		u8 bucket;
++		u8 port; /* 0: WAN, 1: LAN */
++	} map[16];
++	u64 inst[288];
++};
++
++static const struct zx279133_rx_hash_program zx279133_rx_hash_programs[] = {
++	{
++		.hook = 1558, .start = 6000, .count = 204,
++		.map_count = 16,
++		.map = {
++			{ 52, 0, 1 },
++			{ 61, 4, 1 },
++			{ 71, 2, 1 },
++			{ 80, 6, 1 },
++			{ 91, 1, 1 },
++			{ 100, 5, 1 },
++			{ 110, 3, 1 },
++			{ 119, 7, 1 },
++			{ 131, 0, 0 },
++			{ 140, 4, 0 },
++			{ 150, 2, 0 },
++			{ 159, 6, 0 },
++			{ 170, 1, 0 },
++			{ 179, 5, 0 },
++			{ 189, 3, 0 },
++			{ 198, 7, 0 },
++		},
++		.inst = {
++			0x01080c1c8bb8a880ULL, /* 6000 */
++			0x01080bb90c1caaa0ULL, /* 6001 */
++			0x01080bb98bba28a0ULL, /* 6002 */
++			0x01080c1c8bba28c0ULL, /* 6003 */
++			0x0700800028180523ULL, /* 6004 */
++			0x0000000000000000ULL, /* 6005 */
++			0x0704000028200523ULL, /* 6006 */
++			0x0000000000000000ULL, /* 6007 */
++			0x06208010100003ffULL, /* 6008 */
++			0x0000000000000000ULL, /* 6009 */
++			0x0704000008000523ULL, /* 6010 */
++			0x0000000000000000ULL, /* 6011 */
++			0x06208010100003ffULL, /* 6012 */
++			0x0000000000000000ULL, /* 6013 */
++			0x0704000028120520ULL, /* 6014 */
++			0x0000000000000000ULL, /* 6015 */
++			0x0504008000008527ULL, /* 6016 */
++			0x0000000000000000ULL, /* 6017 */
++			0x06208010100003ffULL, /* 6018 */
++			0x0000000000000000ULL, /* 6019 */
++			0x050400140000852fULL, /* 6020 */
++			0x0000000000000000ULL, /* 6021 */
++			0x06208010100003ffULL, /* 6022 */
++			0x0000000000000000ULL, /* 6023 */
++			0x0504001200008537ULL, /* 6024 */
++			0x0000000000000000ULL, /* 6025 */
++			0x06208010100003ffULL, /* 6026 */
++			0x0000000000000000ULL, /* 6027 */
++			0x050400110000853bULL, /* 6028 */
++			0x0000000000000000ULL, /* 6029 */
++			0x06208010100003ffULL, /* 6030 */
++			0x0000000000000000ULL, /* 6031 */
++			0x05040010c000853cULL, /* 6032 */
++			0x0000000000000000ULL, /* 6033 */
++			0x06208010100003ffULL, /* 6034 */
++			0x0000000000000000ULL, /* 6035 */
++			0x050400500000053fULL, /* 6036 */
++			0x0000000000000000ULL, /* 6037 */
++			0x0502881000000522ULL, /* 6038 */
++			0x0000000000000000ULL, /* 6039 */
++			0x0502870740000520ULL, /* 6040 */
++			0x0000000000000000ULL, /* 6041 */
++			0x01080bcd8bf52860ULL, /* 6042 */
++			0x01080bce0be1a880ULL, /* 6043 */
++			0x01080bce8bd828a0ULL, /* 6044 */
++			0x01080bcf0bd3a8c0ULL, /* 6045 */
++			0x050280800000053fULL, /* 6046 */
++			0x0000000000000000ULL, /* 6047 */
++			0x010400000000852fULL, /* 6048 */
++			0x0000000000000000ULL, /* 6049 */
++			0x0504210680000523ULL, /* 6050 */
++			0x0000000000000000ULL, /* 6051 */
++			0x0104200000000522ULL, /* 6052 */
++			0x0000000000000000ULL, /* 6053 */
++			0x01080bd3830b8520ULL, /* 6054 */
++			0x050280800000053fULL, /* 6055 */
++			0x0000000000000000ULL, /* 6056 */
++			0x010400000000852fULL, /* 6057 */
++			0x0000000000000000ULL, /* 6058 */
++			0x0504210680000523ULL, /* 6059 */
++			0x0000000000000000ULL, /* 6060 */
++			0x0104200008000522ULL, /* 6061 */
++			0x0000000000000000ULL, /* 6062 */
++			0x01080bd8030b8520ULL, /* 6063 */
++			0x01080bd88bdd28c0ULL, /* 6064 */
++			0x050280800000053fULL, /* 6065 */
++			0x0000000000000000ULL, /* 6066 */
++			0x010400000000852fULL, /* 6067 */
++			0x0000000000000000ULL, /* 6068 */
++			0x0504210680000523ULL, /* 6069 */
++			0x0000000000000000ULL, /* 6070 */
++			0x0104200004000522ULL, /* 6071 */
++			0x0000000000000000ULL, /* 6072 */
++			0x01080bdd030b8520ULL, /* 6073 */
++			0x050280800000053fULL, /* 6074 */
++			0x0000000000000000ULL, /* 6075 */
++			0x010400000000852fULL, /* 6076 */
++			0x0000000000000000ULL, /* 6077 */
++			0x0504210680000523ULL, /* 6078 */
++			0x0000000000000000ULL, /* 6079 */
++			0x010420000c000522ULL, /* 6080 */
++			0x0000000000000000ULL, /* 6081 */
++			0x01080be1830b8520ULL, /* 6082 */
++			0x01080be20beba8a0ULL, /* 6083 */
++			0x01080be28be728c0ULL, /* 6084 */
++			0x050280800000053fULL, /* 6085 */
++			0x0000000000000000ULL, /* 6086 */
++			0x010400000000852fULL, /* 6087 */
++			0x0000000000000000ULL, /* 6088 */
++			0x0504210680000523ULL, /* 6089 */
++			0x0000000000000000ULL, /* 6090 */
++			0x0104200002000522ULL, /* 6091 */
++			0x0000000000000000ULL, /* 6092 */
++			0x01080be7030b8520ULL, /* 6093 */
++			0x050280800000053fULL, /* 6094 */
++			0x0000000000000000ULL, /* 6095 */
++			0x010400000000852fULL, /* 6096 */
++			0x0000000000000000ULL, /* 6097 */
++			0x0504210680000523ULL, /* 6098 */
++			0x0000000000000000ULL, /* 6099 */
++			0x010420000a000522ULL, /* 6100 */
++			0x0000000000000000ULL, /* 6101 */
++			0x01080beb830b8520ULL, /* 6102 */
++			0x01080bec0bf0a8c0ULL, /* 6103 */
++			0x050280800000053fULL, /* 6104 */
++			0x0000000000000000ULL, /* 6105 */
++			0x010400000000852fULL, /* 6106 */
++			0x0000000000000000ULL, /* 6107 */
++			0x0504210680000523ULL, /* 6108 */
++			0x0000000000000000ULL, /* 6109 */
++			0x0104200006000522ULL, /* 6110 */
++			0x0000000000000000ULL, /* 6111 */
++			0x01080bf0830b8520ULL, /* 6112 */
++			0x050280800000053fULL, /* 6113 */
++			0x0000000000000000ULL, /* 6114 */
++			0x010400000000852fULL, /* 6115 */
++			0x0000000000000000ULL, /* 6116 */
++			0x0504210680000523ULL, /* 6117 */
++			0x0000000000000000ULL, /* 6118 */
++			0x010420000e000522ULL, /* 6119 */
++			0x0000000000000000ULL, /* 6120 */
++			0x01080bf5030b8520ULL, /* 6121 */
++			0x01080bf58c092880ULL, /* 6122 */
++			0x01080bf60bffa8a0ULL, /* 6123 */
++			0x01080bf68bfb28c0ULL, /* 6124 */
++			0x050280800000053fULL, /* 6125 */
++			0x0000000000000000ULL, /* 6126 */
++			0x010400000000852fULL, /* 6127 */
++			0x0000000000000000ULL, /* 6128 */
++			0x0504210680000523ULL, /* 6129 */
++			0x0000000000000000ULL, /* 6130 */
++			0x0104200000000522ULL, /* 6131 */
++			0x0000000000000000ULL, /* 6132 */
++			0x01080bfb030b8520ULL, /* 6133 */
++			0x050280800000053fULL, /* 6134 */
++			0x0000000000000000ULL, /* 6135 */
++			0x010400000000852fULL, /* 6136 */
++			0x0000000000000000ULL, /* 6137 */
++			0x0504210680000523ULL, /* 6138 */
++			0x0000000000000000ULL, /* 6139 */
++			0x0104200008000522ULL, /* 6140 */
++			0x0000000000000000ULL, /* 6141 */
++			0x01080bff830b8520ULL, /* 6142 */
++			0x01080c000c04a8c0ULL, /* 6143 */
++			0x050280800000053fULL, /* 6144 */
++			0x0000000000000000ULL, /* 6145 */
++			0x010400000000852fULL, /* 6146 */
++			0x0000000000000000ULL, /* 6147 */
++			0x0504210680000523ULL, /* 6148 */
++			0x0000000000000000ULL, /* 6149 */
++			0x0104200004000522ULL, /* 6150 */
++			0x0000000000000000ULL, /* 6151 */
++			0x01080c04830b8520ULL, /* 6152 */
++			0x050280800000053fULL, /* 6153 */
++			0x0000000000000000ULL, /* 6154 */
++			0x010400000000852fULL, /* 6155 */
++			0x0000000000000000ULL, /* 6156 */
++			0x0504210680000523ULL, /* 6157 */
++			0x0000000000000000ULL, /* 6158 */
++			0x010420000c000522ULL, /* 6159 */
++			0x0000000000000000ULL, /* 6160 */
++			0x01080c09030b8520ULL, /* 6161 */
++			0x01080c098c1328a0ULL, /* 6162 */
++			0x01080c0a0c0ea8c0ULL, /* 6163 */
++			0x050280800000053fULL, /* 6164 */
++			0x0000000000000000ULL, /* 6165 */
++			0x010400000000852fULL, /* 6166 */
++			0x0000000000000000ULL, /* 6167 */
++			0x0504210680000523ULL, /* 6168 */
++			0x0000000000000000ULL, /* 6169 */
++			0x0104200002000522ULL, /* 6170 */
++			0x0000000000000000ULL, /* 6171 */
++			0x01080c0e830b8520ULL, /* 6172 */
++			0x050280800000053fULL, /* 6173 */
++			0x0000000000000000ULL, /* 6174 */
++			0x010400000000852fULL, /* 6175 */
++			0x0000000000000000ULL, /* 6176 */
++			0x0504210680000523ULL, /* 6177 */
++			0x0000000000000000ULL, /* 6178 */
++			0x010420000a000522ULL, /* 6179 */
++			0x0000000000000000ULL, /* 6180 */
++			0x01080c13030b8520ULL, /* 6181 */
++			0x01080c138c1828c0ULL, /* 6182 */
++			0x050280800000053fULL, /* 6183 */
++			0x0000000000000000ULL, /* 6184 */
++			0x010400000000852fULL, /* 6185 */
++			0x0000000000000000ULL, /* 6186 */
++			0x0504210680000523ULL, /* 6187 */
++			0x0000000000000000ULL, /* 6188 */
++			0x0104200006000522ULL, /* 6189 */
++			0x0000000000000000ULL, /* 6190 */
++			0x01080c18030b8520ULL, /* 6191 */
++			0x050280800000053fULL, /* 6192 */
++			0x0000000000000000ULL, /* 6193 */
++			0x010400000000852fULL, /* 6194 */
++			0x0000000000000000ULL, /* 6195 */
++			0x0504210680000523ULL, /* 6196 */
++			0x0000000000000000ULL, /* 6197 */
++			0x010420000e000522ULL, /* 6198 */
++			0x0000000000000000ULL, /* 6199 */
++			0x01080c1c830b8520ULL, /* 6200 */
++			0x0504210680000523ULL, /* 6201 */
++			0x0000000000000000ULL, /* 6202 */
++			0x01080c1e030b8520ULL, /* 6203 */
++		},
++	},
++	{
++		.hook = 1893, .start = 6288, .count = 212,
++		.map_count = 16,
++		.map = {
++			{ 58, 0, 1 },
++			{ 67, 4, 1 },
++			{ 77, 2, 1 },
++			{ 86, 6, 1 },
++			{ 97, 1, 1 },
++			{ 106, 5, 1 },
++			{ 116, 3, 1 },
++			{ 125, 7, 1 },
++			{ 137, 0, 0 },
++			{ 146, 4, 0 },
++			{ 156, 2, 0 },
++			{ 165, 6, 0 },
++			{ 176, 1, 0 },
++			{ 185, 5, 0 },
++			{ 195, 3, 0 },
++			{ 204, 7, 0 },
++		},
++		.inst = {
++			0x01080caf8c48a880ULL, /* 6288 */
++			0x01080c490cafaaa0ULL, /* 6289 */
++			0x01080c498c4a28a0ULL, /* 6290 */
++			0x01080caf8c4a28c0ULL, /* 6291 */
++			0x0601a092148000e7ULL, /* 6292 */
++			0x0000000000000000ULL, /* 6293 */
++			0x06018090148000e7ULL, /* 6294 */
++			0x0000000000000000ULL, /* 6295 */
++			0x0700800028180523ULL, /* 6296 */
++			0x0000000000000000ULL, /* 6297 */
++			0x0704000028200523ULL, /* 6298 */
++			0x0000000000000000ULL, /* 6299 */
++			0x06208010100003ffULL, /* 6300 */
++			0x0000000000000000ULL, /* 6301 */
++			0x0704000008000523ULL, /* 6302 */
++			0x0000000000000000ULL, /* 6303 */
++			0x06208010100003ffULL, /* 6304 */
++			0x0000000000000000ULL, /* 6305 */
++			0x0704000028120520ULL, /* 6306 */
++			0x0000000000000000ULL, /* 6307 */
++			0x0504008000008527ULL, /* 6308 */
++			0x0000000000000000ULL, /* 6309 */
++			0x06208010100003ffULL, /* 6310 */
++			0x0000000000000000ULL, /* 6311 */
++			0x050400140000852fULL, /* 6312 */
++			0x0000000000000000ULL, /* 6313 */
++			0x06208010100003ffULL, /* 6314 */
++			0x0000000000000000ULL, /* 6315 */
++			0x0504001200008537ULL, /* 6316 */
++			0x0000000000000000ULL, /* 6317 */
++			0x06208010100003ffULL, /* 6318 */
++			0x0000000000000000ULL, /* 6319 */
++			0x050400110000853bULL, /* 6320 */
++			0x0000000000000000ULL, /* 6321 */
++			0x06208010100003ffULL, /* 6322 */
++			0x0000000000000000ULL, /* 6323 */
++			0x05040010c000853cULL, /* 6324 */
++			0x0000000000000000ULL, /* 6325 */
++			0x06208010100003ffULL, /* 6326 */
++			0x0000000000000000ULL, /* 6327 */
++			0x050180a400008527ULL, /* 6328 */
++			0x0000000000000000ULL, /* 6329 */
++			0x050400500000053fULL, /* 6330 */
++			0x0000000000000000ULL, /* 6331 */
++			0x0502881000000522ULL, /* 6332 */
++			0x0000000000000000ULL, /* 6333 */
++			0x0502870740000520ULL, /* 6334 */
++			0x0000000000000000ULL, /* 6335 */
++			0x01080c608c882860ULL, /* 6336 */
++			0x01080c610c74a880ULL, /* 6337 */
++			0x01080c618c6b28a0ULL, /* 6338 */
++			0x01080c620c66a8c0ULL, /* 6339 */
++			0x050280800000053fULL, /* 6340 */
++			0x0000000000000000ULL, /* 6341 */
++			0x010400000000852fULL, /* 6342 */
++			0x0000000000000000ULL, /* 6343 */
++			0x0504210680000523ULL, /* 6344 */
++			0x0000000000000000ULL, /* 6345 */
++			0x0104200000000522ULL, /* 6346 */
++			0x0000000000000000ULL, /* 6347 */
++			0x01080c6683b30520ULL, /* 6348 */
++			0x050280800000053fULL, /* 6349 */
++			0x0000000000000000ULL, /* 6350 */
++			0x010400000000852fULL, /* 6351 */
++			0x0000000000000000ULL, /* 6352 */
++			0x0504210680000523ULL, /* 6353 */
++			0x0000000000000000ULL, /* 6354 */
++			0x0104200008000522ULL, /* 6355 */
++			0x0000000000000000ULL, /* 6356 */
++			0x01080c6b03b30520ULL, /* 6357 */
++			0x01080c6b8c7028c0ULL, /* 6358 */
++			0x050280800000053fULL, /* 6359 */
++			0x0000000000000000ULL, /* 6360 */
++			0x010400000000852fULL, /* 6361 */
++			0x0000000000000000ULL, /* 6362 */
++			0x0504210680000523ULL, /* 6363 */
++			0x0000000000000000ULL, /* 6364 */
++			0x0104200004000522ULL, /* 6365 */
++			0x0000000000000000ULL, /* 6366 */
++			0x01080c7003b30520ULL, /* 6367 */
++			0x050280800000053fULL, /* 6368 */
++			0x0000000000000000ULL, /* 6369 */
++			0x010400000000852fULL, /* 6370 */
++			0x0000000000000000ULL, /* 6371 */
++			0x0504210680000523ULL, /* 6372 */
++			0x0000000000000000ULL, /* 6373 */
++			0x010420000c000522ULL, /* 6374 */
++			0x0000000000000000ULL, /* 6375 */
++			0x01080c7483b30520ULL, /* 6376 */
++			0x01080c750c7ea8a0ULL, /* 6377 */
++			0x01080c758c7a28c0ULL, /* 6378 */
++			0x050280800000053fULL, /* 6379 */
++			0x0000000000000000ULL, /* 6380 */
++			0x010400000000852fULL, /* 6381 */
++			0x0000000000000000ULL, /* 6382 */
++			0x0504210680000523ULL, /* 6383 */
++			0x0000000000000000ULL, /* 6384 */
++			0x0104200002000522ULL, /* 6385 */
++			0x0000000000000000ULL, /* 6386 */
++			0x01080c7a03b30520ULL, /* 6387 */
++			0x050280800000053fULL, /* 6388 */
++			0x0000000000000000ULL, /* 6389 */
++			0x010400000000852fULL, /* 6390 */
++			0x0000000000000000ULL, /* 6391 */
++			0x0504210680000523ULL, /* 6392 */
++			0x0000000000000000ULL, /* 6393 */
++			0x010420000a000522ULL, /* 6394 */
++			0x0000000000000000ULL, /* 6395 */
++			0x01080c7e83b30520ULL, /* 6396 */
++			0x01080c7f0c83a8c0ULL, /* 6397 */
++			0x050280800000053fULL, /* 6398 */
++			0x0000000000000000ULL, /* 6399 */
++			0x010400000000852fULL, /* 6400 */
++			0x0000000000000000ULL, /* 6401 */
++			0x0504210680000523ULL, /* 6402 */
++			0x0000000000000000ULL, /* 6403 */
++			0x0104200006000522ULL, /* 6404 */
++			0x0000000000000000ULL, /* 6405 */
++			0x01080c8383b30520ULL, /* 6406 */
++			0x050280800000053fULL, /* 6407 */
++			0x0000000000000000ULL, /* 6408 */
++			0x010400000000852fULL, /* 6409 */
++			0x0000000000000000ULL, /* 6410 */
++			0x0504210680000523ULL, /* 6411 */
++			0x0000000000000000ULL, /* 6412 */
++			0x010420000e000522ULL, /* 6413 */
++			0x0000000000000000ULL, /* 6414 */
++			0x01080c8803b30520ULL, /* 6415 */
++			0x01080c888c9c2880ULL, /* 6416 */
++			0x01080c890c92a8a0ULL, /* 6417 */
++			0x01080c898c8e28c0ULL, /* 6418 */
++			0x050280800000053fULL, /* 6419 */
++			0x0000000000000000ULL, /* 6420 */
++			0x010400000000852fULL, /* 6421 */
++			0x0000000000000000ULL, /* 6422 */
++			0x0504210680000523ULL, /* 6423 */
++			0x0000000000000000ULL, /* 6424 */
++			0x0104200000000522ULL, /* 6425 */
++			0x0000000000000000ULL, /* 6426 */
++			0x01080c8e03b30520ULL, /* 6427 */
++			0x050280800000053fULL, /* 6428 */
++			0x0000000000000000ULL, /* 6429 */
++			0x010400000000852fULL, /* 6430 */
++			0x0000000000000000ULL, /* 6431 */
++			0x0504210680000523ULL, /* 6432 */
++			0x0000000000000000ULL, /* 6433 */
++			0x0104200008000522ULL, /* 6434 */
++			0x0000000000000000ULL, /* 6435 */
++			0x01080c9283b30520ULL, /* 6436 */
++			0x01080c930c97a8c0ULL, /* 6437 */
++			0x050280800000053fULL, /* 6438 */
++			0x0000000000000000ULL, /* 6439 */
++			0x010400000000852fULL, /* 6440 */
++			0x0000000000000000ULL, /* 6441 */
++			0x0504210680000523ULL, /* 6442 */
++			0x0000000000000000ULL, /* 6443 */
++			0x0104200004000522ULL, /* 6444 */
++			0x0000000000000000ULL, /* 6445 */
++			0x01080c9783b30520ULL, /* 6446 */
++			0x050280800000053fULL, /* 6447 */
++			0x0000000000000000ULL, /* 6448 */
++			0x010400000000852fULL, /* 6449 */
++			0x0000000000000000ULL, /* 6450 */
++			0x0504210680000523ULL, /* 6451 */
++			0x0000000000000000ULL, /* 6452 */
++			0x010420000c000522ULL, /* 6453 */
++			0x0000000000000000ULL, /* 6454 */
++			0x01080c9c03b30520ULL, /* 6455 */
++			0x01080c9c8ca628a0ULL, /* 6456 */
++			0x01080c9d0ca1a8c0ULL, /* 6457 */
++			0x050280800000053fULL, /* 6458 */
++			0x0000000000000000ULL, /* 6459 */
++			0x010400000000852fULL, /* 6460 */
++			0x0000000000000000ULL, /* 6461 */
++			0x0504210680000523ULL, /* 6462 */
++			0x0000000000000000ULL, /* 6463 */
++			0x0104200002000522ULL, /* 6464 */
++			0x0000000000000000ULL, /* 6465 */
++			0x01080ca183b30520ULL, /* 6466 */
++			0x050280800000053fULL, /* 6467 */
++			0x0000000000000000ULL, /* 6468 */
++			0x010400000000852fULL, /* 6469 */
++			0x0000000000000000ULL, /* 6470 */
++			0x0504210680000523ULL, /* 6471 */
++			0x0000000000000000ULL, /* 6472 */
++			0x010420000a000522ULL, /* 6473 */
++			0x0000000000000000ULL, /* 6474 */
++			0x01080ca603b30520ULL, /* 6475 */
++			0x01080ca68cab28c0ULL, /* 6476 */
++			0x050280800000053fULL, /* 6477 */
++			0x0000000000000000ULL, /* 6478 */
++			0x010400000000852fULL, /* 6479 */
++			0x0000000000000000ULL, /* 6480 */
++			0x0504210680000523ULL, /* 6481 */
++			0x0000000000000000ULL, /* 6482 */
++			0x0104200006000522ULL, /* 6483 */
++			0x0000000000000000ULL, /* 6484 */
++			0x01080cab03b30520ULL, /* 6485 */
++			0x050280800000053fULL, /* 6486 */
++			0x0000000000000000ULL, /* 6487 */
++			0x010400000000852fULL, /* 6488 */
++			0x0000000000000000ULL, /* 6489 */
++			0x0504210680000523ULL, /* 6490 */
++			0x0000000000000000ULL, /* 6491 */
++			0x010420000e000522ULL, /* 6492 */
++			0x0000000000000000ULL, /* 6493 */
++			0x01080caf83b30520ULL, /* 6494 */
++			0x0504210680000523ULL, /* 6495 */
++			0x0000000000000000ULL, /* 6496 */
++			0x01080cb103b30520ULL, /* 6497 */
++			0x0000000000000000ULL, /* 6498 */
++			0x0000000000000000ULL, /* 6499 */
++		},
++	},
++	{
++		.hook = 2216, .start = 6592, .count = 76,
++		.inst = {
++			0x01080d000ce0a880ULL, /* 6592 */
++			0x01080ce10d002aa0ULL, /* 6593 */
++			0x01080ce18ce228a0ULL, /* 6594 */
++			0x01080d000ce228c0ULL, /* 6595 */
++			0x040000f80000069bULL, /* 6596 */
++			0x0000000000000000ULL, /* 6597 */
++			0x0507c0800000053fULL, /* 6598 */
++			0x0000000000000000ULL, /* 6599 */
++			0x0601a092148000e7ULL, /* 6600 */
++			0x0000000000000000ULL, /* 6601 */
++			0x06018090148000e7ULL, /* 6602 */
++			0x0000000000000000ULL, /* 6603 */
++			0x0700800028180523ULL, /* 6604 */
++			0x0000000000000000ULL, /* 6605 */
++			0x0704000028200523ULL, /* 6606 */
++			0x0000000000000000ULL, /* 6607 */
++			0x06208010100003ffULL, /* 6608 */
++			0x0000000000000000ULL, /* 6609 */
++			0x0704000008000523ULL, /* 6610 */
++			0x0000000000000000ULL, /* 6611 */
++			0x06208010100003ffULL, /* 6612 */
++			0x0000000000000000ULL, /* 6613 */
++			0x0704000028120520ULL, /* 6614 */
++			0x0000000000000000ULL, /* 6615 */
++			0x0504008000008527ULL, /* 6616 */
++			0x0000000000000000ULL, /* 6617 */
++			0x06208010100003ffULL, /* 6618 */
++			0x0000000000000000ULL, /* 6619 */
++			0x050400140000852fULL, /* 6620 */
++			0x0000000000000000ULL, /* 6621 */
++			0x06208010100003ffULL, /* 6622 */
++			0x0000000000000000ULL, /* 6623 */
++			0x0504001200008537ULL, /* 6624 */
++			0x0000000000000000ULL, /* 6625 */
++			0x06208010100003ffULL, /* 6626 */
++			0x0000000000000000ULL, /* 6627 */
++			0x050400110000853bULL, /* 6628 */
++			0x0000000000000000ULL, /* 6629 */
++			0x06208010100003ffULL, /* 6630 */
++			0x0000000000000000ULL, /* 6631 */
++			0x05040010c000853cULL, /* 6632 */
++			0x0000000000000000ULL, /* 6633 */
++			0x06208010100003ffULL, /* 6634 */
++			0x0000000000000000ULL, /* 6635 */
++			0x050400f80000053fULL, /* 6636 */
++			0x0000000000000000ULL, /* 6637 */
++			0x0707c00018680523ULL, /* 6638 */
++			0x0000000000000000ULL, /* 6639 */
++			0x040000100000069bULL, /* 6640 */
++			0x0000000000000000ULL, /* 6641 */
++			0x050080f80000053fULL, /* 6642 */
++			0x0000000000000000ULL, /* 6643 */
++			0x0707c00018600523ULL, /* 6644 */
++			0x0000000000000000ULL, /* 6645 */
++			0x0107fa0008000522ULL, /* 6646 */
++			0x0000000000000000ULL, /* 6647 */
++			0x040000f80000061bULL, /* 6648 */
++			0x0000000000000000ULL, /* 6649 */
++			0x0507c0100000053fULL, /* 6650 */
++			0x0000000000000000ULL, /* 6651 */
++			0x0700800018680523ULL, /* 6652 */
++			0x0000000000000000ULL, /* 6653 */
++			0x01100000088d3180ULL, /* 6654 */
++			0x0018000000000000ULL, /* 6655 */
++			0x050080f80000053fULL, /* 6656 */
++			0x0000000000000000ULL, /* 6657 */
++			0x0707c00018600523ULL, /* 6658 */
++			0x0000000000000000ULL, /* 6659 */
++			0x0107fa0000000522ULL, /* 6660 */
++			0x0000000000000000ULL, /* 6661 */
++			0x040000f80000061bULL, /* 6662 */
++			0x0000000000000000ULL, /* 6663 */
++			0x0507c0100000053fULL, /* 6664 */
++			0x0000000000000000ULL, /* 6665 */
++			0x01100000088d3180ULL, /* 6666 */
++			0x0018000000000000ULL, /* 6667 */
++		},
++	},
++};
++
++#endif
+--- a/drivers/net/ethernet/zte/zx279133-rx-hash-ipv6.h
 +++ b/drivers/net/ethernet/zte/zx279133-rx-hash-ipv6.h
 @@ -0,0 +1,773 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
@@ -3409,7 +4687,7 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +			0x0000000000000000ULL, /* 6736 */
 +			0x0707c00018600523ULL, /* 6737 */
 +			0x0000000000000000ULL, /* 6738 */
-+			0x0107fe0002000520ULL, /* 6739 */
++			0x0107fa0008000522ULL, /* 6739 */
 +			0x0000000000000000ULL, /* 6740 */
 +			0x040000f80000061bULL, /* 6741 */
 +			0x0000000000000000ULL, /* 6742 */
@@ -3423,7 +4701,7 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +			0x0000000000000000ULL, /* 6750 */
 +			0x0707c00018600523ULL, /* 6751 */
 +			0x0000000000000000ULL, /* 6752 */
-+			0x0107fe0000000520ULL, /* 6753 */
++			0x0107fa0000000522ULL, /* 6753 */
 +			0x0000000000000000ULL, /* 6754 */
 +			0x040000f80000061bULL, /* 6755 */
 +			0x0000000000000000ULL, /* 6756 */
@@ -3437,575 +4715,3 @@ Subject: [PATCH] net: zte: add the flowtable rule translator
 +		},
 +	},
 +};
---- /dev/null
-+++ b/drivers/net/ethernet/zte/zx279133-rx-hash.h
-@@ -0,0 +1,569 @@
-+/* SPDX-License-Identifier: GPL-2.0-only */
-+#ifndef _ZX279133_RX_HASH_H
-+#define _ZX279133_RX_HASH_H
-+
-+#include <linux/types.h>
-+
-+/* Calibrated guarded IPv4 programs; firmware CRC32 0xef1d7647. */
-+struct zx279133_rx_hash_program {
-+	u16 hook;
-+	u16 start;
-+	u16 count;
-+	u16 map_count;
-+	struct {
-+		u16 offset;
-+		u8 bucket;
-+		u8 port; /* 0: WAN, 1: LAN */
-+	} map[16];
-+	u64 inst[288];
-+};
-+
-+static const struct zx279133_rx_hash_program zx279133_rx_hash_programs[] = {
-+	{
-+		.hook = 1558, .start = 6000, .count = 204,
-+		.map_count = 16,
-+		.map = {
-+			{ 52, 0, 1 },
-+			{ 61, 4, 1 },
-+			{ 71, 2, 1 },
-+			{ 80, 6, 1 },
-+			{ 91, 1, 1 },
-+			{ 100, 5, 1 },
-+			{ 110, 3, 1 },
-+			{ 119, 7, 1 },
-+			{ 131, 0, 0 },
-+			{ 140, 4, 0 },
-+			{ 150, 2, 0 },
-+			{ 159, 6, 0 },
-+			{ 170, 1, 0 },
-+			{ 179, 5, 0 },
-+			{ 189, 3, 0 },
-+			{ 198, 7, 0 },
-+		},
-+		.inst = {
-+			0x01080c1c8bb8a880ULL, /* 6000 */
-+			0x01080bb90c1caaa0ULL, /* 6001 */
-+			0x01080bb98bba28a0ULL, /* 6002 */
-+			0x01080c1c8bba28c0ULL, /* 6003 */
-+			0x0700800028180523ULL, /* 6004 */
-+			0x0000000000000000ULL, /* 6005 */
-+			0x0704000028200523ULL, /* 6006 */
-+			0x0000000000000000ULL, /* 6007 */
-+			0x06208010100003ffULL, /* 6008 */
-+			0x0000000000000000ULL, /* 6009 */
-+			0x0704000008000523ULL, /* 6010 */
-+			0x0000000000000000ULL, /* 6011 */
-+			0x06208010100003ffULL, /* 6012 */
-+			0x0000000000000000ULL, /* 6013 */
-+			0x0704000028120520ULL, /* 6014 */
-+			0x0000000000000000ULL, /* 6015 */
-+			0x0504008000008527ULL, /* 6016 */
-+			0x0000000000000000ULL, /* 6017 */
-+			0x06208010100003ffULL, /* 6018 */
-+			0x0000000000000000ULL, /* 6019 */
-+			0x050400140000852fULL, /* 6020 */
-+			0x0000000000000000ULL, /* 6021 */
-+			0x06208010100003ffULL, /* 6022 */
-+			0x0000000000000000ULL, /* 6023 */
-+			0x0504001200008537ULL, /* 6024 */
-+			0x0000000000000000ULL, /* 6025 */
-+			0x06208010100003ffULL, /* 6026 */
-+			0x0000000000000000ULL, /* 6027 */
-+			0x050400110000853bULL, /* 6028 */
-+			0x0000000000000000ULL, /* 6029 */
-+			0x06208010100003ffULL, /* 6030 */
-+			0x0000000000000000ULL, /* 6031 */
-+			0x05040010c000853cULL, /* 6032 */
-+			0x0000000000000000ULL, /* 6033 */
-+			0x06208010100003ffULL, /* 6034 */
-+			0x0000000000000000ULL, /* 6035 */
-+			0x050400500000053fULL, /* 6036 */
-+			0x0000000000000000ULL, /* 6037 */
-+			0x0502881000000522ULL, /* 6038 */
-+			0x0000000000000000ULL, /* 6039 */
-+			0x0502870740000520ULL, /* 6040 */
-+			0x0000000000000000ULL, /* 6041 */
-+			0x01080bcd8bf52860ULL, /* 6042 */
-+			0x01080bce0be1a880ULL, /* 6043 */
-+			0x01080bce8bd828a0ULL, /* 6044 */
-+			0x01080bcf0bd3a8c0ULL, /* 6045 */
-+			0x050280800000053fULL, /* 6046 */
-+			0x0000000000000000ULL, /* 6047 */
-+			0x010400000000852fULL, /* 6048 */
-+			0x0000000000000000ULL, /* 6049 */
-+			0x0504210680000523ULL, /* 6050 */
-+			0x0000000000000000ULL, /* 6051 */
-+			0x0104200000000522ULL, /* 6052 */
-+			0x0000000000000000ULL, /* 6053 */
-+			0x01080bd3830b8520ULL, /* 6054 */
-+			0x050280800000053fULL, /* 6055 */
-+			0x0000000000000000ULL, /* 6056 */
-+			0x010400000000852fULL, /* 6057 */
-+			0x0000000000000000ULL, /* 6058 */
-+			0x0504210680000523ULL, /* 6059 */
-+			0x0000000000000000ULL, /* 6060 */
-+			0x0104200008000522ULL, /* 6061 */
-+			0x0000000000000000ULL, /* 6062 */
-+			0x01080bd8030b8520ULL, /* 6063 */
-+			0x01080bd88bdd28c0ULL, /* 6064 */
-+			0x050280800000053fULL, /* 6065 */
-+			0x0000000000000000ULL, /* 6066 */
-+			0x010400000000852fULL, /* 6067 */
-+			0x0000000000000000ULL, /* 6068 */
-+			0x0504210680000523ULL, /* 6069 */
-+			0x0000000000000000ULL, /* 6070 */
-+			0x0104200004000522ULL, /* 6071 */
-+			0x0000000000000000ULL, /* 6072 */
-+			0x01080bdd030b8520ULL, /* 6073 */
-+			0x050280800000053fULL, /* 6074 */
-+			0x0000000000000000ULL, /* 6075 */
-+			0x010400000000852fULL, /* 6076 */
-+			0x0000000000000000ULL, /* 6077 */
-+			0x0504210680000523ULL, /* 6078 */
-+			0x0000000000000000ULL, /* 6079 */
-+			0x010420000c000522ULL, /* 6080 */
-+			0x0000000000000000ULL, /* 6081 */
-+			0x01080be1830b8520ULL, /* 6082 */
-+			0x01080be20beba8a0ULL, /* 6083 */
-+			0x01080be28be728c0ULL, /* 6084 */
-+			0x050280800000053fULL, /* 6085 */
-+			0x0000000000000000ULL, /* 6086 */
-+			0x010400000000852fULL, /* 6087 */
-+			0x0000000000000000ULL, /* 6088 */
-+			0x0504210680000523ULL, /* 6089 */
-+			0x0000000000000000ULL, /* 6090 */
-+			0x0104200002000522ULL, /* 6091 */
-+			0x0000000000000000ULL, /* 6092 */
-+			0x01080be7030b8520ULL, /* 6093 */
-+			0x050280800000053fULL, /* 6094 */
-+			0x0000000000000000ULL, /* 6095 */
-+			0x010400000000852fULL, /* 6096 */
-+			0x0000000000000000ULL, /* 6097 */
-+			0x0504210680000523ULL, /* 6098 */
-+			0x0000000000000000ULL, /* 6099 */
-+			0x010420000a000522ULL, /* 6100 */
-+			0x0000000000000000ULL, /* 6101 */
-+			0x01080beb830b8520ULL, /* 6102 */
-+			0x01080bec0bf0a8c0ULL, /* 6103 */
-+			0x050280800000053fULL, /* 6104 */
-+			0x0000000000000000ULL, /* 6105 */
-+			0x010400000000852fULL, /* 6106 */
-+			0x0000000000000000ULL, /* 6107 */
-+			0x0504210680000523ULL, /* 6108 */
-+			0x0000000000000000ULL, /* 6109 */
-+			0x0104200006000522ULL, /* 6110 */
-+			0x0000000000000000ULL, /* 6111 */
-+			0x01080bf0830b8520ULL, /* 6112 */
-+			0x050280800000053fULL, /* 6113 */
-+			0x0000000000000000ULL, /* 6114 */
-+			0x010400000000852fULL, /* 6115 */
-+			0x0000000000000000ULL, /* 6116 */
-+			0x0504210680000523ULL, /* 6117 */
-+			0x0000000000000000ULL, /* 6118 */
-+			0x010420000e000522ULL, /* 6119 */
-+			0x0000000000000000ULL, /* 6120 */
-+			0x01080bf5030b8520ULL, /* 6121 */
-+			0x01080bf58c092880ULL, /* 6122 */
-+			0x01080bf60bffa8a0ULL, /* 6123 */
-+			0x01080bf68bfb28c0ULL, /* 6124 */
-+			0x050280800000053fULL, /* 6125 */
-+			0x0000000000000000ULL, /* 6126 */
-+			0x010400000000852fULL, /* 6127 */
-+			0x0000000000000000ULL, /* 6128 */
-+			0x0504210680000523ULL, /* 6129 */
-+			0x0000000000000000ULL, /* 6130 */
-+			0x0104200000000522ULL, /* 6131 */
-+			0x0000000000000000ULL, /* 6132 */
-+			0x01080bfb030b8520ULL, /* 6133 */
-+			0x050280800000053fULL, /* 6134 */
-+			0x0000000000000000ULL, /* 6135 */
-+			0x010400000000852fULL, /* 6136 */
-+			0x0000000000000000ULL, /* 6137 */
-+			0x0504210680000523ULL, /* 6138 */
-+			0x0000000000000000ULL, /* 6139 */
-+			0x0104200008000522ULL, /* 6140 */
-+			0x0000000000000000ULL, /* 6141 */
-+			0x01080bff830b8520ULL, /* 6142 */
-+			0x01080c000c04a8c0ULL, /* 6143 */
-+			0x050280800000053fULL, /* 6144 */
-+			0x0000000000000000ULL, /* 6145 */
-+			0x010400000000852fULL, /* 6146 */
-+			0x0000000000000000ULL, /* 6147 */
-+			0x0504210680000523ULL, /* 6148 */
-+			0x0000000000000000ULL, /* 6149 */
-+			0x0104200004000522ULL, /* 6150 */
-+			0x0000000000000000ULL, /* 6151 */
-+			0x01080c04830b8520ULL, /* 6152 */
-+			0x050280800000053fULL, /* 6153 */
-+			0x0000000000000000ULL, /* 6154 */
-+			0x010400000000852fULL, /* 6155 */
-+			0x0000000000000000ULL, /* 6156 */
-+			0x0504210680000523ULL, /* 6157 */
-+			0x0000000000000000ULL, /* 6158 */
-+			0x010420000c000522ULL, /* 6159 */
-+			0x0000000000000000ULL, /* 6160 */
-+			0x01080c09030b8520ULL, /* 6161 */
-+			0x01080c098c1328a0ULL, /* 6162 */
-+			0x01080c0a0c0ea8c0ULL, /* 6163 */
-+			0x050280800000053fULL, /* 6164 */
-+			0x0000000000000000ULL, /* 6165 */
-+			0x010400000000852fULL, /* 6166 */
-+			0x0000000000000000ULL, /* 6167 */
-+			0x0504210680000523ULL, /* 6168 */
-+			0x0000000000000000ULL, /* 6169 */
-+			0x0104200002000522ULL, /* 6170 */
-+			0x0000000000000000ULL, /* 6171 */
-+			0x01080c0e830b8520ULL, /* 6172 */
-+			0x050280800000053fULL, /* 6173 */
-+			0x0000000000000000ULL, /* 6174 */
-+			0x010400000000852fULL, /* 6175 */
-+			0x0000000000000000ULL, /* 6176 */
-+			0x0504210680000523ULL, /* 6177 */
-+			0x0000000000000000ULL, /* 6178 */
-+			0x010420000a000522ULL, /* 6179 */
-+			0x0000000000000000ULL, /* 6180 */
-+			0x01080c13030b8520ULL, /* 6181 */
-+			0x01080c138c1828c0ULL, /* 6182 */
-+			0x050280800000053fULL, /* 6183 */
-+			0x0000000000000000ULL, /* 6184 */
-+			0x010400000000852fULL, /* 6185 */
-+			0x0000000000000000ULL, /* 6186 */
-+			0x0504210680000523ULL, /* 6187 */
-+			0x0000000000000000ULL, /* 6188 */
-+			0x0104200006000522ULL, /* 6189 */
-+			0x0000000000000000ULL, /* 6190 */
-+			0x01080c18030b8520ULL, /* 6191 */
-+			0x050280800000053fULL, /* 6192 */
-+			0x0000000000000000ULL, /* 6193 */
-+			0x010400000000852fULL, /* 6194 */
-+			0x0000000000000000ULL, /* 6195 */
-+			0x0504210680000523ULL, /* 6196 */
-+			0x0000000000000000ULL, /* 6197 */
-+			0x010420000e000522ULL, /* 6198 */
-+			0x0000000000000000ULL, /* 6199 */
-+			0x01080c1c830b8520ULL, /* 6200 */
-+			0x0504210680000523ULL, /* 6201 */
-+			0x0000000000000000ULL, /* 6202 */
-+			0x01080c1e030b8520ULL, /* 6203 */
-+		},
-+	},
-+	{
-+		.hook = 1893, .start = 6288, .count = 212,
-+		.map_count = 16,
-+		.map = {
-+			{ 58, 0, 1 },
-+			{ 67, 4, 1 },
-+			{ 77, 2, 1 },
-+			{ 86, 6, 1 },
-+			{ 97, 1, 1 },
-+			{ 106, 5, 1 },
-+			{ 116, 3, 1 },
-+			{ 125, 7, 1 },
-+			{ 137, 0, 0 },
-+			{ 146, 4, 0 },
-+			{ 156, 2, 0 },
-+			{ 165, 6, 0 },
-+			{ 176, 1, 0 },
-+			{ 185, 5, 0 },
-+			{ 195, 3, 0 },
-+			{ 204, 7, 0 },
-+		},
-+		.inst = {
-+			0x01080caf8c48a880ULL, /* 6288 */
-+			0x01080c490cafaaa0ULL, /* 6289 */
-+			0x01080c498c4a28a0ULL, /* 6290 */
-+			0x01080caf8c4a28c0ULL, /* 6291 */
-+			0x0601a092148000e7ULL, /* 6292 */
-+			0x0000000000000000ULL, /* 6293 */
-+			0x06018090148000e7ULL, /* 6294 */
-+			0x0000000000000000ULL, /* 6295 */
-+			0x0700800028180523ULL, /* 6296 */
-+			0x0000000000000000ULL, /* 6297 */
-+			0x0704000028200523ULL, /* 6298 */
-+			0x0000000000000000ULL, /* 6299 */
-+			0x06208010100003ffULL, /* 6300 */
-+			0x0000000000000000ULL, /* 6301 */
-+			0x0704000008000523ULL, /* 6302 */
-+			0x0000000000000000ULL, /* 6303 */
-+			0x06208010100003ffULL, /* 6304 */
-+			0x0000000000000000ULL, /* 6305 */
-+			0x0704000028120520ULL, /* 6306 */
-+			0x0000000000000000ULL, /* 6307 */
-+			0x0504008000008527ULL, /* 6308 */
-+			0x0000000000000000ULL, /* 6309 */
-+			0x06208010100003ffULL, /* 6310 */
-+			0x0000000000000000ULL, /* 6311 */
-+			0x050400140000852fULL, /* 6312 */
-+			0x0000000000000000ULL, /* 6313 */
-+			0x06208010100003ffULL, /* 6314 */
-+			0x0000000000000000ULL, /* 6315 */
-+			0x0504001200008537ULL, /* 6316 */
-+			0x0000000000000000ULL, /* 6317 */
-+			0x06208010100003ffULL, /* 6318 */
-+			0x0000000000000000ULL, /* 6319 */
-+			0x050400110000853bULL, /* 6320 */
-+			0x0000000000000000ULL, /* 6321 */
-+			0x06208010100003ffULL, /* 6322 */
-+			0x0000000000000000ULL, /* 6323 */
-+			0x05040010c000853cULL, /* 6324 */
-+			0x0000000000000000ULL, /* 6325 */
-+			0x06208010100003ffULL, /* 6326 */
-+			0x0000000000000000ULL, /* 6327 */
-+			0x050180a400008527ULL, /* 6328 */
-+			0x0000000000000000ULL, /* 6329 */
-+			0x050400500000053fULL, /* 6330 */
-+			0x0000000000000000ULL, /* 6331 */
-+			0x0502881000000522ULL, /* 6332 */
-+			0x0000000000000000ULL, /* 6333 */
-+			0x0502870740000520ULL, /* 6334 */
-+			0x0000000000000000ULL, /* 6335 */
-+			0x01080c608c882860ULL, /* 6336 */
-+			0x01080c610c74a880ULL, /* 6337 */
-+			0x01080c618c6b28a0ULL, /* 6338 */
-+			0x01080c620c66a8c0ULL, /* 6339 */
-+			0x050280800000053fULL, /* 6340 */
-+			0x0000000000000000ULL, /* 6341 */
-+			0x010400000000852fULL, /* 6342 */
-+			0x0000000000000000ULL, /* 6343 */
-+			0x0504210680000523ULL, /* 6344 */
-+			0x0000000000000000ULL, /* 6345 */
-+			0x0104200000000522ULL, /* 6346 */
-+			0x0000000000000000ULL, /* 6347 */
-+			0x01080c6683b30520ULL, /* 6348 */
-+			0x050280800000053fULL, /* 6349 */
-+			0x0000000000000000ULL, /* 6350 */
-+			0x010400000000852fULL, /* 6351 */
-+			0x0000000000000000ULL, /* 6352 */
-+			0x0504210680000523ULL, /* 6353 */
-+			0x0000000000000000ULL, /* 6354 */
-+			0x0104200008000522ULL, /* 6355 */
-+			0x0000000000000000ULL, /* 6356 */
-+			0x01080c6b03b30520ULL, /* 6357 */
-+			0x01080c6b8c7028c0ULL, /* 6358 */
-+			0x050280800000053fULL, /* 6359 */
-+			0x0000000000000000ULL, /* 6360 */
-+			0x010400000000852fULL, /* 6361 */
-+			0x0000000000000000ULL, /* 6362 */
-+			0x0504210680000523ULL, /* 6363 */
-+			0x0000000000000000ULL, /* 6364 */
-+			0x0104200004000522ULL, /* 6365 */
-+			0x0000000000000000ULL, /* 6366 */
-+			0x01080c7003b30520ULL, /* 6367 */
-+			0x050280800000053fULL, /* 6368 */
-+			0x0000000000000000ULL, /* 6369 */
-+			0x010400000000852fULL, /* 6370 */
-+			0x0000000000000000ULL, /* 6371 */
-+			0x0504210680000523ULL, /* 6372 */
-+			0x0000000000000000ULL, /* 6373 */
-+			0x010420000c000522ULL, /* 6374 */
-+			0x0000000000000000ULL, /* 6375 */
-+			0x01080c7483b30520ULL, /* 6376 */
-+			0x01080c750c7ea8a0ULL, /* 6377 */
-+			0x01080c758c7a28c0ULL, /* 6378 */
-+			0x050280800000053fULL, /* 6379 */
-+			0x0000000000000000ULL, /* 6380 */
-+			0x010400000000852fULL, /* 6381 */
-+			0x0000000000000000ULL, /* 6382 */
-+			0x0504210680000523ULL, /* 6383 */
-+			0x0000000000000000ULL, /* 6384 */
-+			0x0104200002000522ULL, /* 6385 */
-+			0x0000000000000000ULL, /* 6386 */
-+			0x01080c7a03b30520ULL, /* 6387 */
-+			0x050280800000053fULL, /* 6388 */
-+			0x0000000000000000ULL, /* 6389 */
-+			0x010400000000852fULL, /* 6390 */
-+			0x0000000000000000ULL, /* 6391 */
-+			0x0504210680000523ULL, /* 6392 */
-+			0x0000000000000000ULL, /* 6393 */
-+			0x010420000a000522ULL, /* 6394 */
-+			0x0000000000000000ULL, /* 6395 */
-+			0x01080c7e83b30520ULL, /* 6396 */
-+			0x01080c7f0c83a8c0ULL, /* 6397 */
-+			0x050280800000053fULL, /* 6398 */
-+			0x0000000000000000ULL, /* 6399 */
-+			0x010400000000852fULL, /* 6400 */
-+			0x0000000000000000ULL, /* 6401 */
-+			0x0504210680000523ULL, /* 6402 */
-+			0x0000000000000000ULL, /* 6403 */
-+			0x0104200006000522ULL, /* 6404 */
-+			0x0000000000000000ULL, /* 6405 */
-+			0x01080c8383b30520ULL, /* 6406 */
-+			0x050280800000053fULL, /* 6407 */
-+			0x0000000000000000ULL, /* 6408 */
-+			0x010400000000852fULL, /* 6409 */
-+			0x0000000000000000ULL, /* 6410 */
-+			0x0504210680000523ULL, /* 6411 */
-+			0x0000000000000000ULL, /* 6412 */
-+			0x010420000e000522ULL, /* 6413 */
-+			0x0000000000000000ULL, /* 6414 */
-+			0x01080c8803b30520ULL, /* 6415 */
-+			0x01080c888c9c2880ULL, /* 6416 */
-+			0x01080c890c92a8a0ULL, /* 6417 */
-+			0x01080c898c8e28c0ULL, /* 6418 */
-+			0x050280800000053fULL, /* 6419 */
-+			0x0000000000000000ULL, /* 6420 */
-+			0x010400000000852fULL, /* 6421 */
-+			0x0000000000000000ULL, /* 6422 */
-+			0x0504210680000523ULL, /* 6423 */
-+			0x0000000000000000ULL, /* 6424 */
-+			0x0104200000000522ULL, /* 6425 */
-+			0x0000000000000000ULL, /* 6426 */
-+			0x01080c8e03b30520ULL, /* 6427 */
-+			0x050280800000053fULL, /* 6428 */
-+			0x0000000000000000ULL, /* 6429 */
-+			0x010400000000852fULL, /* 6430 */
-+			0x0000000000000000ULL, /* 6431 */
-+			0x0504210680000523ULL, /* 6432 */
-+			0x0000000000000000ULL, /* 6433 */
-+			0x0104200008000522ULL, /* 6434 */
-+			0x0000000000000000ULL, /* 6435 */
-+			0x01080c9283b30520ULL, /* 6436 */
-+			0x01080c930c97a8c0ULL, /* 6437 */
-+			0x050280800000053fULL, /* 6438 */
-+			0x0000000000000000ULL, /* 6439 */
-+			0x010400000000852fULL, /* 6440 */
-+			0x0000000000000000ULL, /* 6441 */
-+			0x0504210680000523ULL, /* 6442 */
-+			0x0000000000000000ULL, /* 6443 */
-+			0x0104200004000522ULL, /* 6444 */
-+			0x0000000000000000ULL, /* 6445 */
-+			0x01080c9783b30520ULL, /* 6446 */
-+			0x050280800000053fULL, /* 6447 */
-+			0x0000000000000000ULL, /* 6448 */
-+			0x010400000000852fULL, /* 6449 */
-+			0x0000000000000000ULL, /* 6450 */
-+			0x0504210680000523ULL, /* 6451 */
-+			0x0000000000000000ULL, /* 6452 */
-+			0x010420000c000522ULL, /* 6453 */
-+			0x0000000000000000ULL, /* 6454 */
-+			0x01080c9c03b30520ULL, /* 6455 */
-+			0x01080c9c8ca628a0ULL, /* 6456 */
-+			0x01080c9d0ca1a8c0ULL, /* 6457 */
-+			0x050280800000053fULL, /* 6458 */
-+			0x0000000000000000ULL, /* 6459 */
-+			0x010400000000852fULL, /* 6460 */
-+			0x0000000000000000ULL, /* 6461 */
-+			0x0504210680000523ULL, /* 6462 */
-+			0x0000000000000000ULL, /* 6463 */
-+			0x0104200002000522ULL, /* 6464 */
-+			0x0000000000000000ULL, /* 6465 */
-+			0x01080ca183b30520ULL, /* 6466 */
-+			0x050280800000053fULL, /* 6467 */
-+			0x0000000000000000ULL, /* 6468 */
-+			0x010400000000852fULL, /* 6469 */
-+			0x0000000000000000ULL, /* 6470 */
-+			0x0504210680000523ULL, /* 6471 */
-+			0x0000000000000000ULL, /* 6472 */
-+			0x010420000a000522ULL, /* 6473 */
-+			0x0000000000000000ULL, /* 6474 */
-+			0x01080ca603b30520ULL, /* 6475 */
-+			0x01080ca68cab28c0ULL, /* 6476 */
-+			0x050280800000053fULL, /* 6477 */
-+			0x0000000000000000ULL, /* 6478 */
-+			0x010400000000852fULL, /* 6479 */
-+			0x0000000000000000ULL, /* 6480 */
-+			0x0504210680000523ULL, /* 6481 */
-+			0x0000000000000000ULL, /* 6482 */
-+			0x0104200006000522ULL, /* 6483 */
-+			0x0000000000000000ULL, /* 6484 */
-+			0x01080cab03b30520ULL, /* 6485 */
-+			0x050280800000053fULL, /* 6486 */
-+			0x0000000000000000ULL, /* 6487 */
-+			0x010400000000852fULL, /* 6488 */
-+			0x0000000000000000ULL, /* 6489 */
-+			0x0504210680000523ULL, /* 6490 */
-+			0x0000000000000000ULL, /* 6491 */
-+			0x010420000e000522ULL, /* 6492 */
-+			0x0000000000000000ULL, /* 6493 */
-+			0x01080caf83b30520ULL, /* 6494 */
-+			0x0504210680000523ULL, /* 6495 */
-+			0x0000000000000000ULL, /* 6496 */
-+			0x01080cb103b30520ULL, /* 6497 */
-+			0x0000000000000000ULL, /* 6498 */
-+			0x0000000000000000ULL, /* 6499 */
-+		},
-+	},
-+	{
-+		.hook = 2216, .start = 6592, .count = 76,
-+		.inst = {
-+			0x01080d000ce0a880ULL, /* 6592 */
-+			0x01080ce10d002aa0ULL, /* 6593 */
-+			0x01080ce18ce228a0ULL, /* 6594 */
-+			0x01080d000ce228c0ULL, /* 6595 */
-+			0x040000f80000069bULL, /* 6596 */
-+			0x0000000000000000ULL, /* 6597 */
-+			0x0507c0800000053fULL, /* 6598 */
-+			0x0000000000000000ULL, /* 6599 */
-+			0x0601a092148000e7ULL, /* 6600 */
-+			0x0000000000000000ULL, /* 6601 */
-+			0x06018090148000e7ULL, /* 6602 */
-+			0x0000000000000000ULL, /* 6603 */
-+			0x0700800028180523ULL, /* 6604 */
-+			0x0000000000000000ULL, /* 6605 */
-+			0x0704000028200523ULL, /* 6606 */
-+			0x0000000000000000ULL, /* 6607 */
-+			0x06208010100003ffULL, /* 6608 */
-+			0x0000000000000000ULL, /* 6609 */
-+			0x0704000008000523ULL, /* 6610 */
-+			0x0000000000000000ULL, /* 6611 */
-+			0x06208010100003ffULL, /* 6612 */
-+			0x0000000000000000ULL, /* 6613 */
-+			0x0704000028120520ULL, /* 6614 */
-+			0x0000000000000000ULL, /* 6615 */
-+			0x0504008000008527ULL, /* 6616 */
-+			0x0000000000000000ULL, /* 6617 */
-+			0x06208010100003ffULL, /* 6618 */
-+			0x0000000000000000ULL, /* 6619 */
-+			0x050400140000852fULL, /* 6620 */
-+			0x0000000000000000ULL, /* 6621 */
-+			0x06208010100003ffULL, /* 6622 */
-+			0x0000000000000000ULL, /* 6623 */
-+			0x0504001200008537ULL, /* 6624 */
-+			0x0000000000000000ULL, /* 6625 */
-+			0x06208010100003ffULL, /* 6626 */
-+			0x0000000000000000ULL, /* 6627 */
-+			0x050400110000853bULL, /* 6628 */
-+			0x0000000000000000ULL, /* 6629 */
-+			0x06208010100003ffULL, /* 6630 */
-+			0x0000000000000000ULL, /* 6631 */
-+			0x05040010c000853cULL, /* 6632 */
-+			0x0000000000000000ULL, /* 6633 */
-+			0x06208010100003ffULL, /* 6634 */
-+			0x0000000000000000ULL, /* 6635 */
-+			0x050400f80000053fULL, /* 6636 */
-+			0x0000000000000000ULL, /* 6637 */
-+			0x0707c00018680523ULL, /* 6638 */
-+			0x0000000000000000ULL, /* 6639 */
-+			0x040000100000069bULL, /* 6640 */
-+			0x0000000000000000ULL, /* 6641 */
-+			0x050080f80000053fULL, /* 6642 */
-+			0x0000000000000000ULL, /* 6643 */
-+			0x0707c00018600523ULL, /* 6644 */
-+			0x0000000000000000ULL, /* 6645 */
-+			0x0107fe0002000520ULL, /* 6646 */
-+			0x0000000000000000ULL, /* 6647 */
-+			0x040000f80000061bULL, /* 6648 */
-+			0x0000000000000000ULL, /* 6649 */
-+			0x0507c0100000053fULL, /* 6650 */
-+			0x0000000000000000ULL, /* 6651 */
-+			0x0700800018680523ULL, /* 6652 */
-+			0x0000000000000000ULL, /* 6653 */
-+			0x01100000088d3180ULL, /* 6654 */
-+			0x0018000000000000ULL, /* 6655 */
-+			0x050080f80000053fULL, /* 6656 */
-+			0x0000000000000000ULL, /* 6657 */
-+			0x0707c00018600523ULL, /* 6658 */
-+			0x0000000000000000ULL, /* 6659 */
-+			0x0107fe0000000520ULL, /* 6660 */
-+			0x0000000000000000ULL, /* 6661 */
-+			0x040000f80000061bULL, /* 6662 */
-+			0x0000000000000000ULL, /* 6663 */
-+			0x0507c0100000053fULL, /* 6664 */
-+			0x0000000000000000ULL, /* 6665 */
-+			0x01100000088d3180ULL, /* 6666 */
-+			0x0018000000000000ULL, /* 6667 */
-+		},
-+	},
-+};
-+
-+#endif

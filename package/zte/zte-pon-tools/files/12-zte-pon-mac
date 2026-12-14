@@ -1,0 +1,230 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# One-time factory MAC initialization & legacy PON MAC migration for ZTE
+# ZX279133/ZX279132 PON ONUs. Runs before 13_zte-dhcp-duid-ll so:
+#  1. Kernel netdevs receive genuine factory MACs (pon=base+0, lan1..N=base+1..N)
+#     before 13_zte-dhcp-duid-ll derives the IPv6 DUID-LL;
+#  2. br-lan receives its collision-free LA(base+8) default MAC ONCE on fresh
+#     install (guarded by system.@system[0].zte_pon_mac_init='1'), never
+#     overwriting user-configured or intentionally cleared br-lan MACs across
+#     reboots or sysupgrade -c;
+#  3. Legacy /etc/config/pon (or /etc/config/zte-pon) macaddr options are
+#     migrated into /etc/config/network config device (name=<pon_dev>).
+
+has_pon_hardware() {
+	[ -d /sys/firmware/devicetree/base/soc/ethernet@19000000/pon ] || \
+	[ -d /sys/firmware/devicetree/base/soc/nppt@19000000/pon ] || \
+	[ -c /dev/zte-pon ] || \
+	[ -d /sys/bus/platform/drivers/zx279133-pon ]
+}
+
+is_valid_unicast_mac() {
+	case "$1" in
+	[0-9a-fA-F][02468aceACE]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F])
+		case "$1" in
+		00:00:00:00:00:00) return 1 ;;
+		*) return 0 ;;
+		esac
+		;;
+	*) return 1 ;;
+	esac
+}
+
+normalize_mac_colon() {
+	local raw="$1" hex=""
+	raw="$(printf '%s' "$raw" | tr -d ' \t\r\n')"
+	case "$raw" in
+	??:??:??:??:??:??)
+		printf '%s' "$raw" | tr 'a-f' 'A-F'
+		return 0
+		;;
+	??-??-??-??-??-??)
+		printf '%s' "$raw" | tr '-' ':' | tr 'a-f' 'A-F'
+		return 0
+		;;
+	????????????)
+		case "$raw" in
+		*[!0-9a-fA-F]*) return 1 ;;
+		esac
+		hex="$(printf '%s' "$raw" | tr 'a-f' 'A-F')"
+		printf '%s:%s:%s:%s:%s:%s' \
+			"${hex%??????????}" \
+			"$(printf '%s' "$hex" | cut -c3-4)" \
+			"$(printf '%s' "$hex" | cut -c5-6)" \
+			"$(printf '%s' "$hex" | cut -c7-8)" \
+			"$(printf '%s' "$hex" | cut -c9-10)" \
+			"${hex#??????????}"
+		return 0
+		;;
+	esac
+	return 1
+}
+
+find_pon_netdev() {
+	local p
+	for p in /sys/bus/platform/drivers/zx279133-pon/*/net/*; do
+		[ -d "$p" ] && { printf '%s\n' "${p##*/}"; return 0; }
+	done
+	p="$(uci -q get pon.main.device 2>/dev/null || true)"
+	[ -n "$p" ] && [ -d "/sys/class/net/$p" ] && { printf '%s\n' "$p"; return 0; }
+	printf 'pon\n'
+}
+
+has_pon_hardware || exit 0
+[ -x /usr/sbin/zte-ponctl ] || exit 0
+
+out="$(/usr/sbin/zte-ponctl apply-mac --boot 2>/dev/null || true)"
+br_mac=""
+for tok in $out; do
+	case "$tok" in
+	br_lan_la=*)
+		br_mac="${tok#br_lan_la=}"
+		;;
+	esac
+done
+
+net_dirty=0
+pon_dirty=0
+sys_dirty=0
+
+# Migrate any legacy PON MAC option into /etc/config/network config device
+if [ -f /etc/config/network ]; then
+	legacy_mac=""
+	for cand in \
+		"$(uci -q get pon.main.macaddr 2>/dev/null || true)" \
+		"$(uci -q get pon.main.pon_mac 2>/dev/null || true)" \
+		"$(uci -q get pon.omci.macaddr 2>/dev/null || true)" \
+		"$(uci -q get pon.oam.macaddr 2>/dev/null || true)" \
+		"$(uci -q get pon.line0.macaddr 2>/dev/null || true)" \
+		"$(uci -q get zte-pon.pon.macaddr 2>/dev/null || true)"; do
+		if [ -n "$cand" ]; then
+			legacy_mac="$cand"
+			break
+		fi
+	done
+
+	if [ -n "$legacy_mac" ]; then
+		pon_dev="$(find_pon_netdev)"
+		norm_mac="$(normalize_mac_colon "$legacy_mac" 2>/dev/null || true)"
+		migrated=0
+		if [ -n "$norm_mac" ] && is_valid_unicast_mac "$norm_mac"; then
+			pon_sec=""
+			pon_cur=""
+			for sec in $(uci -q show network | sed -n 's/^\(network\.[^.=]*\)=device$/\1/p'); do
+				if [ "$(uci -q get "$sec.name")" = "$pon_dev" ]; then
+					pon_sec="$sec"
+					pon_cur="$(uci -q get "$sec.macaddr" || true)"
+				fi
+			done
+			if [ -z "$pon_sec" ]; then
+				new_sec="$(uci -q add network device)"
+				if [ -n "$new_sec" ] &&
+				   uci -q set "network.$new_sec.name=$pon_dev" &&
+				   uci -q set "network.$new_sec.macaddr=$norm_mac"; then
+					net_dirty=1
+					migrated=1
+				fi
+			elif [ -z "$pon_cur" ]; then
+				if uci -q set "$pon_sec.macaddr=$norm_mac"; then
+					net_dirty=1
+					migrated=1
+				fi
+			else
+				migrated=1
+			fi
+		fi
+
+		if [ "$migrated" -eq 1 ]; then
+			for psec in main omci oam line0 line0_omci line0_oam; do
+				if [ -n "$(uci -q get "pon.$psec.macaddr" 2>/dev/null || true)" ]; then
+					uci -q delete "pon.$psec.macaddr"
+					pon_dirty=1
+				fi
+				if [ -n "$(uci -q get "pon.$psec.pon_mac" 2>/dev/null || true)" ]; then
+					uci -q delete "pon.$psec.pon_mac"
+					pon_dirty=1
+				fi
+			done
+		fi
+	fi
+fi
+
+# One-time default br-lan MAC generation & duplicate slave-port MAC cleanup
+if [ "$(uci -q get system.@system[0].zte_pon_mac_init)" != "1" ] && [ -f /etc/config/network ]; then
+	# Never shift br-lan MAC away from an already-paired EasyMesh/TP-Link CAP identity on keep-settings sysupgrade.
+	mesh_tp_al_mac="$(uci -q get zte_mesh.global.tp_al_mac 2>/dev/null || true)"
+	mesh_has_enrolled=0
+	if [ -f /etc/config/zte_mesh ] && uci -q show zte_mesh 2>/dev/null | grep -q '=enrolled$'; then
+		mesh_has_enrolled=1
+	fi
+	if [ -n "$mesh_tp_al_mac" ] && is_valid_unicast_mac "$mesh_tp_al_mac"; then
+		br_mac="$(printf '%s' "$mesh_tp_al_mac" | tr 'A-F' 'a-f')"
+	elif [ "$mesh_has_enrolled" = "1" ]; then
+		br_mac=""
+	fi
+
+	seen=""
+	dup_macs=""
+	for sec in $(uci -q show network | sed -n 's/^\(network\.[^.=]*\)=device$/\1/p'); do
+		name="$(uci -q get "$sec.name")"
+		case "$name" in
+		lan[0-9]*|eth[0-9]*)
+			m="$(uci -q get "$sec.macaddr" | tr 'A-F' 'a-f')"
+			[ -n "$m" ] || continue
+			case " $seen " in
+			*" $m "*) dup_macs="$dup_macs $m" ;;
+			*) seen="$seen $m" ;;
+			esac
+			;;
+		esac
+	done
+
+	found_br_lan=0
+	for sec in $(uci -q show network | sed -n 's/^\(network\.[^.=]*\)=device$/\1/p'); do
+		name="$(uci -q get "$sec.name")"
+		if [ "$name" = "br-lan" ]; then
+			found_br_lan=1
+			m="$(uci -q get "$sec.macaddr" || true)"
+			if [ -z "$m" ] && [ -n "$br_mac" ]; then
+				uci -q set "$sec.macaddr=$br_mac"
+				net_dirty=1
+			fi
+			continue
+		fi
+		case "$name" in
+		lan[0-9]*|eth[0-9]*)
+			m="$(uci -q get "$sec.macaddr" | tr 'A-F' 'a-f')"
+			if [ -n "$m" ]; then
+				case " $dup_macs " in
+				*" $m "*)
+					uci -q delete "$sec.macaddr"
+					net_dirty=1
+					;;
+				esac
+			fi
+			;;
+		esac
+	done
+
+	if [ "$found_br_lan" = "0" ] && [ -n "$br_mac" ] && \
+	   [ "$(uci -q get network.lan.device)" = "br-lan" ]; then
+		new_br="$(uci -q add network device)"
+		if [ -n "$new_br" ]; then
+			uci -q set "network.$new_br.name=br-lan"
+			uci -q set "network.$new_br.type=bridge"
+			uci -q set "network.$new_br.macaddr=$br_mac"
+			net_dirty=1
+		fi
+	fi
+
+	if uci -q get system.@system[0] >/dev/null 2>&1; then
+		uci -q set system.@system[0].zte_pon_mac_init='1'
+		sys_dirty=1
+	fi
+fi
+
+[ "$net_dirty" = "1" ] && uci -q commit network
+[ "$pon_dirty" = "1" ] && uci -q commit pon
+[ "$sys_dirty" = "1" ] && uci -q commit system
+exit 0

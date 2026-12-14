@@ -1,0 +1,364 @@
+From: Fall Fall <fallfx@outlook.com>
+Subject: [PATCH] net: zte: zx279133: honor DSA bridge-VLAN inner C-tag in NPU flowtable offload
+
+On ZX279133 + RTL8372N DSA boards (SR1010 / SR1010 Max), enabling
+vlan_filtering=1 on br-lan causes RTL8372N to preserve the inner 802.1Q
+C-VLAN tag on CPU port 8 for all filtering VLANs (including PVID untagged
+ports such as lan1..lan4 in br-lan.1) while keeping CPU port 8 C-PVID
+fixed at 1.
+
+Previously, nf_flow_table_offload.c skipped FLOW_DISSECTOR_KEY_VLAN,
+FLOW_ACTION_VLAN_POP, and FLOW_ACTION_VLAN_PUSH whenever
+in_vlan_ingress was set (DEV_PATH_BR_VLAN_UNTAG_HW). As a result,
+fnoffload installed uplink NPU entries with VID=0 (reporting [HW_OFFLOAD]),
+while frames arriving at the NPU still carried inner 8100 <pvid> and
+missed 100% in both IPv4 and IPv6 hardware tables; non-VID-1 PVID untagged
+ports also lacked inner C-VLAN push on downlink.
+
+Fix both halves cleanly with zero impact on direct multi_port boards:
+  1. nf_flow_table_offload.c: keep the switchdev ingress VLAN match and
+     POP/PUSH actions when the DSA port belongs to a switch with
+     !ds->untag_vlan_aware_bridge_pvid (whose CPU trunk carries inner
+     C-tags to the conduit NPU).
+  2. zx279133-offload.c: for non-multi_port DSA ports in a VLAN-filtering
+     bridge where L3 terminates directly on the bridge (no br.VID upper)
+     or a caller omits the tag, synthesize the port's 802.1Q PVID match
+     and POP/PUSH/REPLACE actions, or reject with -EOPNOTSUPP when
+     vlan_offload is inactive (preventing false [HW_OFFLOAD]).
+
+Fixes: https://github.com/fxfall/ZWRT/issues/113
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -19,6 +19,7 @@
+ #include <net/netfilter/nf_conntrack_tuple.h>
+ #include <linux/if_arp.h>
+ #include <linux/if_vlan.h>
++#include <net/dsa.h>
+ 
+ #define NF_FLOW_RULE_ACTION_MAX	32
+ #define NF_FLOW_HW_RETRY_MAX_SHIFT 5
+@@ -103,7 +104,41 @@
+ 	mask->vlan_tpid = 0xffff;
+ }
+ 
+-static int nf_flow_rule_match(struct nf_flow_match *match,
++static inline int nf_flow_tuple_iifidx(const struct flow_offload_tuple *tuple)
++{
++	return tuple->xmit_type == FLOW_OFFLOAD_XMIT_TC ?
++	       tuple->tc.iifidx : tuple->iifidx;
++}
++
++/*
++ * When a DSA switch preserves inner 802.1Q tags toward its CPU port
++ * (!ds->untag_vlan_aware_bridge_pvid) and TC_SETUP_FT offloads to the
++ * conduit/NPU behind that CPU port, packets for untagged bridge-VLAN ports
++ * still carry that inner C-VLAN tag on the CPU trunk in both directions.
++ */
++static bool nf_flow_dsa_keeps_ingress_vlan(struct net *net, int ifindex)
++{
++#if IS_REACHABLE(CONFIG_NET_DSA)
++	struct net_device *dev;
++	struct dsa_port *dp;
++	bool keep = false;
++
++	rcu_read_lock();
++	dev = dev_get_by_index_rcu(net, ifindex);
++	if (dev && dsa_user_dev_check(dev)) {
++		dp = dsa_port_from_netdev(dev);
++		if (!IS_ERR(dp) && dp->ds &&
++		    !dp->ds->untag_vlan_aware_bridge_pvid)
++			keep = true;
++	}
++	rcu_read_unlock();
++	return keep;
++#else
++	return false;
++#endif
++}
++
++static int nf_flow_rule_match(struct net *net, struct nf_flow_match *match,
+ 			      const struct flow_offload_tuple *tuple,
+ 			      struct dst_entry *other_dst)
+ {
+@@ -111,6 +146,7 @@
+ 	struct nf_flow_key *key = &match->key;
+ 	struct ip_tunnel_info *tun_info;
+ 	bool vlan_encap = false;
++	bool keep_in_vlan;
+ 
+ 	NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_META, meta);
+ 	NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_CONTROL, control);
+@@ -125,15 +161,17 @@
+ 		nf_flow_rule_lwt_match(match, tun_info);
+ 	}
+ 
+-	if (tuple->xmit_type == FLOW_OFFLOAD_XMIT_TC)
+-		key->meta.ingress_ifindex = tuple->tc.iifidx;
+-	else
+-		key->meta.ingress_ifindex = tuple->iifidx;
++	key->meta.ingress_ifindex = nf_flow_tuple_iifidx(tuple);
+ 
+ 	mask->meta.ingress_ifindex = 0xffffffff;
+ 
+-	if (tuple->encap_num > 0 && !(tuple->in_vlan_ingress & BIT(0)) &&
+-	    tuple->encap[0].proto == htons(ETH_P_8021Q)) {
++	keep_in_vlan = tuple->in_vlan_ingress &&
++		       nf_flow_dsa_keeps_ingress_vlan(net,
++						      key->meta.ingress_ifindex);
++
++	if (tuple->encap_num > 0 &&
++	    (keep_in_vlan || !(tuple->in_vlan_ingress & BIT(0))) &&
++	    eth_type_vlan(tuple->encap[0].proto)) {
+ 		NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_VLAN, vlan);
+ 		match->dissector.used_keys |= BIT_ULL(FLOW_DISSECTOR_KEY_VLAN);
+ 		nf_flow_rule_vlan_match(&key->vlan, &mask->vlan,
+@@ -142,8 +180,9 @@
+ 		vlan_encap = true;
+ 	}
+ 
+-	if (tuple->encap_num > 1 && !(tuple->in_vlan_ingress & BIT(1)) &&
+-	    tuple->encap[1].proto == htons(ETH_P_8021Q)) {
++	if (tuple->encap_num > 1 &&
++	    (keep_in_vlan || !(tuple->in_vlan_ingress & BIT(1))) &&
++	    eth_type_vlan(tuple->encap[1].proto)) {
+ 		if (vlan_encap) {
+ 			NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_CVLAN,
+ 					  cvlan);
+@@ -750,6 +789,7 @@
+ {
+ 	const struct flow_offload_tuple *other_tuple;
+ 	const struct flow_offload_tuple *tuple;
++	bool keep_in_vlan, keep_out_vlan;
+ 	int i;
+ 
+ 	if (flow_offload_decap_tunnel(flow, dir, flow_rule) < 0 ||
+@@ -761,43 +801,52 @@
+ 		return -1;
+ 
+ 	tuple = &flow->tuplehash[dir].tuple;
++	keep_in_vlan = tuple->in_vlan_ingress &&
++		       nf_flow_dsa_keeps_ingress_vlan(net,
++						      nf_flow_tuple_iifidx(tuple));
+ 
+ 	for (i = 0; i < tuple->encap_num; i++) {
+ 		struct flow_action_entry *entry;
+ 
+-		if (tuple->in_vlan_ingress & BIT(i))
++		if (!keep_in_vlan && (tuple->in_vlan_ingress & BIT(i)))
+ 			continue;
+ 
+-		if (tuple->encap[i].proto == htons(ETH_P_8021Q)) {
++		if (eth_type_vlan(tuple->encap[i].proto)) {
+ 			entry = flow_action_entry_next(flow_rule);
+ 			if (!entry)
+-				return -1;
++				return -E2BIG;
+ 			entry->id = FLOW_ACTION_VLAN_POP;
+ 		}
+ 	}
+ 
+ 	other_tuple = &flow->tuplehash[!dir].tuple;
++	keep_out_vlan = other_tuple->in_vlan_ingress &&
++			nf_flow_dsa_keeps_ingress_vlan(net,
++						       nf_flow_tuple_iifidx(other_tuple));
+ 
+ 	for (i = 0; i < other_tuple->encap_num; i++) {
+ 		struct flow_action_entry *entry;
++		__be16 enc_proto = other_tuple->encap[i].proto;
+ 
+-		if (other_tuple->in_vlan_ingress & BIT(i))
++		if (!keep_out_vlan && (other_tuple->in_vlan_ingress & BIT(i)))
+ 			continue;
+ 
++		if (enc_proto != htons(ETH_P_PPP_SES) &&
++		    !eth_type_vlan(enc_proto))
++			return -EOPNOTSUPP;
++
+ 		entry = flow_action_entry_next(flow_rule);
+ 		if (!entry)
+-			return -1;
++			return -E2BIG;
+ 
+-		switch (other_tuple->encap[i].proto) {
+-		case htons(ETH_P_PPP_SES):
++		if (enc_proto == htons(ETH_P_PPP_SES)) {
+ 			entry->id = FLOW_ACTION_PPPOE_PUSH;
+ 			entry->pppoe.sid = other_tuple->encap[i].id;
+-			break;
+-		case htons(ETH_P_8021Q):
++		} else {
+ 			entry->id = FLOW_ACTION_VLAN_PUSH;
+ 			entry->vlan.vid = other_tuple->encap[i].id;
+-			entry->vlan.proto = other_tuple->encap[i].proto;
+-			break;
++			entry->vlan.proto = enc_proto;
++			entry->vlan.prio = other_tuple->encap_pcp[i];
+ 		}
+ 	}
+ 
+@@ -959,7 +1008,7 @@
+ 	if (other_tuple->xmit_type == FLOW_OFFLOAD_XMIT_NEIGH)
+ 		other_dst = other_tuple->dst_cache;
+ 
+-	err = nf_flow_rule_match(&flow_rule->match, tuple, other_dst);
++	err = nf_flow_rule_match(net, &flow_rule->match, tuple, other_dst);
+ 	if (err < 0) {
+ 		strscpy(result->reason, "cannot construct hardware match",
+ 			sizeof(result->reason));
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -8,6 +8,7 @@
+ #include <linux/debugfs.h>
+ #include <linux/etherdevice.h>
+ #include <linux/ip.h>
++#include <linux/if_bridge.h>
+ #include <linux/if_vlan.h>
+ #include <linux/if_pppox.h>
+ #include <linux/ipv6.h>
+@@ -26,6 +27,7 @@
+ #include <linux/inetdevice.h>
+ #include <linux/workqueue.h>
+ 
++#include <net/dsa.h>
+ #include <net/flow_offload.h>
+ #include <net/ip_tunnels.h>
+ #include <net/ipv6.h>
+@@ -1086,6 +1088,41 @@
+ 	return 0;
+ }
+ 
++/*
++ * Returns true if @dev is a DSA user port in a VLAN-filtering bridge whose
++ * switch preserves inner C-VLAN tags toward the CPU port
++ * (!ds->untag_vlan_aware_bridge_pvid). Reports the bridge VLAN protocol and
++ * port PVID (0 if unset). Caller holds rcu_read_lock().
++ */
++static bool zx279133_dsa_bridge_vlan_info(struct net_device *dev,
++					  u16 *pvid, u16 *proto)
++{
++#if IS_REACHABLE(CONFIG_NET_DSA)
++	struct net_device *br;
++	struct dsa_port *dp;
++	u16 br_proto = ETH_P_8021Q;
++	u16 port_pvid = 0;
++
++	if (!dev || !dsa_user_dev_check(dev) || !netif_is_bridge_port(dev))
++		return false;
++	dp = dsa_port_from_netdev(dev);
++	if (IS_ERR(dp) || !dp->ds || dp->ds->untag_vlan_aware_bridge_pvid)
++		return false;
++	br = netdev_master_upper_dev_get_rcu(dev);
++	if (!br || !netif_is_bridge_master(br) || !br_vlan_enabled(br))
++		return false;
++	if (br_vlan_get_proto(br, &br_proto))
++		br_proto = 0;
++	if (br_vlan_get_pvid_rcu(dev, &port_pvid))
++		port_pvid = 0;
++	*pvid = port_pvid;
++	*proto = br_proto;
++	return true;
++#else
++	return false;
++#endif
++}
++
+ static int
+ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		    struct net_device *bind_dev, struct flow_cls_offload *f,
+@@ -1114,6 +1151,10 @@
+ 	bool vlan_inner_ipv4 = false;
+ 	bool vlan_inner_ipv6 = false;
+ 	bool nat66_rewrite = false;
++	bool in_dsa_vf = false;
++	bool out_dsa_vf = false;
++	u16 in_dsa_pvid = 0, in_dsa_proto = 0;
++	u16 out_dsa_pvid = 0, out_dsa_proto = 0;
+ 	u16 igemport;
+ 	int i, ret;
+ 	const u64 supported_keys = BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
+@@ -1198,12 +1239,23 @@
+ 						  data->vlan.tagged ?
+ 						  data->vlan.vid : 0,
+ 						  &igemport);
++		if (!spec->multi_port && !data->vlan.tagged)
++			in_dsa_vf = zx279133_dsa_bridge_vlan_info(idev,
++								  &in_dsa_pvid,
++								  &in_dsa_proto);
+ 		rcu_read_unlock();
+ 	} else {
+ 		*ingress = zte_nppt_dev_vlan_port(offload->np, idev,
+ 						  data->vlan.tagged ?
+ 						  data->vlan.vid : 0,
+ 						  &igemport);
++		if (!spec->multi_port && !data->vlan.tagged) {
++			rcu_read_lock();
++			in_dsa_vf = zx279133_dsa_bridge_vlan_info(idev,
++								  &in_dsa_pvid,
++								  &in_dsa_proto);
++			rcu_read_unlock();
++		}
+ 	}
+ 	if (*ingress == ZX279133_FLOW_PORT_NONE) {
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported ingress device");
+@@ -1420,6 +1472,58 @@
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "missing redirect or Ethernet rewrite");
+ 		return -EOPNOTSUPP;
+ 	}
++	/*
++	 * When L3 terminates directly on a VLAN-filtering bridge (no br.VID
++	 * upper) or another caller omits the switchdev ingress VLAN, an
++	 * external DSA switch with !untag_vlan_aware_bridge_pvid still carries
++	 * the port's PVID C-VLAN tag on the CPU trunk in both directions.
++	 */
++	if (!spec->multi_port && in_dsa_vf) {
++		if (in_dsa_proto != ETH_P_8021Q || !in_dsa_pvid ||
++		    in_dsa_pvid >= VLAN_VID_MASK ||
++		    !zx279133_vlan_enabled(offload->np) ||
++		    (*ipv6 && !v6_vlan_ok)) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++				"NPPT DSA bridge VLAN ingress requires 802.1Q PVID and active VID keys");
++			return -EOPNOTSUPP;
++		}
++		data->vlan.tagged = true;
++		data->vlan.vid = in_dsa_pvid;
++		if (data->vlan.edit == ZX_VLAN_KEEP) {
++			data->vlan.edit = ZX_VLAN_POP;
++		} else if (data->vlan.edit == ZX_VLAN_PUSH) {
++			data->vlan.edit = ZX_VLAN_REPLACE;
++		} else {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++				"unsupported NPPT DSA bridge VLAN ingress edit");
++			return -EOPNOTSUPP;
++		}
++	}
++	if (!spec->multi_port && !data->vlan_push) {
++		rcu_read_lock();
++		out_dsa_vf = zx279133_dsa_bridge_vlan_info(odev, &out_dsa_pvid,
++							   &out_dsa_proto);
++		rcu_read_unlock();
++		if (out_dsa_vf) {
++			if (out_dsa_proto != ETH_P_8021Q || !out_dsa_pvid ||
++			    out_dsa_pvid >= VLAN_VID_MASK ||
++			    !zx279133_vlan_enabled(offload->np) ||
++			    (*ipv6 && !v6_vlan_ok)) {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++					"NPPT DSA bridge VLAN egress requires 802.1Q PVID and active VID keys");
++				return -EOPNOTSUPP;
++			}
++			ret = zx279133_vlan_edit(&data->vlan, ZX_VLAN_PUSH,
++						 out_dsa_pvid, ETH_P_8021Q);
++			if (ret) {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++					"unsupported NPPT DSA bridge VLAN egress edit");
++				return ret;
++			}
++			data->vlan_push = true;
++			data->vlan_tci = out_dsa_pvid;
++		}
++	}
+ 	if (f->mtu) {
+ 		spec->egress_mtu = clamp_t(u32, f->mtu, 576U, 1996U);
+ 	} else {

@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Device Tree for Skyworth SK-D849N CU (China Unicom GPON/XG-PON ONU, HW 133s, vid=2/TDY09)
+ *  - SoC:      ZTE ZXIC ZX279133 (133s Secure Boot, dual Cortex-A53)
+ *  - Memory:   512 MiB DDR @ 0x80000000
+ *  - Flash:    256 MiB SPI-NAND on &spifc @ 50 MHz. Stock partition order kept:
+ *              u-boot 2M @0, parameter tags 3M @0x1d00000, kernel 22M @0x200000,
+ *              others 1M @0x1800000, wlan 4M @0x1900000, ubi 224M @0x2000000.
+ *              others/wlan stay at stock offsets (region code / MAC / optical calib).
+ *  - Ethernet: 1x 2.5GbE (Realtek RTL8221B-VB-CG C45 @ MDIO1 PHY 5 -> NPPT/uni-SerDes)
+ *              3x 1GbE   (Internal GE PHY 0xb..0xd @ MDIO0 -> SMAC1..3)
+ *  - Optical:  GN28L95 / UX3361 BOSA on &pon_i2c (gpio0.7/0.8);
+ *              PON txp=gpio2.2, opsd=gpio2.1 (from this unit's stock DTB).
+ *  - USB:      Dual xHCI (&usb2 @ 0x15008000 and &usb3 @ 0x15010000)
+ *  - WiFi:     Not supported yet (no MT7916/Wi-Fi driver in this DTS)
+ */
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+#include "zx279133-xgpon-onu.dtsi"
+
+/ {
+	model = "Skyworth SK-D849N CU";
+	compatible = "skyworth,sk-d849n-cu", "zte,zx279133";
+
+	aliases {
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
+
+	reserved-memory {
+		/*
+		 * Keep se_ddr_reserved uniformly at 0x91000000 (inherited from
+		 * zx279133-xgpon-onu.dtsi) and carve out 32 MiB at 0x93000000
+		 * for Wi-Fi WOE hardware acceleration (woe@19200000).
+		 */
+		woe_ddr_reserved: buffer@93000000 {
+			reg = <0x0 0x93000000 0x0 0x02000000>;
+			no-map;
+		};
+
+		secmon_reserved: buffer@9ff70000 {
+			reg = <0x0 0x9ff70000 0x0 0x00090000>;
+			no-map;
+		};
+	};
+
+	/* Stock restore key is gpio0.0 under the private "zxic,gpio-keys" driver;
+	 * use standard gpio-keys so procd's /etc/rc.button/reset handles it. */
+	keys {
+		compatible = "gpio-keys";
+
+		button-reset {
+			label = "reset";
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+	};
+
+	/* Panel LEDs in physical board order (PWR side first):
+	 *   DN01 PWR      DN02 PON      DN03 LOS      DN04 INTERNET
+	 *   DN05 LAN1     DN06 LAN2     DN07 LAN3     DN08 LAN4
+	 *   DN12 WLAN     DN14 WPS      DN10 USB      DN09 FXS
+	 * DN05 LAN1 is the RTL8221B PHY's LED0 (&mdio1 led@0 below), not a
+	 * gpio-leds child; gpio4.2 drives nothing. DN numbers are the board's
+	 * silkscreen labels and are not monotonic in physical order. */
+	leds {
+		compatible = "gpio-leds";
+
+		led_power: led-power {
+			function = LED_FUNCTION_POWER;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio0 10 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+
+		/* PON / LOS / INTERNET ("net") are auto-discovered by userspace
+		 * zte-pond via OF_FULLNAME=/.../led-{pon,los,net} and :{pon,los,net}
+		 * suffixes (yielding automatically if overridden in LuCI/UCI). */
+		led-pon {
+			function = "pon";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio3 15 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-los {
+			function = "los";
+			color = <LED_COLOR_ID_RED>;
+			gpios = <&gpio0 9 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-net {
+			function = "net";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio1 8 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		/* Front-panel LAN2..4 lamps are auto-discovered by board-agnostic
+		 * /etc/board.d/01_leds via the :lan2..:lan4 classdev suffixes. */
+		led-lan2 {
+			function = "lan2";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan3 {
+			function = "lan3";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 4 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan4 {
+			function = "lan4";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-wlan {
+			function = LED_FUNCTION_WLAN;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 1 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		/* The panel has no WPS lamp: after WLAN the two windows are
+		 * "USB" and "telephone", mapped one board-silk position earlier
+		 * than the labels suggest:
+		 *   panel "USB"       = DN14 WPS  = gpio0.13
+		 *   panel "telephone" = DN10 USB  = gpio2.3
+		 * Stock vid2/TDY09 lists usb1=gpio2.3/phone1=gpio1.5, which makes
+		 * a plugged USB stick light the panel "telephone" window. Trust
+		 * the observed panel behaviour (user-verified). gpio1.5 (DN09
+		 * FXS) has no panel window and is left unconfigured.
+		 * Bind both xHCI root ports directly in DT via usb2_port1/usb3_port1
+		 * so usbport works without board-name hardcoding in 01_leds. */
+		led-usb1 {
+			function = LED_FUNCTION_USB;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio0 13 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb2_port1>, <&usb3_port1>;
+			default-state = "off";
+		};
+
+		led-phone1 {
+			function = "phone";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio2 3 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+	};
+};
+
+/* Both xHCI blocks are populated on this board (USB2 @ 0x15008000 and
+ * USB3 @ 0x15010000). The template already enables usb3 by default; only
+ * usb2 needs enabling here so the other socket probes. */
+&usb2 {
+	status = "okay";
+};
+
+/* OEM S45BSP_power_and_driver_cap writes 0x10e20058=0x228420a2 for vid=2. */
+&pinctrl {
+	zte,pad-cfg = <0x58 0x228420a2>;
+};
+
+/* Drop p0-9 from pwm_pins: gpio0.10 maps to p0-9 via gpio-ranges and drives
+ * this board's PWR LED (p0-8/gpio0.9 LOS LED is already dropped by the ONU
+ * template; gpio0.13 USB LED maps to p0-12, leaving p0-13 for CPU PWM). */
+&pwm_pins {
+	pins = "p0-13";
+};
+
+/* RTL8221B-VB-CG C45 PHY at MDIO1 PHY5 (stock outerphy_desc_mode 0x05).
+ * Address 5 is hardware-wired -- do NOT copy G7615AV5's @1 (addr 1 has
+ * no PHY here).
+ * No PHY reset GPIO is described here, matching the CMDC HX5-9saLite
+ * (ZX279133 + RTL8221B, same MDIO1 addr 5) reference: zxboot releases
+ * the PHY before the kernel handoff, so the kernel must not assert a
+ * reset line again. The stock bdinfo phy-reset=<0x28> value was only
+ * an inference; asserting gpio2.8 from Linux may disturb the PHY and
+ * is avoided. Native realtek driver match comes from the 245 PKGID
+ * patch, and the MMD30 cold-boot kill is handled by upstream patch 266.
+ * LAN1's physical LED is RTL8221B LED0; /etc/board.d/01_leds discovers
+ * :lan1 automatically after phy_attach and configures hardware offload. */
+&mdio1 {
+	status = "okay";
+
+	rtl8221b: ethernet-phy@5 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <0x5>;
+
+		leds {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			led@0 {
+				reg = <0>;
+				color = <LED_COLOR_ID_GREEN>;
+				function = "lan1";
+			};
+		};
+	};
+};
+
+/* Inherit template defaults for &nppt (2500base-x, xpcs0, uni_serdes).
+ * Do NOT set pcs-handle=<&xpcs1> or add a second serdes: xpcs1 is disabled
+ * and all LAN ports would stick in deferred probe. */
+&nppt {
+	label = "lan1";
+	phy-handle = <&rtl8221b>;
+};
+
+&direct_ge_ports {
+	port@1 {
+		label = "lan2";
+	};
+
+	port@2 {
+		label = "lan3";
+	};
+
+	port@3 {
+		label = "lan4";
+	};
+};
+
+&pon_port {
+	txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+	opsd-gpios = <&gpio2 1 GPIO_ACTIVE_HIGH>;
+};
+
+&spifc {
+	spi-max-frequency = <50000000>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <50000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			/*
+			 * IMPORTANT: node DECLARATION order, not physical address order,
+			 * determines the /dev/mtdN numbering (mtdcore add_mtd_device()).
+			 * Keep the stock SK-D849N order so the retained partitions keep
+			 * their original meaning:
+			 *   stock mtd1 boot           -> here mtd1 "u-boot"
+			 *   stock mtd2 parameter tags -> here mtd2 "parameter tags"
+			 *   stock mtd3/4/5 kernel0,kernel1,usercfg
+			 *                             -> here mtd3 "kernel" (merged)
+			 *   stock mtd6 others         -> here mtd4 "others"
+			 *   stock mtd7 wlan           -> here mtd5 "wlan"
+			 *   stock mtd8..13 rootfs0/1,awifi,framework0/1,apps
+			 *                             -> here mtd6 "ubi" (merged)
+			 * Note `parameter tags` physically lives at 0x1d00000 (after
+			 * wlan) yet is still declared 2nd, exactly as on stock. Do NOT
+			 * reorder these nodes by address.
+			 */
+
+			/* stock mtd1: boot @0x00000000, 2 MiB */
+			partition@0 {
+				label = "u-boot";
+				reg = <0x00000000 0x00200000>;
+				read-only;
+			};
+
+			/* stock mtd2: parameter tags @0x01d00000, 3 MiB (read-only) */
+			partition@1d00000 {
+				label = "parameter tags";
+				reg = <0x01d00000 0x00300000>;
+				read-only;
+			};
+
+			/* stock mtd3+4+5: kernel0(6M @0x200000) +
+			 * kernel1(6M @0x800000) + usercfg(10M @0xe00000)
+			 * = 22 MiB raw FIT slot. */
+			partition@200000 {
+				label = "kernel";
+				reg = <0x00200000 0x01600000>;
+			};
+
+			/* stock mtd6: others @0x01800000, 1 MiB (read-only) */
+			partition@1800000 {
+				label = "others";
+				reg = <0x01800000 0x00100000>;
+				read-only;
+			};
+
+			/* stock mtd7: wlan @0x01900000, 4 MiB (read-only) */
+			partition@1900000 {
+				label = "wlan";
+				reg = <0x01900000 0x00400000>;
+				read-only;
+			};
+
+			/* stock mtd8..13: rootfs0(46M)+rootfs1(46M)+awifi(4M)+
+			 * framework0(16M)+framework1(16M)+apps(96M)
+			 * = 224 MiB dynamic UBI. */
+			partition@2000000 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x02000000 0x0e000000>;
+			};
+		};
+	};
+};
+
+&msi0 {
+	status = "okay";
+};
+
+&pcie0 {
+	status = "okay";
+};
+
+&msi1 {
+	status = "okay";
+};
+
+&pcie1 {
+	status = "okay";
+};
+
+&woe {
+	memory-region = <&woe_ddr_reserved>;
+	status = "okay";
+};

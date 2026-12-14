@@ -1,0 +1,62 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Targeted WAN interface hotplug sync for NPU SQM (avoids unfiltered interface.* reload storms).
+
+case "${ACTION:-}" in
+ifup|ifdown|ifupdate) ;;
+*) return 0 2>/dev/null || exit 0 ;;
+esac
+
+IFC="${INTERFACE:-}"
+[ -n "$IFC" ] || { return 0 2>/dev/null || exit 0; }
+
+case "$IFC" in
+loopback|lan|lan[0-9]*|lan_*|zte_iptv*|iptv*|tr069*|voip*|docker*|wg*|zt*|tailscale*|tun*)
+	return 0 2>/dev/null || exit 0
+	;;
+esac
+
+[ "$(uci -q get sqm-npu.wan.enabled 2>/dev/null)" = "1" ] || { return 0 2>/dev/null || exit 0; }
+[ -x /etc/init.d/sqm-npu ] || { return 0 2>/dev/null || exit 0; }
+
+sqm_iface_is_wan() {
+	local target="$1" idx=0 zname masq nets n proto defrt
+
+	case "$target" in
+	wan|wan6|wwan*|usb*|modem*) return 0 ;;
+	esac
+
+	while zname="$(uci -q get "firewall.@zone[$idx].name" 2>/dev/null)"; do
+		masq="$(uci -q get "firewall.@zone[$idx].masq" 2>/dev/null || echo 0)"
+		if [ "$zname" = "wan" ] || [ "$masq" = "1" ]; then
+			nets="$(uci -q get "firewall.@zone[$idx].network" 2>/dev/null || true)"
+			for n in $nets; do
+				[ "$n" = "$target" ] && return 0
+			done
+		fi
+		idx=$((idx + 1))
+	done
+
+	proto="$(uci -q get "network.$target.proto" 2>/dev/null || true)"
+	case "$proto" in
+	pppoe|dhcp|dhcpv6|static|ncm|mbim|qmi|rndis)
+		defrt="$(uci -q get "network.$target.defaultroute" 2>/dev/null || echo 1)"
+		[ "$defrt" != "0" ] && return 0
+		;;
+	esac
+	return 1
+}
+
+sqm_iface_is_wan "$IFC" || { return 0 2>/dev/null || exit 0; }
+
+touch /var/run/sqm-npu-hotplug.pending 2>/dev/null || true
+(
+	mkdir /var/run/sqm-npu-hotplug.lock 2>/dev/null || exit 0
+	trap 'rmdir /var/run/sqm-npu-hotplug.lock 2>/dev/null' EXIT INT TERM
+	while [ -f /var/run/sqm-npu-hotplug.pending ]; do
+		rm -f /var/run/sqm-npu-hotplug.pending 2>/dev/null
+		sleep 1
+		/etc/init.d/sqm-npu enabled 2>/dev/null && \
+			/etc/init.d/sqm-npu reload >/dev/null 2>&1 || true
+	done
+) >/dev/null 2>&1 &

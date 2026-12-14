@@ -1,0 +1,3427 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# ZTE ZX279133 Native PON v3.0 Orchestrator (LuCI <-> /etc/config/pon <-> /dev/zte-pon)
+
+set -efu
+
+MGR_LOCK_DIR="/var/lock/zte-pon-mgr.lock"
+FACTORY_CACHE="/tmp/zte-pon-factory"
+CALIB_STATE="/var/run/zte-pon-calib.state"
+BIND_REQ_FILE="/tmp/.zte-pon-bind.req"
+MAX_L2_PON_BRIDGES=4
+LOCK_HELD=0
+CLEAN_BIND_REQ=0
+UCI_TX_ACTIVE=0
+CALIB_NEWLY_APPLIED=0
+CR="$(printf '\r')"
+NL='
+'
+
+fail() {
+	echo "zte-pon-mgr: $*" >&2
+	exit 1
+}
+
+json_escape() {
+	printf '%s' "${1:-}" | awk '
+		BEGIN {
+			ORS = ""
+			for (i = 1; i < 32; i++) {
+				c = sprintf("%c", i)
+				ctrl[c] = sprintf("\\u%04x", i)
+			}
+			ctrl["\b"] = "\\b"
+			ctrl["\f"] = "\\f"
+			ctrl["\n"] = "\\n"
+			ctrl["\r"] = "\\r"
+			ctrl["\t"] = "\\t"
+			ctrl["\""] = "\\\""
+			ctrl["\\"] = "\\\\"
+		}
+		{
+			if (NR > 1)
+				printf "\\n"
+			n = length($0)
+			for (i = 1; i <= n; i++) {
+				ch = substr($0, i, 1)
+				if (ch in ctrl)
+					printf "%s", ctrl[ch]
+				else
+					printf "%s", ch
+			}
+		}
+	'
+}
+
+revert_staged_uci() {
+	if [ "${UCI_TX_ACTIVE:-0}" -eq 1 ]; then
+		uci -q revert network 2>/dev/null || true
+		uci -q revert pon 2>/dev/null || true
+		uci -q revert firewall 2>/dev/null || true
+		uci -q revert zte_iptv 2>/dev/null || true
+		UCI_TX_ACTIVE=0
+	fi
+}
+
+acquire_mgr_lock() {
+	local tries=15 old_pid tmp_pid no_pid_ticks=0
+	mkdir -p /var/lock
+	while [ "$tries" -gt 0 ]; do
+		if mkdir "$MGR_LOCK_DIR" 2>/dev/null; then
+			LOCK_HELD=1
+			tmp_pid="$MGR_LOCK_DIR/.pid.$$"
+			printf '%s\n' "$$" > "$tmp_pid"
+			mv -f "$tmp_pid" "$MGR_LOCK_DIR/pid"
+			return 0
+		fi
+		if [ -r "$MGR_LOCK_DIR/pid" ]; then
+			no_pid_ticks=0
+			old_pid="$(cat "$MGR_LOCK_DIR/pid" 2>/dev/null || true)"
+			case "$old_pid" in
+				''|*[!0-9]*)
+					rm -rf "$MGR_LOCK_DIR" 2>/dev/null || true
+					tries=$((tries - 1))
+					[ -d "$MGR_LOCK_DIR" ] || continue
+					;;
+				*)
+					if ! kill -0 "$old_pid" 2>/dev/null; then
+						rm -rf "$MGR_LOCK_DIR" 2>/dev/null || true
+						tries=$((tries - 1))
+						[ -d "$MGR_LOCK_DIR" ] || continue
+					fi
+					;;
+			esac
+		else
+			no_pid_ticks=$((no_pid_ticks + 1))
+			if [ "$no_pid_ticks" -ge 2 ]; then
+				rm -rf "$MGR_LOCK_DIR" 2>/dev/null || true
+				no_pid_ticks=0
+				tries=$((tries - 1))
+				[ -d "$MGR_LOCK_DIR" ] || continue
+			fi
+		fi
+		tries=$((tries - 1))
+		sleep 1
+	done
+	fail "another zte-pon-mgr operation is currently running"
+}
+
+release_mgr_lock() {
+	revert_staged_uci
+	if [ "$CLEAN_BIND_REQ" -eq 1 ]; then
+		rm -f "$BIND_REQ_FILE" 2>/dev/null || true
+		CLEAN_BIND_REQ=0
+	fi
+	if [ "$LOCK_HELD" -eq 1 ]; then
+		rm -rf "$MGR_LOCK_DIR" 2>/dev/null || true
+		LOCK_HELD=0
+	fi
+}
+trap release_mgr_lock EXIT
+trap 'release_mgr_lock; exit 130' INT
+trap 'release_mgr_lock; exit 143' TERM
+
+find_pon_netdev() {
+	local p dev=""
+	set +f
+	for p in /sys/bus/platform/drivers/zx279133-pon/*/net/*; do
+		set -f
+		[ -d "$p" ] || continue
+		dev="${p##*/}"
+		[ -n "$dev" ] && { printf '%s\n' "$dev"; return 0; }
+	done
+	set -f
+	dev="$(uci -q get pon.main.device || true)"
+	if [ -n "$dev" ] && [ -d "/sys/class/net/$dev" ]; then
+		printf '%s\n' "$dev"
+		return 0
+	fi
+	[ -d /sys/class/net/pon ] && { printf 'pon\n'; return 0; }
+	return 1
+}
+
+find_pon_dt_dir() {
+	local p
+	if [ -n "${ZTE_PON_DT_DIR:-}" ] && [ -d "${ZTE_PON_DT_DIR}" ]; then
+		printf '%s\n' "${ZTE_PON_DT_DIR}"
+		return 0
+	fi
+	for p in \
+		/sys/firmware/devicetree/base/soc/ethernet@19000000/pon \
+		/sys/firmware/devicetree/base/soc/nppt@19000000/pon \
+		/proc/device-tree/soc/ethernet@19000000/pon \
+		/proc/device-tree/soc/nppt@19000000/pon; do
+		if [ -d "$p" ]; then
+			printf '%s\n' "$p"
+			return 0
+		fi
+	done
+	return 1
+}
+
+has_pon_hardware() {
+	find_pon_dt_dir >/dev/null 2>&1 || \
+	[ -c /dev/zte-pon ] || \
+	find_pon_netdev >/dev/null 2>&1
+}
+
+pon_master_enabled() {
+	local enabled=""
+
+	enabled="$(uci -q get pon.main.enabled 2>/dev/null || true)"
+	case "$enabled" in
+		1|true|yes|on|enabled) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+wait_for_driver() {
+	local tries=25
+	if [ ! -c /dev/zte-pon ]; then
+		if pon_master_enabled; then
+			modprobe npu-pon disable_tx=0 >/dev/null 2>&1 || true
+		else
+			modprobe npu-pon disable_tx=1 >/dev/null 2>&1 || true
+		fi
+	fi
+	while [ "$tries" -gt 0 ]; do
+		[ -c /dev/zte-pon ] && return 0
+		sleep 1
+		tries=$((tries - 1))
+	done
+	return 1
+}
+
+find_mtd_dev() {
+	local target="$1"
+	awk -v target="$target" '
+		NR > 1 {
+			line = $0
+			idx = index(line, "\"")
+			if (idx > 0) {
+				part = substr(line, idx + 1)
+				sub(/".*$/, "", part)
+				if (part == target) {
+					dev = $1
+					sub(/:.*/, "", dev)
+					print "/dev/" dev
+					exit
+				}
+			}
+		}
+	' /proc/mtd 2>/dev/null || true
+}
+
+derive_short_equip_id() {
+	local raw="${1:-}" short=""
+	short="${raw##* }"
+	[ -n "$short" ] || short="$raw"
+	printf '%.20s' "$short"
+}
+
+derive_vendor_id() {
+	local sn="${1:-}" fallback="${2:-}" pfx=""
+	if [ "${#sn}" -eq 12 ]; then
+		pfx="$(printf '%.4s' "$sn")"
+		case "$pfx" in
+			*[!A-Za-z0-9]*) pfx="" ;;
+		esac
+	elif [ "${#sn}" -eq 16 ]; then
+		case "$sn" in
+			*[!0-9A-Fa-f]*) pfx="" ;;
+			*)
+				pfx="$(awk -v s="$sn" 'BEGIN {
+					hd = "0123456789ABCDEF"
+					u = toupper(s)
+					out = ""
+					for (i = 0; i < 4; i++) {
+						hi = index(hd, substr(u, i * 2 + 1, 1)) - 1
+						lo = index(hd, substr(u, i * 2 + 2, 1)) - 1
+						v = hi * 16 + lo
+						if ((v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122))
+							out = out sprintf("%c", v)
+						else {
+							out = ""
+							break
+						}
+					}
+					printf "%s", out
+				}' 2>/dev/null || true)"
+				;;
+		esac
+	fi
+	if [ -n "$pfx" ]; then
+		printf '%s' "$pfx"
+	elif [ "${#fallback}" -eq 4 ]; then
+		printf '%s' "$fallback"
+	fi
+}
+
+load_factory_vars() {
+	local refresh="${1:-0}"
+	FACTORY_MODEL=""
+	FACTORY_HW_VER=""
+	FACTORY_SN=""
+	FACTORY_VENDOR_ID=""
+	FACTORY_REGID=""
+	FACTORY_LOID=""
+
+	if [ "$refresh" = "1" ] || [ ! -s "$FACTORY_CACHE" ]; then
+		/usr/sbin/zte-ponctl factory --refresh >/dev/null 2>&1 || true
+	fi
+	if [ -r "$FACTORY_CACHE" ]; then
+		FACTORY_MODEL="$(awk -F= '$1=="factory_model"{print substr($0,index($0,"=")+1)}' "$FACTORY_CACHE")"
+		FACTORY_HW_VER="$(awk -F= '$1=="factory_hw_ver"{print substr($0,index($0,"=")+1)}' "$FACTORY_CACHE")"
+		FACTORY_SN="$(awk -F= '$1=="factory_sn"{print substr($0,index($0,"=")+1)}' "$FACTORY_CACHE")"
+		FACTORY_VENDOR_ID="$(awk -F= '$1=="factory_vendor_id"{print substr($0,index($0,"=")+1)}' "$FACTORY_CACHE")"
+		FACTORY_REGID="$(awk -F= '$1=="factory_regid"{print substr($0,index($0,"=")+1)}' "$FACTORY_CACHE")"
+		FACTORY_LOID="$(awk -F= '$1=="factory_loid"{print substr($0,index($0,"=")+1)}' "$FACTORY_CACHE")"
+	fi
+}
+
+sync_factory_defaults() {
+	local refresh="${1:-0}" changed=0 cur_sn eff_sn vid eqid
+	load_factory_vars "$refresh"
+	[ -n "$FACTORY_SN" ] || fail "factory parameter partition unavailable"
+
+	[ -f /etc/config/pon ] || touch /etc/config/pon
+	uci -q get pon.main >/dev/null 2>&1 || { uci set pon.main='pon'; changed=1; }
+	cur_sn="$(uci -q get pon.main.serial_number || true)"
+
+	# Only fill empty hardware identity fields when explicitly requested via sync-factory;
+	# NEVER backfill factory RegID/LOID and NEVER overwrite LuCI-configured values.
+	if [ -z "$cur_sn" ]; then
+		uci set "pon.main.serial_number=$FACTORY_SN"
+		eff_sn="$FACTORY_SN"
+		changed=1
+	else
+		eff_sn="$cur_sn"
+	fi
+
+	vid="$(derive_vendor_id "$eff_sn" "$FACTORY_VENDOR_ID")"
+	if [ -z "$(uci -q get pon.main.vendor_id || true)" ] && [ -n "$vid" ]; then
+		uci set "pon.main.vendor_id=$vid"
+		changed=1
+	fi
+
+	eqid="$(derive_short_equip_id "$FACTORY_MODEL")"
+	if [ -z "$(uci -q get pon.main.equipment_id || true)" ] && [ -n "$eqid" ]; then
+		uci set "pon.main.equipment_id=$eqid"
+		changed=1
+	fi
+
+	if [ -z "$(uci -q get pon.main.hardware_version || true)" ] && [ -n "$FACTORY_HW_VER" ]; then
+		uci set "pon.main.hardware_version=$(printf '%.14s' "$FACTORY_HW_VER")"
+		changed=1
+	fi
+	if [ "$changed" -eq 1 ]; then
+		uci commit pon
+	fi
+}
+
+migrate_legacy_pon_mac() {
+	local pon_dev="$1" raw_mac="" hex="" norm_mac="" sec pon_sec="" pon_cur="" new_sec changed=0 migrated=0
+
+	raw_mac="$(uci -q get pon.main.macaddr 2>/dev/null || uci -q get pon.main.pon_mac 2>/dev/null || true)"
+	[ -n "$raw_mac" ] || return 1
+
+	raw_mac="$(printf '%s' "$raw_mac" | tr -d ' \t\r\n')"
+	case "$raw_mac" in
+		??:??:??:??:??:??) norm_mac="$(printf '%s' "$raw_mac" | tr 'a-f' 'A-F')" ;;
+		??-??-??-??-??-??) norm_mac="$(printf '%s' "$raw_mac" | tr '-' ':' | tr 'a-f' 'A-F')" ;;
+		????????????)
+			case "$raw_mac" in *[!0-9a-fA-F]*) norm_mac="" ;;
+			*)
+				hex="$(printf '%s' "$raw_mac" | tr 'a-f' 'A-F')"
+				norm_mac="${hex%??????????}:$(printf '%s' "$hex" | cut -c3-4):$(printf '%s' "$hex" | cut -c5-6):$(printf '%s' "$hex" | cut -c7-8):$(printf '%s' "$hex" | cut -c9-10):${hex#??????????}"
+				;;
+			esac
+			;;
+	esac
+
+	if [ -f /etc/config/network ] && [ -n "$norm_mac" ]; then
+		case "$norm_mac" in
+			00:00:00:00:00:00) ;;
+			?[02468ACE]:??:??:??:??:??)
+				for sec in $(uci -q show network | sed -n 's/^\(network\.[^.=]*\)=device$/\1/p'); do
+					if [ "$(uci -q get "$sec.name")" = "$pon_dev" ]; then
+						pon_sec="$sec"
+						pon_cur="$(uci -q get "$sec.macaddr" || true)"
+					fi
+				done
+				if [ -z "$pon_sec" ]; then
+					new_sec="$(uci -q add network device)"
+					if [ -n "$new_sec" ] &&
+					   uci -q set "network.$new_sec.name=$pon_dev" &&
+					   uci -q set "network.$new_sec.macaddr=$norm_mac" &&
+					   uci -q commit network; then
+						changed=1
+						migrated=1
+					fi
+				elif [ -z "$pon_cur" ]; then
+					if uci -q set "$pon_sec.macaddr=$norm_mac" &&
+					   uci -q commit network; then
+						changed=1
+						migrated=1
+					fi
+				else
+					migrated=1
+				fi
+				;;
+		esac
+	fi
+
+	if [ "$migrated" -eq 1 ]; then
+		uci -q delete pon.main.macaddr 2>/dev/null || true
+		uci -q delete pon.main.pon_mac 2>/dev/null || true
+		uci -q commit pon 2>/dev/null || true
+	fi
+	[ "$changed" -eq 1 ]
+}
+
+parse_known_pon_mode() {
+	case "$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')" in
+		0|epon|epon-1g|1gepon) printf 'epon' ;;
+		1|10gepon|10gepon_asym|10gepon-asym|epon-10g|xepon) printf '10gepon_asym' ;;
+		4|10gepon_sym|10gepon-sym) printf '10gepon_sym' ;;
+		6|gpon|2.5g-gpon) printf 'gpon' ;;
+		7|xgpon|xg-pon|10gpon) printf 'xgpon' ;;
+		8|xgspon|xgs-pon) printf 'xgspon' ;;
+		*) return 1 ;;
+	esac
+}
+
+normalize_pon_mode_name() {
+	parse_known_pon_mode "${1:-}" || printf 'xgpon'
+}
+
+pon_mode_to_id() {
+	case "$(normalize_pon_mode_name "${1:-xgpon}")" in
+		epon) printf '0' ;;
+		10gepon_asym) printf '1' ;;
+		10gepon_sym) printf '4' ;;
+		gpon) printf '6' ;;
+		xgspon) printf '8' ;;
+		xgpon|*) printf '7' ;;
+	esac
+}
+
+has_gpon_i2c_bus() {
+	local dt_dir=""
+	dt_dir="$(find_pon_dt_dir || true)"
+	[ -n "$dt_dir" ] && [ -e "$dt_dir/zte,gpon-i2c" ]
+}
+
+has_dual_bob_optics() {
+	local dt_dir=""
+	dt_dir="$(find_pon_dt_dir || true)"
+	[ -n "$dt_dir" ] || return 1
+	[ -e "$dt_dir/zte,gpon-i2c" ] || [ -e "$dt_dir/gpon-txp-gpios" ] || \
+		[ -e "$dt_dir/gpon-mux-gpios" ]
+}
+
+has_defer_tx_until_configured() {
+	local dt_dir=""
+	dt_dir="$(find_pon_dt_dir || true)"
+	[ -n "$dt_dir" ] && [ -e "$dt_dir/zte,defer-tx-until-configured" ]
+}
+
+has_symmetric_10g_optics() {
+	local dt_dir="" chip=""
+	dt_dir="$(find_pon_dt_dir || true)"
+	if [ -n "$dt_dir" ] && [ -e "$dt_dir/zte,symmetric-10g-bosa" ]; then
+		return 0
+	fi
+	if [ -r "$CALIB_STATE" ]; then
+		chip="$(sed -n 's/^calib_chip=//p' "$CALIB_STATE" 2>/dev/null | tr -d ' \t\r' | head -n 1 || true)"
+		case "$chip" in
+			GN28L98*|HN28L99*|UX3362*) return 0 ;;
+		esac
+	fi
+	return 1
+}
+
+has_2g5_single_bob_optics() {
+	local chip=""
+	if has_dual_bob_optics; then
+		return 1
+	fi
+	if [ -r "$CALIB_STATE" ]; then
+		chip="$(sed -n 's/^calib_chip=//p' "$CALIB_STATE" 2>/dev/null | tr -d ' \t\r' | head -n 1 || true)"
+		case "$chip" in
+			GN25L*|HN25L*|UX3326*) return 0 ;;
+		esac
+	fi
+	return 1
+}
+
+detect_supported_pon_modes() {
+	local dt_dir="" modes="" tok="" norm="" dual=0 sym10g=0 bob2g5=0
+	dt_dir="$(find_pon_dt_dir || true)"
+	if [ -n "$dt_dir" ] && [ -r "$dt_dir/zte,supported-pon-modes" ]; then
+		for tok in $(tr '\000,' '\n\n' < "$dt_dir/zte,supported-pon-modes" 2>/dev/null || true); do
+			norm="$(parse_known_pon_mode "$tok" || true)"
+			[ -n "$norm" ] && modes="$(add_unique_word "$modes" "$norm")"
+		done
+		if [ -n "$modes" ]; then
+			printf '%s\n' "$modes"
+			return 0
+		fi
+	fi
+
+	if has_dual_bob_optics; then
+		dual=1
+	fi
+	if has_symmetric_10g_optics; then
+		sym10g=1
+	fi
+	if has_2g5_single_bob_optics; then
+		bob2g5=1
+	fi
+
+	if [ "$dual" -eq 1 ]; then
+		modes="xgpon gpon"
+		if [ "$sym10g" -eq 1 ]; then
+			modes="$(add_unique_word "$modes" "xgspon")"
+		fi
+		if [ -n "$dt_dir" ] && [ -e "$dt_dir/zte,aux-bob-epon" ]; then
+			modes="$(add_unique_word "$modes" "epon")"
+		fi
+		modes="$(add_unique_word "$modes" "10gepon_asym")"
+		if [ "$sym10g" -eq 1 ]; then
+			modes="$(add_unique_word "$modes" "10gepon_sym")"
+		fi
+	elif [ "$bob2g5" -eq 1 ]; then
+		modes="gpon epon"
+	else
+		modes="xgpon"
+		if [ "$sym10g" -eq 1 ]; then
+			modes="$(add_unique_word "$modes" "xgspon")"
+		fi
+		modes="$(add_unique_word "$modes" "10gepon_asym")"
+		if [ "$sym10g" -eq 1 ]; then
+			modes="$(add_unique_word "$modes" "10gepon_sym")"
+		fi
+	fi
+	printf '%s\n' "$modes"
+}
+
+is_pon_mode_supported() {
+	local want="" supported=""
+	want="$(parse_known_pon_mode "${1:-}" || true)"
+	[ -n "$want" ] || return 1
+	supported="$(detect_supported_pon_modes)"
+	word_in_list "$supported" "$want"
+}
+
+clamp_supported_pon_mode() {
+	local raw="${1:-xgpon}" norm="" supported="" cand=""
+	supported="$(detect_supported_pon_modes)"
+	norm="$(parse_known_pon_mode "$raw" || true)"
+	if [ -n "$norm" ] && word_in_list "$supported" "$norm"; then
+		printf '%s' "$norm"
+		return 0
+	fi
+	case "$norm" in
+		epon|10gepon_asym|10gepon_sym)
+			for cand in 10gepon_asym epon 10gepon_sym xgpon gpon xgspon; do
+				if word_in_list "$supported" "$cand"; then
+					printf '%s' "$cand"
+					return 0
+				fi
+			done
+			;;
+		*)
+			for cand in xgpon gpon xgspon 10gepon_asym epon 10gepon_sym; do
+				if word_in_list "$supported" "$cand"; then
+					printf '%s' "$cand"
+					return 0
+				fi
+			done
+			;;
+	esac
+	printf '%s' "${supported%% *}"
+}
+
+emit_capabilities_json() {
+	local dual="false" sym10g="false" modes=""
+	if has_dual_bob_optics; then
+		dual="true"
+	fi
+	if has_symmetric_10g_optics; then
+		sym10g="true"
+	fi
+	modes="$(detect_supported_pon_modes)"
+	printf '{"dual_bob":%s,"symmetric_10g":%s,"supported_modes":' "$dual" "$sym10g"
+	json_str_array "$modes"
+	printf '}'
+}
+
+cmd_status_json() {
+	local ponctl="${ZTE_PONCTL_BIN:-/usr/sbin/zte-ponctl}"
+	local raw="" trimmed="" caps="" rbrace="}" rc=0
+	caps="$(emit_capabilities_json)"
+	if [ ! -x "$ponctl" ]; then
+		printf '{"schema_version":2,"capabilities":%s}\n' "$caps"
+		return 0
+	fi
+	raw="$("$ponctl" status-json)" || rc=$?
+	if [ "$rc" -ne 0 ]; then
+		[ -n "$raw" ] && printf '%s\n' "$raw"
+		return "$rc"
+	fi
+	trimmed="$(printf '%s' "$raw" | sed 's/[[:space:]]*$//')"
+	case "$trimmed" in
+		*'"capabilities":'*)
+			printf '%s\n' "$trimmed"
+			;;
+		'{}')
+			printf '{"capabilities":%s}\n' "$caps"
+			;;
+		'{'*'}')
+			printf '%s,"capabilities":%s}\n' "${trimmed%"$rbrace"}" "$caps"
+			;;
+		*)
+			printf '%s\n' "$raw"
+			;;
+	esac
+}
+
+driver_pon_mode_ready() {
+	local want_id="$1" raw="" drv_id="" drv_init=""
+
+	[ -x /usr/sbin/zte-ponctl ] || return 1
+	raw="$(/usr/sbin/zte-ponctl status --json 2>/dev/null || true)"
+	[ -n "$raw" ] || return 1
+	drv_id="$(printf '%s\n' "$raw" | sed -n 's/.*"driver":{[^}]*"mode_id":\([0-9]*\).*/\1/p' | head -n 1)"
+	drv_init="$(printf '%s\n' "$raw" | sed -n 's/.*"driver":{[^}]*"initialized":"\([01]\)".*/\1/p' | head -n 1)"
+	[ "$drv_init" = "1" ] && [ "$drv_id" = "$want_id" ]
+}
+
+driver_pon_initialized() {
+	local raw="" drv_init=""
+
+	[ -c /dev/zte-pon ] && [ -x /usr/sbin/zte-ponctl ] || return 1
+	raw="$(/usr/sbin/zte-ponctl status --json 2>/dev/null || true)"
+	[ -n "$raw" ] || return 1
+	drv_init="$(printf '%s\n' "$raw" | sed -n 's/.*"driver":{[^}]*"initialized":"\([01]\)".*/\1/p' | head -n 1)"
+	[ "$drv_init" = "1" ]
+}
+
+sync_npu_pon_initial_mode() {
+	local mod_file="/etc/modules.d/32-zte-npu-pon"
+	local mode_id want_line cur_line force_safe="${2:-0}" en="${3:-}" mode_arg=""
+
+	[ -f "$mod_file" ] || return 0
+	if [ -z "$en" ]; then
+		if pon_master_enabled; then
+			en="1"
+		else
+			en="0"
+		fi
+	fi
+	cur_line="$(head -n 1 "$mod_file" 2>/dev/null || true)"
+	if [ "$en" != "1" ]; then
+		mode_arg="$(printf '%s\n' "$cur_line" | sed -n 's/.*[[:space:]]\(initial_mode=[0-9][0-9]*\).*/\1/p')"
+		want_line="npu-pon${mode_arg:+ $mode_arg} disable_tx=1"
+	else
+		mode_id="$(pon_mode_to_id "${1:-xgpon}")"
+		if [ "$force_safe" = "1" ] || has_dual_bob_optics || [ "$mode_id" = "7" ]; then
+			want_line="npu-pon disable_tx=0"
+		elif driver_pon_mode_ready "$mode_id"; then
+			want_line="npu-pon initial_mode=$mode_id disable_tx=0"
+		else
+			want_line="npu-pon disable_tx=0"
+		fi
+	fi
+	if [ "$cur_line" != "$want_line" ]; then
+		( printf '%s\n' "$want_line" > "${mod_file}.tmp" && \
+			mv -f "${mod_file}.tmp" "$mod_file" ) 2>/dev/null || \
+			rm -f "${mod_file}.tmp" 2>/dev/null || true
+	fi
+}
+
+PON_UP_SUBDEVS=""
+
+snapshot_pon_subdevs_up() {
+	local pon_dev="${1:-}" p="" sub="" flags=""
+
+	[ -n "$pon_dev" ] || return 0
+	set +f
+	for p in "/sys/class/net/${pon_dev}."*; do
+		[ -e "$p" ] || continue
+		sub="${p##*/}"
+		flags="$(cat "$p/flags" 2>/dev/null || true)"
+		case "$flags" in
+			*[13579bdfBDF])
+				PON_UP_SUBDEVS="$(add_unique_word "$PON_UP_SUBDEVS" "$sub")"
+				;;
+		esac
+	done
+	set -f
+}
+
+collect_configured_pon_subdevs() {
+	local pon_dev="${1:-}" sec="" dis="" auto="" tok="" out=""
+
+	[ -n "$pon_dev" ] && [ -f /etc/config/network ] || return 0
+	for sec in $(uci -q show network 2>/dev/null | sed -n 's/^\(network\.[^.=]*\)=interface$/\1/p'); do
+		dis="$(uci -q get "$sec.disabled" 2>/dev/null || true)"
+		auto="$(uci -q get "$sec.auto" 2>/dev/null || true)"
+		if [ "$dis" = "1" ] || [ "$auto" = "0" ]; then
+			continue
+		fi
+		for tok in $(uci -q get "$sec.device" 2>/dev/null || true) $(uci -q get "$sec.ifname" 2>/dev/null || true); do
+			case "$tok" in
+				"${pon_dev}."*)
+					out="$(add_unique_word "$out" "$tok")"
+					;;
+			esac
+		done
+	done
+	printf '%s\n' "$out"
+}
+
+bring_pon_dev_and_subdevs_up() {
+	local pon_dev="${1:-}" restore_list="" sub="" p="" mflags=""
+
+	if [ -z "$pon_dev" ] || [ ! -d "/sys/class/net/$pon_dev" ]; then
+		PON_UP_SUBDEVS=""
+		return 0
+	fi
+	ip link set dev "$pon_dev" up 2>/dev/null || true
+
+	for sub in $PON_UP_SUBDEVS $(collect_configured_pon_subdevs "$pon_dev"); do
+		[ -n "$sub" ] && restore_list="$(add_unique_word "$restore_list" "$sub")"
+	done
+	set +f
+	for p in "/sys/class/net/${pon_dev}."*; do
+		[ -e "$p" ] || continue
+		sub="${p##*/}"
+		if [ -d "$p/brport" ] || [ -e "$p/master" ]; then
+			mflags="$(cat "$p/master/flags" 2>/dev/null || true)"
+			case "$mflags" in
+				""|*[13579bdfBDF])
+					restore_list="$(add_unique_word "$restore_list" "$sub")"
+					;;
+			esac
+		fi
+	done
+	set -f
+
+	PON_UP_SUBDEVS=""
+	for sub in $restore_list; do
+		if [ -d "/sys/class/net/$sub" ]; then
+			ip link set dev "$sub" up 2>/dev/null || true
+		fi
+	done
+}
+
+driver_current_pon_mode() {
+	local raw=""
+	[ -x /usr/sbin/zte-ponctl ] || return 0
+	raw="$(/usr/sbin/zte-ponctl status --json 2>/dev/null | sed -n 's/.*"driver":{[^}]*"mode":"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+	[ -n "$raw" ] && normalize_pon_mode_name "$raw"
+}
+
+calib_was_newly_applied() {
+	local st=""
+	[ -r "$CALIB_STATE" ] || return 1
+	st="$(sed -n 's/^calib_status=//p' "$CALIB_STATE" 2>/dev/null | tr -d ' \t\r' | head -n 1 || true)"
+	[ "$st" = "applied" ]
+}
+
+run_live_bosa_calibration() {
+	local auto_cal="${1:-1}" cal_err=""
+	CALIB_NEWLY_APPLIED=0
+	if [ "$auto_cal" != "1" ] || [ ! -x /usr/sbin/zte-pon-calibrate ]; then
+		return 0
+	fi
+	if ! cal_err="$(/usr/sbin/zte-pon-calibrate 2>&1 >/dev/null)"; then
+		logger -t zte-pon-calibrate -p daemon.err "${cal_err:-BOSA calibration failed}" 2>/dev/null || true
+		return 0
+	fi
+	if calib_was_newly_applied; then
+		CALIB_NEWLY_APPLIED=1
+	fi
+}
+
+ensure_mgr_bosa_calibration() {
+	local auto_cal="$1" target_mode="$2" dual="$3" force_flag="${4:-0}"
+	local want_cal_mode="gpon" cal_req=""
+
+	CALIB_NEWLY_APPLIED=0
+	if [ "$auto_cal" != "1" ] || [ ! -x /usr/sbin/zte-pon-calibrate ]; then
+		return 0
+	fi
+	if [ ! -s "$CALIB_STATE" ] || [ "$force_flag" = "1" ]; then
+		run_live_bosa_calibration "$auto_cal"
+		return 0
+	fi
+	if grep -q '^calib_format=bin$' "$CALIB_STATE" 2>/dev/null; then
+		if [ "$dual" -eq 1 ]; then
+			want_cal_mode="xgpon"
+			case "$target_mode" in
+				epon|10gepon_asym|10gepon_sym) want_cal_mode="epon" ;;
+				gpon) want_cal_mode="gpon" ;;
+			esac
+		else
+			want_cal_mode="gpon"
+			case "$target_mode" in
+				epon|10gepon_asym|10gepon_sym) want_cal_mode="epon" ;;
+			esac
+		fi
+		cal_req="$(sed -n 's/^calib_requested_mode=//p' "$CALIB_STATE" 2>/dev/null | tr -d ' \t\r' | head -n 1 || true)"
+		if [ "$cal_req" != "$want_cal_mode" ]; then
+			run_live_bosa_calibration "$auto_cal"
+		fi
+	fi
+}
+
+apply_pon() {
+	local action="$1" force_reinit="$2" auto_cal pon_dev=""
+	local old_mac="" new_mac="" net_migrated=0
+	local raw_mode="" want_mode="" drv_mode="" mode_switch=0
+	local dual_bob=0 defer_tx=0 was_uninit=0
+
+	has_pon_hardware || return 0
+	acquire_mgr_lock
+	sync 2>/dev/null || true
+
+	# Warm up factory cache without mutating blank UCI fields in /etc/config/pon
+	if [ ! -s "$FACTORY_CACHE" ] && [ -x /usr/sbin/zte-ponctl ]; then
+		/usr/sbin/zte-ponctl factory >/dev/null 2>&1 || true
+	fi
+
+	auto_cal="$(uci -q get pon.main.auto_calibrate || echo 1)"
+	pon_dev="$(find_pon_netdev 2>/dev/null || true)"
+	if [ -n "$pon_dev" ] && migrate_legacy_pon_mac "$pon_dev"; then
+		net_migrated=1
+	fi
+
+	if ! pon_master_enabled; then
+		[ -x /etc/init.d/zte-pond ] && /etc/init.d/zte-pond stop 2>/dev/null || true
+		[ -n "$pon_dev" ] && ip link set dev "$pon_dev" down 2>/dev/null || true
+		[ -c /dev/zte-pon ] && /usr/sbin/zte-ponctl stop 2>/dev/null || true
+		sync_npu_pon_initial_mode "" 0 0
+		return 0
+	fi
+
+	wait_for_driver || fail "/dev/zte-pon is not available"
+	driver_pon_initialized || was_uninit=1
+	pon_dev="$(find_pon_netdev 2>/dev/null || true)"
+	if [ -n "$pon_dev" ] && migrate_legacy_pon_mac "$pon_dev"; then
+		net_migrated=1
+	fi
+	if [ -n "$pon_dev" ] && [ -r "/sys/class/net/$pon_dev/address" ]; then
+		old_mac="$(cat "/sys/class/net/$pon_dev/address" 2>/dev/null || true)"
+	fi
+
+	if has_dual_bob_optics; then
+		dual_bob=1
+	fi
+	if has_defer_tx_until_configured; then
+		defer_tx=1
+	fi
+
+	# On single-BoB non-deferred boards (e.g. F7615UV3b, F7015TV3, F7005MV3,
+	# G7615V1/V2), calibrate BOSA first when CALIB_STATE is empty so calib_chip
+	# is populated before clamping mode and I2C LUTs settle before SN bursts arm.
+	if [ "$dual_bob" -eq 0 ] && [ "$defer_tx" -eq 0 ] && [ ! -s "$CALIB_STATE" ]; then
+		ensure_mgr_bosa_calibration "$auto_cal" "xgpon" 0 0
+	fi
+
+	raw_mode="$(uci -q get pon.main.mode || true)"
+	if [ -z "$raw_mode" ]; then
+		want_mode="$(clamp_supported_pon_mode "xgpon")"
+	elif is_pon_mode_supported "$raw_mode"; then
+		want_mode="$(normalize_pon_mode_name "$raw_mode")"
+	else
+		want_mode="$(clamp_supported_pon_mode "$raw_mode")"
+		logger -t zte-pon -p daemon.warn "Unsupported PON mode '$raw_mode' for current optical hardware; clamped pon.main.mode to '$want_mode'" 2>/dev/null || true
+		if [ -f /etc/config/pon ]; then
+			uci -q get pon.main >/dev/null 2>&1 || uci -q set pon.main='pon' 2>/dev/null || true
+			if uci -q set "pon.main.mode=$want_mode" 2>/dev/null; then
+				uci -q commit pon 2>/dev/null || true
+			fi
+		fi
+	fi
+	drv_mode="$(driver_current_pon_mode || true)"
+	if [ "$force_reinit" = "1" ] || { [ -n "$drv_mode" ] && [ "$drv_mode" != "$want_mode" ]; }; then
+		mode_switch=1
+		# Reset early boot module config to safe default BEFORE attempting a
+		# mode switch so an interrupted/failed switch can never brick kmodloader.
+		sync_npu_pon_initial_mode "xgpon" 1 1
+		sync 2>/dev/null || true
+		[ -x /etc/init.d/zte-pond ] && /etc/init.d/zte-pond stop 2>/dev/null || true
+		if [ -n "$pon_dev" ]; then
+			snapshot_pon_subdevs_up "$pon_dev"
+			ip link set dev "$pon_dev" down 2>/dev/null || true
+		fi
+		if [ "$dual_bob" -eq 1 ] && [ -c /dev/zte-pon ]; then
+			/usr/sbin/zte-ponctl stop >/dev/null 2>&1 || true
+		fi
+	fi
+
+	if [ "$dual_bob" -eq 1 ]; then
+		if [ "$force_reinit" = "1" ] || [ "$mode_switch" = "1" ]; then
+			ensure_mgr_bosa_calibration "$auto_cal" "$want_mode" 1 1
+		else
+			ensure_mgr_bosa_calibration "$auto_cal" "$want_mode" 1 0
+		fi
+	elif [ "$defer_tx" -eq 0 ] && [ "$mode_switch" -eq 0 ]; then
+		ensure_mgr_bosa_calibration "$auto_cal" "$want_mode" 0 0
+	fi
+
+	if [ "$force_reinit" = "1" ]; then
+		/usr/sbin/zte-ponctl apply --reinit
+	else
+		/usr/sbin/zte-ponctl apply
+	fi
+
+	if [ "$dual_bob" -eq 0 ]; then
+		if [ "$defer_tx" -eq 1 ] || [ "$mode_switch" -eq 1 ] || [ "$force_reinit" = "1" ] || [ "$was_uninit" -eq 1 ]; then
+			run_live_bosa_calibration "$auto_cal"
+			if [ "$CALIB_NEWLY_APPLIED" = "1" ]; then
+				/usr/sbin/zte-ponctl reregister >/dev/null 2>&1 || true
+			fi
+		fi
+	fi
+
+	[ -n "$pon_dev" ] && bring_pon_dev_and_subdevs_up "$pon_dev"
+	sync_npu_pon_initial_mode "$want_mode" 0 1
+
+	if [ -n "$pon_dev" ] && [ -r "/sys/class/net/$pon_dev/address" ]; then
+		new_mac="$(cat "/sys/class/net/$pon_dev/address" 2>/dev/null || true)"
+	fi
+	if [ "$net_migrated" -eq 1 ] || \
+	   { [ -n "$old_mac" ] && [ -n "$new_mac" ] && [ "$old_mac" != "$new_mac" ]; }; then
+		ubus call network reload >/dev/null 2>&1 || true
+	fi
+
+	if [ -x /etc/init.d/zte-pond ]; then
+		if [ "$mode_switch" = "0" ] && pgrep -f '/usr/sbin/zte-pond' >/dev/null 2>&1; then
+			# Calibration and zte-ponctl apply already ran above; only signal HUP
+			# so zte-pond reloads runtime config without re-running apply/calibrate.
+			killall -HUP zte-pond 2>/dev/null || /etc/init.d/zte-pond reload >/dev/null 2>&1 || true
+		else
+			/etc/init.d/zte-pond start >/dev/null 2>&1 || true
+		fi
+	fi
+	logger -t zte-pon "Applied native PON settings ($action)"
+}
+
+dump_mtd_partition() {
+	local kind="$1" out="$2" dev="" part_name="" state_part=""
+	if [ "$kind" = "param" ]; then
+		for part_name in "parameter tags" "parameter_tags" "tagparam"; do
+			dev="$(find_mtd_dev "$part_name")"
+			[ -n "$dev" ] && break
+		done
+	else
+		if [ -r "$CALIB_STATE" ]; then
+			state_part="$(sed -n 's/^calib_part_name=//p' "$CALIB_STATE" 2>/dev/null | head -n 1)"
+			case "$state_part" in
+				''|none|missing) state_part="" ;;
+				*)
+					dev="$(find_mtd_dev "$state_part")"
+					[ -n "$dev" ] && part_name="$state_part"
+					;;
+			esac
+		fi
+		if [ -z "$dev" ]; then
+			for part_name in "GN25L95_datas" "GN25L95-datas" "wlan" "usercfg" "parameter tags"; do
+				dev="$(find_mtd_dev "$part_name")"
+				[ -n "$dev" ] && break
+			done
+		fi
+	fi
+	[ -n "$dev" ] && [ -r "$dev" ] || fail "MTD partition ($kind) not found"
+	rm -f "$out"
+	dd if="$dev" of="$out" bs=65536 2>/dev/null || fail "Failed reading $dev"
+	chmod 0600 "$out"
+	printf '{"ok":true,"path":"%s","device":"%s","partition":"%s"}\n' \
+		"$(json_escape "$out")" "$(json_escape "$dev")" "$(json_escape "$part_name")"
+}
+
+# ── OLT VLAN Quick-Bind Helpers & Context ────────────────────────────────────
+
+add_unique_word() {
+	local list="${1:-}" word="${2:-}" tok
+	[ -n "$word" ] || { printf '%s' "$list"; return 0; }
+	for tok in $list; do
+		[ "$tok" = "$word" ] && { printf '%s' "$list"; return 0; }
+	done
+	if [ -n "$list" ]; then
+		printf '%s %s' "$list" "$word"
+	else
+		printf '%s' "$word"
+	fi
+}
+
+remove_word() {
+	local list="${1:-}" target="${2:-}" tok out=""
+	for tok in $list; do
+		[ "$tok" = "$target" ] && continue
+		if [ -n "$out" ]; then
+			out="${out} ${tok}"
+		else
+			out="${tok}"
+		fi
+	done
+	printf '%s' "$out"
+}
+
+word_in_list() {
+	local list="${1:-}" word="${2:-}" tok
+	[ -n "$word" ] || return 1
+	for tok in $list; do
+		[ "$tok" = "$word" ] && return 0
+	done
+	return 1
+}
+
+natural_sort_words() {
+	local list="${1:-}" tok
+	[ -n "$list" ] || return 0
+	for tok in $list; do
+		printf '%s\n' "$tok"
+	done | awk '
+		{
+			s = $0
+			prefix = s
+			sub(/[0-9]+$/, "", prefix)
+			num = s
+			sub(/^[^0-9]*/, "", num)
+			if (num == "") num = -1
+			printf "%s\t%08d\t%s\n", prefix, num + 0, s
+		}
+	' | LC_ALL=C sort | awk -F'\t' '{ print $3 }' | tr '\n' ' ' | sed 's/[[:space:]]*$//'
+}
+
+json_str_array() {
+	local list="${1:-}" tok first=1
+	printf '['
+	for tok in $list; do
+		[ "$first" -eq 1 ] && first=0 || printf ','
+		printf '"%s"' "$(json_escape "$tok")"
+	done
+	printf ']'
+}
+
+json_int_array() {
+	local list="${1:-}" tok first=1
+	printf '['
+	for tok in $list; do
+		case "$tok" in
+			0) ;;
+			''|0*|*[!0-9]*) continue ;;
+		esac
+		[ "$first" -eq 1 ] && first=0 || printf ','
+		printf '%s' "$tok"
+	done
+	printf ']'
+}
+
+uci_is_enabled() {
+	local val="${1:-}" def="${2:-0}"
+	case "$val" in
+		1|true|yes|on) return 0 ;;
+		0|false|no|off) return 1 ;;
+		'') [ "$def" = "1" ] && return 0 || return 1 ;;
+		*) return 1 ;;
+	esac
+}
+
+get_pon_dev() {
+	local dev=""
+	dev="$(find_pon_netdev 2>/dev/null || true)"
+	if [ -z "$dev" ]; then
+		dev="$(uci -q get pon.main.device 2>/dev/null || true)"
+	fi
+	[ -n "$dev" ] || dev="pon"
+	printf '%s\n' "$dev"
+}
+
+is_valid_vid() {
+	local v="${1:-}"
+	case "$v" in
+		''|0*|*[!0-9]*) return 1 ;;
+	esac
+	[ "$v" -ge 1 ] && [ "$v" -le 4094 ]
+}
+
+is_physical_lan_candidate() {
+	local p="${1:-}"
+	[ -n "$p" ] || return 1
+	case "$p" in
+		*.*|*:*|*/*|*' '*|*[!a-zA-Z0-9_-]*) return 1 ;;
+		lo|pon|pon[0-9]*|br-*|wan|wan[0-9]*|pppoe-*|phy*|wlan*|ra[0-9]*|rai[0-9]*|rax[0-9]*|apcli*|wl[0-9]*|tun*|tap*|wg*|veth*|docker*|ifb*|gre*|sit*|teql*)
+			return 1 ;;
+	esac
+	[ -d "/sys/class/net/$p/wireless" ] && return 1
+	return 0
+}
+
+detect_iptv_installed() {
+	[ -x /usr/sbin/zte-iptv-ctl ] && [ -f /usr/share/luci/menu.d/luci-app-zte-iptv.json ]
+}
+
+detect_dsa_reserved_vids() {
+	local p
+	set +f
+	for p in /sys/bus/mdio_bus/drivers/rtl8372n/*:*; do
+		set -f
+		if [ -e "$p" ]; then
+			printf '59 60 61 62\n'
+			return 0
+		fi
+	done
+	set +f
+	if grep -qs 'zte,zx279133-rtl8372n' \
+	        /sys/firmware/devicetree/base/*/compatible \
+	        /sys/firmware/devicetree/base/*/*/compatible \
+	        /sys/firmware/devicetree/base/*/*/*/compatible 2>/dev/null; then
+		set -f
+		printf '59 60 61 62\n'
+		return 0
+	fi
+	set -f
+	return 0
+}
+
+is_dsa_reserved_vid() {
+	local v="${1:-}" reserved=""
+	reserved="$(detect_dsa_reserved_vids || true)"
+	[ -n "$reserved" ] && word_in_list "$reserved" "$v"
+}
+
+get_br_lan_name() {
+	local raw=""
+	raw="$(uci -q get network.lan.device 2>/dev/null || uci -q get network.lan.ifname 2>/dev/null || true)"
+	raw="${raw%% *}"
+	raw="${raw%%.*}"
+	[ -n "$raw" ] || raw="br-lan"
+	printf '%s' "$raw"
+}
+
+get_br_lan_vlan_id() {
+	local raw=""
+	raw="$(uci -q get network.lan.device 2>/dev/null || uci -q get network.lan.ifname 2>/dev/null || true)"
+	raw="${raw%% *}"
+	case "$raw" in
+		*.*)
+			printf '%s' "${raw#*.}"
+			;;
+	esac
+}
+
+find_br_lan_section() {
+	local target_br
+	target_br="$(get_br_lan_name)"
+	find_uci_bridge_section_by_name "$target_br"
+}
+
+list_bridge_vlan_sections() {
+	local want="${1:-}"
+	[ -n "$want" ] || return 0
+	uci -q show network 2>/dev/null | awk -F'[.=]' -v want="$want" '
+		function flush() {
+			if (cur != "" && dev == want)
+				print cur
+		}
+		NF == 3 {
+			flush()
+			cur = ($3 == "bridge-vlan") ? $2 : ""
+			dev = ""
+		}
+		cur != "" && $3 == "device" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/^'\''|'\''$|^"|"$/, "", v)
+			dev = v
+		}
+		END { flush() }
+	' || true
+}
+
+is_bridge_vlan_filtered() {
+	local br_sec="${1:-}" br_name="${2:-}" vf="" bv=""
+	if [ -n "$br_sec" ]; then
+		vf="$(uci -q get "network.${br_sec}.vlan_filtering" 2>/dev/null || true)"
+		uci_is_enabled "$vf" 0 && return 0
+	fi
+	if [ -n "$br_name" ]; then
+		bv="$(list_bridge_vlan_sections "$br_name")"
+		[ -n "$bv" ] && return 0
+	fi
+	return 1
+}
+
+get_section_ports_raw() {
+	local sec="${1:-}" raw=""
+	[ -n "$sec" ] || return 0
+	raw="$(uci -q get "network.${sec}.ports" 2>/dev/null || true)"
+	if [ -z "$raw" ]; then
+		raw="$(uci -q get "network.${sec}.ifname" 2>/dev/null || true)"
+	fi
+	printf '%s' "$raw"
+}
+
+get_section_ports() {
+	local sec="${1:-}" raw="" tok out=""
+	raw="$(get_section_ports_raw "$sec")"
+	for tok in $raw; do
+		out="$(add_unique_word "$out" "${tok%%:*}")"
+	done
+	printf '%s' "$out"
+}
+
+get_bridge_effective_ports() {
+	local br_sec="${1:-}" br_name="${2:-}" out="" bv tok
+	if [ -n "$br_sec" ]; then
+		for tok in $(get_section_ports "$br_sec"); do
+			out="$(add_unique_word "$out" "$tok")"
+		done
+	fi
+	if [ -n "$br_name" ]; then
+		for bv in $(list_bridge_vlan_sections "$br_name"); do
+			for tok in $(get_section_ports "$bv"); do
+				out="$(add_unique_word "$out" "$tok")"
+			done
+		done
+	fi
+	printf '%s' "$out"
+}
+
+list_managed_bridge_sections() {
+	uci -q show network 2>/dev/null | awk -F'[.=]' '
+		NF == 3 && $3 == "device" && $2 ~ /^zte_pon_br_[1-9][0-9]*$/ {
+			vid = $2
+			sub(/^zte_pon_br_/, "", vid)
+			if (vid + 0 >= 1 && vid + 0 <= 4094)
+				printf "%06d\t%s\n", vid + 0, $2
+		}
+	' | LC_ALL=C sort | awk -F'\t' '{ print $2 }' || true
+}
+
+list_all_uci_bridges() {
+	uci -q show network 2>/dev/null | awk -F'[.=]' '
+		function flush() {
+			if (cur != "" && is_br && bname != "")
+				printf "%s|%s\n", cur, bname
+		}
+		NF == 3 {
+			flush()
+			cur = ($3 == "device") ? $2 : ""
+			is_br = 0
+			bname = ""
+		}
+		cur != "" && $3 == "type" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/^'\''|'\''$|^"|"$/, "", v)
+			if (v == "bridge") is_br = 1
+		}
+		cur != "" && $3 == "name" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/^'\''|'\''$|^"|"$/, "", v)
+			bname = v
+		}
+		END { flush() }
+	' || true
+}
+
+find_uci_bridge_section_by_name() {
+	local want="${1:-}" line sec bname
+	[ -n "$want" ] || return 1
+	for line in $(list_all_uci_bridges); do
+		sec="${line%%|*}"
+		bname="${line#*|}"
+		if [ "$bname" = "$want" ]; then
+			printf '%s' "$sec"
+			return 0
+		fi
+	done
+	return 1
+}
+
+assign_bind_req_kv() {
+	local key="${1:-}" val="${2:-}"
+	val="${val%"$CR"}"
+	case "${key}${val}" in
+		*"$NL"*|*"$CR"*)
+			fail_bind "请求参数包含非法换行符"
+			;;
+	esac
+	case "$key" in
+		dev)             REQ_DEV="$val" ;;
+		vid)             REQ_VID="$val" ;;
+		proto)           REQ_PROTO="$val" ;;
+		username)        REQ_USERNAME="$val" ;;
+		password)        REQ_PASSWORD="$val" ;;
+		keep_password)   REQ_KEEP_PASSWORD="$val" ;;
+		bind_wan6)       REQ_BIND_WAN6="$val" ;;
+		detach_conflict) REQ_DETACH_CONFLICT="$val" ;;
+		role)            REQ_ROLE="$val" ;;
+		wan_dev)         REQ_WAN_DEV="$val" ;;
+		mcast_vid)       REQ_MCAST_VID="$val" ;;
+		set_mcast)       REQ_SET_MCAST="$val" ;;
+		mode)            REQ_MODE="$val" ;;
+		ports)           REQ_PORTS="$val" ;;
+		lan_vid)         REQ_LAN_VID="$val" ;;
+		extra_vids)      REQ_EXTRA_VIDS="$val" ;;
+		extra_lan_vids)  REQ_EXTRA_LAN_VIDS="$val" ;;
+		detach_wan)      REQ_DETACH_WAN="$val" ;;
+		bridge)          REQ_BRIDGE="$val" ;;
+		section)         REQ_SECTION="$val" ;;
+	esac
+}
+
+load_bind_req() {
+	local line key val arg
+	REQ_DEV=""
+	REQ_VID=""
+	REQ_PROTO=""
+	REQ_USERNAME=""
+	REQ_PASSWORD=""
+	REQ_KEEP_PASSWORD=""
+	REQ_BIND_WAN6=""
+	REQ_DETACH_CONFLICT=""
+	REQ_ROLE=""
+	REQ_WAN_DEV=""
+	REQ_MCAST_VID=""
+	REQ_SET_MCAST=""
+	REQ_MODE=""
+	REQ_PORTS=""
+	REQ_LAN_VID=""
+	REQ_EXTRA_VIDS=""
+	REQ_EXTRA_LAN_VIDS=""
+	REQ_DETACH_WAN=""
+	REQ_BRIDGE=""
+	REQ_SECTION=""
+
+	if [ "${1:-}" = "--stdin" ]; then
+		shift
+		while IFS= read -r line || [ -n "$line" ]; do
+			case "$line" in
+				*=*)
+					key="${line%%=*}"
+					val="${line#*=}"
+					assign_bind_req_kv "$key" "$val"
+					;;
+			esac
+		done
+	elif [ "$#" -eq 0 ] && [ -f "$BIND_REQ_FILE" ] && [ ! -L "$BIND_REQ_FILE" ]; then
+		while IFS= read -r line || [ -n "$line" ]; do
+			case "$line" in
+				*=*)
+					key="${line%%=*}"
+					val="${line#*=}"
+					assign_bind_req_kv "$key" "$val"
+					;;
+			esac
+		done < "$BIND_REQ_FILE"
+		rm -f "$BIND_REQ_FILE" 2>/dev/null || true
+		CLEAN_BIND_REQ=0
+	fi
+
+	for arg in "$@"; do
+		case "$arg" in
+			*=*)
+				key="${arg%%=*}"
+				val="${arg#*=}"
+				assign_bind_req_kv "$key" "$val"
+				;;
+		esac
+	done
+}
+
+collect_iptv_active_pon_devs() {
+	local pon_dev="${1:-}" out="" br_iptv_sec tok dev iptv_en iptv_wan iptv_vid iptv_mvid
+	[ -n "$pon_dev" ] || pon_dev="$(get_pon_dev)"
+
+	br_iptv_sec="$(find_uci_bridge_section_by_name "br-iptv" || true)"
+	if [ -n "$br_iptv_sec" ]; then
+		for tok in $(get_bridge_effective_ports "$br_iptv_sec" "br-iptv"); do
+			case "$tok" in
+				"$pon_dev"|"${pon_dev}".*)
+					out="$(add_unique_word "$out" "$tok")"
+					;;
+			esac
+		done
+	fi
+
+	for dev in "$(uci -q get network.zte_iptv_wan.device 2>/dev/null || uci -q get network.zte_iptv_wan.ifname 2>/dev/null || true)" \
+	           "$(uci -q get network.zte_iptv_mcast.device 2>/dev/null || uci -q get network.zte_iptv_mcast.ifname 2>/dev/null || true)"; do
+		case "$dev" in
+			"$pon_dev"|"${pon_dev}".*)
+				out="$(add_unique_word "$out" "$dev")"
+				;;
+		esac
+	done
+
+	iptv_en="$(uci -q get zte_iptv.main.enabled 2>/dev/null || true)"
+	if uci_is_enabled "$iptv_en" 0; then
+		iptv_wan="$(uci -q get zte_iptv.main.wan_dev 2>/dev/null || true)"
+		[ -n "$iptv_wan" ] || iptv_wan="$pon_dev"
+		iptv_vid="$(uci -q get zte_iptv.main.vlan_id 2>/dev/null || true)"
+		iptv_mvid="$(uci -q get zte_iptv.main.mcast_vlan 2>/dev/null || true)"
+		if [ "${iptv_wan%%.*}" = "$pon_dev" ]; then
+			is_valid_vid "$iptv_vid" && out="$(add_unique_word "$out" "${pon_dev}.${iptv_vid}")"
+			is_valid_vid "$iptv_mvid" && out="$(add_unique_word "$out" "${pon_dev}.${iptv_mvid}")"
+		fi
+	fi
+	printf '%s' "$out"
+}
+
+find_l3_iface_using_dev() {
+	local want_dev="${1:-}" skip_list="${2:-}"
+	[ -n "$want_dev" ] || return 1
+	uci -q show network 2>/dev/null | awk -F'[.=]' -v want="$want_dev" -v skip=" $skip_list " '
+		function flush() {
+			if (cur != "" && proto != "none" && auto_on && !dis_on && (dev == want || ifn == want)) {
+				if (index(skip, " " cur " ") == 0) {
+					print cur
+					found = 1
+					exit
+				}
+			}
+		}
+		NF == 3 {
+			flush()
+			cur = ($3 == "interface") ? $2 : ""
+			proto = ""
+			dev = ""
+			ifn = ""
+			auto_on = 1
+			dis_on = 0
+		}
+		cur != "" && $3 == "proto" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/^'\''|'\''$|^"|"$/, "", v)
+			proto = v
+		}
+		cur != "" && $3 == "device" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/^'\''|'\''$|^"|"$/, "", v)
+			dev = v
+		}
+		cur != "" && $3 == "ifname" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/^'\''|'\''$|^"|"$/, "", v)
+			ifn = v
+		}
+		cur != "" && $3 == "auto" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/^'\''|'\''$|^"|"$/, "", v)
+			if (v == "0" || v == "false" || v == "no" || v == "off") auto_on = 0
+		}
+		cur != "" && $3 == "disabled" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/^'\''|'\''$|^"|"$/, "", v)
+			if (v == "1" || v == "true" || v == "yes" || v == "on") dis_on = 1
+		}
+		END { if (!found) flush() }
+	' || true
+}
+
+is_managed_bridge_section() {
+	local sec="${1:-}"
+	case "$sec" in
+		zte_pon_br_[1-9]*)
+			is_valid_vid "${sec#zte_pon_br_}"
+			return $?
+			;;
+	esac
+	return 1
+}
+
+find_unmanaged_bridge_using_dev() {
+	local want_dev="${1:-}" skip_br="${2:-}" line sec bname
+	[ -n "$want_dev" ] || return 1
+	for line in $(list_all_uci_bridges); do
+		sec="${line%%|*}"
+		bname="${line#*|}"
+		[ -n "$skip_br" ] && [ "$bname" = "$skip_br" ] && continue
+		[ "$bname" = "br-iptv" ] && continue
+		is_managed_bridge_section "$sec" && continue
+		if word_in_list "$(get_bridge_effective_ports "$sec" "$bname")" "$want_dev"; then
+			printf '%s' "$bname"
+			return 0
+		fi
+	done
+	return 1
+}
+
+count_unmanaged_pon_bridges() {
+	local pon_dev="${1:-}" br_lan_name line sec bname tok cnt=0 saw_br_iptv=0
+	local iptv_en iptv_mode iptv_wan iptv_vid
+	[ -n "$pon_dev" ] || pon_dev="$(get_pon_dev)"
+	br_lan_name="$(get_br_lan_name)"
+	for line in $(list_all_uci_bridges); do
+		sec="${line%%|*}"
+		bname="${line#*|}"
+		[ "$bname" = "$br_lan_name" ] && continue
+		is_managed_bridge_section "$sec" && continue
+		[ "$bname" = "br-iptv" ] && saw_br_iptv=1
+		for tok in $(get_bridge_effective_ports "$sec" "$bname"); do
+			case "$tok" in
+				"$pon_dev"|"${pon_dev}".*)
+					cnt=$((cnt + 1))
+					break
+					;;
+			esac
+		done
+	done
+	if [ "$saw_br_iptv" -eq 0 ]; then
+		iptv_en="$(uci -q get zte_iptv.main.enabled 2>/dev/null || true)"
+		iptv_mode="$(uci -q get zte_iptv.main.mode 2>/dev/null || true)"
+		if uci_is_enabled "$iptv_en" 0 && [ "$iptv_mode" = "ipoe_bridge" ]; then
+			iptv_wan="$(uci -q get zte_iptv.main.wan_dev 2>/dev/null || true)"
+			[ -n "$iptv_wan" ] || iptv_wan="$pon_dev"
+			iptv_vid="$(uci -q get zte_iptv.main.vlan_id 2>/dev/null || true)"
+			if [ "${iptv_wan%%.*}" = "$pon_dev" ] && is_valid_vid "$iptv_vid"; then
+				cnt=$((cnt + 1))
+			fi
+		fi
+	fi
+	printf '%d' "$cnt"
+}
+
+collect_firewall_zones() {
+	if [ ! -f /etc/config/firewall ]; then
+		printf '__WAN_ZONE__|0\n'
+		return 0
+	fi
+	uci -q show firewall 2>/dev/null | awk -F'[.=]' '
+		function flush() {
+			if (cur == "" || zname == "")
+				return
+			if (zname == "wan")
+				has_wan = 1
+			n = split(znets, arr, /[ \t]+/)
+			for (i = 1; i <= n; i++) {
+				if (arr[i] != "")
+					printf "IFACE|%s|%s\n", arr[i], zname
+			}
+		}
+		NF == 3 {
+			flush()
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/['\''"]/, "", v)
+			cur = (v == "zone") ? $2 : ""
+			zname = ""
+			znets = ""
+		}
+		cur != "" && $3 == "name" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/['\''"]/, "", v)
+			zname = v
+		}
+		cur != "" && $3 == "network" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/['\''"]/, "", v)
+			znets = (znets == "") ? v : (znets " " v)
+		}
+		END {
+			flush()
+			printf "__WAN_ZONE__|%d\n", has_wan + 0
+		}
+	' || printf '__WAN_ZONE__|0\n'
+}
+
+lookup_iface_fw_zone() {
+	local fw_map="${1:-}" want="${2:-}" tag k v first_zone="" in_wan=0
+	if [ -z "$want" ]; then
+		printf '|false\n'
+		return 0
+	fi
+	while IFS='|' read -r tag k v; do
+		[ "$tag" = "IFACE" ] || continue
+		[ "$k" = "$want" ] || continue
+		[ -n "$first_zone" ] || first_zone="$v"
+		if [ "$v" = "wan" ]; then
+			in_wan=1
+			first_zone="wan"
+		fi
+	done <<EOF
+$fw_map
+EOF
+	if [ "$in_wan" -eq 1 ]; then
+		printf '%s|true\n' "$first_zone"
+	else
+		printf '%s|false\n' "$first_zone"
+	fi
+}
+
+list_custom_pon_l3_ifaces() {
+	local pon_dev="${1:-}"
+	[ -n "$pon_dev" ] || pon_dev="$(get_pon_dev)"
+	uci -q show network 2>/dev/null | awk -F'[.=]' -v pon="$pon_dev" -v skip=" wan wan6 zte_iptv_wan zte_iptv_mcast " '
+		function flush() {
+			if (cur == "" || proto == "none" || !auto_on || dis_on)
+				return
+			if (index(skip, " " cur " ") > 0)
+				return
+			edev = (dev != "") ? dev : ifn
+			if (edev == pon || index(edev, pon ".") == 1)
+				printf "%s|%s|%s\n", cur, edev, proto
+		}
+		NF == 3 {
+			flush()
+			cur = ($3 == "interface") ? $2 : ""
+			proto = ""
+			dev = ""
+			ifn = ""
+			auto_on = 1
+			dis_on = 0
+		}
+		cur != "" && $3 == "proto" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/^'\''|'\''$|^"|"$/, "", v)
+			proto = v
+		}
+		cur != "" && $3 == "device" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/^'\''|'\''$|^"|"$/, "", v)
+			dev = v
+		}
+		cur != "" && $3 == "ifname" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/^'\''|'\''$|^"|"$/, "", v)
+			ifn = v
+		}
+		cur != "" && $3 == "auto" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/^'\''|'\''$|^"|"$/, "", v)
+			if (v == "0" || v == "false" || v == "no" || v == "off") auto_on = 0
+		}
+		cur != "" && $3 == "disabled" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/^'\''|'\''$|^"|"$/, "", v)
+			if (v == "1" || v == "true" || v == "yes" || v == "on") dis_on = 1
+		}
+		END { flush() }
+	' || true
+}
+
+cmd_bind_context() {
+	local pon_dev iptv_inst="false" dsa_vids br_lan_name br_lan_sec br_lan_vf="false" br_lan_ports pulled_ports
+	local all_bridges line sec bname bports tok base unmanaged_pon_br_cnt=0
+	local fw_map="" fw_wan_zone_exists="false" wan_fw_info="" wan_fw_zone="" wan_in_fw_wan="false"
+	local wan6_fw_info="" wan6_in_fw_wan="false"
+	local custom_l3_raw="" first_c=1 c_name="" c_dev="" c_proto="" c_fw_info="" c_fw_zone="" c_in_wan=""
+	local br_iptv_sec="" br_iptv_ports="" iptv_active_pon=""
+	local managed_secs m_vid m_name m_ports m_pon_dev m_mcast_dev m_mcast_vid m_mode m_lan_vid m_lan_ports m_lan_ifs
+	local lan_pool="" net_entry p present operstate carrier speed duplex
+	local p_bridge p_in_br_lan p_in_br_iptv p_in_managed p_other_br p_is_wan
+	local wan_exists="false" wan_auto="true" wan_dev="" wan_proto="" wan_user="" wan_has_pw="false" wan_ipv6="" wan6_exists="false" wan6_bound="false"
+	local wan_raw_auto wan_raw_dis wan_pw wan6_type wan6_auto wan6_dis wan6_dev
+	local iptv_en="false" iptv_mode="" iptv_wan="" iptv_vid="" iptv_mvid="" iptv_pulled=""
+	local first_m=1 first_p=1 tok_vid tok_base m_first_t
+
+	pon_dev="$(get_pon_dev)"
+	detect_iptv_installed && iptv_inst="true"
+	dsa_vids="$(detect_dsa_reserved_vids || true)"
+	br_lan_name="$(get_br_lan_name)"
+	br_lan_sec="$(find_br_lan_section || true)"
+	is_bridge_vlan_filtered "$br_lan_sec" "$br_lan_name" && br_lan_vf="true"
+	br_lan_ports="$(get_bridge_effective_ports "$br_lan_sec" "$br_lan_name")"
+	pulled_ports="$(uci -q get pon.main._l2br_pulled_ports 2>/dev/null || true)"
+	managed_secs="$(list_managed_bridge_sections)"
+	all_bridges="$(list_all_uci_bridges)"
+	unmanaged_pon_br_cnt="$(count_unmanaged_pon_bridges "$pon_dev")"
+	fw_map="$(collect_firewall_zones)"
+	case "${NL}${fw_map}${NL}" in
+		*"${NL}__WAN_ZONE__|1${NL}"*) fw_wan_zone_exists="true" ;;
+	esac
+	custom_l3_raw="$(list_custom_pon_l3_ifaces "$pon_dev")"
+
+	# WAN summary (never exposes plaintext password)
+	if [ -n "$(uci -q get network.wan 2>/dev/null || true)" ]; then
+		wan_exists="true"
+		wan_raw_auto="$(uci -q get network.wan.auto 2>/dev/null || true)"
+		wan_raw_dis="$(uci -q get network.wan.disabled 2>/dev/null || true)"
+		if uci_is_enabled "$wan_raw_auto" 1 && ! uci_is_enabled "$wan_raw_dis" 0; then
+			wan_auto="true"
+		else
+			wan_auto="false"
+		fi
+		wan_dev="$(uci -q get network.wan.device 2>/dev/null || true)"
+		[ -n "$wan_dev" ] || wan_dev="$(uci -q get network.wan.ifname 2>/dev/null || true)"
+		wan_proto="$(uci -q get network.wan.proto 2>/dev/null || true)"
+		wan_user="$(uci -q get network.wan.username 2>/dev/null || true)"
+		wan_pw="$(uci -q get network.wan.password 2>/dev/null || true)"
+		[ -n "$wan_pw" ] && wan_has_pw="true"
+		wan_ipv6="$(uci -q get network.wan.ipv6 2>/dev/null || true)"
+		wan_fw_info="$(lookup_iface_fw_zone "$fw_map" "wan")"
+		wan_fw_zone="${wan_fw_info%|*}"
+		wan_in_fw_wan="${wan_fw_info#*|}"
+	fi
+	wan6_type="$(uci -q get network.wan6 2>/dev/null || true)"
+	if [ -n "$wan6_type" ]; then
+		wan6_exists="true"
+		wan6_auto="$(uci -q get network.wan6.auto 2>/dev/null || true)"
+		wan6_dis="$(uci -q get network.wan6.disabled 2>/dev/null || true)"
+		wan6_dev="$(uci -q get network.wan6.device 2>/dev/null || true)"
+		[ -n "$wan6_dev" ] || wan6_dev="$(uci -q get network.wan6.ifname 2>/dev/null || true)"
+		if uci_is_enabled "$wan6_auto" 1 && ! uci_is_enabled "$wan6_dis" 0 && \
+		   { [ "$wan6_dev" = "@wan" ] || { [ -n "$wan_dev" ] && [ "$wan6_dev" = "$wan_dev" ]; }; }; then
+			wan6_bound="true"
+		fi
+		wan6_fw_info="$(lookup_iface_fw_zone "$fw_map" "wan6")"
+		wan6_in_fw_wan="${wan6_fw_info#*|}"
+	fi
+
+	# IPTV summary
+	if [ -n "$(uci -q get zte_iptv.main 2>/dev/null || true)" ]; then
+		uci_is_enabled "$(uci -q get zte_iptv.main.enabled 2>/dev/null || true)" 0 && iptv_en="true"
+		iptv_mode="$(uci -q get zte_iptv.main.mode 2>/dev/null || true)"
+		iptv_wan="$(uci -q get zte_iptv.main.wan_dev 2>/dev/null || true)"
+		iptv_vid="$(uci -q get zte_iptv.main.vlan_id 2>/dev/null || true)"
+		iptv_mvid="$(uci -q get zte_iptv.main.mcast_vlan 2>/dev/null || true)"
+		iptv_pulled="$(uci -q get zte_iptv.main._pulled_ports 2>/dev/null || true)"
+	fi
+	br_iptv_sec="$(find_uci_bridge_section_by_name "br-iptv" || true)"
+	if [ -n "$br_iptv_sec" ]; then
+		for tok in $(get_bridge_effective_ports "$br_iptv_sec" "br-iptv"); do
+			is_physical_lan_candidate "$tok" && br_iptv_ports="$(add_unique_word "$br_iptv_ports" "$tok")"
+		done
+	fi
+	for tok in $iptv_pulled; do
+		tok="${tok%%:*}"
+		is_physical_lan_candidate "$tok" && br_iptv_ports="$(add_unique_word "$br_iptv_ports" "$tok")"
+	done
+	iptv_active_pon="$(collect_iptv_active_pon_devs "$pon_dev")"
+
+	# Discover physical LAN port pool (zero board-name hardcoding)
+	for tok in $br_lan_ports $pulled_ports $br_iptv_ports; do
+		is_physical_lan_candidate "$tok" && lan_pool="$(add_unique_word "$lan_pool" "$tok")"
+	done
+	for sec in $managed_secs; do
+		for tok in $(get_section_ports "$sec"); do
+			base="${tok%%.*}"
+			is_physical_lan_candidate "$base" && lan_pool="$(add_unique_word "$lan_pool" "$base")"
+		done
+	done
+	set +f
+	for net_entry in /sys/class/net/lan*; do
+		set -f
+		[ -d "$net_entry" ] || continue
+		tok="${net_entry##*/}"
+		is_physical_lan_candidate "$tok" && lan_pool="$(add_unique_word "$lan_pool" "$tok")"
+	done
+	set -f
+	lan_pool="$(natural_sort_words "$lan_pool")"
+
+	printf '{"ok":true,"pon_dev":"%s","iptv_installed":%s,"dsa_reserved_vids":' \
+		"$(json_escape "$pon_dev")" "$iptv_inst"
+	json_int_array "$dsa_vids"
+	printf ',"max_l2_bridges":%d,"unmanaged_pon_bridge_count":%d,"firewall_wan_zone_exists":%s,"br_lan_section":"%s","br_lan_name":"%s","br_lan_vlan_filtering":%s,"br_lan_ports":' \
+		"$MAX_L2_PON_BRIDGES" "$unmanaged_pon_br_cnt" "$fw_wan_zone_exists" "$(json_escape "$br_lan_sec")" "$(json_escape "$br_lan_name")" "$br_lan_vf"
+	json_str_array "$br_lan_ports"
+	printf ',"pulled_ports":'
+	json_str_array "$pulled_ports"
+
+	# managed_bridges[]
+	printf ',"managed_bridges":['
+	for sec in $managed_secs; do
+		m_vid="${sec#zte_pon_br_}"
+		m_name="$(uci -q get "network.${sec}.name" 2>/dev/null || true)"
+		[ -n "$m_name" ] || m_name="br-pon-${m_vid}"
+		m_ports="$(get_section_ports "$sec")"
+		m_pon_dev="${pon_dev}.${m_vid}"
+		m_mcast_dev=""
+		m_mcast_vid=0
+		m_mode="untagged"
+		m_lan_vid=0
+		m_lan_ports=""
+		m_lan_ifs=""
+
+		for tok in $m_ports; do
+			case "$tok" in
+				"${pon_dev}".*)
+					tok_vid="${tok#"${pon_dev}".}"
+					if [ "$tok_vid" = "$m_vid" ]; then
+						m_pon_dev="$tok"
+					elif is_valid_vid "$tok_vid"; then
+						m_mcast_dev="$tok"
+						m_mcast_vid="$tok_vid"
+					fi
+					;;
+				"$pon_dev")
+					m_pon_dev="$tok"
+					;;
+				*.*)
+					tok_base="${tok%%.*}"
+					tok_vid="${tok#*.}"
+					if is_physical_lan_candidate "$tok_base" && is_valid_vid "$tok_vid"; then
+						m_mode="tagged"
+						[ "$m_lan_vid" -eq 0 ] && m_lan_vid="$tok_vid"
+						m_lan_ports="$(add_unique_word "$m_lan_ports" "$tok_base")"
+						m_lan_ifs="$(add_unique_word "$m_lan_ifs" "$tok")"
+					fi
+					;;
+				*)
+					if is_physical_lan_candidate "$tok"; then
+						m_lan_ports="$(add_unique_word "$m_lan_ports" "$tok")"
+						m_lan_ifs="$(add_unique_word "$m_lan_ifs" "$tok")"
+					fi
+					;;
+			esac
+		done
+
+		[ "$first_m" -eq 1 ] && first_m=0 || printf ','
+		printf '{"section":"%s","bridge":"%s","vid":%d,"pon_dev":"%s","mcast_vid":%d,"mcast_dev":"%s","mode":"%s","lan_vid":%d,"lan_ports":' \
+			"$(json_escape "$sec")" "$(json_escape "$m_name")" "$m_vid" \
+			"$(json_escape "$m_pon_dev")" "$m_mcast_vid" "$(json_escape "$m_mcast_dev")" \
+			"$(json_escape "$m_mode")" "$m_lan_vid"
+		json_str_array "$m_lan_ports"
+		printf ',"lan_ifnames":'
+		json_str_array "$m_lan_ifs"
+		printf ',"ports":'
+		json_str_array "$m_ports"
+		printf '}'
+	done
+	printf ']'
+
+	# lan_pool[]
+	printf ',"lan_pool":['
+	for p in $lan_pool; do
+		present="false"
+		operstate="down"
+		carrier=0
+		speed=0
+		duplex=""
+		if [ -d "/sys/class/net/$p" ]; then
+			present="true"
+			operstate="$(cat "/sys/class/net/$p/operstate" 2>/dev/null || true)"
+			[ -n "$operstate" ] || operstate="unknown"
+			carrier="$(cat "/sys/class/net/$p/carrier" 2>/dev/null || true)"
+			case "$carrier" in
+				0|1) ;;
+				*) carrier=0 ;;
+			esac
+			speed="$(cat "/sys/class/net/$p/speed" 2>/dev/null || true)"
+			case "$speed" in
+				''|*[!0-9]*) speed=0 ;;
+			esac
+			duplex="$(cat "/sys/class/net/$p/duplex" 2>/dev/null || true)"
+		fi
+
+		p_in_br_lan="false"
+		p_in_br_iptv="false"
+		p_in_managed=""
+		p_other_br=""
+		p_bridge=""
+		p_is_wan="false"
+
+		word_in_list "$br_lan_ports" "$p" && p_in_br_lan="true"
+		word_in_list "$br_iptv_ports" "$p" && p_in_br_iptv="true"
+
+		for sec in $managed_secs; do
+			m_ports="$(get_section_ports "$sec")"
+			if word_in_list "$m_ports" "$p"; then
+				p_in_managed="$(uci -q get "network.${sec}.name" 2>/dev/null || true)"
+				[ -n "$p_in_managed" ] || p_in_managed="br-pon-${sec#zte_pon_br_}"
+				break
+			fi
+		done
+
+		for line in $all_bridges; do
+			sec="${line%%|*}"
+			bname="${line#*|}"
+			[ "$bname" = "$br_lan_name" ] && continue
+			[ "$bname" = "br-iptv" ] && continue
+			is_managed_bridge_section "$sec" && continue
+			bports="$(get_bridge_effective_ports "$sec" "$bname")"
+			if word_in_list "$bports" "$p"; then
+				p_other_br="$bname"
+				break
+			fi
+		done
+
+		if [ -z "$p_other_br" ] && [ "$p_in_br_lan" = "false" ] && [ "$p_in_br_iptv" = "false" ] && [ -z "$p_in_managed" ]; then
+			if [ -L "/sys/class/net/$p/master" ]; then
+				bname="$(basename "$(readlink "/sys/class/net/$p/master" 2>/dev/null || true)" 2>/dev/null || true)"
+				if [ -n "$bname" ] && [ "$bname" != "$br_lan_name" ] && [ "$bname" != "br-iptv" ]; then
+					case "$bname" in
+						br-pon-[1-9]*)
+							if ! is_valid_vid "${bname#br-pon-}" || \
+							   [ -z "$(uci -q get "network.zte_pon_br_${bname#br-pon-}" 2>/dev/null || true)" ]; then
+								p_other_br="$bname"
+							fi
+							;;
+						*) p_other_br="$bname" ;;
+					esac
+				fi
+			fi
+		fi
+
+		if [ "$p_in_br_lan" = "true" ]; then
+			p_bridge="$br_lan_name"
+		elif [ -n "$p_in_managed" ]; then
+			p_bridge="$p_in_managed"
+		elif [ "$p_in_br_iptv" = "true" ]; then
+			p_bridge="br-iptv"
+		elif [ -n "$p_other_br" ]; then
+			p_bridge="$p_other_br"
+		fi
+
+		if [ "$wan_exists" = "true" ] && [ "$wan_auto" = "true" ]; then
+			if [ "$wan_dev" = "$p" ] || [ "${wan_dev%%.*}" = "$p" ]; then
+				p_is_wan="true"
+			fi
+		fi
+
+		[ "$first_p" -eq 1 ] && first_p=0 || printf ','
+		printf '{"name":"%s","present":%s,"operstate":"%s","carrier":%d,"speed":%d,"duplex":"%s","bridge":"%s","in_br_lan":%s,"in_br_iptv":%s,"in_managed_bridge":"%s","other_bridge":"%s","is_wan":%s,"tagged_bridges":[' \
+			"$(json_escape "$p")" "$present" "$(json_escape "$operstate")" \
+			"$carrier" "$speed" "$(json_escape "$duplex")" \
+			"$(json_escape "$p_bridge")" "$p_in_br_lan" "$p_in_br_iptv" \
+			"$(json_escape "$p_in_managed")" "$(json_escape "$p_other_br")" "$p_is_wan"
+
+		m_first_t=1
+		for sec in $managed_secs; do
+			m_vid="${sec#zte_pon_br_}"
+			m_name="$(uci -q get "network.${sec}.name" 2>/dev/null || true)"
+			[ -n "$m_name" ] || m_name="br-pon-${m_vid}"
+			for tok in $(get_section_ports "$sec"); do
+				case "$tok" in
+					"${p}".*)
+						tok_vid="${tok#"${p}".}"
+						if is_valid_vid "$tok_vid"; then
+							[ "$m_first_t" -eq 1 ] && m_first_t=0 || printf ','
+							printf '{"bridge":"%s","vid":%d,"lan_vid":%d,"ifname":"%s"}' \
+								"$(json_escape "$m_name")" "$m_vid" "$tok_vid" "$(json_escape "$tok")"
+						fi
+						;;
+				esac
+			done
+		done
+		printf ']}'
+	done
+	printf ']'
+
+	# custom_l3_ifaces[]
+	printf ',"custom_l3_ifaces":['
+	first_c=1
+	if [ -n "$custom_l3_raw" ]; then
+		while IFS='|' read -r c_name c_dev c_proto; do
+			[ -n "$c_name" ] || continue
+			c_fw_info="$(lookup_iface_fw_zone "$fw_map" "$c_name")"
+			c_fw_zone="${c_fw_info%|*}"
+			c_in_wan="${c_fw_info#*|}"
+			[ "$first_c" -eq 1 ] && first_c=0 || printf ','
+			printf '{"name":"%s","device":"%s","proto":"%s","firewall_zone":"%s","in_firewall_wan":%s}' \
+				"$(json_escape "$c_name")" "$(json_escape "$c_dev")" "$(json_escape "$c_proto")" \
+				"$(json_escape "$c_fw_zone")" "$c_in_wan"
+		done <<EOF
+$custom_l3_raw
+EOF
+	fi
+	printf ']'
+
+	# wan & iptv summaries
+	printf ',"wan":{"exists":%s,"auto":%s,"device":"%s","proto":"%s","username":"%s","has_password":%s,"ipv6":"%s","wan6_exists":%s,"wan6_bound":%s,"firewall_zone":"%s","in_firewall_wan":%s,"wan6_in_firewall_wan":%s}' \
+		"$wan_exists" "$wan_auto" "$(json_escape "$wan_dev")" "$(json_escape "$wan_proto")" \
+		"$(json_escape "$wan_user")" "$wan_has_pw" "$(json_escape "$wan_ipv6")" \
+		"$wan6_exists" "$wan6_bound" "$(json_escape "$wan_fw_zone")" "$wan_in_fw_wan" "$wan6_in_fw_wan"
+	printf ',"iptv":{"installed":%s,"enabled":%s,"mode":"%s","wan_dev":"%s","vlan_id":"%s","mcast_vlan":"%s","br_iptv_ports":' \
+		"$iptv_inst" "$iptv_en" "$(json_escape "$iptv_mode")" "$(json_escape "$iptv_wan")" \
+		"$(json_escape "$iptv_vid")" "$(json_escape "$iptv_mvid")"
+	json_str_array "$br_iptv_ports"
+	printf ',"active_pon_devs":'
+	json_str_array "$iptv_active_pon"
+	printf '}}\n'
+}
+
+fail_bind() {
+	revert_staged_uci
+	logger -t zte-pon -p daemon.err "$*" 2>/dev/null || true
+	printf '%s\n' "$*" >&2
+	exit 1
+}
+
+count_words() {
+	local cnt=0 w
+	for w in ${1:-}; do
+		[ -n "$w" ] && cnt=$((cnt + 1))
+	done
+	printf '%d' "$cnt"
+}
+
+sanitize_uci_id() {
+	printf '%s' "${1:-}" | sed 's/[^A-Za-z0-9_]/_/g'
+}
+
+merge_port_specs() {
+	local cur_raw="${1:-}" saved_specs="${2:-}" out="" tok base e found
+	for tok in $cur_raw $saved_specs; do
+		base="${tok%%:*}"
+		[ -n "$base" ] || continue
+		found=0
+		for e in $out; do
+			if [ "${e%%:*}" = "$base" ]; then
+				found=1
+				break
+			fi
+		done
+		if [ "$found" -eq 0 ]; then
+			out="$(add_unique_word "$out" "$tok")"
+		fi
+	done
+	printf '%s' "$out"
+}
+
+set_bridge_ports() {
+	local sec="$1" ports_list="${2:-}" spec_pool="${3:-}" cur_raw tok base matched new_list=""
+	[ -n "$sec" ] || return 0
+	cur_raw="$(get_section_ports_raw "$sec")"
+
+	for base in $ports_list; do
+		base="${base%%:*}"
+		[ -n "$base" ] || continue
+		matched=""
+		for tok in $cur_raw $spec_pool; do
+			if [ "${tok%%:*}" = "$base" ]; then
+				matched="$tok"
+				break
+			fi
+		done
+		[ -n "$matched" ] || matched="$base"
+		new_list="$(add_unique_word "$new_list" "$matched")"
+	done
+
+	uci -q delete "network.${sec}.ports" 2>/dev/null || true
+	uci -q delete "network.${sec}.ifname" 2>/dev/null || true
+	for tok in $new_list; do
+		uci -q add_list "network.${sec}.ports=${tok}"
+	done
+}
+
+ensure_firewall_wan_zone() {
+	local iface="${1:-}" zsec cur_nets tok
+	[ -n "$iface" ] || return 0
+	[ -f /etc/config/firewall ] || return 0
+
+	zsec="$(uci -q show firewall 2>/dev/null | awk -F'[.=]' '
+		NF == 3 {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/^'\''|'\''$|^"|"$/, "", v)
+			cur = (v == "zone") ? $2 : ""
+		}
+		cur != "" && $3 == "name" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/^'\''|'\''$|^"|"$/, "", v)
+			if (v == "wan") {
+				print cur
+				exit
+			}
+		}
+	' || true)"
+	[ -n "$zsec" ] || return 0
+
+	cur_nets="$(uci -q get "firewall.${zsec}.network" 2>/dev/null || true)"
+	if word_in_list "$cur_nets" "$iface"; then
+		return 0
+	fi
+
+	uci -q delete "firewall.${zsec}.network" 2>/dev/null || true
+	for tok in $cur_nets "$iface"; do
+		[ -n "$tok" ] && uci -q add_list "firewall.${zsec}.network=${tok}"
+	done
+	uci -q commit firewall 2>/dev/null || true
+	if [ -x /etc/init.d/firewall ]; then
+		/etc/init.d/firewall reload >/dev/null 2>&1 || true
+	fi
+}
+
+remove_managed_bridge_uci() {
+	local vid="${1:-}"
+	is_valid_vid "$vid" || return 0
+	uci -q delete "network.zte_pon_l2_${vid}" 2>/dev/null || true
+	uci -q delete "network.zte_pon_br_${vid}" 2>/dev/null || true
+	uci -q delete "network.zte_pon_v${vid}" 2>/dev/null || true
+}
+
+collect_external_occupied_ports() {
+	local out="" br_lan_name br_iptv_sec iptv_pulled tok line sec bname wan_auto wan_dis wan_dev
+	br_lan_name="$(get_br_lan_name)"
+	br_iptv_sec="$(find_uci_bridge_section_by_name "br-iptv" || true)"
+	if [ -n "$br_iptv_sec" ]; then
+		for tok in $(get_bridge_effective_ports "$br_iptv_sec" "br-iptv"); do
+			if is_physical_lan_candidate "$tok"; then
+				out="$(add_unique_word "$out" "$tok")"
+			fi
+		done
+	fi
+	iptv_pulled="$(uci -q get zte_iptv.main._pulled_ports 2>/dev/null || true)"
+	for tok in $iptv_pulled; do
+		tok="${tok%%:*}"
+		if is_physical_lan_candidate "$tok"; then
+			out="$(add_unique_word "$out" "$tok")"
+		fi
+	done
+	for line in $(list_all_uci_bridges); do
+		sec="${line%%|*}"
+		bname="${line#*|}"
+		[ "$bname" = "$br_lan_name" ] && continue
+		[ "$bname" = "br-iptv" ] && continue
+		is_managed_bridge_section "$sec" && continue
+		for tok in $(get_bridge_effective_ports "$sec" "$bname"); do
+			if is_physical_lan_candidate "$tok"; then
+				out="$(add_unique_word "$out" "$tok")"
+			fi
+		done
+	done
+	if [ -n "$(uci -q get network.wan 2>/dev/null || true)" ]; then
+		wan_auto="$(uci -q get network.wan.auto 2>/dev/null || true)"
+		wan_dis="$(uci -q get network.wan.disabled 2>/dev/null || true)"
+		if uci_is_enabled "$wan_auto" 1 && ! uci_is_enabled "$wan_dis" 0; then
+			wan_dev="$(uci -q get network.wan.device 2>/dev/null || uci -q get network.wan.ifname 2>/dev/null || true)"
+			wan_dev="${wan_dev%%.*}"
+			if is_physical_lan_candidate "$wan_dev"; then
+				out="$(add_unique_word "$out" "$wan_dev")"
+			fi
+		fi
+	fi
+	printf '%s' "$out"
+}
+
+remove_port_from_bridge_vlans() {
+	local br_name="${1:-}" port="${2:-}" bv cur_raw tok keep_raw changed
+	[ -n "$br_name" ] && [ -n "$port" ] || return 0
+	for bv in $(list_bridge_vlan_sections "$br_name"); do
+		cur_raw="$(get_section_ports_raw "$bv")"
+		keep_raw=""
+		changed=0
+		for tok in $cur_raw; do
+			if [ "${tok%%:*}" = "$port" ]; then
+				changed=1
+			else
+				keep_raw="$(add_unique_word "$keep_raw" "$tok")"
+			fi
+		done
+		if [ "$changed" -eq 1 ]; then
+			uci -q delete "network.${bv}.ports" 2>/dev/null || true
+			for tok in $keep_raw; do
+				uci -q add_list "network.${bv}.ports=${tok}"
+			done
+		fi
+	done
+}
+
+restore_port_to_bridge_vlans() {
+	local br_name="${1:-}" port="${2:-}" saved_bvlan="${3:-}" bv_secs entry bv_sec bv_spec
+	local cur_raw tok exists restored=0 lan_vid fallback_bv=""
+	[ -n "$br_name" ] && [ -n "$port" ] || return 1
+	bv_secs="$(list_bridge_vlan_sections "$br_name")"
+	[ -n "$bv_secs" ] || return 1
+
+	for entry in $saved_bvlan; do
+		bv_sec="${entry%%|*}"
+		bv_spec="${entry#*|}"
+		[ "${bv_spec%%:*}" = "$port" ] || continue
+		word_in_list "$bv_secs" "$bv_sec" || continue
+		cur_raw="$(get_section_ports_raw "$bv_sec")"
+		exists=0
+		for tok in $cur_raw; do
+			[ "${tok%%:*}" = "$port" ] && exists=1 && break
+		done
+		if [ "$exists" -eq 0 ]; then
+			uci -q add_list "network.${bv_sec}.ports=${bv_spec}"
+		fi
+		restored=1
+	done
+
+	if [ "$restored" -eq 0 ]; then
+		lan_vid="$(get_br_lan_vlan_id)"
+		for bv_sec in $bv_secs; do
+			[ -n "$fallback_bv" ] || fallback_bv="$bv_sec"
+			if [ -n "$lan_vid" ] && [ "$(uci -q get "network.${bv_sec}.vlan" 2>/dev/null || true)" = "$lan_vid" ]; then
+				fallback_bv="$bv_sec"
+				break
+			fi
+		done
+		if [ -n "$fallback_bv" ]; then
+			cur_raw="$(get_section_ports_raw "$fallback_bv")"
+			exists=0
+			for tok in $cur_raw; do
+				[ "${tok%%:*}" = "$port" ] && exists=1 && break
+			done
+			if [ "$exists" -eq 0 ]; then
+				uci -q add_list "network.${fallback_bv}.ports=${port}:u*"
+			fi
+			restored=1
+		fi
+	fi
+	[ "$restored" -eq 1 ]
+}
+
+reconcile_l2br_pulled_ports() {
+	local managed_secs sec m_vid tok still_untagged="" active_subdevs="" active_vids=""
+	local orphan_secs osec oname orphan_vsecs ovid
+	local tracked_ports tracked_specs tracked_bvlan all_tracked="" elsewhere_ports
+	local br_lan_name br_lan_sec br_bv_secs cur_br_raw cur_br_ports cur_eff_ports merged_specs
+	local target_br_ports new_pulled_ports="" new_bvlan_entries="" bv entry bv_sec bv_spec
+	local p spec matched_spec sorted_cur sorted_target can_restore_dev=0 has_bv=0 did_restore=0 spec_in_merged=0
+
+	RESTORED_PORTS=""
+	managed_secs="$(list_managed_bridge_sections)"
+	for sec in $managed_secs; do
+		m_vid="${sec#zte_pon_br_}"
+		active_vids="$(add_unique_word "$active_vids" "$m_vid")"
+		for tok in $(get_section_ports "$sec"); do
+			case "$tok" in
+				*.*)
+					active_subdevs="$(add_unique_word "$active_subdevs" "$tok")"
+					;;
+				*)
+					if is_physical_lan_candidate "$tok"; then
+						still_untagged="$(add_unique_word "$still_untagged" "$tok")"
+					fi
+					;;
+			esac
+		done
+	done
+
+	# Clean orphaned zte_pon_lt_* and zte_pon_m* explicit 8021q devices
+	orphan_secs="$(uci -q show network 2>/dev/null | awk -F'[.=]' '
+		NF == 3 && $3 == "device" && ($2 ~ /^zte_pon_lt_/ || $2 ~ /^zte_pon_m[0-9]+$/) { print $2 }
+	' || true)"
+	for osec in $orphan_secs; do
+		oname="$(uci -q get "network.${osec}.name" 2>/dev/null || true)"
+		if [ -z "$oname" ] || ! word_in_list "$active_subdevs" "$oname"; then
+			uci -q delete "network.${osec}" 2>/dev/null || true
+		fi
+	done
+
+	# Clean orphaned zte_pon_v* and zte_pon_l2_* sections
+	orphan_vsecs="$(uci -q show network 2>/dev/null | awk -F'[.=]' '
+		NF == 3 && ($2 ~ /^zte_pon_v[0-9]+$/ || $2 ~ /^zte_pon_l2_[0-9]+$/) { print $2 }
+	' || true)"
+	for osec in $orphan_vsecs; do
+		ovid="${osec#zte_pon_l2_}"
+		ovid="${ovid#zte_pon_v}"
+		if ! word_in_list "$active_vids" "$ovid"; then
+			uci -q delete "network.${osec}" 2>/dev/null || true
+		fi
+	done
+
+	tracked_ports="$(uci -q get pon.main._l2br_pulled_ports 2>/dev/null || true)"
+	tracked_specs="$(uci -q get pon.main._l2br_pulled_specs 2>/dev/null || true)"
+	tracked_bvlan="$(uci -q get pon.main._l2br_pulled_bvlan 2>/dev/null || true)"
+	for tok in $tracked_ports $still_untagged; do
+		tok="${tok%%:*}"
+		if is_physical_lan_candidate "$tok"; then
+			all_tracked="$(add_unique_word "$all_tracked" "$tok")"
+		fi
+	done
+
+	elsewhere_ports="$(collect_external_occupied_ports)"
+	br_lan_name="$(get_br_lan_name)"
+	br_lan_sec="$(find_br_lan_section || true)"
+	br_bv_secs="$(list_bridge_vlan_sections "$br_lan_name")"
+	[ -n "$br_lan_sec" ] && can_restore_dev=1
+	[ -n "$br_bv_secs" ] && has_bv=1
+	cur_br_raw="$(get_section_ports_raw "$br_lan_sec")"
+	cur_br_ports="$(get_section_ports "$br_lan_sec")"
+	cur_eff_ports="$(get_bridge_effective_ports "$br_lan_sec" "$br_lan_name")"
+	merged_specs="$(merge_port_specs "$cur_br_raw" "$tracked_specs")"
+	target_br_ports="$cur_br_ports"
+
+	# Snapshot bridge-vlan entries for ports being pulled before removing them
+	if [ "$has_bv" -eq 1 ]; then
+		for p in $all_tracked; do
+			if word_in_list "$still_untagged" "$p"; then
+				for bv in $br_bv_secs; do
+					for tok in $(get_section_ports_raw "$bv"); do
+						if [ "${tok%%:*}" = "$p" ]; then
+							tracked_bvlan="$(add_unique_word "$tracked_bvlan" "${bv}|${tok}")"
+						fi
+					done
+				done
+			fi
+		done
+	fi
+
+	for p in $all_tracked; do
+		if word_in_list "$still_untagged" "$p"; then
+			new_pulled_ports="$(add_unique_word "$new_pulled_ports" "$p")"
+			target_br_ports="$(remove_word "$target_br_ports" "$p")"
+			if [ "$has_bv" -eq 1 ]; then
+				remove_port_from_bridge_vlans "$br_lan_name" "$p"
+			fi
+		else
+			if ! word_in_list "$elsewhere_ports" "$p"; then
+				if [ "$can_restore_dev" -eq 0 ] && [ "$has_bv" -eq 0 ]; then
+					# Do not drop tracking or falsely claim restoration when br-lan cannot be located
+					new_pulled_ports="$(add_unique_word "$new_pulled_ports" "$p")"
+					continue
+				fi
+				did_restore=0
+				if [ "$has_bv" -eq 1 ]; then
+					if restore_port_to_bridge_vlans "$br_lan_name" "$p" "$tracked_bvlan"; then
+						did_restore=1
+					fi
+				fi
+				if [ "$can_restore_dev" -eq 1 ]; then
+					spec_in_merged=0
+					for spec in $merged_specs; do
+						if [ "${spec%%:*}" = "$p" ]; then
+							spec_in_merged=1
+							break
+						fi
+					done
+					if [ "$has_bv" -eq 0 ] || [ -n "$cur_br_ports" ] || [ "$spec_in_merged" -eq 1 ]; then
+						target_br_ports="$(add_unique_word "$target_br_ports" "$p")"
+						did_restore=1
+					fi
+				fi
+				if [ "$did_restore" -eq 1 ] && ! word_in_list "$cur_eff_ports" "$p"; then
+					RESTORED_PORTS="$(add_unique_word "$RESTORED_PORTS" "$p")"
+				fi
+			fi
+		fi
+	done
+
+	RESTORED_PORTS="$(natural_sort_words "$RESTORED_PORTS")"
+	new_pulled_ports="$(natural_sort_words "$new_pulled_ports")"
+
+	if [ "$can_restore_dev" -eq 1 ] && { [ -n "$target_br_ports" ] || [ "$has_bv" -eq 1 ]; }; then
+		sorted_cur="$(natural_sort_words "$cur_br_ports")"
+		sorted_target="$(natural_sort_words "$target_br_ports")"
+		if [ "$sorted_cur" != "$sorted_target" ]; then
+			set_bridge_ports "$br_lan_sec" "$sorted_target" "$merged_specs"
+		fi
+	fi
+
+	for entry in $tracked_bvlan; do
+		bv_sec="${entry%%|*}"
+		bv_spec="${entry#*|}"
+		if word_in_list "$new_pulled_ports" "${bv_spec%%:*}"; then
+			new_bvlan_entries="$(add_unique_word "$new_bvlan_entries" "${bv_sec}|${bv_spec}")"
+		fi
+	done
+
+	[ -f /etc/config/pon ] || touch /etc/config/pon
+	uci -q get pon.main >/dev/null 2>&1 || uci set pon.main='pon'
+	uci -q delete pon.main._l2br_pulled_ports 2>/dev/null || true
+	uci -q delete pon.main._l2br_pulled_specs 2>/dev/null || true
+	uci -q delete pon.main._l2br_pulled_bvlan 2>/dev/null || true
+	for p in $new_pulled_ports; do
+		uci add_list "pon.main._l2br_pulled_ports=${p}"
+		matched_spec=""
+		for spec in $merged_specs; do
+			if [ "${spec%%:*}" = "$p" ]; then
+				matched_spec="$spec"
+				break
+			fi
+		done
+		if [ -n "$matched_spec" ]; then
+			uci add_list "pon.main._l2br_pulled_specs=${matched_spec}"
+		fi
+	done
+	for entry in $new_bvlan_entries; do
+		uci add_list "pon.main._l2br_pulled_bvlan=${entry}"
+	done
+}
+
+cmd_bind_wan() {
+	local pon_dev target_dev="" target_vid="" proto cur_pw old_wan_dev
+	local managed_secs sec m_ports m_name conflict_br_secs="" conflict_br_names=""
+	local has_iptv_conflict=0 iptv_active_pon other_br other_l3
+	local conflict_desc="" csec cvid b wan6_bound_json="false" wan6_dev_cur wan6_auto_cur wan6_dis_cur
+	local wan6_exists=0 wan6_active=0 wan6_follows_wan=0
+
+	acquire_mgr_lock
+	[ "$#" -eq 0 ] && CLEAN_BIND_REQ=1
+	load_bind_req "$@"
+
+	pon_dev="$(get_pon_dev)"
+	if [ -n "$REQ_DEV" ]; then
+		if [ "$REQ_DEV" = "$pon_dev" ]; then
+			target_dev="$pon_dev"
+			target_vid=""
+		else
+			case "$REQ_DEV" in
+				"${pon_dev}".*)
+					target_vid="${REQ_DEV#"${pon_dev}".}"
+					if ! is_valid_vid "$target_vid"; then
+						fail_bind "无效的 PON VLAN 子接口: ${REQ_DEV}（VLAN ID 需在 1~4094 之间）"
+					fi
+					target_dev="${pon_dev}.${target_vid}"
+					;;
+				*)
+					fail_bind "仅允许绑定 PON 光口设备 (${pon_dev} 或 ${pon_dev}.<VID>): ${REQ_DEV}"
+					;;
+			esac
+		fi
+	elif [ -n "$REQ_VID" ]; then
+		case "$REQ_VID" in
+			0|untagged|bare)
+				target_dev="$pon_dev"
+				target_vid=""
+				;;
+			*)
+				if ! is_valid_vid "$REQ_VID"; then
+					fail_bind "无效的 WAN VLAN ID: ${REQ_VID}（需在 1~4094 之间）"
+				fi
+				target_vid="$REQ_VID"
+				target_dev="${pon_dev}.${target_vid}"
+				;;
+		esac
+	else
+		fail_bind "未指定要绑定 WAN 的 PON 接口"
+	fi
+
+	if [ -n "$target_vid" ] && is_dsa_reserved_vid "$target_vid"; then
+		fail_bind "VLAN ${target_vid} 属于内置交换机硬件保留通道 ($(detect_dsa_reserved_vids))，禁止绑定为三层 WAN"
+	fi
+
+	proto="${REQ_PROTO:-pppoe}"
+	case "$proto" in
+		pppoe|dhcp) ;;
+		*) fail_bind "不支持的 WAN 接入协议: ${proto}（仅支持 pppoe 或 dhcp）" ;;
+	esac
+
+	case "$REQ_BIND_WAN6" in
+		''|1|true|yes|on|0|false|no|off|auto) ;;
+		*) fail_bind "不支持的 bind_wan6 参数值: ${REQ_BIND_WAN6}（仅支持 1/0/auto）" ;;
+	esac
+
+	cur_pw="$(uci -q get network.wan.password 2>/dev/null || true)"
+	if [ "$proto" = "pppoe" ]; then
+		if [ -z "$REQ_USERNAME" ]; then
+			fail_bind "PPPoE 拨号模式下宽带账号不能为空"
+		fi
+		if [ -z "$REQ_PASSWORD" ] && { [ -z "$cur_pw" ] || ! uci_is_enabled "${REQ_KEEP_PASSWORD:-1}" 1; }; then
+			fail_bind "PPPoE 拨号模式下请输入宽带密码"
+		fi
+	fi
+
+	# Reject unmanaged custom bridges (including br-lan) or third-party L3 interfaces holding target_dev
+	other_br="$(find_unmanaged_bridge_using_dev "$target_dev" "" || true)"
+	if [ -n "$other_br" ]; then
+		fail_bind "接口 ${target_dev} 当前已被自定义网桥 (${other_br}) 占用，请先在网络接口中解除后再绑定 WAN"
+	fi
+	other_l3="$(find_l3_iface_using_dev "$target_dev" "wan wan6 zte_iptv_wan zte_iptv_mcast" || true)"
+	if [ -n "$other_l3" ]; then
+		fail_bind "接口 ${target_dev} 当前已被三层接口 (${other_l3}) 占用，请先调整该接口配置后再绑定 WAN"
+	fi
+
+	# Check conflicts against managed D-13 bridges & active IPTV channel
+	managed_secs="$(list_managed_bridge_sections)"
+	for sec in $managed_secs; do
+		m_ports="$(get_section_ports "$sec")"
+		if { [ -n "$target_vid" ] && [ "$sec" = "zte_pon_br_${target_vid}" ]; } || \
+		   word_in_list "$m_ports" "$target_dev"; then
+			conflict_br_secs="$(add_unique_word "$conflict_br_secs" "$sec")"
+			m_name="$(uci -q get "network.${sec}.name" 2>/dev/null || true)"
+			[ -n "$m_name" ] || m_name="br-pon-${sec#zte_pon_br_}"
+			conflict_br_names="$(add_unique_word "$conflict_br_names" "$m_name")"
+		fi
+	done
+
+	iptv_active_pon="$(collect_iptv_active_pon_devs "$pon_dev")"
+	if word_in_list "$iptv_active_pon" "$target_dev"; then
+		has_iptv_conflict=1
+	fi
+
+	RESTORED_PORTS=""
+	if [ -n "$conflict_br_secs" ] || [ "$has_iptv_conflict" -eq 1 ]; then
+		if ! uci_is_enabled "${REQ_DETACH_CONFLICT:-0}" 0; then
+			if [ -n "$conflict_br_names" ]; then
+				conflict_desc="纯二层桥 (${conflict_br_names})"
+			fi
+			if [ "$has_iptv_conflict" -eq 1 ]; then
+				if [ -n "$conflict_desc" ]; then
+					conflict_desc="${conflict_desc} 及 IPTV 专网"
+				else
+					conflict_desc="IPTV 专网 (br-iptv / zte_iptv)"
+				fi
+			fi
+			fail_bind "接口 ${target_dev} 当前已被 ${conflict_desc} 占用，禁止二层桥/专网与三层 WAN 混绑；请勾选自动解除冲突后再提交"
+		fi
+
+		# Disable IPTV first BEFORE staging any network UCI edits so zte-iptv-ctl does not commit half-written network changes
+		if [ "$has_iptv_conflict" -eq 1 ]; then
+			if [ -x /usr/sbin/zte-iptv-ctl ]; then
+				if ! /usr/sbin/zte-iptv-ctl disable >/dev/null 2>&1; then
+					fail_bind "自动停用 IPTV 专网失败，请先在 IPTV 专网页面手动关闭后再重试"
+				fi
+			elif [ -f /etc/config/zte_iptv ]; then
+				uci -q set zte_iptv.main.enabled='0' 2>/dev/null || true
+				uci -q commit zte_iptv 2>/dev/null || true
+			fi
+			if word_in_list "$(collect_iptv_active_pon_devs "$pon_dev")" "$target_dev"; then
+				fail_bind "IPTV 专网仍占用 ${target_dev}，请先在 IPTV 专网页面手动停用或更换 VLAN"
+			fi
+		fi
+	fi
+
+	UCI_TX_ACTIVE=1
+	if [ -n "$conflict_br_secs" ]; then
+		for csec in $conflict_br_secs; do
+			cvid="${csec#zte_pon_br_}"
+			remove_managed_bridge_uci "$cvid"
+		done
+		reconcile_l2br_pulled_ports
+	fi
+
+	# Ensure no stale L2-bridge ipv6='0' device section blocks WAN IPv6
+	if [ -n "$target_vid" ] && [ -z "$(uci -q get "network.zte_pon_br_${target_vid}" 2>/dev/null || true)" ]; then
+		uci -q delete "network.zte_pon_v${target_vid}" 2>/dev/null || true
+	fi
+
+	old_wan_dev="$(uci -q get network.wan.device 2>/dev/null || uci -q get network.wan.ifname 2>/dev/null || true)"
+	wan6_exists=0
+	wan6_active=0
+	wan6_follows_wan=0
+	wan6_dev_cur=""
+	if [ "$(uci -q get network.wan6 2>/dev/null || true)" = "interface" ]; then
+		wan6_exists=1
+		wan6_dev_cur="$(uci -q get network.wan6.device 2>/dev/null || uci -q get network.wan6.ifname 2>/dev/null || true)"
+		wan6_auto_cur="$(uci -q get network.wan6.auto 2>/dev/null || true)"
+		wan6_dis_cur="$(uci -q get network.wan6.disabled 2>/dev/null || true)"
+		if uci_is_enabled "$wan6_auto_cur" 1 && ! uci_is_enabled "$wan6_dis_cur" 0; then
+			wan6_active=1
+		fi
+		if [ "$wan6_dev_cur" = "@wan" ] || \
+		   { [ -n "$old_wan_dev" ] && [ "$wan6_dev_cur" = "$old_wan_dev" ]; } || \
+		   [ "$wan6_dev_cur" = "$target_dev" ]; then
+			wan6_follows_wan=1
+		fi
+	fi
+
+	if [ "$(uci -q get network.wan 2>/dev/null || true)" != "interface" ]; then
+		uci set network.wan='interface'
+	fi
+	uci -q delete network.wan.ifname 2>/dev/null || true
+	uci -q delete network.wan.disabled 2>/dev/null || true
+	uci set "network.wan.device=${target_dev}"
+	uci set "network.wan.proto=${proto}"
+	uci set network.wan.auto='1'
+
+	if [ "$proto" = "pppoe" ]; then
+		uci set "network.wan.username=${REQ_USERNAME}"
+		if [ -n "$REQ_PASSWORD" ]; then
+			uci set "network.wan.password=${REQ_PASSWORD}"
+		fi
+	else
+		uci -q delete network.wan.username 2>/dev/null || true
+		uci -q delete network.wan.password 2>/dev/null || true
+		uci -q delete network.wan.ipv6 2>/dev/null || true
+	fi
+
+	case "$REQ_BIND_WAN6" in
+		1|true|yes|on)
+			if [ "$wan6_exists" -ne 1 ]; then
+				uci set network.wan6='interface'
+			fi
+			uci -q delete network.wan6.ifname 2>/dev/null || true
+			uci -q delete network.wan6.disabled 2>/dev/null || true
+			uci set network.wan6.proto='dhcpv6'
+			uci set network.wan6.device='@wan'
+			uci set network.wan6.auto='1'
+			wan6_bound_json="true"
+			if [ "$proto" = "pppoe" ]; then
+				# Use ipv6='1' (not 'auto') so ppp.sh negotiates IPv6CP without spawning duplicate virtual wan_6 odhcp6c
+				uci set network.wan.ipv6='1'
+			fi
+			;;
+		auto)
+			if [ "$proto" = "pppoe" ]; then
+				uci set network.wan.ipv6='auto'
+				if [ "$wan6_exists" -eq 1 ] && [ "$wan6_follows_wan" -eq 1 ]; then
+					uci set network.wan6.auto='0'
+				fi
+			else
+				if [ "$wan6_exists" -ne 1 ]; then
+					uci set network.wan6='interface'
+				fi
+				uci -q delete network.wan6.ifname 2>/dev/null || true
+				uci -q delete network.wan6.disabled 2>/dev/null || true
+				uci set network.wan6.proto='dhcpv6'
+				uci set network.wan6.device='@wan'
+				uci set network.wan6.auto='1'
+				wan6_bound_json="true"
+			fi
+			;;
+		0|false|no|off)
+			if [ "$wan6_exists" -eq 1 ] && [ "$wan6_follows_wan" -eq 1 ]; then
+				uci set network.wan6.auto='0'
+			fi
+			if [ "$proto" = "pppoe" ]; then
+				uci set network.wan.ipv6='0'
+			fi
+			;;
+		'')
+			if [ "$wan6_active" -eq 1 ] && [ "$wan6_follows_wan" -eq 1 ]; then
+				uci -q delete network.wan6.ifname 2>/dev/null || true
+				uci set network.wan6.device='@wan'
+				wan6_bound_json="true"
+				if [ "$proto" = "pppoe" ]; then
+					uci set network.wan.ipv6='1'
+				fi
+			fi
+			;;
+	esac
+
+	if [ -n "$conflict_br_secs" ]; then
+		uci -q commit pon 2>/dev/null || true
+	fi
+	uci commit network
+	UCI_TX_ACTIVE=0
+
+	ensure_firewall_wan_zone wan
+	if [ "$wan6_bound_json" = "true" ]; then
+		ensure_firewall_wan_zone wan6
+	fi
+
+	ubus call network reload >/dev/null 2>&1 || /etc/init.d/network reload >/dev/null 2>&1 || true
+
+	for b in $conflict_br_names; do
+		ip link del "$b" 2>/dev/null || true
+	done
+
+	logger -t zte-pon "Bound WAN ($proto, wan6=$wan6_bound_json) to $target_dev"
+	printf '{"ok":true,"device":"%s","proto":"%s","wan6_bound":%s,"detached_bridges":' \
+		"$(json_escape "$target_dev")" "$(json_escape "$proto")" "$wan6_bound_json"
+	json_str_array "$conflict_br_names"
+	printf ',"restored_ports":'
+	json_str_array "$RESTORED_PORTS"
+	printf '}\n'
+}
+
+cmd_bind_iptv() {
+	local pon_dev wan_dev role mc_vid="" cur_uvid="" cur_mvid="" clear_mcast=0 out_vid="" out_mvid=""
+	local iptv_en eff_uvid="" eff_mvid="" check_vids="" cvid cdev
+	local wan_auto wan_dis wan_dev_cfg other_l3 managed_secs sec m_name other_br
+
+	acquire_mgr_lock
+	[ "$#" -eq 0 ] && CLEAN_BIND_REQ=1
+	load_bind_req "$@"
+
+	if ! detect_iptv_installed; then
+		fail_bind "未安装 luci-app-zte-iptv 软件包，无法写入 IPTV 专网参数"
+	fi
+
+	pon_dev="$(get_pon_dev)"
+	wan_dev="${REQ_WAN_DEV:-$pon_dev}"
+	wan_dev="${wan_dev%%.*}"
+	case "$wan_dev" in
+		''|*[!a-zA-Z0-9_-]*)
+			fail_bind "无效的光口父接口名称: ${wan_dev}"
+			;;
+	esac
+
+	role="${REQ_ROLE:-unicast}"
+	case "$role" in
+		unicast)
+			if ! is_valid_vid "$REQ_VID"; then
+				fail_bind "IPTV 业务 VLAN ID 必须是 1~4094 的有效数字"
+			fi
+			if is_dsa_reserved_vid "$REQ_VID"; then
+				fail_bind "VLAN ${REQ_VID} 与内置交换机硬件保留通道 ($(detect_dsa_reserved_vids)) 冲突，禁止用于 IPTV"
+			fi
+			eff_uvid="$REQ_VID"
+			if [ -n "$REQ_MCAST_VID" ] && [ "$REQ_MCAST_VID" != "0" ]; then
+				if ! is_valid_vid "$REQ_MCAST_VID"; then
+					fail_bind "关联组播 VLAN ID 必须是 1~4094 的有效数字"
+				fi
+				if is_dsa_reserved_vid "$REQ_MCAST_VID"; then
+					fail_bind "关联组播 VLAN ${REQ_MCAST_VID} 与内置交换机硬件保留通道 ($(detect_dsa_reserved_vids)) 冲突"
+				fi
+				if [ "$REQ_MCAST_VID" = "$REQ_VID" ]; then
+					fail_bind "关联组播 VLAN ${REQ_MCAST_VID} 不能与 IPTV 业务 VLAN 相同"
+				fi
+				eff_mvid="$REQ_MCAST_VID"
+			elif uci_is_enabled "${REQ_SET_MCAST:-0}" 0 || [ "$REQ_MCAST_VID" = "0" ]; then
+				REQ_MCAST_VID=""
+				clear_mcast=1
+			else
+				cur_mvid="$(uci -q get zte_iptv.main.mcast_vlan 2>/dev/null || true)"
+				if [ -n "$cur_mvid" ] && [ "$cur_mvid" = "$REQ_VID" ]; then
+					fail_bind "IPTV 业务 VLAN ${REQ_VID} 与当前已配置的组播 VLAN 相同，请同时修改或清除组播 VLAN"
+				fi
+				eff_mvid="$cur_mvid"
+			fi
+			;;
+		multicast)
+			mc_vid="${REQ_MCAST_VID:-$REQ_VID}"
+			if ! is_valid_vid "$mc_vid"; then
+				fail_bind "IPTV 组播 VLAN ID 必须是 1~4094 的有效数字"
+			fi
+			if is_dsa_reserved_vid "$mc_vid"; then
+				fail_bind "组播 VLAN ${mc_vid} 与内置交换机硬件保留通道 ($(detect_dsa_reserved_vids)) 冲突，禁止用于 IPTV"
+			fi
+			cur_uvid="$(uci -q get zte_iptv.main.vlan_id 2>/dev/null || true)"
+			if [ -n "$cur_uvid" ] && [ "$mc_vid" = "$cur_uvid" ]; then
+				fail_bind "IPTV 组播 VLAN ${mc_vid} 不能与当前 IPTV 业务单播 VLAN (${cur_uvid}) 相同"
+			fi
+			eff_uvid="$cur_uvid"
+			eff_mvid="$mc_vid"
+			;;
+		*)
+			fail_bind "不支持的 IPTV 绑定角色: ${role}"
+			;;
+	esac
+
+	iptv_en="$(uci -q get zte_iptv.main.enabled 2>/dev/null || true)"
+	if uci_is_enabled "$iptv_en" 0; then
+		if is_valid_vid "$eff_uvid"; then
+			check_vids="$(add_unique_word "$check_vids" "$eff_uvid")"
+		fi
+		if is_valid_vid "$eff_mvid"; then
+			check_vids="$(add_unique_word "$check_vids" "$eff_mvid")"
+		fi
+		managed_secs="$(list_managed_bridge_sections)"
+		for cvid in $check_vids; do
+			cdev="${wan_dev}.${cvid}"
+			if [ -n "$(uci -q get network.wan 2>/dev/null || true)" ]; then
+				wan_auto="$(uci -q get network.wan.auto 2>/dev/null || true)"
+				wan_dis="$(uci -q get network.wan.disabled 2>/dev/null || true)"
+				if uci_is_enabled "$wan_auto" 1 && ! uci_is_enabled "$wan_dis" 0; then
+					wan_dev_cfg="$(uci -q get network.wan.device 2>/dev/null || uci -q get network.wan.ifname 2>/dev/null || true)"
+					if [ "$wan_dev_cfg" = "$cdev" ]; then
+						fail_bind "IPTV 专网当前处于启用状态，接口 ${cdev} 正被主 WAN 拨号占用，禁止混绑；请先在 IPTV 专网页面停用或更换 WAN 接口"
+					fi
+				fi
+			fi
+			other_l3="$(find_l3_iface_using_dev "$cdev" "wan zte_iptv_wan zte_iptv_mcast" || true)"
+			if [ -n "$other_l3" ]; then
+				fail_bind "IPTV 专网当前处于启用状态，接口 ${cdev} 已被三层接口 (${other_l3}) 占用，请先解除冲突或停用 IPTV 专网"
+			fi
+			for sec in $managed_secs; do
+				m_name="$(uci -q get "network.${sec}.name" 2>/dev/null || true)"
+				[ -n "$m_name" ] || m_name="br-pon-${sec#zte_pon_br_}"
+				if { [ "$wan_dev" = "$pon_dev" ] && [ "$sec" = "zte_pon_br_${cvid}" ]; } || \
+				   word_in_list "$(get_bridge_effective_ports "$sec" "$m_name")" "$cdev"; then
+					fail_bind "IPTV 专网当前处于启用状态，接口 ${cdev} 已被纯二层桥 (${m_name}) 占用，禁止混绑；请先解绑该网桥或停用 IPTV 专网"
+				fi
+			done
+			other_br="$(find_unmanaged_bridge_using_dev "$cdev" "" || true)"
+			if [ -n "$other_br" ]; then
+				fail_bind "IPTV 专网当前处于启用状态，接口 ${cdev} 已被自定义网桥 (${other_br}) 占用，请先解除冲突或停用 IPTV 专网"
+			fi
+		done
+	fi
+
+	[ -f /etc/config/zte_iptv ] || touch /etc/config/zte_iptv
+	UCI_TX_ACTIVE=1
+	if [ "$(uci -q get zte_iptv.main 2>/dev/null || true)" != "iptv" ]; then
+		uci set zte_iptv.main='iptv'
+	fi
+	uci set "zte_iptv.main.wan_dev=${wan_dev}"
+
+	if [ "$role" = "unicast" ]; then
+		uci set "zte_iptv.main.vlan_id=${REQ_VID}"
+		if [ -n "$REQ_MCAST_VID" ]; then
+			uci set "zte_iptv.main.mcast_vlan=${REQ_MCAST_VID}"
+		elif [ "$clear_mcast" -eq 1 ]; then
+			uci -q delete zte_iptv.main.mcast_vlan 2>/dev/null || true
+		fi
+	else
+		uci set "zte_iptv.main.mcast_vlan=${mc_vid}"
+	fi
+	uci commit zte_iptv
+	UCI_TX_ACTIVE=0
+
+	out_vid="$(uci -q get zte_iptv.main.vlan_id 2>/dev/null || true)"
+	out_mvid="$(uci -q get zte_iptv.main.mcast_vlan 2>/dev/null || true)"
+	logger -t zte-pon "Updated zte_iptv.main role=$role wan_dev=$wan_dev vlan_id=${out_vid:-none} mcast_vlan=${out_mvid:-none}"
+	printf '{"ok":true,"role":"%s","wan_dev":"%s","vlan_id":"%s","mcast_vlan":"%s"}\n' \
+		"$(json_escape "$role")" "$(json_escape "$wan_dev")" \
+		"$(json_escape "$out_vid")" "$(json_escape "$out_mvid")"
+}
+
+cmd_bind_bridge() {
+	local pon_dev mode lan_vid="" mcast_vid="" mcast_num=0
+	local existing_secs extra_norm extra_l_norm etok evid elvid eidx pos_idx ltok
+	local bridge_pairs="" batch_pon_vids="" batch_lan_vids=""
+	local sec other_vid other_name other_ports union_vids unmanaged_br_cnt total_br_cnt tok
+	local br_lan_name br_lan_sec cur_br_ports saved_pulled elsewhere_ports
+	local br_iptv_sec br_iptv_eff_ports="" ports_norm sel_ports="" p psafe lt_sec
+	local other_untagged_ports="" avail_lan_pool remain_br_ports rem_phys_cnt
+	local wan_detached="false" wan_auto wan_dis wan_dev_cfg wan_conflict=0
+	local wan6_auto wan6_dis wan6_dev_cfg wan6_conflict=0 wan_conflict_dev="" wan_conflict_label=""
+	local b_vid b_lvid other_l3 other_br iptv_active_pon
+	local pair br_name created_bridges="" brif_dir wait_tries
+
+	acquire_mgr_lock
+	[ "$#" -eq 0 ] && CLEAN_BIND_REQ=1
+	load_bind_req "$@"
+
+	pon_dev="$(get_pon_dev)"
+	mode="${REQ_MODE:-untagged}"
+	[ "$mode" = "trunk" ] && mode="tagged" || true
+	case "$mode" in
+		untagged|tagged) ;;
+		*) fail_bind "不支持的桥接封装模式: ${mode}（仅支持 untagged 或 tagged）" ;;
+	esac
+
+	if [ -z "$REQ_VID" ] && [ -n "$REQ_DEV" ]; then
+		case "$REQ_DEV" in
+			"${pon_dev}".*) REQ_VID="${REQ_DEV#"${pon_dev}".}" ;;
+		esac
+	fi
+	if ! is_valid_vid "$REQ_VID"; then
+		fail_bind "纯二层光桥接需要有效的数值型 VLAN ID (1~4094)"
+	fi
+	if is_dsa_reserved_vid "$REQ_VID"; then
+		fail_bind "VLAN ${REQ_VID} 与内置交换机硬件保留通道 ($(detect_dsa_reserved_vids)) 冲突，禁止桥接"
+	fi
+
+	existing_secs="$(list_managed_bridge_sections)"
+	extra_norm="$(printf '%s' "$REQ_EXTRA_VIDS" | tr ',' ' ')"
+	extra_l_norm="$(printf '%s' "$REQ_EXTRA_LAN_VIDS" | tr ',' ' ')"
+
+	if [ "$mode" = "untagged" ]; then
+		if [ -n "$(printf '%s' "$extra_norm" | tr -d ' \t\r\n')" ]; then
+			fail_bind "Untagged 直出模式下单个物理口仅支持透传 1 个 VLAN，多 VLAN 共线请切换为 Tagged (Trunk) 单线复用模式"
+		fi
+		bridge_pairs="${REQ_VID}:0"
+		batch_pon_vids="$REQ_VID"
+	else
+		lan_vid="${REQ_LAN_VID:-$REQ_VID}"
+		if ! is_valid_vid "$lan_vid"; then
+			fail_bind "LAN 侧 Trunk VLAN ID 必须是 1~4094 的有效数字"
+		fi
+		if is_dsa_reserved_vid "$lan_vid"; then
+			fail_bind "LAN Trunk VLAN ${lan_vid} 与内置交换机硬件保留通道 ($(detect_dsa_reserved_vids)) 冲突"
+		fi
+		bridge_pairs="${REQ_VID}:${lan_vid}"
+		batch_pon_vids="$REQ_VID"
+		batch_lan_vids="$lan_vid"
+
+		eidx=0
+		for etok in $extra_norm; do
+			eidx=$((eidx + 1))
+			elvid=""
+			case "$etok" in
+				*:*)
+					evid="${etok%%:*}"
+					elvid="${etok#*:}"
+					;;
+				*)
+					evid="$etok"
+					pos_idx=0
+					for ltok in $extra_l_norm; do
+						pos_idx=$((pos_idx + 1))
+						case "$ltok" in
+							"${evid}":*)
+								elvid="${ltok#*:}"
+								break
+								;;
+							*:*)
+								;;
+							*)
+								if [ "$pos_idx" -eq "$eidx" ] && [ -z "$elvid" ]; then
+									elvid="$ltok"
+								fi
+								;;
+						esac
+					done
+					[ -n "$elvid" ] || elvid="$evid"
+					;;
+			esac
+
+			[ "$evid" = "$REQ_VID" ] && continue
+			word_in_list "$batch_pon_vids" "$evid" && continue
+
+			if ! is_valid_vid "$evid"; then
+				fail_bind "附加桥接 VLAN ID 无效: ${evid}（需在 1~4094 之间）"
+			fi
+			if is_dsa_reserved_vid "$evid"; then
+				fail_bind "附加 VLAN ${evid} 与内置交换机硬件保留通道 ($(detect_dsa_reserved_vids)) 冲突"
+			fi
+			if word_in_list "$existing_secs" "zte_pon_br_${evid}"; then
+				fail_bind "附加 VLAN ${evid} 已存在独立光桥接 (br-pon-${evid})，请直接编辑该网桥或先将其解绑"
+			fi
+			if ! is_valid_vid "$elvid"; then
+				fail_bind "附加 LAN Trunk VLAN ID 无效: ${elvid}（需在 1~4094 之间）"
+			fi
+			if is_dsa_reserved_vid "$elvid"; then
+				fail_bind "附加 LAN Trunk VLAN ${elvid} 与内置交换机硬件保留通道 ($(detect_dsa_reserved_vids)) 冲突"
+			fi
+			if word_in_list "$batch_lan_vids" "$elvid"; then
+				fail_bind "单线复用存在重复的 LAN 侧 VLAN ID (${elvid})，请为不同业务流指定不同的 LAN VLAN"
+			fi
+
+			batch_pon_vids="$(add_unique_word "$batch_pon_vids" "$evid")"
+			batch_lan_vids="$(add_unique_word "$batch_lan_vids" "$elvid")"
+			bridge_pairs="$(add_unique_word "$bridge_pairs" "${evid}:${elvid}")"
+		done
+	fi
+
+	for b_vid in $batch_pon_vids; do
+		for sec in $existing_secs; do
+			other_vid="${sec#zte_pon_br_}"
+			[ "$other_vid" = "$REQ_VID" ] && continue
+			other_name="$(uci -q get "network.${sec}.name" 2>/dev/null || true)"
+			[ -n "$other_name" ] || other_name="br-pon-${other_vid}"
+			if word_in_list "$(get_bridge_effective_ports "$sec" "$other_name")" "${pon_dev}.${b_vid}"; then
+				fail_bind "光口子接口 ${pon_dev}.${b_vid} 已并入网桥 ${other_name}，同一子接口不可跨多网桥同时挂载"
+			fi
+		done
+	done
+
+	if [ -n "$REQ_MCAST_VID" ] && [ "$REQ_MCAST_VID" != "0" ]; then
+		if ! is_valid_vid "$REQ_MCAST_VID"; then
+			fail_bind "关联组播 VLAN ID 必须是 1~4094 的有效数字"
+		fi
+		if is_dsa_reserved_vid "$REQ_MCAST_VID"; then
+			fail_bind "关联组播 VLAN ${REQ_MCAST_VID} 与内置交换机硬件保留通道 ($(detect_dsa_reserved_vids)) 冲突"
+		fi
+		if word_in_list "$batch_pon_vids" "$REQ_MCAST_VID"; then
+			fail_bind "关联组播 VLAN ${REQ_MCAST_VID} 不能与单播桥接 VLAN 相同"
+		fi
+		for sec in $existing_secs; do
+			other_vid="${sec#zte_pon_br_}"
+			[ "$other_vid" = "$REQ_VID" ] && continue
+			other_name="$(uci -q get "network.${sec}.name" 2>/dev/null || true)"
+			[ -n "$other_name" ] || other_name="br-pon-${other_vid}"
+			if word_in_list "$(get_bridge_effective_ports "$sec" "$other_name")" "${pon_dev}.${REQ_MCAST_VID}"; then
+				fail_bind "组播子接口 ${pon_dev}.${REQ_MCAST_VID} 已并入网桥 ${other_name}，同一组播流不可跨多网桥同时挂载"
+			fi
+		done
+		mcast_vid="$REQ_MCAST_VID"
+		mcast_num="$REQ_MCAST_VID"
+	fi
+
+	union_vids="$batch_pon_vids"
+	for sec in $existing_secs; do
+		union_vids="$(add_unique_word "$union_vids" "${sec#zte_pon_br_}")"
+	done
+	unmanaged_br_cnt="$(count_unmanaged_pon_bridges "$pon_dev")"
+	total_br_cnt=$(( $(count_words "$union_vids") + unmanaged_br_cnt ))
+	if [ "$total_br_cnt" -gt "$MAX_L2_PON_BRIDGES" ]; then
+		fail_bind "纯二层光猫透明桥最多同时支持 ${MAX_L2_PON_BRIDGES} 个硬件加速实例（本次操作后将达 ${total_br_cnt} 个），请先解绑不再使用的网桥"
+	fi
+
+	br_lan_name="$(get_br_lan_name)"
+	br_lan_sec="$(find_br_lan_section || true)"
+	if [ -z "$br_lan_sec" ]; then
+		fail_bind "未找到主路由 br-lan 网桥配置段，拒绝修改以防管理口失联"
+	fi
+	cur_br_ports="$(get_bridge_effective_ports "$br_lan_sec" "$br_lan_name")"
+	saved_pulled="$(uci -q get pon.main._l2br_pulled_ports 2>/dev/null || true)"
+	elsewhere_ports="$(collect_external_occupied_ports)"
+	br_iptv_sec="$(find_uci_bridge_section_by_name "br-iptv" || true)"
+	if [ -n "$br_iptv_sec" ]; then
+		br_iptv_eff_ports="$(get_bridge_effective_ports "$br_iptv_sec" "br-iptv")"
+	fi
+
+	ports_norm="$(printf '%s' "$REQ_PORTS" | tr ',' ' ')"
+	for p in $ports_norm; do
+		p="${p%%:*}"
+		[ -n "$p" ] || continue
+		if ! is_physical_lan_candidate "$p"; then
+			fail_bind "无效的物理 LAN 端口名: ${p}"
+		fi
+		if [ "$p" = "$pon_dev" ]; then
+			fail_bind "不能选择光口父接口 ${pon_dev} 作为下行 LAN 口"
+		fi
+		if [ ! -d "/sys/class/net/$p" ] && ! word_in_list "$cur_br_ports" "$p" && ! word_in_list "$saved_pulled" "$p"; then
+			fail_bind "物理端口 ${p} 不存在"
+		fi
+		if word_in_list "$elsewhere_ports" "$p"; then
+			fail_bind "端口 ${p} 当前已被 IPTV 专网、其他网桥或上游三层 WAN 占用"
+		fi
+
+		if [ "$mode" = "untagged" ]; then
+			other_l3="$(find_l3_iface_using_dev "$p" "wan wan6 zte_iptv_wan zte_iptv_mcast" || true)"
+			if [ -n "$other_l3" ]; then
+				fail_bind "端口 ${p} 当前已被三层接口 (${other_l3}) 占用"
+			fi
+		else
+			for b_lvid in $batch_lan_vids; do
+				other_br="$(find_unmanaged_bridge_using_dev "${p}.${b_lvid}" "$br_lan_name" || true)"
+				if [ -n "$other_br" ]; then
+					fail_bind "子接口 ${p}.${b_lvid} 当前已被自定义网桥 (${other_br}) 占用，请先解除后再创建单线复用 Trunk"
+				fi
+				if word_in_list "$cur_br_ports" "${p}.${b_lvid}"; then
+					fail_bind "子接口 ${p}.${b_lvid} 当前已在 ${br_lan_name} 网桥中，请先移除后再创建单线复用 Trunk"
+				fi
+				if [ -n "$br_iptv_eff_ports" ] && word_in_list "$br_iptv_eff_ports" "${p}.${b_lvid}"; then
+					fail_bind "子接口 ${p}.${b_lvid} 当前已被 IPTV 专网网桥 (br-iptv) 占用"
+				fi
+				other_l3="$(find_l3_iface_using_dev "${p}.${b_lvid}" "zte_iptv_wan zte_iptv_mcast" || true)"
+				if [ -n "$other_l3" ]; then
+					fail_bind "子接口 ${p}.${b_lvid} 当前已被三层接口 (${other_l3}) 占用，请先调整该接口配置"
+				fi
+			done
+		fi
+
+		for sec in $existing_secs; do
+			other_vid="${sec#zte_pon_br_}"
+			word_in_list "$batch_pon_vids" "$other_vid" && continue
+			other_name="$(uci -q get "network.${sec}.name" 2>/dev/null || true)"
+			[ -n "$other_name" ] || other_name="br-pon-${other_vid}"
+			other_ports="$(get_bridge_effective_ports "$sec" "$other_name")"
+			if [ "$mode" = "untagged" ]; then
+				if word_in_list "$other_ports" "$p"; then
+					fail_bind "端口 ${p} 已被光桥接 ${other_name} 直出占用"
+				fi
+				for tok in $other_ports; do
+					case "$tok" in
+						"${p}".*)
+							fail_bind "端口 ${p} 已挂载单线复用子接口 ${tok} (${other_name})，请先解绑后再设为 Untagged 直出"
+							;;
+					esac
+				done
+			else
+				if word_in_list "$other_ports" "$p"; then
+					fail_bind "端口 ${p} 当前已被 ${other_name} 作为 Untagged 直出口抽离，无法同时挂载单线复用 Trunk"
+				fi
+				for b_lvid in $batch_lan_vids; do
+					if word_in_list "$other_ports" "${p}.${b_lvid}"; then
+						fail_bind "子接口 ${p}.${b_lvid} 已被另一网桥 ${other_name} 占用，同一端口相同 LAN VLAN 禁止跨桥冲突"
+					fi
+				done
+			fi
+		done
+		sel_ports="$(add_unique_word "$sel_ports" "$p")"
+	done
+	if [ -z "$sel_ports" ]; then
+		fail_bind "请至少选择 1 个物理 LAN 端口"
+	fi
+	sel_ports="$(natural_sort_words "$sel_ports")"
+
+	# L2 vs L3 / IPTV / unmanaged bridge mutual exclusion checks (strictly zero UCI writes during validation)
+	if [ "$(uci -q get network.wan 2>/dev/null || true)" = "interface" ]; then
+		wan_auto="$(uci -q get network.wan.auto 2>/dev/null || true)"
+		wan_dis="$(uci -q get network.wan.disabled 2>/dev/null || true)"
+		wan_dev_cfg="$(uci -q get network.wan.device 2>/dev/null || uci -q get network.wan.ifname 2>/dev/null || true)"
+		if uci_is_enabled "$wan_auto" 1 && ! uci_is_enabled "$wan_dis" 0 && [ -n "$wan_dev_cfg" ]; then
+			for b_vid in $batch_pon_vids $mcast_vid; do
+				[ -n "$b_vid" ] || continue
+				if [ "$wan_dev_cfg" = "${pon_dev}.${b_vid}" ]; then
+					wan_conflict=1
+					wan_conflict_dev="$wan_dev_cfg"
+					break
+				fi
+			done
+		fi
+	fi
+
+	if [ "$(uci -q get network.wan6 2>/dev/null || true)" = "interface" ]; then
+		wan6_auto="$(uci -q get network.wan6.auto 2>/dev/null || true)"
+		wan6_dis="$(uci -q get network.wan6.disabled 2>/dev/null || true)"
+		wan6_dev_cfg="$(uci -q get network.wan6.device 2>/dev/null || uci -q get network.wan6.ifname 2>/dev/null || true)"
+		if uci_is_enabled "$wan6_auto" 1 && ! uci_is_enabled "$wan6_dis" 0 && [ -n "$wan6_dev_cfg" ]; then
+			if [ "$wan6_dev_cfg" = "@wan" ] && [ "$wan_conflict" -eq 1 ]; then
+				wan6_conflict=1
+			else
+				for b_vid in $batch_pon_vids $mcast_vid; do
+					[ -n "$b_vid" ] || continue
+					if [ "$wan6_dev_cfg" = "${pon_dev}.${b_vid}" ]; then
+						wan6_conflict=1
+						[ -n "$wan_conflict_dev" ] || wan_conflict_dev="$wan6_dev_cfg"
+						break
+					fi
+				done
+			fi
+		fi
+	fi
+
+	if [ "$wan_conflict" -eq 1 ] || [ "$wan6_conflict" -eq 1 ]; then
+		if ! uci_is_enabled "${REQ_DETACH_WAN:-0}" 0; then
+			if [ "$wan_conflict" -eq 1 ] && [ "$wan6_conflict" -eq 1 ]; then
+				wan_conflict_label="network.wan / wan6"
+			elif [ "$wan_conflict" -eq 1 ]; then
+				wan_conflict_label="network.wan"
+			else
+				wan_conflict_label="network.wan6"
+			fi
+			fail_bind "光口子接口 ${wan_conflict_dev} 当前正被本机 ${wan_conflict_label} 拨号占用，禁止二三层混绑；请勾选停用本机 WAN 后再创建桥接"
+		fi
+	fi
+
+	iptv_active_pon="$(collect_iptv_active_pon_devs "$pon_dev")"
+	for b_vid in $batch_pon_vids $mcast_vid; do
+		[ -n "$b_vid" ] || continue
+		other_l3="$(find_l3_iface_using_dev "${pon_dev}.${b_vid}" "wan wan6 zte_iptv_wan zte_iptv_mcast" || true)"
+		if [ -n "$other_l3" ]; then
+			fail_bind "光口子接口 ${pon_dev}.${b_vid} 当前已被三层接口 (${other_l3}) 占用，请先调整该接口配置后再创建桥接"
+		fi
+		if word_in_list "$iptv_active_pon" "${pon_dev}.${b_vid}"; then
+			fail_bind "子接口 ${pon_dev}.${b_vid} 当前已被 IPTV 专网 (br-iptv / zte_iptv) 占用，请先在 IPTV 专网页面停用或更换 VLAN"
+		fi
+		other_br="$(find_unmanaged_bridge_using_dev "${pon_dev}.${b_vid}" "$br_lan_name" || true)"
+		if [ -n "$other_br" ]; then
+			fail_bind "光口子接口 ${pon_dev}.${b_vid} 当前已被自定义网桥 (${other_br}) 占用，请先在网络接口中解除后再创建桥接"
+		fi
+		if word_in_list "$cur_br_ports" "${pon_dev}.${b_vid}"; then
+			fail_bind "光口子接口 ${pon_dev}.${b_vid} 当前已在 ${br_lan_name} 网桥中，请先移除后再创建独立透明桥"
+		fi
+	done
+
+	# Mode A untagged: enforce >= 1 physical management port left in br-lan (actual port pull/restore is delegated to reconcile_l2br_pulled_ports)
+	if [ "$mode" = "untagged" ]; then
+		for sec in $existing_secs; do
+			other_vid="${sec#zte_pon_br_}"
+			[ "$other_vid" = "$REQ_VID" ] && continue
+			other_name="$(uci -q get "network.${sec}.name" 2>/dev/null || true)"
+			[ -n "$other_name" ] || other_name="br-pon-${other_vid}"
+			for tok in $(get_bridge_effective_ports "$sec" "$other_name"); do
+				if is_physical_lan_candidate "$tok"; then
+					other_untagged_ports="$(add_unique_word "$other_untagged_ports" "$tok")"
+				fi
+			done
+		done
+
+		avail_lan_pool="$cur_br_ports"
+		for tok in $saved_pulled $(get_bridge_effective_ports "zte_pon_br_${REQ_VID}" "br-pon-${REQ_VID}"); do
+			tok="${tok%%:*}"
+			if is_physical_lan_candidate "$tok" && \
+			   ! word_in_list "$other_untagged_ports" "$tok" && \
+			   ! word_in_list "$elsewhere_ports" "$tok"; then
+				avail_lan_pool="$(add_unique_word "$avail_lan_pool" "$tok")"
+			fi
+		done
+
+		remain_br_ports="$avail_lan_pool"
+		for p in $sel_ports; do
+			remain_br_ports="$(remove_word "$remain_br_ports" "$p")"
+		done
+
+		rem_phys_cnt=0
+		for tok in $remain_br_ports; do
+			if is_physical_lan_candidate "$tok"; then
+				rem_phys_cnt=$((rem_phys_cnt + 1))
+			fi
+		done
+		if [ "$rem_phys_cnt" -lt 1 ]; then
+			fail_bind "防锁死保护已拦截：抽离所选网口 (${sel_ports}) 后 br-lan 将无可用物理管理口，请至少为 br-lan 保留 1 个物理 LAN 口"
+		fi
+	fi
+
+	UCI_TX_ACTIVE=1
+	if [ "$wan_conflict" -eq 1 ]; then
+		uci set network.wan.auto='0'
+		wan_detached="true"
+	fi
+	if [ "$wan6_conflict" -eq 1 ]; then
+		uci set network.wan6.auto='0'
+		wan_detached="true"
+	fi
+
+	# Build UCI sections for primary (and any Mode B extra_vids) pure-L2 bridge(s)
+	for pair in $bridge_pairs; do
+		b_vid="${pair%%:*}"
+		b_lvid="${pair#*:}"
+		br_name="br-pon-${b_vid}"
+		created_bridges="$(add_unique_word "$created_bridges" "$br_name")"
+
+		uci -q delete "network.zte_pon_v${b_vid}" 2>/dev/null || true
+		uci set "network.zte_pon_v${b_vid}=device"
+		uci set "network.zte_pon_v${b_vid}.type=8021q"
+		uci set "network.zte_pon_v${b_vid}.ifname=${pon_dev}"
+		uci set "network.zte_pon_v${b_vid}.vid=${b_vid}"
+		uci set "network.zte_pon_v${b_vid}.name=${pon_dev}.${b_vid}"
+		uci set "network.zte_pon_v${b_vid}.ipv6=0"
+
+		uci -q delete "network.zte_pon_br_${b_vid}" 2>/dev/null || true
+		uci set "network.zte_pon_br_${b_vid}=device"
+		uci set "network.zte_pon_br_${b_vid}.name=${br_name}"
+		uci set "network.zte_pon_br_${b_vid}.type=bridge"
+		uci set "network.zte_pon_br_${b_vid}.igmp_snooping=0"
+		uci set "network.zte_pon_br_${b_vid}.multicast_querier=0"
+		uci set "network.zte_pon_br_${b_vid}.bridge_empty=1"
+		uci set "network.zte_pon_br_${b_vid}.ipv6=0"
+		uci add_list "network.zte_pon_br_${b_vid}.ports=${pon_dev}.${b_vid}"
+
+		if [ "$b_vid" = "$REQ_VID" ] && [ -n "$mcast_vid" ]; then
+			uci set "network.zte_pon_v${b_vid}.isolate=1"
+			uci -q delete "network.zte_pon_m${mcast_vid}" 2>/dev/null || true
+			uci set "network.zte_pon_m${mcast_vid}=device"
+			uci set "network.zte_pon_m${mcast_vid}.type=8021q"
+			uci set "network.zte_pon_m${mcast_vid}.ifname=${pon_dev}"
+			uci set "network.zte_pon_m${mcast_vid}.vid=${mcast_vid}"
+			uci set "network.zte_pon_m${mcast_vid}.name=${pon_dev}.${mcast_vid}"
+			uci set "network.zte_pon_m${mcast_vid}.ipv6=0"
+			uci set "network.zte_pon_m${mcast_vid}.isolate=1"
+			uci set "network.zte_pon_m${mcast_vid}.learning=0"
+			uci set "network.zte_pon_m${mcast_vid}.unicast_flood=0"
+			uci add_list "network.zte_pon_br_${b_vid}.ports=${pon_dev}.${mcast_vid}"
+		fi
+
+		if [ "$mode" = "untagged" ]; then
+			for p in $sel_ports; do
+				uci add_list "network.zte_pon_br_${b_vid}.ports=${p}"
+			done
+		else
+			for p in $sel_ports; do
+				psafe="$(sanitize_uci_id "$p")"
+				lt_sec="zte_pon_lt_${psafe}_${b_lvid}"
+				uci -q delete "network.${lt_sec}" 2>/dev/null || true
+				uci set "network.${lt_sec}=device"
+				uci set "network.${lt_sec}.type=8021q"
+				uci set "network.${lt_sec}.ifname=${p}"
+				uci set "network.${lt_sec}.vid=${b_lvid}"
+				uci set "network.${lt_sec}.name=${p}.${b_lvid}"
+				uci set "network.${lt_sec}.ipv6=0"
+				uci add_list "network.zte_pon_br_${b_vid}.ports=${p}.${b_lvid}"
+			done
+		fi
+
+		uci -q delete "network.zte_pon_l2_${b_vid}" 2>/dev/null || true
+		uci set "network.zte_pon_l2_${b_vid}=interface"
+		uci set "network.zte_pon_l2_${b_vid}.proto=none"
+		uci set "network.zte_pon_l2_${b_vid}.device=${br_name}"
+		uci set "network.zte_pon_l2_${b_vid}.auto=1"
+	done
+
+	reconcile_l2br_pulled_ports
+	uci -q commit pon 2>/dev/null || true
+	uci commit network
+	UCI_TX_ACTIVE=0
+
+	ubus call network reload >/dev/null 2>&1 || /etc/init.d/network reload >/dev/null 2>&1 || true
+
+	for br_name in $created_bridges; do
+		if [ -d "/sys/class/net/${br_name}/bridge" ]; then
+			[ -w "/sys/class/net/${br_name}/bridge/multicast_snooping" ] && \
+				echo 0 > "/sys/class/net/${br_name}/bridge/multicast_snooping" 2>/dev/null || true
+			[ -w "/sys/class/net/${br_name}/bridge/multicast_querier" ] && \
+				echo 0 > "/sys/class/net/${br_name}/bridge/multicast_querier" 2>/dev/null || true
+		fi
+	done
+
+	if [ -n "$mcast_vid" ]; then
+		brif_dir="/sys/class/net/br-pon-${REQ_VID}/brif/${pon_dev}.${mcast_vid}"
+		if [ -d "$brif_dir" ]; then
+			if [ -w "${brif_dir}/learning" ]; then
+				echo 0 > "${brif_dir}/learning" 2>/dev/null || true
+			fi
+			if [ -w "${brif_dir}/unicast_flood" ]; then
+				echo 0 > "${brif_dir}/unicast_flood" 2>/dev/null || true
+			fi
+			if command -v bridge >/dev/null 2>&1; then
+				bridge link set dev "${pon_dev}.${mcast_vid}" learning off flood off 2>/dev/null || true
+			fi
+		else
+			(
+				LOCK_HELD=0
+				CLEAN_BIND_REQ=0
+				UCI_TX_ACTIVE=0
+				trap - EXIT INT TERM
+				wait_tries=10
+				while [ "$wait_tries" -gt 0 ] && [ ! -d "$brif_dir" ]; do
+					wait_tries=$((wait_tries - 1))
+					sleep 1
+				done
+				if [ -d "$brif_dir" ]; then
+					if [ -w "${brif_dir}/learning" ]; then
+						echo 0 > "${brif_dir}/learning" 2>/dev/null || true
+					fi
+					if [ -w "${brif_dir}/unicast_flood" ]; then
+						echo 0 > "${brif_dir}/unicast_flood" 2>/dev/null || true
+					fi
+					if command -v bridge >/dev/null 2>&1; then
+						bridge link set dev "${pon_dev}.${mcast_vid}" learning off flood off 2>/dev/null || true
+					fi
+				fi
+			) </dev/null >/dev/null 2>&1 &
+		fi
+	fi
+
+	logger -t zte-pon "Created D-13 bridge(s) (${created_bridges}) mode=$mode ports=(${sel_ports}) mcast=${mcast_vid:-none}"
+	printf '{"ok":true,"mode":"%s","bridges":' "$(json_escape "$mode")"
+	json_str_array "$created_bridges"
+	printf ',"ports":'
+	json_str_array "$sel_ports"
+	printf ',"mcast_vid":%d,"wan_detached":%s,"restored_ports":' "$mcast_num" "$wan_detached"
+	json_str_array "$RESTORED_PORTS"
+	printf '}\n'
+}
+
+cmd_unbind_bridge() {
+	local target_vid="" br_name=""
+
+	acquire_mgr_lock
+	[ "$#" -eq 0 ] && CLEAN_BIND_REQ=1
+	load_bind_req "$@"
+
+	if [ -n "$REQ_VID" ]; then
+		if ! is_valid_vid "$REQ_VID"; then
+			fail_bind "无效的透明桥 VLAN ID: ${REQ_VID}"
+		fi
+		target_vid="$REQ_VID"
+	elif [ -n "$REQ_BRIDGE" ]; then
+		case "$REQ_BRIDGE" in
+			br-pon-*)
+				target_vid="${REQ_BRIDGE#br-pon-}"
+				if ! is_valid_vid "$target_vid"; then
+					fail_bind "仅允许解绑由 PON 页面托管的透明桥 (br-pon-<VID>): ${REQ_BRIDGE}"
+				fi
+				;;
+			*)
+				fail_bind "仅允许解绑由 PON 页面托管的透明桥 (br-pon-<VID>): ${REQ_BRIDGE}"
+				;;
+		esac
+	elif [ -n "$REQ_SECTION" ]; then
+		case "$REQ_SECTION" in
+			zte_pon_br_*)
+				target_vid="${REQ_SECTION#zte_pon_br_}"
+				if ! is_valid_vid "$target_vid"; then
+					fail_bind "无效的托管透明桥配置段: ${REQ_SECTION}"
+				fi
+				;;
+			*)
+				fail_bind "无效的托管透明桥配置段: ${REQ_SECTION}"
+				;;
+		esac
+	else
+		fail_bind "未指定要解绑的透明网桥"
+	fi
+
+	br_name="br-pon-${target_vid}"
+	if [ -z "$(uci -q get "network.zte_pon_br_${target_vid}" 2>/dev/null || true)" ] && \
+	   [ ! -d "/sys/class/net/${br_name}" ]; then
+		fail_bind "未找到透明桥 ${br_name}，可能已被解绑"
+	fi
+
+	UCI_TX_ACTIVE=1
+	remove_managed_bridge_uci "$target_vid"
+	reconcile_l2br_pulled_ports
+	uci -q commit pon 2>/dev/null || true
+	uci commit network
+	UCI_TX_ACTIVE=0
+
+	ubus call network reload >/dev/null 2>&1 || /etc/init.d/network reload >/dev/null 2>&1 || true
+	ip link del "$br_name" 2>/dev/null || true
+
+	logger -t zte-pon "Unbound D-13 bridge ${br_name}, restored ports=(${RESTORED_PORTS:-none})"
+	printf '{"ok":true,"bridge":"%s","vid":%d,"restored_ports":' "$(json_escape "$br_name")" "$target_vid"
+	json_str_array "$RESTORED_PORTS"
+	printf '}\n'
+}
+
+cmd="${1:-status}"
+shift || true
+
+case "$cmd" in
+	boot)
+		apply_pon boot 0
+		;;
+	apply)
+		apply_pon apply 0
+		printf '{"ok":true}\n'
+		;;
+	reinit)
+		apply_pon reinit 1
+		printf '{"ok":true}\n'
+		;;
+	stop)
+		acquire_mgr_lock
+		pon_dev="$(find_pon_netdev 2>/dev/null || true)"
+		[ -x /etc/init.d/zte-pond ] && /etc/init.d/zte-pond stop 2>/dev/null || true
+		[ -n "$pon_dev" ] && ip link set dev "$pon_dev" down 2>/dev/null || true
+		[ -c /dev/zte-pon ] && /usr/sbin/zte-ponctl stop 2>/dev/null || true
+		printf '{"ok":true}\n'
+		;;
+	register)
+		acquire_mgr_lock
+		if ! pon_master_enabled; then
+			fail "PON optical master switch is disabled; enable it before re-registering"
+		fi
+		wait_for_driver || fail "/dev/zte-pon is not ready"
+		/usr/sbin/zte-ponctl apply
+		/usr/sbin/zte-ponctl reregister
+		pon_dev="$(find_pon_netdev 2>/dev/null || true)"
+		[ -n "$pon_dev" ] && bring_pon_dev_and_subdevs_up "$pon_dev"
+		printf '{"ok":true}\n'
+		;;
+	calibrate)
+		acquire_mgr_lock
+		wait_for_driver || fail "/dev/zte-pon is not ready"
+		/usr/sbin/zte-ponctl recalibrate >/dev/null
+		if pon_master_enabled; then
+			/usr/sbin/zte-ponctl apply >/dev/null 2>&1 || true
+			/usr/sbin/zte-ponctl reregister >/dev/null 2>&1 || true
+		fi
+		printf '{"ok":true}\n'
+		;;
+	sync-factory)
+		acquire_mgr_lock
+		sync_factory_defaults 1
+		release_mgr_lock
+		if [ -c /dev/zte-pon ]; then
+			( apply_pon sync-factory 0 ) >/dev/null 2>&1 || true
+		fi
+		printf '{"ok":true,"sn":"%s","model":"%s","equipment_id":"%s","hw_ver":"%s","vendor_id":"%s","regid_set":%s,"loid_set":%s}\n' \
+			"$(json_escape "$FACTORY_SN")" \
+			"$(json_escape "$FACTORY_MODEL")" \
+			"$(json_escape "$(derive_short_equip_id "$FACTORY_MODEL")")" \
+			"$(json_escape "$FACTORY_HW_VER")" \
+			"$(json_escape "$(derive_vendor_id "$FACTORY_SN" "$FACTORY_VENDOR_ID")")" \
+			"$([ -n "$FACTORY_REGID" ] && echo true || echo false)" \
+			"$([ -n "$FACTORY_LOID" ] && echo true || echo false)"
+		;;
+	backup-param)
+		dump_mtd_partition "param" "/tmp/zte-pon-mtd-param.bin"
+		;;
+	backup-calib)
+		dump_mtd_partition "calib" "/tmp/zte-pon-mtd-calib.bin"
+		;;
+	collect-debug)
+		acquire_mgr_lock
+		out="$(/usr/sbin/zte-pon-debug collect | tail -n 1)"
+		[ -n "$out" ] && [ -f "$out" ] || fail "Diagnostic archive generation failed"
+		chmod 0600 "$out"
+		printf '{"ok":true,"path":"%s","filename":"zte-pon-debug.tar.gz"}\n' "$(json_escape "$out")"
+		;;
+	capture-omci)
+		exec /usr/sbin/zte-ponctl omci-dump
+		;;
+	capture-omci-json)
+		exec /usr/sbin/zte-ponctl omci-dump --json
+		;;
+	hw-regs)
+		if [ -x /usr/sbin/zte-pon-debug ]; then
+			/usr/sbin/zte-pon-debug summary 2>&1 || true
+			printf '\n=== [4] ZX279133 PON / NPU Hardware Registers ===\n'
+			/usr/sbin/zte-pon-debug regs 2>&1 || true
+		else
+			/usr/sbin/zte-ponctl status 2>&1 || true
+		fi
+		;;
+	events)
+		if [ -S /var/run/zte-pond.sock ] && [ -x /usr/bin/zte-pondctl ]; then
+			exec /usr/bin/zte-pondctl events --after 0
+		fi
+		printf '[]\n'
+		;;
+	status-json)
+		cmd_status_json
+		;;
+	capabilities)
+		emit_capabilities_json
+		printf '\n'
+		;;
+	factory)
+		exec /usr/sbin/zte-ponctl factory
+		;;
+	i2c|ddm)
+		exec /usr/sbin/zte-ponctl ddm
+		;;
+	status|dump)
+		exec /usr/sbin/zte-ponctl dump
+		;;
+	gemport|datapath)
+		exec /usr/sbin/zte-ponctl datapath
+		;;
+	mib|mib-dump)
+		exec /usr/sbin/zte-ponctl mib-dump
+		;;
+	l2br)
+		exec /usr/sbin/zte-ponctl l2br
+		;;
+	l2br-json)
+		exec /usr/sbin/zte-ponctl l2br-json
+		;;
+	bind-context)
+		cmd_bind_context
+		;;
+	bind-wan)
+		cmd_bind_wan "$@"
+		;;
+	bind-iptv)
+		cmd_bind_iptv "$@"
+		;;
+	bind-bridge)
+		cmd_bind_bridge "$@"
+		;;
+	unbind-bridge)
+		cmd_unbind_bridge "$@"
+		;;
+	*)
+		echo "Usage: zte-pon-mgr {boot|apply|reinit|stop|register|calibrate|sync-factory|backup-param|backup-calib|collect-debug|capture-omci|capture-omci-json|hw-regs|events|status-json|capabilities|l2br|l2br-json|bind-context|bind-wan|bind-iptv|bind-bridge|unbind-bridge|factory|ddm|datapath|mib|status}" >&2
+		exit 1
+		;;
+esac

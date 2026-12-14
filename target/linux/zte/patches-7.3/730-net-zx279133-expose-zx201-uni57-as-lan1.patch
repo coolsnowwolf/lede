@@ -1,0 +1,513 @@
+From: Fall Fall <fallfx@outlook.com>
+Subject: [PATCH] net: zx279133: expose ZX201 UNI57 2.5G port as lan1 and hide conduit as eth0
+
+Expose the ZX279201 2.5G UNI57 user port as a normal OpenWrt LAN netdev
+(lan1) while keeping the SoC XMAC0 conduit as the internal eth0 transport,
+preserving CPU TX 0x08010000 companion metadata, pre-D19 0x0703 slowpath RX
+routing, and indirect flowtable / WAN vport ownership.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1030,6 +1030,7 @@
+ 	bool zx201_tagging;
+ 	bool companion_miniolt;
+ 	struct net_device __rcu *miniolt_ndev;
++	struct net_device __rcu *companion_lan_ndev;
+ 	u8 primary_xmac_index;
+ 	u8 primary_hw_port;
+ 	struct zx279133_phys_port phys_ports[ZX279133_MAX_PHYS_PORTS];
+@@ -1685,6 +1686,7 @@
+ void zx279133_shutdown(struct zx279133_eth *eth);
+ void zx279133_miniolt_update_carrier(struct zx279133_eth *eth);
+ int zx279133_miniolt_register(struct zx279133_eth *eth);
++int zx279133_companion_lan_register(struct zx279133_eth *eth);
+ extern const struct ethtool_ops zx279133_ethtool_ops;
+ extern const struct net_device_ops zx279133_netdev_ops;
+ extern const struct zx279133_lan_service_ops zx279133_lan_service_ops;
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -488,8 +488,11 @@
+ 	{
+ 		bool is_miniolt_tx = eth->zx201_tagging &&
+ 			ndev == rcu_access_pointer(eth->miniolt_ndev);
++		bool is_comp_lan_tx = eth->zx201_tagging &&
++			ndev == rcu_access_pointer(eth->companion_lan_ndev);
+ 		unsigned int min_len = (eth->zx201_tagging &&
+-					(ndev == eth->ndev || is_miniolt_tx)) ?
++					(ndev == eth->ndev || is_miniolt_tx ||
++					 is_comp_lan_tx)) ?
+ 				       ETH_ZLEN + ZX279133_ZX201_TAG_LEN :
+ 				       ETH_ZLEN;
+ 
+@@ -501,7 +504,8 @@
+ 		 * tagged) so skb_put_padto() never appends padding after
+ 		 * hw_csum has been selected.
+ 		 */
+-		if (eth->zx201_tagging && ndev == eth->ndev) {
++		if (eth->zx201_tagging &&
++		    (ndev == eth->ndev || is_comp_lan_tx)) {
+ 			if (skb_cow_head(skb, ZX279133_ZX201_TAG_LEN))
+ 				goto drop;
+ 			skb_push(skb, ZX279133_ZX201_TAG_LEN);
+@@ -533,7 +537,8 @@
+ 	if (eth->multi_port_mode) {
+ 		if (ndev == eth->ndev ||
+ 		    (eth->zx201_tagging &&
+-		     ndev == rcu_access_pointer(eth->miniolt_ndev))) {
++		     (ndev == rcu_access_pointer(eth->miniolt_ndev) ||
++		      ndev == rcu_access_pointer(eth->companion_lan_ndev)))) {
+ 			tx_port = eth->primary_hw_port;
+ 		} else if (is_pon_tx) {
+ 			tx_port = 6;
+@@ -669,7 +674,8 @@
+ 		}
+ 		if (eth->zx201_tagging &&
+ 		    (ndev == eth->ndev ||
+-		     ndev == rcu_access_pointer(eth->miniolt_ndev)))
++		     ndev == rcu_access_pointer(eth->miniolt_ndev) ||
++		     ndev == rcu_access_pointer(eth->companion_lan_ndev)))
+ 			desc->metadata[4] = cpu_to_le32(0x08010000U);
+ 		else
+ 			desc->metadata[4] = cpu_to_le32(0x08000000U |
+@@ -2295,6 +2301,220 @@
+ 					eth);
+ }
+ 
++static netdev_tx_t zx279133_companion_lan_xmit(struct sk_buff *skb,
++					       struct net_device *ndev)
++{
++	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
++
++	if (!netif_running(eth->ndev)) {
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++	return zx279133_start_xmit_common(skb, eth->ndev, ndev);
++}
++
++static void zx279133_companion_lan_adjust_link(struct net_device *ndev)
++{
++	struct phy_device *phydev = ndev->phydev;
++
++	if (!phydev)
++		return;
++
++	if (phydev->link) {
++		netif_carrier_on(ndev);
++		netdev_info(ndev, "Link is Up - %dMbps/%s\n",
++			    phydev->speed,
++			    phydev->duplex == DUPLEX_FULL ? "Full" : "Half");
++	} else {
++		netif_carrier_off(ndev);
++		netdev_info(ndev, "Link is Down\n");
++	}
++}
++
++static int zx279133_companion_lan_bind_phy(struct net_device *ndev)
++{
++	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
++	struct device_node *lan_np, *phy_np;
++	struct phy_device *phydev;
++	int ret;
++
++	if (ndev->phydev)
++		return 0;
++
++	lan_np = of_parse_phandle(eth->dev->of_node, "zte,companion-lan", 0);
++	if (!lan_np)
++		return -ENODEV;
++	phy_np = of_parse_phandle(lan_np, "phy-handle", 0);
++	of_node_put(lan_np);
++	if (!phy_np)
++		return -ENODEV;
++
++	phydev = of_phy_find_device(phy_np);
++	of_node_put(phy_np);
++	if (!phydev)
++		return -EPROBE_DEFER;
++
++	ret = phy_connect_direct(ndev, phydev,
++				 zx279133_companion_lan_adjust_link,
++				 PHY_INTERFACE_MODE_2500BASEX);
++	put_device(&phydev->mdio.dev);
++	if (ret)
++		return ret;
++
++	dev_info(eth->dev, "%s: PHY attached (%s)\n", ndev->name,
++		 phydev->drv ? phydev->drv->name : "unbound");
++	return 0;
++}
++
++static int zx279133_companion_lan_open(struct net_device *ndev)
++{
++	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
++	int ret;
++
++	if (!netif_running(eth->ndev)) {
++		ret = dev_open(eth->ndev, NULL);
++		if (ret)
++			return ret;
++	}
++
++	if (!ndev->phydev) {
++		ret = zx279133_companion_lan_bind_phy(ndev);
++		if (ret)
++			return ret;
++	}
++
++	phy_start(ndev->phydev);
++	phy_start_aneg(ndev->phydev);
++	return 0;
++}
++
++static int zx279133_companion_lan_stop(struct net_device *ndev)
++{
++	if (ndev->phydev)
++		phy_stop(ndev->phydev);
++	netif_carrier_off(ndev);
++	return 0;
++}
++
++static int zx279133_companion_lan_get_link_ksettings(struct net_device *ndev,
++						     struct ethtool_link_ksettings *cmd)
++{
++	if (!ndev->phydev)
++		return -ENODEV;
++	return phy_ethtool_get_link_ksettings(ndev, cmd);
++}
++
++static int zx279133_companion_lan_set_link_ksettings(struct net_device *ndev,
++						     const struct ethtool_link_ksettings *cmd)
++{
++	if (!ndev->phydev)
++		return -ENODEV;
++	return phy_ethtool_set_link_ksettings(ndev, cmd);
++}
++
++static u32 zx279133_companion_lan_get_link(struct net_device *ndev)
++{
++	return ndev->phydev ? ndev->phydev->link : 0;
++}
++
++static const struct ethtool_ops zx279133_companion_lan_ethtool_ops = {
++	.get_link_ksettings = zx279133_companion_lan_get_link_ksettings,
++	.set_link_ksettings = zx279133_companion_lan_set_link_ksettings,
++	.get_link = zx279133_companion_lan_get_link,
++	.get_ts_info = ethtool_op_get_ts_info,
++};
++
++static int zx279133_companion_lan_setup_tc(struct net_device *ndev,
++					   enum tc_setup_type type,
++					   void *type_data)
++{
++	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
++
++	return zx279133_flow_offload_setup_tc(eth, ndev, type, type_data);
++}
++
++static const struct net_device_ops zx279133_companion_lan_ops = {
++	.ndo_open = zx279133_companion_lan_open,
++	.ndo_stop = zx279133_companion_lan_stop,
++	.ndo_start_xmit = zx279133_companion_lan_xmit,
++	.ndo_set_mac_address = eth_mac_addr,
++	.ndo_validate_addr = eth_validate_addr,
++	.ndo_get_stats64 = dev_get_tstats64,
++	.ndo_setup_tc = zx279133_companion_lan_setup_tc,
++};
++
++static void zx279133_companion_lan_unregister(void *data)
++{
++	struct zx279133_eth *eth = data;
++	struct net_device *ndev = rcu_access_pointer(eth->companion_lan_ndev);
++
++	if (!ndev)
++		return;
++	RCU_INIT_POINTER(eth->companion_lan_ndev, NULL);
++	synchronize_net();
++	unregister_netdev(ndev);
++	if (ndev->phydev)
++		phy_disconnect(ndev->phydev);
++}
++
++int zx279133_companion_lan_register(struct zx279133_eth *eth)
++{
++	struct device_node *lan_np;
++	const char *name = "lan1";
++	struct net_device *ndev;
++	int ret;
++
++	if (!eth->zx201_tagging)
++		return 0;
++
++	/* Register the companion netdev only when the board describes its
++	 * 2.5G port and PHY (zte,companion-lan).
++	 */
++	lan_np = of_parse_phandle(eth->dev->of_node, "zte,companion-lan", 0);
++	if (!lan_np)
++		return 0;
++	of_property_read_string(lan_np, "label", &name);
++	of_node_put(lan_np);
++
++	ndev = devm_alloc_etherdev_mqs(eth->dev, sizeof(eth),
++				       ZX279133_CPU_TX_QUEUES,
++				       ZX279133_CPU_RX_QUEUES);
++	if (!ndev)
++		return -ENOMEM;
++
++	*(struct zx279133_eth **)netdev_priv(ndev) = eth;
++	strscpy(ndev->name, name, sizeof(ndev->name));
++	SET_NETDEV_DEV(ndev, eth->dev);
++	ndev->netdev_ops = &zx279133_companion_lan_ops;
++	ndev->ethtool_ops = &zx279133_companion_lan_ethtool_ops;
++	ndev->mtu = ETH_DATA_LEN;
++	ndev->min_mtu = ETH_MIN_MTU;
++	ndev->max_mtu = ETH_DATA_LEN;
++	ndev->tstats = devm_netdev_alloc_pcpu_stats(eth->dev,
++						    struct pcpu_sw_netstats);
++	if (!ndev->tstats)
++		return -ENOMEM;
++	eth_hw_addr_set(ndev, eth->ndev->dev_addr);
++	ndev->hw_features |= eth->ndev->hw_features &
++			     (NETIF_F_HW_CSUM | NETIF_F_RXCSUM |
++			      NETIF_F_RXHASH);
++	ndev->hw_features |= NETIF_F_HW_TC;
++	ndev->features |= ndev->hw_features;
++	ndev->vlan_features |= eth->ndev->vlan_features &
++			       (NETIF_F_HW_CSUM | NETIF_F_RXCSUM);
++	netif_carrier_off(ndev);
++
++	ret = register_netdev(ndev);
++	if (ret)
++		return ret;
++	rcu_assign_pointer(eth->companion_lan_ndev, ndev);
++	dev_info(eth->dev,
++		 "%s: companion 2.5G port registered (UNI57, 2500BASE-X)\n",
++		 ndev->name);
++	return devm_add_action_or_reset(eth->dev,
++					zx279133_companion_lan_unregister, eth);
++}
++
+ const struct net_device_ops zx279133_netdev_ops = {
+ 	.ndo_open		= zx279133_open,
+ 	.ndo_stop		= zx279133_stop,
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -859,11 +859,14 @@
+ 							eth->l2br_slots[k].lan_untag_mask;
+ 				}
+ 
++				rcu_read_lock();
+ 				for (p = 0;
+ 				     p <= ARRAY_SIZE(eth->phys_ports);
+ 				     p++) {
++					struct net_device *c_lan =
++						rcu_dereference(eth->companion_lan_ndev);
+ 					struct net_device *pndev =
+-						(p == 0) ? eth->ndev :
++						(p == 0) ? (c_lan ?: eth->ndev) :
+ 						READ_ONCE(eth->phys_ports[p - 1].ndev);
+ 					u8 hwp = (p == 0) ?
+ 						eth->primary_hw_port :
+@@ -894,6 +897,7 @@
+ 					}
+ 					next->lan_port_mask |= BIT_ULL(hwp);
+ 				}
++				rcu_read_unlock();
+ 			} else if (!eth->multi_port_mode && !has_pon_slave &&
+ 				   !(svi_vid > 0 && !vf_bridge) &&
+ 				   (!vf_bridge || lan_vid > 0)) {
+@@ -2216,11 +2220,26 @@
+ 		return dev_err_probe(dev, ret,
+ 				     "failed to populate LAN child devices\n");
+ 
++	ret = zx279133_companion_lan_register(eth);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "failed to register companion LAN netdev\n");
++
+ 	ret = zx279133_miniolt_register(eth);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret,
+ 				     "failed to register companion mini-OLT netdev\n");
+ 
++	/* The companion LAN netdev carries the user traffic; the SoC XMAC0
++	 * conduit must stay up to keep the shared datapath rings alive.
++	 */
++	if (rcu_access_pointer(eth->companion_lan_ndev)) {
++		rtnl_lock();
++		if (dev_open(eth->ndev, NULL))
++			dev_warn(dev, "failed to bring up the LAN conduit\n");
++		rtnl_unlock();
++	}
++
+ 	ret = zx279133_usb_init(eth);
+ 	if (ret)
+ 		dev_warn(dev, "USB WAN offload init skipped: %d\n", ret);
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -1699,6 +1699,7 @@
+ 			}
+ 
+ 			bool zx201_sw_stripped = false;
++			bool companion_rcu_held = false;
+ 
+ 			if (source_port >= 49U && source_port <= 54U) {
+ 				dev_kfree_skb_any(skb);
+@@ -1761,7 +1762,43 @@
+ 					rcu_read_unlock();
+ 					goto release_desc;
+ 				}
+-				if (source_port == eth->primary_hw_port || zx201_rx) {
++				/* 57 = vendor UNI7 (2.5G RJ45), plus pre-D19 SPA traps on
++				 * primary_hw_port carrying 0x0703 VID 0. 58 is the 9132
++				 * peer-link port and must not be stolen here.
++				 */
++				if ((source_port == ZX279133_ZX201_UNI_PORT ||
++				     (eth->zx201_tagging &&
++				      source_port == eth->primary_hw_port &&
++				      skb->len >= VLAN_ETH_HLEN &&
++				      get_unaligned_be16(skb->data + 2 * ETH_ALEN) ==
++				      ZX279133_ZX201_TAG_TPID &&
++				      !(get_unaligned_be16(skb->data + 2 * ETH_ALEN + 2) &
++					VLAN_VID_MASK))) &&
++				    rcu_access_pointer(eth->companion_lan_ndev) &&
++				    !(skb->len >= VLAN_ETH_HLEN &&
++				      get_unaligned_be16(skb->data + 2 * ETH_ALEN) ==
++				      ZX279133_ZX201_OMCI_TPID)) {
++					struct net_device *cndev;
++
++					rcu_read_lock();
++					cndev = rcu_dereference(eth->companion_lan_ndev);
++					if (!cndev || !netif_running(cndev)) {
++						rcu_read_unlock();
++						dev_kfree_skb_any(skb);
++						goto release_desc;
++					}
++					if (skb->len >= VLAN_ETH_HLEN &&
++					    get_unaligned_be16(skb->data + 2 * ETH_ALEN) ==
++					    ZX279133_ZX201_TAG_TPID) {
++						memmove(skb->data + ZX279133_ZX201_TAG_LEN,
++							skb->data, 2 * ETH_ALEN);
++						skb_pull(skb, ZX279133_ZX201_TAG_LEN);
++						zx201_sw_stripped = true;
++					}
++					len = skb->len;
++					rx_ndev = cndev;
++					companion_rcu_held = true;
++				} else if (source_port == eth->primary_hw_port || zx201_rx) {
+ 					rx_ndev = eth->ndev;
+ 					if (zx201_rx && skb->len >= VLAN_ETH_HLEN &&
+ 					    get_unaligned_be16(skb->data + 2 * ETH_ALEN) ==
+@@ -1797,6 +1834,8 @@
+ 				if (!rx_ndev || !netif_running(rx_ndev)) {
+ 					if (rx_ndev)
+ 						zx279133_stats_rx_dropped(eth, rx_ndev);
++					if (companion_rcu_held)
++						rcu_read_unlock();
+ 					dev_kfree_skb_any(skb);
+ 					goto release_desc;
+ 				}
+@@ -1852,8 +1891,12 @@
+ 							       skb);
+ 			skb->protocol = eth_type_trans(skb, rx_ndev);
+ 			napi_gro_receive(napi, skb);
+-			if (source_port < ZX279133_WIFI_VPORT_BASE && rx_ndev->tstats)
++			if ((source_port < ZX279133_WIFI_VPORT_BASE ||
++			     companion_rcu_held) &&
++			    rx_ndev->tstats)
+ 				dev_sw_netstats_rx_add(rx_ndev, len);
++			if (companion_rcu_held)
++				rcu_read_unlock();
+ 		}
+ 		goto release_desc;
+ 
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -542,7 +542,8 @@
+ 		return -ENODEV;
+ 	for (depth = 0; cur && is_vlan_dev(cur) && depth < 4; depth++)
+ 		cur = vlan_dev_real_dev(cur);
+-	if (cur == eth->ndev) {
++	if (cur == eth->ndev ||
++	    cur == rcu_access_pointer(eth->companion_lan_ndev)) {
+ 		*hw_port = eth->primary_hw_port;
+ 		if (base_dev)
+ 			*base_dev = cur;
+@@ -612,7 +613,9 @@
+ 	} else if (is_vlan_dev(dev)) {
+ 		dev = vlan_dev_real_dev(dev);
+ 	}
+-	if (dev == eth->ndev || dev == eth->lan_ndev ||
++	if (dev == eth->ndev ||
++	    dev == rcu_access_pointer(eth->companion_lan_ndev) ||
++	    dev == eth->lan_ndev ||
+ 	    dev == READ_ONCE(eth->pon_ndev))
+ 		return true;
+ 	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++)
+@@ -781,7 +784,9 @@
+ 			*gemport = 0;
+ 			return ZX279133_FLOW_PORT_NONE;
+ 		}
+-		if (eth->zx201_tagging && base_dev == eth->ndev)
++		if (eth->zx201_tagging &&
++		    (base_dev == eth->ndev ||
++		     base_dev == rcu_access_pointer(eth->companion_lan_ndev)))
+ 			*gemport = ZX279133_ZX201_UNI_PORT;
+ 		/* All direct Ethernet WAN ports egress via SSCH (8 queues) */
+ 		if (role == ZX279133_FLOW_PORT_WAN && pon_tcont)
+@@ -2971,7 +2976,9 @@
+ 		   hw_port < ARRAY_SIZE(snap.lan_subif_idx) &&
+ 		   !snap.lan_subif_idx[hw_port] &&
+ 		   (snap.lan_port_mask & BIT(hw_port))) {
+-		*npu_port = (eth->zx201_tagging && base_dev == eth->ndev) ?
++		*npu_port = (eth->zx201_tagging &&
++			     (base_dev == eth->ndev ||
++			      base_dev == rcu_access_pointer(eth->companion_lan_ndev))) ?
+ 			    ZX279133_ZX201_UNI_PORT : hw_port;
+ 		*br_bit = (u8)BIT(match_k);
+ 		ok = true;
+@@ -2987,7 +2994,8 @@
+ 		    (snap.lan_tag_mask & BIT(hw_port)) &&
+ 		    snap.lan_subif_idx[hw_port] == port_ifindex) {
+ 			*npu_port = (eth->zx201_tagging &&
+-				     base_dev == eth->ndev) ?
++				     (base_dev == eth->ndev ||
++				      base_dev == rcu_access_pointer(eth->companion_lan_ndev))) ?
+ 				    ZX279133_ZX201_UNI_PORT : hw_port;
+ 			*br_bit = (u8)BIT(match_k);
+ 			ok = true;
+@@ -3648,10 +3656,14 @@
+ 			if (eth->ndev &&
+ 			    (wan_mask & BIT(eth->primary_hw_port)) &&
+ 			    ((pass == 0) == (eth->primary_hw_port == active_wan)) &&
+-			    req->active_count < ZTE_NPU_WAN_MAX_PORTS)
++			    req->active_count < ZTE_NPU_WAN_MAX_PORTS) {
++				rcu_read_lock();
++				ndev = rcu_dereference(eth->companion_lan_ndev);
+ 				strscpy(req->active_ifnames[req->active_count++],
+-					eth->ndev->name,
++					ndev ? ndev->name : eth->ndev->name,
+ 					sizeof(req->active_ifnames[0]));
++				rcu_read_unlock();
++			}
+ 			for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
+ 				ndev = eth->phys_ports[i].ndev;
+ 				if (ndev &&
+@@ -4178,8 +4190,13 @@
+ 		    !netif_is_bridge_port(ndev))
+ 			n += sysfs_emit_at(buf, n, "%s ", ndev->name);
+ 		rcu_read_unlock();
+-		if (eth->ndev && (wan_mask & BIT(eth->primary_hw_port)))
+-			n += sysfs_emit_at(buf, n, "%s ", eth->ndev->name);
++		if (eth->ndev && (wan_mask & BIT(eth->primary_hw_port))) {
++			rcu_read_lock();
++			ndev = rcu_dereference(eth->companion_lan_ndev);
++			n += sysfs_emit_at(buf, n, "%s ",
++					   ndev ? ndev->name : eth->ndev->name);
++			rcu_read_unlock();
++		}
+ 		for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
+ 			ndev = eth->phys_ports[i].ndev;
+ 			if (ndev && (wan_mask & BIT(eth->phys_ports[i].hw_port)))

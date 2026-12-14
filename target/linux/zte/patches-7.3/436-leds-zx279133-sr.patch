@@ -1,0 +1,379 @@
+From: cc201008 <297782506+cc201008@users.noreply.github.com>
+Subject: [PATCH] leds: add ZTE ZX279133 front-panel shift-register LED driver
+
+Add a GPIO-driven serial shift-register LED driver (compatible =
+"zte,zx279133-led-sr") for ZX279133 boards whose front-panel LEDs are
+shifted out LSB-first over DATA/CLK/LATCH (plus optional OE) active-low
+lines. Only DT-declared child LEDs are registered, keeping their fwnodes
+valid for trigger-sources (e.g. ledtrig-usbport).
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/Documentation/devicetree/bindings/leds/zte,zx279133-led-sr.yaml
++++ b/Documentation/devicetree/bindings/leds/zte,zx279133-led-sr.yaml
+@@ -0,0 +1,69 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/leds/zte,zx279133-led-sr.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: ZTE ZX279133 front-panel shift-register LEDs
++
++maintainers:
++  - cc201008 <297782506+cc201008@users.noreply.github.com>
++
++description: |
++  Boards with a full front panel on ZX279133 drive their LEDs through a
++  serial shift register instead of individual GPIOs.  The register is
++  clocked out LSB first and latched; the panel is wired active low.
++
++properties:
++  compatible:
++    const: zte,zx279133-led-sr
++
++  data-gpios:
++    description: GPIO connected to the shift register serial data input.
++    maxItems: 1
++
++  clock-gpios:
++    description: GPIO connected to the shift register clock.
++    maxItems: 1
++
++  latch-gpios:
++    description: GPIO connected to the shift register latch.
++    maxItems: 1
++
++  output-enable-gpios:
++    description: Optional GPIO connected to the shift register output enable.
++    maxItems: 1
++
++  num-leds:
++    description: Number of shift-register outputs.
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 1
++    maximum: 32
++
++  "#address-cells":
++    const: 1
++
++  "#size-cells":
++    const: 0
++
++patternProperties:
++  "^led@[0-9a-f]+$":
++    type: object
++    $ref: /schemas/leds/common.yaml#
++    properties:
++      reg:
++        description: Shift-register bit index.
++        maxItems: 1
++    required:
++      - reg
++
++required:
++  - compatible
++  - data-gpios
++  - clock-gpios
++  - latch-gpios
++  - num-leds
++  - "#address-cells"
++  - "#size-cells"
++
++additionalProperties: false
+--- a/drivers/leds/Kconfig
++++ b/drivers/leds/Kconfig
+@@ -1042,6 +1042,19 @@
+ 	  This option enables support for the Power Button LED of
+ 	  Acer Iconia Tab A500.
+ 
++config LEDS_ZX279133_SR
++	tristate "ZTE ZX279133 front-panel shift-register LEDs"
++	depends on LEDS_CLASS && GPIOLIB
++	help
++	  Some ZTE ZX279133 boards drive their front-panel LEDs through a
++	  serial shift register rather than individual GPIOs.  This driver
++	  shifts the LED bitmap out over DATA/CLK/LATCH (plus optional OE)
++	  GPIOs and exposes each DT-declared bit as a standard LED class
++	  device.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called leds-zx279133-sr.
++
+ source "drivers/leds/blink/Kconfig"
+ 
+ comment "Flash and Torch LED drivers"
+--- a/drivers/leds/Makefile
++++ b/drivers/leds/Makefile
+@@ -113,6 +113,8 @@
+ # LED Userspace Drivers
+ obj-$(CONFIG_LEDS_USER)			+= uleds.o
+ 
++obj-$(CONFIG_LEDS_ZX279133_SR)		+= leds-zx279133-sr.o
++
+ # Flash and Torch LED Drivers
+ obj-$(CONFIG_LEDS_CLASS_FLASH)		+= flash/
+ 
+--- a/drivers/leds/leds-zx279133-sr.c
++++ b/drivers/leds/leds-zx279133-sr.c
+@@ -0,0 +1,260 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ZTE ZX279133 front-panel LED shift register
++ *
++ * Drives a serial shift-register LED panel over DATA/CLK/LATCH (and optional
++ * output-enable) GPIOs. One refresh shifts all configured bits out LSB first
++ * and latches them. The panel is wired active low: a 0 bit sinks current and
++ * lights the LED, so the driver tracks "bit set = LED on" internally and
++ * inverts on the wire.
++ */
++
++#include <linux/bitops.h>
++#include <linux/gpio/consumer.h>
++#include <linux/kstrtox.h>
++#include <linux/leds.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/sysfs.h>
++
++#define ZXSR_MAX_LEDS	32
++
++struct zxsr;
++
++struct zxsr_led {
++	struct led_classdev cdev;
++	struct zxsr *parent;
++	unsigned int bit;
++	bool registered;
++};
++
++struct zxsr {
++	struct device *dev;
++	struct gpio_desc *data;
++	struct gpio_desc *clk;
++	struct gpio_desc *latch;
++	struct gpio_desc *oe;
++	spinlock_t lock;
++	unsigned int nleds;
++	u32 bits;		/* 1 = LED on */
++	struct zxsr_led leds[];
++};
++
++/* Called with p->lock held. */
++static void zxsr_shift(struct zxsr *p)
++{
++	unsigned int i;
++	u32 bits = p->bits;
++
++	/* Active low panel: a 0 bit lights the LED. */
++	if (p->oe)
++		gpiod_set_value(p->oe, 1);
++	gpiod_set_value(p->latch, 0);
++	for (i = 0; i < p->nleds; i++) {
++		gpiod_set_value(p->data, !(bits & BIT(i)));
++		gpiod_set_value(p->clk, 0);
++		gpiod_set_value(p->clk, 1);
++	}
++	gpiod_set_value(p->latch, 1);
++	if (p->oe)
++		gpiod_set_value(p->oe, 0);
++}
++
++static void zxsr_led_set(struct led_classdev *cdev, enum led_brightness value)
++{
++	struct zxsr_led *led = container_of(cdev, struct zxsr_led, cdev);
++	struct zxsr *p = led->parent;
++	unsigned long flags;
++
++	spin_lock_irqsave(&p->lock, flags);
++	if (value)
++		p->bits |= BIT(led->bit);
++	else
++		p->bits &= ~BIT(led->bit);
++	zxsr_shift(p);
++	spin_unlock_irqrestore(&p->lock, flags);
++}
++
++static ssize_t bits_show(struct device *dev, struct device_attribute *attr,
++			 char *buf)
++{
++	struct zxsr *p = dev_get_drvdata(dev);
++	unsigned long flags;
++	u32 bits;
++
++	spin_lock_irqsave(&p->lock, flags);
++	bits = p->bits;
++	spin_unlock_irqrestore(&p->lock, flags);
++
++	return sysfs_emit(buf, "0x%08x\n", bits);
++}
++
++static ssize_t bits_store(struct device *dev, struct device_attribute *attr,
++			  const char *buf, size_t count)
++{
++	struct zxsr *p = dev_get_drvdata(dev);
++	unsigned long flags;
++	unsigned int i;
++	u32 bits;
++	int ret;
++
++	ret = kstrtou32(buf, 0, &bits);
++	if (ret)
++		return ret;
++
++	spin_lock_irqsave(&p->lock, flags);
++	p->bits = bits & GENMASK(p->nleds - 1, 0);
++	zxsr_shift(p);
++	for (i = 0; i < p->nleds; i++) {
++		if (p->leds[i].registered)
++			p->leds[i].cdev.brightness = !!(p->bits & BIT(i));
++	}
++	spin_unlock_irqrestore(&p->lock, flags);
++
++	return count;
++}
++static DEVICE_ATTR_RW(bits);
++
++static struct attribute *zxsr_attrs[] = {
++	&dev_attr_bits.attr,
++	NULL,
++};
++
++static const struct attribute_group zxsr_attr_group = {
++	.attrs = zxsr_attrs,
++};
++
++static int zxsr_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *child;
++	struct zxsr *p;
++	u32 nleds = 16;
++	int ret;
++
++	of_property_read_u32(dev->of_node, "num-leds", &nleds);
++	if (!nleds || nleds > ZXSR_MAX_LEDS)
++		return -EINVAL;
++
++	p = devm_kzalloc(dev, struct_size(p, leds, nleds), GFP_KERNEL);
++	if (!p)
++		return -ENOMEM;
++
++	p->dev = dev;
++	p->nleds = nleds;
++	spin_lock_init(&p->lock);
++
++	p->data = devm_gpiod_get(dev, "data", GPIOD_OUT_HIGH);
++	if (IS_ERR(p->data))
++		return dev_err_probe(dev, PTR_ERR(p->data), "failed to get data gpio\n");
++
++	p->clk = devm_gpiod_get(dev, "clock", GPIOD_OUT_LOW);
++	if (IS_ERR(p->clk))
++		return dev_err_probe(dev, PTR_ERR(p->clk), "failed to get clock gpio\n");
++
++	p->latch = devm_gpiod_get(dev, "latch", GPIOD_OUT_LOW);
++	if (IS_ERR(p->latch))
++		return dev_err_probe(dev, PTR_ERR(p->latch), "failed to get latch gpio\n");
++
++	p->oe = devm_gpiod_get_optional(dev, "output-enable", GPIOD_OUT_HIGH);
++	if (IS_ERR(p->oe))
++		return dev_err_probe(dev, PTR_ERR(p->oe), "failed to get oe gpio\n");
++
++	platform_set_drvdata(pdev, p);
++
++	/* Collect default-state="on" bits before the first hardware latch. */
++	for_each_available_child_of_node(dev->of_node, child) {
++		const char *state;
++		u32 reg;
++
++		if (of_property_read_u32(child, "reg", &reg) || reg >= nleds)
++			continue;
++		if (!of_property_read_string(child, "default-state", &state) &&
++		    !strcmp(state, "on"))
++			p->bits |= BIT(reg);
++	}
++
++	spin_lock_irq(&p->lock);
++	zxsr_shift(p);
++	spin_unlock_irq(&p->lock);
++
++	/*
++	 * Register only DT-declared LED children while holding the node
++	 * reference so trigger-sources (e.g. ledtrig-usbport) resolve cleanly.
++	 */
++	for_each_available_child_of_node(dev->of_node, child) {
++		struct led_init_data init_data = {
++			.fwnode = of_fwnode_handle(child),
++		};
++		const char *label = NULL, *trigger = NULL;
++		struct zxsr_led *led;
++		u32 reg;
++
++		if (of_property_read_u32(child, "reg", &reg) || reg >= nleds)
++			continue;
++
++		led = &p->leds[reg];
++		if (led->registered) {
++			dev_warn(dev, "duplicate led reg %u ignored\n", reg);
++			continue;
++		}
++
++		led->parent = p;
++		led->bit = reg;
++		led->cdev.brightness_set = zxsr_led_set;
++		led->cdev.max_brightness = 1;
++		led->cdev.brightness = !!(p->bits & BIT(reg));
++
++		if (!of_property_read_string(child, "label", &label)) {
++			led->cdev.name = devm_kstrdup(dev, label, GFP_KERNEL);
++			if (!led->cdev.name) {
++				of_node_put(child);
++				return -ENOMEM;
++			}
++		}
++
++		if (!of_property_read_string(child, "linux,default-trigger", &trigger)) {
++			led->cdev.default_trigger = devm_kstrdup(dev, trigger, GFP_KERNEL);
++			if (!led->cdev.default_trigger) {
++				of_node_put(child);
++				return -ENOMEM;
++			}
++		}
++
++		ret = devm_led_classdev_register_ext(dev, &led->cdev, &init_data);
++		if (ret) {
++			of_node_put(child);
++			return dev_err_probe(dev, ret, "failed to register led %u\n", reg);
++		}
++		led->registered = true;
++	}
++
++	ret = devm_device_add_group(dev, &zxsr_attr_group);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to add sysfs group\n");
++
++	dev_info(dev, "ZX279133 panel LED shift register, %u bits\n", nleds);
++	return 0;
++}
++
++static const struct of_device_id zxsr_of_match[] = {
++	{ .compatible = "zte,zx279133-led-sr" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, zxsr_of_match);
++
++static struct platform_driver zxsr_driver = {
++	.probe = zxsr_probe,
++	.driver = {
++		.name = "leds-zx279133-sr",
++		.of_match_table = zxsr_of_match,
++	},
++};
++module_platform_driver(zxsr_driver);
++
++MODULE_DESCRIPTION("ZTE ZX279133 front-panel LED shift register");
++MODULE_LICENSE("GPL");

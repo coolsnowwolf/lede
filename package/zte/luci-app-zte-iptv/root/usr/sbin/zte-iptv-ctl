@@ -1,0 +1,1698 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# ZTE Dedicated IPTV v2 Orchestrator (luci-app-zte-iptv)
+# Coordinates:
+#   1. Channel & Bridge (ipoe_wan_only / ipoe_route / ipoe_bridge + reversible br-lan port binding)
+#   2. Pure-fw4 Multicast Proxy (zte-iptv-omcproxy)
+#   3. Dual-Engine Unicast Hub (zte-iptv-msd: msd_lite ring-buffer + FCC + RTSP)
+
+set -eu
+
+LOCK_FILE="/var/lock/zte-iptv.flock"
+STATE_DIR="/var/run/zte-iptv"
+OMC_STATUS_FILE="/var/run/zte-iptv-omcproxy/status.json"
+MSD_STATUS_FILE="/var/run/zte-iptv-msd/status.json"
+LOCK_HELD=0
+NL="
+"
+
+json_escape() {
+	printf '%s' "${1:-}" | tr -d '\000-\010\013\014\016-\037' | awk '
+		function esc_ch(s, ch, rep,    out, pos) {
+			out = ""
+			while ((pos = index(s, ch)) > 0) {
+				out = out substr(s, 1, pos - 1) rep
+				s = substr(s, pos + 1)
+			}
+			return out s
+		}
+		BEGIN {
+			ORS = ""
+			bs = sprintf("%c", 92)
+			dq = sprintf("%c", 34)
+			cr = sprintf("%c", 13)
+			tb = sprintf("%c", 9)
+		}
+		{
+			s = esc_ch($0, bs, bs bs)
+			s = esc_ch(s, dq, bs dq)
+			s = esc_ch(s, cr, "")
+			s = esc_ch(s, tb, bs "t")
+			if (NR > 1)
+				printf "%sn", bs
+			printf "%s", s
+		}
+	'
+}
+
+fail_json() {
+	local msg="$*"
+	logger -t zte-iptv -p daemon.err "${msg}" 2>/dev/null || true
+	printf '{"ok":false,"error":"%s"}\n' "$(json_escape "${msg}")"
+	exit 1
+}
+
+acquire_lock() {
+	local tries=20
+	mkdir -p "${LOCK_FILE%/*}"
+	exec 9>"${LOCK_FILE}"
+	while [ "${tries}" -gt 0 ]; do
+		if flock -n 9 2>/dev/null; then
+			LOCK_HELD=1
+			return 0
+		fi
+		tries=$((tries - 1))
+		sleep 1
+	done
+	exec 9>&- 2>/dev/null || true
+	fail_json "另一个 zte-iptv-ctl 任务正在执行，请稍后重试"
+}
+
+release_lock() {
+	if [ "${LOCK_HELD}" -eq 1 ]; then
+		flock -u 9 2>/dev/null || true
+		exec 9>&- 2>/dev/null || true
+		LOCK_HELD=0
+	fi
+}
+trap release_lock EXIT INT TERM
+
+add_unique_word() {
+	local list="$1" word="$2"
+	[ -n "${word}" ] || { printf '%s' "${list}"; return 0; }
+	case " ${list} " in
+		*" ${word} "*) printf '%s' "${list}" ;;
+		*) printf '%s' "${list:+${list} }${word}" ;;
+	esac
+}
+
+count_words() {
+	local cnt=0 w
+	for w in ${1:-}; do
+		cnt=$((cnt + 1))
+	done
+	printf '%d' "${cnt}"
+}
+
+order_lan_ports() {
+	local raw="${1:-}" out="" idx p
+	for idx in 1 2 3 4 5 6 7 8; do
+		case " ${raw} " in
+			*" lan${idx} "*) out="$(add_unique_word "${out}" "lan${idx}")" ;;
+		esac
+	done
+	for p in ${raw}; do
+		out="$(add_unique_word "${out}" "${p}")"
+	done
+	printf '%s' "${out}"
+}
+
+is_candidate_lan_port() {
+	local p="${1:-}"
+	[ -n "${p}" ] || return 1
+	case "${p}" in
+		lo|br-*|pon|pon.*|*.*|wlan*|phy*|ap*|ra*|rai*|usb*|wwan*|tun*|tap*|wg*|veth*|sit*|gre*|ip6*|xfrm*|ifb*)
+			return 1
+			;;
+	esac
+	return 0
+}
+
+# Detect DSA switch internal S-VLAN transport VIDs (59..62) via driver/DT (zero board-name hardcoding)
+detect_dsa_reserved_vids() {
+	local d
+	if [ -n "${ZTE_IPTV_RESERVED_VIDS:-}" ]; then
+		printf '%s' "${ZTE_IPTV_RESERVED_VIDS}"
+		return 0
+	fi
+	for d in /sys/bus/mdio_bus/drivers/rtl8372n/*:*; do
+		if [ -e "${d}" ]; then
+			printf '59 60 61 62'
+			return 0
+		fi
+	done
+	if [ -d /proc/device-tree ] && \
+	   grep -qs 'zte,zx279133-rtl8372n' /proc/device-tree/*/compatible /proc/device-tree/*/*/compatible /proc/device-tree/*/*/*/compatible 2>/dev/null; then
+		printf '59 60 61 62'
+		return 0
+	fi
+	return 0
+}
+
+# Locate anonymous or named network.@device[*] section for br-lan (zero hardcoding)
+find_br_lan_section() {
+	local target_br sec
+	target_br="$(uci -q get network.lan.device 2>/dev/null || true)"
+	[ -n "${target_br}" ] || target_br="br-lan"
+
+	sec="$(uci -q show network 2>/dev/null | awk -F'[.=]' -v target="${target_br}" '
+		$3 == "device" && NF == 3 { cur = $2 }
+		$3 == "name" {
+			val = $0
+			sub(/^[^=]*=/, "", val)
+			gsub(/^'\''|'\''$/, "", val)
+			gsub(/^"|"$/, "", val)
+			if (cur != "" && val == target) {
+				print cur
+				exit
+			}
+		}
+	')"
+	if [ -n "${sec}" ]; then
+		printf '%s' "${sec}"
+		return 0
+	fi
+	return 1
+}
+
+get_section_ports_raw() {
+	local sec="${1:-}" raw=""
+	[ -n "${sec}" ] || return 0
+	raw="$(uci -q get "network.${sec}.ports" 2>/dev/null || true)"
+	if [ -z "${raw}" ]; then
+		raw="$(uci -q get "network.${sec}.ifname" 2>/dev/null || true)"
+	fi
+	printf '%s' "${raw}"
+}
+
+get_section_ports() {
+	local sec="${1:-}" raw="" tok out=""
+	raw="$(get_section_ports_raw "${sec}")"
+	for tok in ${raw}; do
+		out="$(add_unique_word "${out}" "${tok%%:*}")"
+	done
+	printf '%s' "${out}"
+}
+
+get_tracked_pulled_ports() {
+	local out="" raw tok
+	raw="$(uci -q get zte_iptv.main._pulled_ports 2>/dev/null || true)"
+	for tok in ${raw}; do
+		tok="${tok%%:*}"
+		if is_candidate_lan_port "${tok}"; then
+			out="$(add_unique_word "${out}" "${tok}")"
+		fi
+	done
+	# Crash-recovery: also check any physical LAN ports currently sitting in network.zte_iptv_br
+	raw="$(uci -q get network.zte_iptv_br.ports 2>/dev/null || true)"
+	for tok in ${raw}; do
+		tok="${tok%%:*}"
+		if is_candidate_lan_port "${tok}"; then
+			out="$(add_unique_word "${out}" "${tok}")"
+		fi
+	done
+	order_lan_ports "${out}"
+}
+
+get_full_lan_pool() {
+	local br_sec="${1:-}" cur_ports pulled out="" tok base
+	cur_ports="$(get_section_ports "${br_sec}")"
+	pulled="$(get_tracked_pulled_ports)"
+	for tok in ${cur_ports} ${pulled}; do
+		base="${tok%%:*}"
+		if is_candidate_lan_port "${base}"; then
+			out="$(add_unique_word "${out}" "${base}")"
+		fi
+	done
+	order_lan_ports "${out}"
+}
+
+merge_port_specs() {
+	local cur_raw="$1" saved_specs="$2" out="" tok base existing
+	for tok in ${cur_raw} ${saved_specs}; do
+		base="${tok%%:*}"
+		is_candidate_lan_port "${base}" || continue
+		existing=""
+		for e in ${out}; do
+			if [ "${e%%:*}" = "${base}" ]; then
+				existing="${e}"
+				break
+			fi
+		done
+		if [ -z "${existing}" ]; then
+			out="$(add_unique_word "${out}" "${tok}")"
+		fi
+	done
+	printf '%s' "${out}"
+}
+
+find_pon_netdev() {
+	local p dev=""
+	for p in /sys/bus/platform/drivers/zx279133-pon/*/net/*; do
+		[ -d "${p}" ] || continue
+		dev="${p##*/}"
+		[ -n "${dev}" ] && { printf '%s' "${dev}"; return 0; }
+	done
+	dev="$(uci -q get pon.main.device 2>/dev/null || true)"
+	if [ -n "${dev}" ] && [ -d "/sys/class/net/${dev}" ]; then
+		printf '%s' "${dev}"
+		return 0
+	fi
+	if [ -d /sys/class/net/pon ]; then
+		printf 'pon'
+		return 0
+	fi
+	return 1
+}
+
+discover_wan_candidates() {
+	local list="" pon_dev="" wan_u="" p
+	pon_dev="$(find_pon_netdev 2>/dev/null || true)"
+	[ -n "${pon_dev}" ] && list="$(add_unique_word "${list}" "${pon_dev}")"
+
+	wan_u="$(uci -q get network.wan.device 2>/dev/null || uci -q get network.wan.ifname 2>/dev/null || true)"
+	if [ -n "${wan_u}" ]; then
+		wan_u="${wan_u%%.*}"
+		case "${wan_u}" in
+			br-*|@*|"") ;;
+			*) list="$(add_unique_word "${list}" "${wan_u}")" ;;
+		esac
+	fi
+
+	for p in pon wan eth0 eth1; do
+		[ -d "/sys/class/net/${p}" ] && list="$(add_unique_word "${list}" "${p}")"
+	done
+	printf '%s' "${list}"
+}
+
+resolve_wan_dev() {
+	local cfg_dev pon_dev wan_u
+	cfg_dev="$(uci -q get zte_iptv.main.wan_dev 2>/dev/null || true)"
+	if [ -n "${cfg_dev}" ] && [ "${cfg_dev}" != "auto" ]; then
+		cfg_dev="${cfg_dev%%.*}"
+		printf '%s' "${cfg_dev}"
+		return 0
+	fi
+	pon_dev="$(find_pon_netdev 2>/dev/null || true)"
+	if [ -n "${pon_dev}" ]; then
+		printf '%s' "${pon_dev}"
+		return 0
+	fi
+	wan_u="$(uci -q get network.wan.device 2>/dev/null || uci -q get network.wan.ifname 2>/dev/null || true)"
+	if [ -n "${wan_u}" ]; then
+		wan_u="${wan_u%%.*}"
+		case "${wan_u}" in
+			br-*|@*|"") ;;
+			*) printf '%s' "${wan_u}"; return 0 ;;
+		esac
+	fi
+	printf 'pon'
+}
+
+ascii_to_hex() {
+	printf '%s' "${1:-}" | hexdump -ve '1/1 "%02x"'
+}
+
+normalize_hex_str() {
+	local raw="${1:-}" cleaned
+	cleaned="$(printf '%s' "${raw}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+		-e 's/^0[xX]3[cCdD]://' -e 's/^3[cCdD]://' -e 's/^60://' -e 's/^61://' -e 's/^0[xX]//' \
+		| tr 'A-F' 'a-f' | tr -d ': -')"
+	case "${cleaned}" in
+		''|*[!0-9a-f]*) return 1 ;;
+	esac
+	if [ $(( ${#cleaned} % 2 )) -ne 0 ]; then
+		return 1
+	fi
+	printf '%s' "${cleaned}"
+	return 0
+}
+
+md5_hex_of() {
+	printf '%s' "${1:-}" | md5sum | awk '{ print tolower($1) }'
+}
+
+get_iface_mac_upper() {
+	local dev="${1:-}" mac=""
+	if [ -n "${dev}" ] && [ -r "/sys/class/net/${dev}/address" ]; then
+		mac="$(tr 'a-f' 'A-F' < "/sys/class/net/${dev}/address" 2>/dev/null | tr -d '\r\n' || true)"
+	fi
+	printf '%s' "${mac}"
+}
+
+render_opt60_template() {
+	TPL_V="$1" VENDOR_V="$2" USER_V="$3" PASS_V="$4" \
+	MD5P_V="$5" MD5UP_V="$6" MD5COL_V="$7" MAC_V="$8" MACRAW_V="$9" TS_V="${10}" \
+	awk '
+		function srep(s, pat, val,    out, pos, plen) {
+			out = ""
+			plen = length(pat)
+			while ((pos = index(s, pat)) > 0) {
+				out = out substr(s, 1, pos - 1) val
+				s = substr(s, pos + plen)
+			}
+			return out s
+		}
+		BEGIN {
+			t = ENVIRON["TPL_V"]
+			t = srep(t, "{vendor}", ENVIRON["VENDOR_V"])
+			t = srep(t, "{user}", ENVIRON["USER_V"])
+			t = srep(t, "{pass}", ENVIRON["PASS_V"])
+			t = srep(t, "{md5_pass}", ENVIRON["MD5P_V"])
+			t = srep(t, "{md5_user_pass}", ENVIRON["MD5UP_V"])
+			t = srep(t, "{md5_colon}", ENVIRON["MD5COL_V"])
+			t = srep(t, "{md5}", ENVIRON["MD5UP_V"])
+			t = srep(t, "{mac}", ENVIRON["MAC_V"])
+			t = srep(t, "{mac_raw}", ENVIRON["MACRAW_V"])
+			t = srep(t, "{ts}", ENVIRON["TS_V"])
+			printf "%s", t
+		}
+	'
+}
+
+build_option60_payload_hex() {
+	local auth_type vendorid opt60_hex auth_algo auth_user auth_pass auth_vendor auth_tpl
+	local mac_cfg wan_dev eff_mac mac_raw ts md5_p md5_up md5_colon rendered
+	local v_hex u_hex p_hex u_len p_len
+
+	auth_type="$(uci -q get zte_iptv.main.auth_type 2>/dev/null || echo none)"
+	case "${auth_type}" in
+		none|static_unauth|'')
+			return 0
+			;;
+		ascii)
+			vendorid="$(uci -q get zte_iptv.main.vendorid 2>/dev/null || true)"
+			[ -n "${vendorid}" ] && ascii_to_hex "${vendorid}"
+			return 0
+			;;
+		hex)
+			opt60_hex="$(uci -q get zte_iptv.main.opt60_hex 2>/dev/null || true)"
+			if [ -n "${opt60_hex}" ]; then
+				normalize_hex_str "${opt60_hex}" || return 1
+			fi
+			return 0
+			;;
+		auth)
+			auth_algo="$(uci -q get zte_iptv.main.auth_algo 2>/dev/null || echo plain)"
+			auth_user="$(uci -q get zte_iptv.main.auth_user 2>/dev/null || true)"
+			auth_pass="$(uci -q get zte_iptv.main.auth_pass 2>/dev/null || true)"
+			auth_vendor="$(uci -q get zte_iptv.main.auth_vendor 2>/dev/null || echo CTCIPTV)"
+			auth_tpl="$(uci -q get zte_iptv.main.auth_template 2>/dev/null || echo '{vendor}|{user}|{pass}')"
+			mac_cfg="$(uci -q get zte_iptv.main.macaddr 2>/dev/null || true)"
+			wan_dev="$(resolve_wan_dev)"
+			if [ -n "${mac_cfg}" ]; then
+				eff_mac="$(printf '%s' "${mac_cfg}" | tr 'a-f' 'A-F')"
+			else
+				eff_mac="$(get_iface_mac_upper "${wan_dev}")"
+			fi
+			mac_raw="$(printf '%s' "${eff_mac}" | tr 'A-F' 'a-f' | tr -d ':-')"
+			ts="$(date +%s 2>/dev/null || echo 0)"
+			md5_p="$(md5_hex_of "${auth_pass}")"
+			md5_up="$(md5_hex_of "${auth_user}${auth_pass}")"
+			md5_colon="$(md5_hex_of "${auth_user}:${auth_pass}")"
+
+			case "${auth_algo}" in
+				tlv_md5)
+					v_hex=""
+					[ -n "${auth_vendor}" ] && v_hex="$(ascii_to_hex "${auth_vendor}")"
+					u_hex="$(ascii_to_hex "${auth_user}")"
+					u_len=$(( ${#u_hex} / 2 ))
+					[ "${u_len}" -le 255 ] || u_len=255
+					printf '%s01%02x%s0210%s' "${v_hex}" "${u_len}" "${u_hex}" "${md5_up}"
+					return 0
+					;;
+				tlv_plain)
+					v_hex=""
+					[ -n "${auth_vendor}" ] && v_hex="$(ascii_to_hex "${auth_vendor}")"
+					u_hex="$(ascii_to_hex "${auth_user}")"
+					p_hex="$(ascii_to_hex "${auth_pass}")"
+					u_len=$(( ${#u_hex} / 2 ))
+					p_len=$(( ${#p_hex} / 2 ))
+					[ "${u_len}" -le 255 ] || u_len=255
+					[ "${p_len}" -le 255 ] || p_len=255
+					printf '%s01%02x%s02%02x%s' "${v_hex}" "${u_len}" "${u_hex}" "${p_len}" "${p_hex}"
+					return 0
+					;;
+				md5_pass)
+					case "${auth_tpl}" in
+						*"{md5"*|*"{pass}"*) ;;
+						*) auth_tpl='{vendor}|{user}|{md5_pass}' ;;
+					esac
+					rendered="$(render_opt60_template "${auth_tpl}" "${auth_vendor}" "${auth_user}" "${md5_p}" \
+						"${md5_p}" "${md5_p}" "${md5_colon}" "${eff_mac}" "${mac_raw}" "${ts}")"
+					ascii_to_hex "${rendered}"
+					return 0
+					;;
+				md5_user_pass)
+					case "${auth_tpl}" in
+						*"{md5"*|*"{pass}"*) ;;
+						*) auth_tpl='{vendor}|{user}|{md5_user_pass}' ;;
+					esac
+					rendered="$(render_opt60_template "${auth_tpl}" "${auth_vendor}" "${auth_user}" "${md5_up}" \
+						"${md5_p}" "${md5_up}" "${md5_colon}" "${eff_mac}" "${mac_raw}" "${ts}")"
+					ascii_to_hex "${rendered}"
+					return 0
+					;;
+				plain|*)
+					[ -n "${auth_tpl}" ] || auth_tpl='{vendor}|{user}|{pass}'
+					rendered="$(render_opt60_template "${auth_tpl}" "${auth_vendor}" "${auth_user}" "${auth_pass}" \
+						"${md5_p}" "${md5_up}" "${md5_colon}" "${eff_mac}" "${mac_raw}" "${ts}")"
+					ascii_to_hex "${rendered}"
+					return 0
+					;;
+			esac
+			;;
+	esac
+	return 0
+}
+
+get_active_opt60_hex() {
+	local auth_type vid sopt raw_sopts
+	auth_type="$(uci -q get zte_iptv.main.auth_type 2>/dev/null || echo none)"
+	if [ "${auth_type}" = "ascii" ]; then
+		vid="$(uci -q get network.zte_iptv_wan.vendorid 2>/dev/null || true)"
+		[ -n "${vid}" ] && ascii_to_hex "${vid}"
+		return 0
+	fi
+	raw_sopts="$(uci -q -d "${NL}" get network.zte_iptv_wan.sendopts 2>/dev/null || true)"
+	if [ -n "${raw_sopts}" ]; then
+		printf '%s\n' "${raw_sopts}" | while IFS= read -r sopt; do
+			case "${sopt}" in
+				0x3c:*|0x3C:*|3c:*|3C:*|60:*)
+					normalize_hex_str "${sopt}" 2>/dev/null && break || true
+					;;
+			esac
+		done
+	fi
+}
+
+refresh_dynamic_opt60_if_needed() {
+	local auth_type auth_tpl opt60_payload raw_sendopts sopt
+	auth_type="$(uci -q get zte_iptv.main.auth_type 2>/dev/null || echo none)"
+	[ "${auth_type}" = "auth" ] || return 0
+	auth_tpl="$(uci -q get zte_iptv.main.auth_template 2>/dev/null || true)"
+	case "${auth_tpl}" in
+		*"{ts}"*) ;;
+		*) return 0 ;;
+	esac
+	uci -q get network.zte_iptv_wan >/dev/null 2>&1 || return 0
+	opt60_payload="$(build_option60_payload_hex || true)"
+	[ -n "${opt60_payload}" ] || return 0
+
+	uci -q delete network.zte_iptv_wan.sendopts 2>/dev/null || true
+	uci add_list "network.zte_iptv_wan.sendopts=0x3c:${opt60_payload}"
+	raw_sendopts="$(uci -q -d "${NL}" get zte_iptv.main.sendopts 2>/dev/null || true)"
+	if [ -n "${raw_sendopts}" ]; then
+		printf '%s\n' "${raw_sendopts}" | while IFS= read -r sopt; do
+			[ -n "${sopt}" ] && uci add_list "network.zte_iptv_wan.sendopts=${sopt}"
+		done
+	fi
+	uci -q commit network 2>/dev/null || true
+	ubus call network reload >/dev/null 2>&1 9>&- || /etc/init.d/network reload >/dev/null 2>&1 9>&- || true
+}
+
+delete_prefixed_sections() {
+	local pkg="$1" secs sec
+	[ -f "/etc/config/${pkg}" ] || return 0
+	secs="$(uci -q show "${pkg}" 2>/dev/null | awk -F'[.=]' '$2 ~ /^zte_iptv/ && NF == 3 { print $2 }' || true)"
+	for sec in ${secs}; do
+		uci -q delete "${pkg}.${sec}" 2>/dev/null || true
+	done
+}
+
+cleanup_runtime_routes() {
+	local tbl="${1:-108}"
+	case "${tbl}" in
+		''|*[!0-9]*) tbl=108 ;;
+	esac
+	if [ -f "${STATE_DIR}/main_opt121.routes" ]; then
+		while IFS=' ' read -r dst gw dev; do
+			[ -n "${dst}" ] || continue
+			if [ -n "${gw}" ] && [ "${gw}" != "0.0.0.0" ]; then
+				ip -4 route del "${dst}" via "${gw}" dev "${dev}" metric 208 2>/dev/null || true
+			elif [ -n "${dev}" ]; then
+				ip -4 route del "${dst}" dev "${dev}" metric 208 2>/dev/null || true
+			fi
+		done < "${STATE_DIR}/main_opt121.routes"
+	fi
+	ip -4 route flush table "${tbl}" 2>/dev/null || true
+	rm -rf "${STATE_DIR}" 2>/dev/null || true
+}
+
+seed_runtime_table_guard() {
+	local tbl="$1" mode="$2" lan_cidr="${3:-}" lan_ip="${4:-}" wan_subif="${5:-}" auth_type="${6:-}"
+	local st_ip st_mask st_gw
+	case "${tbl}" in ''|*[!0-9]*) tbl=108 ;; esac
+
+	# Leak-proof guard: block unmatched table lookups from falling through to main / Mihomo TUN
+	ip -4 route replace unreachable default metric 65535 table "${tbl}" 2>/dev/null || true
+
+	if [ "${mode}" = "ipoe_route" ] && [ -n "${lan_cidr}" ] && [ -n "${lan_ip}" ] && [ -d /sys/class/net/br-iptv ]; then
+		ip -4 route replace "${lan_cidr}" dev br-iptv scope link src "${lan_ip}" table "${tbl}" 2>/dev/null || true
+	fi
+
+	if [ "${mode}" != "ipoe_bridge" ] && [ "${auth_type}" = "static_unauth" ] && [ -n "${wan_subif}" ] && [ -d "/sys/class/net/${wan_subif}" ]; then
+		st_ip="$(uci -q get zte_iptv.main.static_ipaddr 2>/dev/null || echo 10.254.253.2)"
+		st_mask="$(uci -q get zte_iptv.main.static_netmask 2>/dev/null || echo 255.255.255.252)"
+		st_gw="$(uci -q get zte_iptv.main.static_gateway 2>/dev/null || true)"
+		NETWORK=""
+		PREFIX=""
+		eval "$(ipcalc.sh "${st_ip}" "${st_mask}" 2>/dev/null || true)"
+		if [ -n "${NETWORK:-}" ] && [ -n "${PREFIX:-}" ]; then
+			ip -4 route replace "${NETWORK}/${PREFIX}" dev "${wan_subif}" scope link src "${st_ip}" table "${tbl}" 2>/dev/null || true
+		fi
+		if [ -n "${st_gw}" ]; then
+			ip -4 route replace "${st_gw}/32" dev "${wan_subif}" scope link src "${st_ip}" table "${tbl}" 2>/dev/null || true
+			ip -4 route replace default via "${st_gw}" dev "${wan_subif}" src "${st_ip}" table "${tbl}" 2>/dev/null || true
+		fi
+	fi
+}
+
+set_bridge_ports() {
+	local sec="$1" ports_list="$2" spec_pool="${3:-}" cur_raw tok base matched new_list=""
+	cur_raw="$(get_section_ports_raw "${sec}")"
+
+	for base in ${ports_list}; do
+		matched=""
+		for tok in ${cur_raw} ${spec_pool}; do
+			if [ "${tok%%:*}" = "${base}" ]; then
+				matched="${tok}"
+				break
+			fi
+		done
+		[ -n "${matched}" ] || matched="${base}"
+		new_list="$(add_unique_word "${new_list}" "${matched}")"
+	done
+
+	uci -q delete "network.${sec}.ports" 2>/dev/null || true
+	uci -q delete "network.${sec}.ifname" 2>/dev/null || true
+	for tok in ${new_list}; do
+		uci -q add_list "network.${sec}.ports=${tok}"
+	done
+}
+
+configure_8021q_pcp() {
+	local sec="$1" prio="${2:-}" idx
+	case "${prio}" in
+		0|1|2|3|4|5|6|7)
+			for idx in 0 1 2 3 4 5 6 7; do
+				uci -q add_list "network.${sec}.egress_qos_mapping=${idx}:${prio}"
+			done
+			;;
+	esac
+}
+
+populate_ipoe_dhcp_options() {
+	local net_sec="$1" wan_dev="$2" macaddr="$3"
+	local auth_type vendorid opt60_payload hostname clientid clone_cid cid_hex eff_m reqopts strict_req raw_sendopts sopt
+
+	auth_type="$(uci -q get zte_iptv.main.auth_type 2>/dev/null || echo none)"
+	case "${auth_type}" in
+		ascii)
+			vendorid="$(uci -q get zte_iptv.main.vendorid 2>/dev/null || true)"
+			[ -n "${vendorid}" ] && uci set "network.${net_sec}.vendorid=${vendorid}"
+			;;
+		hex|auth)
+			opt60_payload="$(build_option60_payload_hex || true)"
+			[ -n "${opt60_payload}" ] && uci add_list "network.${net_sec}.sendopts=0x3c:${opt60_payload}"
+			;;
+	esac
+
+	hostname="$(uci -q get zte_iptv.main.hostname 2>/dev/null || true)"
+	[ -n "${hostname}" ] && uci set "network.${net_sec}.hostname=${hostname}"
+
+	clientid="$(uci -q get zte_iptv.main.clientid 2>/dev/null || true)"
+	clone_cid="$(uci -q get zte_iptv.main.clientid_clone_mac 2>/dev/null || echo 0)"
+	if [ -n "${clientid}" ]; then
+		cid_hex="$(normalize_hex_str "${clientid}" 2>/dev/null || true)"
+		[ -n "${cid_hex}" ] || cid_hex="$(ascii_to_hex "${clientid}")"
+		[ -n "${cid_hex}" ] && uci set "network.${net_sec}.clientid=${cid_hex}"
+	elif [ "${clone_cid}" = "1" ]; then
+		eff_m="${macaddr}"
+		[ -n "${eff_m}" ] || eff_m="$(get_iface_mac_upper "${wan_dev}")"
+		if [ -n "${eff_m}" ]; then
+			cid_hex="01$(printf '%s' "${eff_m}" | tr 'A-F' 'a-f' | tr -d ':-')"
+			[ "${#cid_hex}" -eq 14 ] && uci set "network.${net_sec}.clientid=${cid_hex}"
+		fi
+	fi
+
+	reqopts="$(uci -q get zte_iptv.main.reqopts 2>/dev/null || true)"
+	strict_req="$(uci -q get zte_iptv.main.strict_reqopts 2>/dev/null || echo 0)"
+	if [ -n "${reqopts}" ]; then
+		reqopts="$(printf '%s' "${reqopts}" | tr ',' ' ' | awk '{for(i=1;i<=NF;i++){if($i~/^[0-9]+$/)printf "%s%s",(c++?" ":""),$i}}')"
+		[ -n "${reqopts}" ] && uci set "network.${net_sec}.reqopts=${reqopts}"
+	fi
+	[ "${strict_req}" = "1" ] && uci set "network.${net_sec}.defaultreqopts=0"
+
+	raw_sendopts="$(uci -q -d "${NL}" get zte_iptv.main.sendopts 2>/dev/null || true)"
+	if [ -n "${raw_sendopts}" ]; then
+		printf '%s\n' "${raw_sendopts}" | while IFS= read -r sopt; do
+			[ -n "${sopt}" ] && uci add_list "network.${net_sec}.sendopts=${sopt}"
+		done
+	fi
+}
+
+configure_iptv_wan_firewall() {
+	local mcast_subif="${1:-}" sync_main="${2:-0}"
+	uci set firewall.zte_iptv_wan='zone'
+	uci set firewall.zte_iptv_wan.name='zte_iptv_wan'
+	uci set firewall.zte_iptv_wan.input='REJECT'
+	uci set firewall.zte_iptv_wan.output='ACCEPT'
+	uci set firewall.zte_iptv_wan.forward='REJECT'
+	uci set firewall.zte_iptv_wan.masq='1'
+	uci set firewall.zte_iptv_wan.mtu_fix='1'
+	uci add_list firewall.zte_iptv_wan.network='zte_iptv_wan'
+	[ -n "${mcast_subif}" ] && uci add_list firewall.zte_iptv_wan.network='zte_iptv_mcast'
+
+	uci set firewall.zte_iptv_igmp='rule'
+	uci set firewall.zte_iptv_igmp.name='ZTE-IPTV-Allow-IGMP'
+	uci set firewall.zte_iptv_igmp.src='zte_iptv_wan'
+	uci set firewall.zte_iptv_igmp.proto='igmp'
+	uci set firewall.zte_iptv_igmp.family='ipv4'
+	uci set firewall.zte_iptv_igmp.target='ACCEPT'
+
+	uci set firewall.zte_iptv_mcast_in='rule'
+	uci set firewall.zte_iptv_mcast_in.name='ZTE-IPTV-Allow-Mcast-Local'
+	uci set firewall.zte_iptv_mcast_in.src='zte_iptv_wan'
+	uci set firewall.zte_iptv_mcast_in.proto='udp'
+	uci set firewall.zte_iptv_mcast_in.dest_ip='224.0.0.0/4'
+	uci set firewall.zte_iptv_mcast_in.family='ipv4'
+	uci set firewall.zte_iptv_mcast_in.target='ACCEPT'
+
+	if [ "${sync_main}" = "1" ]; then
+		uci set firewall.zte_iptv_fwd_lan='forwarding'
+		uci set firewall.zte_iptv_fwd_lan.src='lan'
+		uci set firewall.zte_iptv_fwd_lan.dest='zte_iptv_wan'
+	fi
+}
+
+reload_companion_daemons() {
+	if [ "$(uci -q get zte_omcproxy.main.enabled 2>/dev/null || echo 0)" = "1" ] && [ -x /etc/init.d/zte-iptv-omcproxy ]; then
+		/etc/init.d/zte-iptv-omcproxy enable >/dev/null 2>&1 9>&- || true
+		/etc/init.d/zte-iptv-omcproxy restart >/dev/null 2>&1 9>&- || true
+	fi
+	if [ "$(uci -q get zte_msd.main.enabled 2>/dev/null || echo 0)" = "1" ] && [ -x /etc/init.d/zte-iptv-msd ]; then
+		/etc/init.d/zte-iptv-msd enable >/dev/null 2>&1 9>&- || true
+		/etc/init.d/zte-iptv-msd restart >/dev/null 2>&1 9>&- || true
+	fi
+}
+
+reload_system_services() {
+	local boot_mode="${1:-0}"
+	if [ "${boot_mode}" = "1" ]; then
+		ubus call network reload >/dev/null 2>&1 9>&- || /etc/init.d/network reload >/dev/null 2>&1 9>&- || true
+	else
+		/etc/init.d/network reload >/dev/null 2>&1 9>&- || ubus call network reload >/dev/null 2>&1 9>&- || true
+	fi
+	[ -x /etc/init.d/firewall ] && /etc/init.d/firewall reload >/dev/null 2>&1 9>&- || true
+	[ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1 9>&- || true
+	reload_companion_daemons
+}
+
+teardown_and_restore() {
+	local br_sec full_pool saved_specs old_tbl restored="" need_restore=0 ports_restored=0 net_ok=0
+	br_sec="$(find_br_lan_section || true)"
+	restored="$(get_tracked_pulled_ports)"
+	saved_specs="$(uci -q get zte_iptv.main._pulled_port_specs 2>/dev/null || true)"
+	old_tbl="$(uci -q get zte_iptv.main.ip4table 2>/dev/null || echo 108)"
+	[ -n "${restored}" ] && need_restore=1
+
+	if [ -n "${br_sec}" ]; then
+		full_pool="$(get_full_lan_pool "${br_sec}")"
+		if [ -n "${full_pool}" ]; then
+			if set_bridge_ports "${br_sec}" "${full_pool}" "${saved_specs}"; then
+				ports_restored=1
+			fi
+		fi
+	fi
+
+	delete_prefixed_sections network
+	delete_prefixed_sections dhcp
+	delete_prefixed_sections firewall
+
+	if uci -q commit network 2>/dev/null; then
+		net_ok=1
+	fi
+	uci -q commit dhcp 2>/dev/null || true
+	uci -q commit firewall 2>/dev/null || true
+
+	if [ "${need_restore}" -eq 0 ] || { [ "${ports_restored}" -eq 1 ] && [ "${net_ok}" -eq 1 ]; }; then
+		uci -q delete zte_iptv.main._pulled_ports 2>/dev/null || true
+		uci -q delete zte_iptv.main._pulled_port_specs 2>/dev/null || true
+	else
+		logger -t zte-iptv -p daemon.err "Failed to restore pulled ports (${restored}) to br-lan (br_sec=${br_sec:-missing}, net_ok=${net_ok}); preserving tracking state"
+		restored=""
+	fi
+	uci -q commit zte_iptv 2>/dev/null || true
+
+	cleanup_runtime_routes "${old_tbl}"
+	ip link del br-iptv 2>/dev/null || true
+	reload_system_services 0
+	logger -t zte-iptv "Disabled IPTV channel and restored ports (${restored:-none}) to br-lan"
+	printf '%s' "${restored}"
+}
+
+apply_config() {
+	local boot_mode="${1:-0}"
+	local enabled mode wan_dev vlan_id vlan_prio macaddr mcast_vlan mcast_prio
+	local reserved_vids rvid
+	local br_sec full_pool cur_br_raw saved_specs merged_specs new_pulled_specs=""
+	local raw_sel sel_ports="" remain_ports="" old_pulled="" tok rem_cnt
+	local wan_subif mcast_subif="" table_id
+	local lan_ip="" lan_mask="" lan_cidr="" main_lan_ip main_lan_mask main_lan_cidr=""
+	local auth_type opt60_payload bridge_ipoe bridge_snoop
+	local dhcp_en dhcp_start dhcp_limit dhcp_lease custom_dns dns_csv
+	local mcast_ip mcast_mask sync_main st_ip st_mask st_gw msd_port
+	local wait_br wait_brif
+
+	[ -f /etc/config/zte_iptv ] || touch /etc/config/zte_iptv
+	uci -q get zte_iptv.main >/dev/null 2>&1 || uci set zte_iptv.main='iptv'
+
+	enabled="$(uci -q get zte_iptv.main.enabled 2>/dev/null || echo 0)"
+	if [ "${enabled}" != "1" ]; then
+		if [ -n "$(get_tracked_pulled_ports)" ] || \
+		   uci -q get network.zte_iptv_br >/dev/null 2>&1 || \
+		   uci -q get network.zte_iptv_wan >/dev/null 2>&1; then
+			teardown_and_restore >/dev/null
+		else
+			uci -q commit zte_iptv 2>/dev/null || true
+			reload_companion_daemons
+		fi
+		return 0
+	fi
+
+	mode="$(uci -q get zte_iptv.main.mode 2>/dev/null || echo ipoe_wan_only)"
+	case "${mode}" in
+		ipoe_wan_only|ipoe_route|ipoe_bridge) ;;
+		*) fail_json "不支持的专网模式: ${mode}" ;;
+	esac
+
+	br_sec="$(find_br_lan_section || true)"
+	[ -n "${br_sec}" ] || fail_json "未找到 br-lan 网桥设备段 (network.@device[*])，拒绝修改以防断网"
+
+	full_pool="$(get_full_lan_pool "${br_sec}")"
+	cur_br_raw="$(get_section_ports_raw "${br_sec}")"
+	saved_specs="$(uci -q get zte_iptv.main._pulled_port_specs 2>/dev/null || true)"
+	merged_specs="$(merge_port_specs "${cur_br_raw}" "${saved_specs}")"
+
+	wan_dev="$(resolve_wan_dev)"
+	[ -n "${wan_dev}" ] || fail_json "无法定位上游光口/WAN 父接口 (pon / eth)"
+
+	reserved_vids="$(detect_dsa_reserved_vids)"
+
+	vlan_id="$(uci -q get zte_iptv.main.vlan_id 2>/dev/null || true)"
+	case "${vlan_id}" in
+		''|*[!0-9]*) fail_json "请输入有效的 IPTV 业务 VLAN ID (1-4094)" ;;
+	esac
+	[ "${vlan_id}" -ge 1 ] && [ "${vlan_id}" -le 4094 ] || fail_json "IPTV 业务 VLAN ID 必须在 1 到 4094 之间"
+	for rvid in ${reserved_vids}; do
+		if [ "${vlan_id}" = "${rvid}" ]; then
+			fail_json "VLAN ID ${vlan_id} 与内置交换机硬件传输通道冲突 (保留 VID: ${reserved_vids})，请改用其他 VLAN ID"
+		fi
+	done
+
+	mcast_vlan="$(uci -q get zte_iptv.main.mcast_vlan 2>/dev/null || true)"
+	if [ -n "${mcast_vlan}" ]; then
+		case "${mcast_vlan}" in
+			*[!0-9]*) fail_json "独立组播 VLAN ID 必须是 1-4094 的数字或留空" ;;
+		esac
+		[ "${mcast_vlan}" -ge 1 ] && [ "${mcast_vlan}" -le 4094 ] || fail_json "独立组播 VLAN ID 必须在 1 到 4094 之间"
+		for rvid in ${reserved_vids}; do
+			if [ "${mcast_vlan}" = "${rvid}" ]; then
+				fail_json "独立组播 VLAN ID ${mcast_vlan} 与内置交换机硬件传输通道冲突 (保留 VID: ${reserved_vids})"
+			fi
+		done
+		[ "${mcast_vlan}" = "${vlan_id}" ] && mcast_vlan=""
+	fi
+
+	old_pulled="$(get_tracked_pulled_ports)"
+	bridge_ipoe="$(uci -q get zte_iptv.main.bridge_router_ipoe 2>/dev/null || echo 0)"
+
+	if [ "${mode}" = "ipoe_wan_only" ]; then
+		remain_ports="${full_pool}"
+		sel_ports=""
+	else
+		[ -n "${full_pool}" ] || fail_json "br-lan 下未扫描到可用物理 LAN 端口"
+		raw_sel="$(uci -q get zte_iptv.main.lan_ports 2>/dev/null || true)"
+		for tok in ${raw_sel}; do
+			tok="${tok%%:*}"
+			[ "${tok}" != "${wan_dev}" ] || fail_json "绑定端口 ${tok} 与上游父接口 ${wan_dev} 冲突"
+			case " ${full_pool} " in
+				*" ${tok} "*) sel_ports="$(add_unique_word "${sel_ports}" "${tok}")" ;;
+				*) fail_json "端口 ${tok} 不属于 br-lan 物理端口池 (${full_pool})" ;;
+			esac
+		done
+		sel_ports="$(order_lan_ports "${sel_ports}")"
+		if [ -z "${sel_ports}" ]; then
+			if [ "${mode}" = "ipoe_bridge" ] && [ "${bridge_ipoe}" != "1" ]; then
+				uci set zte_iptv.main.enabled='0'
+				APPLY_RESTORED="$(teardown_and_restore)"
+				APPLY_ACTION="disabled_no_ports"
+				return 0
+			fi
+			mode="ipoe_wan_only"
+			uci set zte_iptv.main.mode='ipoe_wan_only'
+			remain_ports="${full_pool}"
+			APPLY_RESTORED="${old_pulled}"
+			APPLY_ACTION="downgraded_wan_only"
+		else
+			for tok in ${full_pool}; do
+				case " ${sel_ports} " in
+					*" ${tok} "*) ;;
+					*) remain_ports="$(add_unique_word "${remain_ports}" "${tok}")" ;;
+				esac
+			done
+			rem_cnt="$(count_words "${remain_ports}")"
+			if [ "${rem_cnt}" -lt 1 ]; then
+				fail_json "防锁死保护已拦截：br-lan 至少必须保留 1 个物理 LAN 口（当前总端口: ${full_pool}）"
+			fi
+		fi
+	fi
+
+	vlan_prio="$(uci -q get zte_iptv.main.vlan_prio 2>/dev/null || true)"
+	mcast_prio="$(uci -q get zte_iptv.main.mcast_prio 2>/dev/null || true)"
+	macaddr="$(uci -q get zte_iptv.main.macaddr 2>/dev/null || true)"
+	if [ -n "${macaddr}" ]; then
+		case "${macaddr}" in
+			[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]) ;;
+			*) fail_json "克隆 MAC 地址格式无效: ${macaddr}" ;;
+		esac
+	fi
+
+	bridge_ipoe="$(uci -q get zte_iptv.main.bridge_router_ipoe 2>/dev/null || echo 0)"
+	bridge_snoop="$(uci -q get zte_iptv.main.bridge_igmp_snooping 2>/dev/null || echo 0)"
+	[ "${bridge_snoop}" = "1" ] || bridge_snoop='0'
+	auth_type="$(uci -q get zte_iptv.main.auth_type 2>/dev/null || echo none)"
+	if [ "${mode}" != "ipoe_bridge" ] || [ "${bridge_ipoe}" = "1" ]; then
+		if [ "${auth_type}" = "hex" ]; then
+			opt60_payload="$(build_option60_payload_hex || true)"
+			[ -n "${opt60_payload}" ] || fail_json "十六进制 Option 60 格式无效（请输入偶数位十六进制字节，如 0x3c:435443...）"
+		fi
+	fi
+
+	if [ "${mode}" = "ipoe_route" ]; then
+		lan_ip="$(uci -q get zte_iptv.main.lan_ipaddr 2>/dev/null || echo 192.168.88.1)"
+		lan_mask="$(uci -q get zte_iptv.main.lan_netmask 2>/dev/null || echo 255.255.255.0)"
+		NETWORK=""
+		PREFIX=""
+		eval "$(ipcalc.sh "${lan_ip}" "${lan_mask}" 2>/dev/null || true)"
+		[ -n "${NETWORK:-}" ] && [ -n "${PREFIX:-}" ] || fail_json "br-iptv 子网 IP 或掩码无效: ${lan_ip} / ${lan_mask}"
+		lan_cidr="${NETWORK}/${PREFIX}"
+
+		main_lan_ip="$(uci -q get network.lan.ipaddr 2>/dev/null || true)"
+		main_lan_mask="$(uci -q get network.lan.netmask 2>/dev/null || echo 255.255.255.0)"
+		if [ -n "${main_lan_ip}" ]; then
+			NETWORK=""
+			PREFIX=""
+			eval "$(ipcalc.sh "${main_lan_ip%%/*}" "${main_lan_mask}" 2>/dev/null || true)"
+			if [ -n "${NETWORK:-}" ] && [ -n "${PREFIX:-}" ]; then
+				main_lan_cidr="${NETWORK}/${PREFIX}"
+				if [ "${main_lan_cidr}" = "${lan_cidr}" ]; then
+					fail_json "br-iptv 网段 (${lan_cidr}) 不能与主路由 br-lan 网段相同，请修改 IPTV 网段（如 192.168.88.1）"
+				fi
+			fi
+		fi
+	fi
+
+	table_id="$(uci -q get zte_iptv.main.ip4table 2>/dev/null || echo 108)"
+	case "${table_id}" in ''|*[!0-9]*) table_id=108 ;; esac
+	[ "${table_id}" -ge 1 ] && [ "${table_id}" -le 252 ] || table_id=108
+
+	sync_main="$(uci -q get zte_iptv.main.sync_opt121_main 2>/dev/null || echo 0)"
+	msd_port="$(uci -q get zte_msd.main.port 2>/dev/null || echo 4022)"
+	case "${msd_port}" in ''|*[!0-9]*) msd_port=4022 ;; esac
+
+	# Step 1: Clean all previous zte_iptv_* sections before atomic rebuild
+	delete_prefixed_sections network
+	delete_prefixed_sections dhcp
+	delete_prefixed_sections firewall
+
+	# Step 2: Reconcile br-lan ports & lossless _pulled_ports / _pulled_port_specs
+	if [ -n "${remain_ports}" ]; then
+		set_bridge_ports "${br_sec}" "${remain_ports}" "${merged_specs}"
+	fi
+	uci -q delete zte_iptv.main._pulled_ports 2>/dev/null || true
+	uci -q delete zte_iptv.main._pulled_port_specs 2>/dev/null || true
+	for tok in ${sel_ports}; do
+		uci add_list "zte_iptv.main._pulled_ports=${tok}"
+		for spec in ${merged_specs}; do
+			if [ "${spec%%:*}" = "${tok}" ]; then
+				new_pulled_specs="$(add_unique_word "${new_pulled_specs}" "${spec}")"
+				uci add_list "zte_iptv.main._pulled_port_specs=${spec}"
+				break
+			fi
+		done
+	done
+
+	for tok in ${old_pulled}; do
+		case " ${sel_ports} " in
+			*" ${tok} "*) ;;
+			*)
+				if [ -L "/sys/class/net/br-iptv/brif/${tok}" ]; then
+					ip link set dev "${tok}" nomaster 2>/dev/null || true
+				fi
+				;;
+		esac
+	done
+
+	if [ "${mode}" = "ipoe_wan_only" ]; then
+		ip link del br-iptv 2>/dev/null || true
+	fi
+
+	# Step 3: Upstream 802.1q subinterface(s)
+	wan_subif="${wan_dev}.${vlan_id}"
+	uci set network.zte_iptv_wan_dev='device'
+	uci set network.zte_iptv_wan_dev.type='8021q'
+	uci set "network.zte_iptv_wan_dev.ifname=${wan_dev}"
+	uci set "network.zte_iptv_wan_dev.vid=${vlan_id}"
+	uci set "network.zte_iptv_wan_dev.name=${wan_subif}"
+	uci set network.zte_iptv_wan_dev.rpfilter='0'
+	uci set network.zte_iptv_wan_dev.ipv6='0'
+	# Only clone MAC onto pon.<VID> when pon.<VID> itself is the L3 IPoE interface (never in L2 bridge)
+	if [ "${mode}" != "ipoe_bridge" ] && [ -n "${macaddr}" ]; then
+		uci set "network.zte_iptv_wan_dev.macaddr=${macaddr}"
+	fi
+	configure_8021q_pcp zte_iptv_wan_dev "${vlan_prio}"
+
+	if [ -n "${mcast_vlan}" ]; then
+		mcast_subif="${wan_dev}.${mcast_vlan}"
+		uci set network.zte_iptv_mcast_dev='device'
+		uci set network.zte_iptv_mcast_dev.type='8021q'
+		uci set "network.zte_iptv_mcast_dev.ifname=${wan_dev}"
+		uci set "network.zte_iptv_mcast_dev.vid=${mcast_vlan}"
+		uci set "network.zte_iptv_mcast_dev.name=${mcast_subif}"
+		uci set network.zte_iptv_mcast_dev.rpfilter='0'
+		uci set network.zte_iptv_mcast_dev.ipv6='0'
+		configure_8021q_pcp zte_iptv_mcast_dev "${mcast_prio}"
+	fi
+
+	if [ "${mode}" = "ipoe_bridge" ]; then
+		# Topology 3: L2 Transparent VLAN + Optional Dual-VLAN Multicast Bridge
+		# Default to pure L2 transparent passthrough (igmp_snooping=0, multicast_querier=0):
+		# netifd implicitly sets multicast_querier=igmp_snooping unless multicast_querier
+		# is explicitly 0, which injects 0.0.0.0 queries upstream and breaks OLT IGMP /
+		# asymmetric dual-VLAN multicast delivery.
+		uci set network.zte_iptv_br='device'
+		uci set network.zte_iptv_br.name='br-iptv'
+		uci set network.zte_iptv_br.type='bridge'
+		uci set "network.zte_iptv_br.igmp_snooping=${bridge_snoop}"
+		uci set network.zte_iptv_br.multicast_querier='0'
+		uci set network.zte_iptv_br.bridge_empty='1'
+		uci set network.zte_iptv_br.ipv6='0'
+		if [ "${bridge_snoop}" = "1" ]; then
+			# Pin upstream signaling VLAN(s) as permanent multicast router ports so
+			# STB IGMP joins always reach OLT even if OLT queries only on mcast_vlan.
+			uci set network.zte_iptv_wan_dev.multicast_router='2'
+			[ -n "${mcast_subif}" ] && uci set network.zte_iptv_mcast_dev.multicast_router='2'
+		fi
+		# Only set MAC on br-iptv when router itself runs DHCP on br-iptv; pure L2 bridge uses physical STB MAC
+		if [ "${bridge_ipoe}" = "1" ] && [ -n "${macaddr}" ]; then
+			uci set "network.zte_iptv_br.macaddr=${macaddr}"
+		fi
+		uci add_list "network.zte_iptv_br.ports=${wan_subif}"
+		if [ -n "${mcast_subif}" ]; then
+			uci add_list "network.zte_iptv_br.ports=${mcast_subif}"
+			uci set network.zte_iptv_wan_dev.isolate='1'
+			uci set network.zte_iptv_mcast_dev.isolate='1'
+			uci set network.zte_iptv_mcast_dev.learning='0'
+			uci set network.zte_iptv_mcast_dev.unicast_flood='0'
+		fi
+		for tok in ${sel_ports}; do
+			uci add_list "network.zte_iptv_br.ports=${tok}"
+		done
+
+		if [ "${bridge_ipoe}" = "1" ]; then
+			# Optional router-side IPoE client directly on br-iptv in table 108 with isolated firewall zone
+			uci set network.zte_iptv_wan='interface'
+			uci set network.zte_iptv_wan.proto='dhcp'
+			uci set network.zte_iptv_wan.device='br-iptv'
+			uci set "network.zte_iptv_wan.ip4table=${table_id}"
+			uci set network.zte_iptv_wan.defaultroute='0'
+			uci set network.zte_iptv_wan.peerdns='0'
+			uci set network.zte_iptv_wan.classlessroute='1'
+			uci set network.zte_iptv_wan.ipv6='0'
+			uci set network.zte_iptv_wan.metric='108'
+			populate_ipoe_dhcp_options zte_iptv_wan "${wan_dev}" "${macaddr}"
+			configure_iptv_wan_firewall "" "${sync_main}"
+		else
+			uci set network.zte_iptv_lan='interface'
+			uci set network.zte_iptv_lan.proto='none'
+			uci set network.zte_iptv_lan.device='br-iptv'
+			uci set network.zte_iptv_lan.auto='1'
+			cleanup_runtime_routes "${table_id}"
+		fi
+	else
+		# Topology 1 (ipoe_wan_only) & Topology 2 (ipoe_route)
+		uci set network.zte_iptv_wan='interface'
+		uci set "network.zte_iptv_wan.device=${wan_subif}"
+		uci set "network.zte_iptv_wan.ip4table=${table_id}"
+		uci set network.zte_iptv_wan.defaultroute='0'
+		uci set network.zte_iptv_wan.peerdns='0'
+		uci set network.zte_iptv_wan.ipv6='0'
+		uci set network.zte_iptv_wan.metric='108'
+
+		if [ "${auth_type}" = "static_unauth" ]; then
+			st_ip="$(uci -q get zte_iptv.main.static_ipaddr 2>/dev/null || echo 10.254.253.2)"
+			st_mask="$(uci -q get zte_iptv.main.static_netmask 2>/dev/null || echo 255.255.255.252)"
+			st_gw="$(uci -q get zte_iptv.main.static_gateway 2>/dev/null || true)"
+			uci set network.zte_iptv_wan.proto='static'
+			uci set "network.zte_iptv_wan.ipaddr=${st_ip}"
+			uci set "network.zte_iptv_wan.netmask=${st_mask}"
+			[ -n "${st_gw}" ] && uci set "network.zte_iptv_wan.gateway=${st_gw}"
+		else
+			uci set network.zte_iptv_wan.proto='dhcp'
+			uci set network.zte_iptv_wan.classlessroute='1'
+			populate_ipoe_dhcp_options zte_iptv_wan "${wan_dev}" "${macaddr}"
+		fi
+
+		if [ -n "${mcast_subif}" ]; then
+			mcast_ip="$(uci -q get zte_iptv.main.mcast_ipaddr 2>/dev/null || echo 10.254.254.2)"
+			mcast_mask="$(uci -q get zte_iptv.main.mcast_netmask 2>/dev/null || echo 255.255.255.252)"
+			uci set network.zte_iptv_mcast='interface'
+			uci set network.zte_iptv_mcast.proto='static'
+			uci set "network.zte_iptv_mcast.device=${mcast_subif}"
+			uci set "network.zte_iptv_mcast.ipaddr=${mcast_ip}"
+			uci set "network.zte_iptv_mcast.netmask=${mcast_mask}"
+			uci set "network.zte_iptv_mcast.ip4table=${table_id}"
+			uci set network.zte_iptv_mcast.defaultroute='0'
+			uci set network.zte_iptv_mcast.ipv6='0'
+		fi
+
+		configure_iptv_wan_firewall "${mcast_subif}" "${sync_main}"
+
+		if [ "${mode}" = "ipoe_route" ]; then
+			uci set network.zte_iptv_br='device'
+			uci set network.zte_iptv_br.name='br-iptv'
+			uci set network.zte_iptv_br.type='bridge'
+			uci set network.zte_iptv_br.igmp_snooping='1'
+			uci set network.zte_iptv_br.multicast_querier='1'
+			uci set network.zte_iptv_br.bridge_empty='1'
+			uci set network.zte_iptv_br.rpfilter='0'
+			uci set network.zte_iptv_br.ipv6='0'
+			for tok in ${sel_ports}; do
+				uci add_list "network.zte_iptv_br.ports=${tok}"
+			done
+
+			uci set network.zte_iptv_lan='interface'
+			uci set network.zte_iptv_lan.proto='static'
+			uci set network.zte_iptv_lan.device='br-iptv'
+			uci set "network.zte_iptv_lan.ipaddr=${lan_ip}"
+			uci set "network.zte_iptv_lan.netmask=${lan_mask}"
+			uci set network.zte_iptv_lan.ipv6='0'
+
+			# Match all router-connected subnets (br-lan, br-iptv, VPNs) in main without matching 0.0.0.0/0
+			uci set network.zte_iptv_rule_local='rule'
+			uci set network.zte_iptv_rule_local.priority='106'
+			uci set network.zte_iptv_rule_local.in='zte_iptv_lan'
+			uci set network.zte_iptv_rule_local.lookup='main'
+			uci set network.zte_iptv_rule_local.suppress_prefixlength='0'
+
+			# Forward STB ingress traffic exclusively via isolated table 108 (never hijack router-originated replies)
+			uci set network.zte_iptv_rule_iif='rule'
+			uci set network.zte_iptv_rule_iif.priority='108'
+			uci set network.zte_iptv_rule_iif.in='zte_iptv_lan'
+			uci set "network.zte_iptv_rule_iif.lookup=${table_id}"
+
+			dhcp_en="$(uci -q get zte_iptv.main.dhcp_enable 2>/dev/null || echo 1)"
+			dhcp_start="$(uci -q get zte_iptv.main.dhcp_start 2>/dev/null || echo 100)"
+			dhcp_limit="$(uci -q get zte_iptv.main.dhcp_limit 2>/dev/null || echo 100)"
+			dhcp_lease="$(uci -q get zte_iptv.main.dhcp_leasetime 2>/dev/null || echo 12h)"
+			custom_dns="$(uci -q get zte_iptv.main.custom_dns 2>/dev/null || true)"
+
+			uci set dhcp.zte_iptv_lan='dhcp'
+			uci set dhcp.zte_iptv_lan.interface='zte_iptv_lan'
+			if [ "${dhcp_en}" = "1" ]; then
+				uci set "dhcp.zte_iptv_lan.start=${dhcp_start}"
+				uci set "dhcp.zte_iptv_lan.limit=${dhcp_limit}"
+				uci set "dhcp.zte_iptv_lan.leasetime=${dhcp_lease}"
+				uci set dhcp.zte_iptv_lan.force='1'
+				uci set dhcp.zte_iptv_lan.dhcpv6='disabled'
+				uci set dhcp.zte_iptv_lan.ra='disabled'
+				if [ -n "${custom_dns}" ]; then
+					dns_csv="$(printf '%s' "${custom_dns}" | tr ',' ' ' | awk '{for(i=1;i<=NF;i++)printf "%s%s",(i>1?",":""),$i}')"
+					[ -n "${dns_csv}" ] && uci add_list "dhcp.zte_iptv_lan.dhcp_option=6,${dns_csv}"
+				elif [ "$(uci -q get zte_iptv.main.pass_iptv_dns 2>/dev/null || echo 1)" = "1" ] && [ -r "${STATE_DIR}/lease.env" ]; then
+					dns_csv="$(awk -F= '$1=="dns"{val=substr($0,index($0,"=")+1); gsub(/ /,",",val); print val}' "${STATE_DIR}/lease.env" 2>/dev/null || true)"
+					[ -n "${dns_csv}" ] && uci add_list "dhcp.zte_iptv_lan.dhcp_option=6,${dns_csv}"
+				fi
+			else
+				uci set dhcp.zte_iptv_lan.ignore='1'
+			fi
+
+			# Least-privilege zte_iptv_lan zone: REJECT router admin (SSH/LuCI), allow DHCP/DNS/IGMP/MSD
+			uci set firewall.zte_iptv_lan='zone'
+			uci set firewall.zte_iptv_lan.name='zte_iptv_lan'
+			uci set firewall.zte_iptv_lan.input='REJECT'
+			uci set firewall.zte_iptv_lan.output='ACCEPT'
+			uci set firewall.zte_iptv_lan.forward='REJECT'
+			uci add_list firewall.zte_iptv_lan.network='zte_iptv_lan'
+
+			uci set firewall.zte_iptv_lan_dhcp='rule'
+			uci set firewall.zte_iptv_lan_dhcp.name='ZTE-IPTV-LAN-Allow-DHCP'
+			uci set firewall.zte_iptv_lan_dhcp.src='zte_iptv_lan'
+			uci set firewall.zte_iptv_lan_dhcp.proto='udp'
+			uci set firewall.zte_iptv_lan_dhcp.dest_port='67'
+			uci set firewall.zte_iptv_lan_dhcp.family='ipv4'
+			uci set firewall.zte_iptv_lan_dhcp.target='ACCEPT'
+
+			uci set firewall.zte_iptv_lan_dns='rule'
+			uci set firewall.zte_iptv_lan_dns.name='ZTE-IPTV-LAN-Allow-DNS'
+			uci set firewall.zte_iptv_lan_dns.src='zte_iptv_lan'
+			uci set firewall.zte_iptv_lan_dns.proto='tcp udp'
+			uci set firewall.zte_iptv_lan_dns.dest_port='53'
+			uci set firewall.zte_iptv_lan_dns.family='ipv4'
+			uci set firewall.zte_iptv_lan_dns.target='ACCEPT'
+
+			uci set firewall.zte_iptv_lan_igmp='rule'
+			uci set firewall.zte_iptv_lan_igmp.name='ZTE-IPTV-LAN-Allow-IGMP'
+			uci set firewall.zte_iptv_lan_igmp.src='zte_iptv_lan'
+			uci set firewall.zte_iptv_lan_igmp.proto='igmp'
+			uci set firewall.zte_iptv_lan_igmp.family='ipv4'
+			uci set firewall.zte_iptv_lan_igmp.target='ACCEPT'
+
+			uci set firewall.zte_iptv_lan_msd='rule'
+			uci set firewall.zte_iptv_lan_msd.name='ZTE-IPTV-LAN-Allow-MSD'
+			uci set firewall.zte_iptv_lan_msd.src='zte_iptv_lan'
+			uci set firewall.zte_iptv_lan_msd.proto='tcp'
+			uci set "firewall.zte_iptv_lan_msd.dest_port=${msd_port}"
+			uci set firewall.zte_iptv_lan_msd.family='ipv4'
+			uci set firewall.zte_iptv_lan_msd.target='ACCEPT'
+
+			uci set firewall.zte_iptv_fwd='forwarding'
+			uci set firewall.zte_iptv_fwd.src='zte_iptv_lan'
+			uci set firewall.zte_iptv_fwd.dest='zte_iptv_wan'
+
+			uci set firewall.zte_iptv_mcast_fwd='rule'
+			uci set firewall.zte_iptv_mcast_fwd.name='ZTE-IPTV-Allow-Mcast-Fwd'
+			uci set firewall.zte_iptv_mcast_fwd.src='zte_iptv_wan'
+			uci set firewall.zte_iptv_mcast_fwd.dest='zte_iptv_lan'
+			uci set firewall.zte_iptv_mcast_fwd.proto='udp'
+			uci set firewall.zte_iptv_mcast_fwd.dest_ip='224.0.0.0/4'
+			uci set firewall.zte_iptv_mcast_fwd.family='ipv4'
+			uci set firewall.zte_iptv_mcast_fwd.target='ACCEPT'
+		fi
+	fi
+
+	uci commit zte_iptv
+	uci commit network
+	uci commit dhcp
+	uci commit firewall
+
+	if [ "${mode}" != "ipoe_bridge" ] || [ "${bridge_ipoe}" = "1" ]; then
+		seed_runtime_table_guard "${table_id}" "${mode}" "${lan_cidr}" "${lan_ip}" "${wan_subif}" "${auth_type}"
+	fi
+
+	reload_system_services "${boot_mode}"
+
+	if [ "${mode}" = "ipoe_bridge" ]; then
+		wait_br=15
+		while [ "${wait_br}" -gt 0 ] && [ ! -d /sys/class/net/br-iptv/bridge ]; do
+			wait_br=$((wait_br - 1))
+			sleep 1
+		done
+		if [ -d /sys/class/net/br-iptv/bridge ]; then
+			[ -w /sys/class/net/br-iptv/bridge/multicast_snooping ] && \
+				echo "${bridge_snoop}" > /sys/class/net/br-iptv/bridge/multicast_snooping 2>/dev/null || true
+			[ -w /sys/class/net/br-iptv/bridge/multicast_querier ] && \
+				echo 0 > /sys/class/net/br-iptv/bridge/multicast_querier 2>/dev/null || true
+			if [ "${bridge_snoop}" = "1" ]; then
+				for tok in "${wan_subif}" "${mcast_subif}"; do
+					[ -n "${tok}" ] || continue
+					wait_brif=10
+					while [ "${wait_brif}" -gt 0 ] && [ ! -d "/sys/class/net/br-iptv/brif/${tok}" ]; do
+						wait_brif=$((wait_brif - 1))
+						sleep 1
+					done
+					[ -w "/sys/class/net/br-iptv/brif/${tok}/multicast_router" ] && \
+						echo 2 > "/sys/class/net/br-iptv/brif/${tok}/multicast_router" 2>/dev/null || true
+				done
+			fi
+			if [ -n "${mcast_subif}" ]; then
+				# Mark secondary multicast VLAN slave non-learning so D-13 v2 accelerates unicast VOD/time-shift on wan_subif
+				wait_brif=15
+				while [ "${wait_brif}" -gt 0 ] && [ ! -d "/sys/class/net/br-iptv/brif/${mcast_subif}" ]; do
+					wait_brif=$((wait_brif - 1))
+					sleep 1
+				done
+				[ -w "/sys/class/net/br-iptv/brif/${mcast_subif}/unicast_flood" ] && \
+					echo 0 > "/sys/class/net/br-iptv/brif/${mcast_subif}/unicast_flood" 2>/dev/null || true
+				[ -w "/sys/class/net/br-iptv/brif/${mcast_subif}/learning" ] && \
+					echo 0 > "/sys/class/net/br-iptv/brif/${mcast_subif}/learning" 2>/dev/null || true
+				command -v bridge >/dev/null 2>&1 && \
+					bridge link set dev "${mcast_subif}" learning off flood off 2>/dev/null || true
+			fi
+		fi
+	fi
+
+	if [ "${mode}" != "ipoe_bridge" ] || [ "${bridge_ipoe}" = "1" ]; then
+		seed_runtime_table_guard "${table_id}" "${mode}" "${lan_cidr}" "${lan_ip}" "${wan_subif}" "${auth_type}"
+	fi
+
+	for tok in default "${wan_subif}" "${mcast_subif}" br-iptv; do
+		[ -n "${tok}" ] && [ -w "/proc/sys/net/ipv4/conf/${tok}/rp_filter" ] && \
+			echo 0 > "/proc/sys/net/ipv4/conf/${tok}/rp_filter" 2>/dev/null || true
+	done
+
+	logger -t zte-iptv "Applied IPTV mode=${mode} wan=${wan_subif} ports=(${sel_ports}) br-lan=(${remain_ports})"
+}
+
+apply_omc_service() {
+	local en
+	[ -f /etc/config/zte_omcproxy ] || touch /etc/config/zte_omcproxy
+	uci -q get zte_omcproxy.main >/dev/null 2>&1 || uci set zte_omcproxy.main='omcproxy'
+	uci -q commit zte_omcproxy 2>/dev/null || true
+
+	en="$(uci -q get zte_omcproxy.main.enabled 2>/dev/null || echo 0)"
+	if [ "${en}" = "1" ]; then
+		[ -x /etc/init.d/zte-iptv-omcproxy ] || fail_json "未找到 /etc/init.d/zte-iptv-omcproxy 服务脚本"
+		/etc/init.d/zte-iptv-omcproxy enable >/dev/null 2>&1 9>&- || true
+		/etc/init.d/zte-iptv-omcproxy restart >/dev/null 2>&1 9>&- || true
+	else
+		if [ -x /etc/init.d/zte-iptv-omcproxy ]; then
+			/etc/init.d/zte-iptv-omcproxy stop >/dev/null 2>&1 9>&- || true
+			/etc/init.d/zte-iptv-omcproxy disable >/dev/null 2>&1 9>&- || true
+		fi
+	fi
+}
+
+stop_omc_service() {
+	[ -f /etc/config/zte_omcproxy ] || touch /etc/config/zte_omcproxy
+	uci -q get zte_omcproxy.main >/dev/null 2>&1 || uci set zte_omcproxy.main='omcproxy'
+	uci set zte_omcproxy.main.enabled='0'
+	uci commit zte_omcproxy
+	if [ -x /etc/init.d/zte-iptv-omcproxy ]; then
+		/etc/init.d/zte-iptv-omcproxy stop >/dev/null 2>&1 9>&- || true
+		/etc/init.d/zte-iptv-omcproxy disable >/dev/null 2>&1 9>&- || true
+	fi
+}
+
+apply_msd_service() {
+	local en msd_port cur_fw_port
+	[ -f /etc/config/zte_msd ] || touch /etc/config/zte_msd
+	uci -q get zte_msd.main >/dev/null 2>&1 || uci set zte_msd.main='msd'
+	uci -q commit zte_msd 2>/dev/null || true
+
+	msd_port="$(uci -q get zte_msd.main.port 2>/dev/null || echo 4022)"
+	case "${msd_port}" in ''|*[!0-9]*) msd_port=4022 ;; esac
+	if uci -q get firewall.zte_iptv_lan_msd >/dev/null 2>&1; then
+		cur_fw_port="$(uci -q get firewall.zte_iptv_lan_msd.dest_port 2>/dev/null || true)"
+		if [ "${cur_fw_port}" != "${msd_port}" ]; then
+			uci set "firewall.zte_iptv_lan_msd.dest_port=${msd_port}"
+			uci -q commit firewall 2>/dev/null || true
+			[ -x /etc/init.d/firewall ] && /etc/init.d/firewall reload >/dev/null 2>&1 9>&- || true
+		fi
+	fi
+
+	en="$(uci -q get zte_msd.main.enabled 2>/dev/null || echo 0)"
+	if [ "${en}" = "1" ]; then
+		[ -x /etc/init.d/zte-iptv-msd ] || fail_json "未找到 /etc/init.d/zte-iptv-msd 服务脚本"
+		/etc/init.d/zte-iptv-msd enable >/dev/null 2>&1 9>&- || true
+		/etc/init.d/zte-iptv-msd restart >/dev/null 2>&1 9>&- || true
+	else
+		if [ -x /etc/init.d/zte-iptv-msd ]; then
+			/etc/init.d/zte-iptv-msd stop >/dev/null 2>&1 9>&- || true
+			/etc/init.d/zte-iptv-msd disable >/dev/null 2>&1 9>&- || true
+		fi
+	fi
+}
+
+stop_msd_service() {
+	[ -f /etc/config/zte_msd ] || touch /etc/config/zte_msd
+	uci -q get zte_msd.main >/dev/null 2>&1 || uci set zte_msd.main='msd'
+	uci set zte_msd.main.enabled='0'
+	uci commit zte_msd
+	if [ -x /etc/init.d/zte-iptv-msd ]; then
+		/etc/init.d/zte-iptv-msd stop >/dev/null 2>&1 9>&- || true
+		/etc/init.d/zte-iptv-msd disable >/dev/null 2>&1 9>&- || true
+	fi
+}
+
+emit_json_str_array() {
+	local first=1 tok
+	printf '['
+	for tok in ${1:-}; do
+		[ "${first}" -eq 1 ] && first=0 || printf ','
+		printf '"%s"' "$(json_escape "${tok}")"
+	done
+	printf ']'
+}
+
+emit_json_int_array() {
+	local first=1 tok
+	printf '['
+	for tok in ${1:-}; do
+		case "${tok}" in ''|*[!0-9]*) continue ;; esac
+		[ "${first}" -eq 1 ] && first=0 || printf ','
+		printf '%d' "${tok}"
+	done
+	printf ']'
+}
+
+read_port_json() {
+	local p="$1" in_iptv="$2" present="false" carrier=0 speed=0 duplex="" oper="down"
+	if [ -d "/sys/class/net/${p}" ]; then
+		present="true"
+		oper="$(cat "/sys/class/net/${p}/operstate" 2>/dev/null | tr -d '\r\n' || echo down)"
+		carrier="$(cat "/sys/class/net/${p}/carrier" 2>/dev/null | tr -d '\r\n' || echo 0)"
+		case "${carrier}" in ''|*[!0-9-]*) carrier=0 ;; esac
+		[ "${carrier}" -gt 0 ] || carrier=0
+		if [ "${carrier}" -eq 1 ]; then
+			speed="$(cat "/sys/class/net/${p}/speed" 2>/dev/null | tr -d '\r\n' || echo 0)"
+			case "${speed}" in ''|*[!0-9-]*) speed=0 ;; esac
+			[ "${speed}" -gt 0 ] || speed=0
+			duplex="$(cat "/sys/class/net/${p}/duplex" 2>/dev/null | tr -d '\r\n' || true)"
+		fi
+	fi
+	printf '{"name":"%s","present":%s,"in_iptv":%s,"operstate":"%s","carrier":%d,"speed":%d,"duplex":"%s"}' \
+		"$(json_escape "${p}")" "${present}" "${in_iptv}" "$(json_escape "${oper}")" "${carrier}" "${speed}" "$(json_escape "${duplex}")"
+}
+
+read_kv_val() {
+	local file="$1" key="$2"
+	awk -F= -v k="${key}" '$1 == k { print substr($0, index($0, "=") + 1); exit }' "${file}" 2>/dev/null || true
+}
+
+read_json_file_or_null() {
+	local f="$1" content=""
+	if [ -r "${f}" ]; then
+		content="$(tr '\r\n' '  ' < "${f}" 2>/dev/null || true)"
+		case "${content}" in
+			\{*\}) printf '%s' "${content}"; return 0 ;;
+		esac
+	fi
+	printf 'null'
+}
+
+emit_status_json() {
+	local enabled mode active="false" br_sec full_pool cur_br_ports pulled_ports wan_dev wan_cands reserved_vids
+	local vlan_id mcast_vlan table_id auth_type bridge_ipoe bridge_snoop opt60_prev="" opt60_act=""
+	local briptv_present="false" briptv_up="false" briptv_snooping=0 briptv_querier=0 briptv_members="" briptv_ip_disp=""
+	local p first in_iptv
+	local ipoe_up="false" ipoe_pending="false" ipoe_dev="" ipoe_ip="" ipoe_mask="" ipoe_gw="" ipoe_dns=""
+	local ipoe_uptime=0 ipoe_lease=0 opt121_cnt=0 tbl_route_cnt=0
+	local ubus_wan="" tmp_ubus=""
+	local main_lan_ip lan_ip
+	local omc_inst="false" omc_en="false" omc_run="false" omc_up_cfg omc_dl_cfg omc_daemon_json
+	local msd_inst="false" msd_en="false" msd_run="false" msd_port msd_scope msd_prof msd_fcc msd_def_fcc msd_rtsp msd_tok msd_daemon_json
+	local pon_avail="false" dp_json='{"service_ready":false,"count":0,"candidates":[]}' pon_st_json="null"
+	local dp_out="" st_out=""
+
+	enabled="$(uci -q get zte_iptv.main.enabled 2>/dev/null || echo 0)"
+	mode="$(uci -q get zte_iptv.main.mode 2>/dev/null || echo ipoe_wan_only)"
+	auth_type="$(uci -q get zte_iptv.main.auth_type 2>/dev/null || echo none)"
+	bridge_ipoe="$(uci -q get zte_iptv.main.bridge_router_ipoe 2>/dev/null || echo 0)"
+	bridge_snoop="$(uci -q get zte_iptv.main.bridge_igmp_snooping 2>/dev/null || echo 0)"
+	vlan_id="$(uci -q get zte_iptv.main.vlan_id 2>/dev/null || echo 45)"
+	mcast_vlan="$(uci -q get zte_iptv.main.mcast_vlan 2>/dev/null || true)"
+	table_id="$(uci -q get zte_iptv.main.ip4table 2>/dev/null || echo 108)"
+	case "${table_id}" in ''|*[!0-9]*) table_id=108 ;; esac
+	lan_ip="$(uci -q get zte_iptv.main.lan_ipaddr 2>/dev/null || echo 192.168.88.1)"
+	main_lan_ip="$(uci -q get network.lan.ipaddr 2>/dev/null || echo 192.168.1.1)"
+	main_lan_ip="${main_lan_ip%%/*}"
+
+	br_sec="$(find_br_lan_section || true)"
+	cur_br_ports="$(get_section_ports "${br_sec}")"
+	pulled_ports="$(get_tracked_pulled_ports)"
+	full_pool="$(get_full_lan_pool "${br_sec}")"
+	wan_dev="$(resolve_wan_dev)"
+	wan_cands="$(discover_wan_candidates)"
+	reserved_vids="$(detect_dsa_reserved_vids)"
+
+	if uci -q get network.zte_iptv_br >/dev/null 2>&1 || uci -q get network.zte_iptv_wan >/dev/null 2>&1; then
+		active="true"
+	fi
+
+	if [ -d /sys/class/net/br-iptv ]; then
+		briptv_present="true"
+		if [ "$(cat /sys/class/net/br-iptv/operstate 2>/dev/null || true)" = "up" ] || \
+		   [ "$(cat /sys/class/net/br-iptv/carrier 2>/dev/null || echo 0)" = "1" ]; then
+			briptv_up="true"
+		fi
+		briptv_snooping="$(cat /sys/class/net/br-iptv/bridge/multicast_snooping 2>/dev/null | tr -d '\r\n' || echo 0)"
+		case "${briptv_snooping}" in ''|*[!0-9]*) briptv_snooping=0 ;; esac
+		briptv_querier="$(cat /sys/class/net/br-iptv/bridge/multicast_querier 2>/dev/null | tr -d '\r\n' || echo 0)"
+		case "${briptv_querier}" in ''|*[!0-9]*) briptv_querier=0 ;; esac
+		if [ -d /sys/class/net/br-iptv/brif ]; then
+			for p in /sys/class/net/br-iptv/brif/*; do
+				[ -e "${p}" ] || continue
+				briptv_members="$(add_unique_word "${briptv_members}" "${p##*/}")"
+			done
+		fi
+	fi
+	if [ -z "${briptv_members}" ]; then
+		briptv_members="$(uci -q get network.zte_iptv_br.ports 2>/dev/null || true)"
+	fi
+
+	if [ "${mode}" != "ipoe_bridge" ] || [ "${bridge_ipoe}" = "1" ]; then
+		opt60_prev="$(build_option60_payload_hex 2>/dev/null || true)"
+		opt60_act="$(get_active_opt60_hex 2>/dev/null || true)"
+		[ -n "${opt60_act}" ] || opt60_act="${opt60_prev}"
+		ubus_wan="$(ubus -S call network.interface.zte_iptv_wan status 2>/dev/null || true)"
+		if [ -n "${ubus_wan}" ] && [ -r /usr/share/libubox/jshn.sh ]; then
+			tmp_ubus="/tmp/.zte-iptv-ubus.$$"
+			(
+				. /usr/share/libubox/jshn.sh
+				json_load "${ubus_wan}" 2>/dev/null || exit 0
+				json_get_var u_up up
+				json_get_var u_pend pending
+				json_get_var u_dev l3_device
+				json_get_var u_dev2 device
+				json_get_var u_uptime uptime
+				printf 'u_up=%s\nu_pend=%s\nu_dev=%s\nu_uptime=%s\n' \
+					"${u_up:-0}" "${u_pend:-0}" "${u_dev:-${u_dev2}}" "${u_uptime:-0}"
+				if json_is_a ipv4-address array && json_select ipv4-address && json_select 1 2>/dev/null; then
+					json_get_var u_addr address
+					json_get_var u_mask mask
+					printf 'u_addr=%s\nu_mask=%s\n' "${u_addr:-}" "${u_mask:-}"
+					json_select ..
+					json_select ..
+				fi
+			) > "${tmp_ubus}" 2>/dev/null || true
+			if [ -f "${tmp_ubus}" ]; then
+				ipoe_up="$([ "$(read_kv_val "${tmp_ubus}" u_up)" = "1" ] && echo true || echo false)"
+				ipoe_pending="$([ "$(read_kv_val "${tmp_ubus}" u_pend)" = "1" ] && echo true || echo false)"
+				ipoe_dev="$(read_kv_val "${tmp_ubus}" u_dev)"
+				ipoe_uptime="$(read_kv_val "${tmp_ubus}" u_uptime)"
+				ipoe_ip="$(read_kv_val "${tmp_ubus}" u_addr)"
+				ipoe_mask="$(read_kv_val "${tmp_ubus}" u_mask)"
+				rm -f "${tmp_ubus}"
+			fi
+		fi
+
+		if [ "${auth_type}" = "static_unauth" ] && [ "${mode}" != "ipoe_bridge" ]; then
+			[ -n "${ipoe_ip}" ] || ipoe_ip="$(uci -q get zte_iptv.main.static_ipaddr 2>/dev/null || echo 10.254.253.2)"
+			[ -n "${ipoe_mask}" ] || ipoe_mask="30"
+			[ -n "${ipoe_gw}" ] || ipoe_gw="$(uci -q get zte_iptv.main.static_gateway 2>/dev/null || true)"
+			if [ -d "/sys/class/net/${wan_dev}.${vlan_id}" ]; then
+				ipoe_up="true"
+			fi
+		elif [ -r "${STATE_DIR}/lease.env" ]; then
+			[ -n "${ipoe_dev}" ] || ipoe_dev="$(read_kv_val "${STATE_DIR}/lease.env" l3_device)"
+			[ -n "${ipoe_ip}" ] || ipoe_ip="$(read_kv_val "${STATE_DIR}/lease.env" ip)"
+			[ -n "${ipoe_mask}" ] || ipoe_mask="$(read_kv_val "${STATE_DIR}/lease.env" mask)"
+			ipoe_gw="$(read_kv_val "${STATE_DIR}/lease.env" router | awk '{print $1}')"
+			ipoe_dns="$(read_kv_val "${STATE_DIR}/lease.env" dns)"
+			ipoe_lease="$(read_kv_val "${STATE_DIR}/lease.env" lease)"
+			[ -n "${ipoe_ip}" ] && ipoe_up="true"
+		fi
+
+		if [ -z "${ipoe_gw}" ]; then
+			ipoe_gw="$(ip -4 route show table "${table_id}" 2>/dev/null | awk '$1=="default" && $2=="via"{print $3; exit}' || true)"
+		fi
+		[ -n "${ipoe_dev}" ] || ipoe_dev="${wan_dev}.${vlan_id}"
+		case "${ipoe_uptime}" in ''|*[!0-9]*) ipoe_uptime=0 ;; esac
+		case "${ipoe_lease}" in ''|*[!0-9]*) ipoe_lease=0 ;; esac
+
+		if [ -r "${STATE_DIR}/opt121.routes" ]; then
+			opt121_cnt="$(wc -l < "${STATE_DIR}/opt121.routes" 2>/dev/null | tr -d ' ' || echo 0)"
+		fi
+		# Count non-guard active routes in table
+		tbl_route_cnt="$(ip -4 route show table "${table_id}" 2>/dev/null | awk '$1 != "unreachable" { c++ } END { print c+0 }' || echo 0)"
+	else
+		ipoe_dev="${wan_dev}.${vlan_id}"
+		if [ -d "/sys/class/net/${ipoe_dev}" ] && [ "$(cat "/sys/class/net/${ipoe_dev}/carrier" 2>/dev/null || echo 0)" = "1" ]; then
+			ipoe_up="true"
+		fi
+	fi
+
+	if [ "${mode}" = "ipoe_route" ]; then
+		briptv_ip_disp="${lan_ip}"
+	elif [ "${mode}" = "ipoe_bridge" ] && [ "${bridge_ipoe}" = "1" ]; then
+		briptv_ip_disp="${ipoe_ip}"
+	fi
+
+	# Companion Daemon 1: zte-iptv-omcproxy
+	[ -x /usr/sbin/zte-iptv-omcproxy ] && omc_inst="true"
+	[ "$(uci -q get zte_omcproxy.main.enabled 2>/dev/null || echo 0)" = "1" ] && omc_en="true"
+	pgrep -f '/usr/sbin/zte-iptv-omcproxy' >/dev/null 2>&1 && omc_run="true"
+	omc_up_cfg="$(uci -q get zte_omcproxy.main.uplink 2>/dev/null || echo auto)"
+	omc_dl_cfg="$(uci -q get zte_omcproxy.main.downlink 2>/dev/null || echo lan)"
+	if [ "${omc_run}" = "true" ]; then
+		omc_daemon_json="$(read_json_file_or_null "${OMC_STATUS_FILE}")"
+	else
+		omc_daemon_json="null"
+	fi
+
+	# Companion Daemon 2: zte-iptv-msd
+	[ -x /usr/sbin/zte-iptv-msd ] && msd_inst="true"
+	[ "$(uci -q get zte_msd.main.enabled 2>/dev/null || echo 0)" = "1" ] && msd_en="true"
+	pgrep -f '/usr/sbin/zte-iptv-msd' >/dev/null 2>&1 && msd_run="true"
+	msd_port="$(uci -q get zte_msd.main.port 2>/dev/null || echo 4022)"
+	case "${msd_port}" in ''|*[!0-9]*) msd_port=4022 ;; esac
+	msd_scope="$(uci -q get zte_msd.main.bind_scope 2>/dev/null || echo all)"
+	msd_prof="$(uci -q get zte_msd.main.profile 2>/dev/null || echo 4k_stable)"
+	msd_fcc="$(uci -q get zte_msd.main.enable_fcc 2>/dev/null || echo 1)"
+	msd_def_fcc="$(uci -q get zte_msd.main.default_fcc 2>/dev/null || true)"
+	msd_rtsp="$(uci -q get zte_msd.main.enable_rtsp 2>/dev/null || echo 1)"
+	msd_tok="$(uci -q get zte_msd.main.token 2>/dev/null || true)"
+	if [ "${msd_run}" = "true" ]; then
+		msd_daemon_json="$(read_json_file_or_null "${MSD_STATUS_FILE}")"
+	else
+		msd_daemon_json="null"
+	fi
+
+	if [ -x /usr/sbin/zte-ponctl ]; then
+		pon_avail="true"
+		dp_out="$(/usr/sbin/zte-ponctl datapath 2>/dev/null || true)"
+		case "${dp_out}" in
+			\{*\}) dp_json="${dp_out}" ;;
+		esac
+		st_out="$(/usr/sbin/zte-ponctl status-json 2>/dev/null || true)"
+		case "${st_out}" in
+			\{*\}) pon_st_json="${st_out}" ;;
+		esac
+	fi
+
+	printf '{'
+	printf '"ok":true,"enabled":%s,"active":%s,"mode":"%s","auth_type":"%s","bridge_router_ipoe":%s,"bridge_igmp_snooping":%s,' \
+		"$([ "${enabled}" = "1" ] && echo true || echo false)" "${active}" \
+		"$(json_escape "${mode}")" "$(json_escape "${auth_type}")" \
+		"$([ "${bridge_ipoe}" = "1" ] && echo true || echo false)" \
+		"$([ "${bridge_snoop}" = "1" ] && echo true || echo false)"
+	printf '"wan_dev":"%s","wan_candidates":' "$(json_escape "${wan_dev}")"
+	emit_json_str_array "${wan_cands}"
+	printf ',"reserved_vids":'
+	emit_json_int_array "${reserved_vids}"
+	printf ',"vlan_id":"%s","mcast_vlan":"%s","ip4table":%d,"main_lan_ip":"%s","lan_ipaddr":"%s",' \
+		"$(json_escape "${vlan_id}")" "$(json_escape "${mcast_vlan}")" "${table_id}" \
+		"$(json_escape "${main_lan_ip}")" "$(json_escape "${lan_ip}")"
+
+	printf '"br_lan":{"section":"%s","current_ports":' "$(json_escape "${br_sec}")"
+	emit_json_str_array "${cur_br_ports}"
+	printf ',"pulled_ports":'
+	emit_json_str_array "${pulled_ports}"
+	printf ',"all_ports":['
+	first=1
+	for p in ${full_pool}; do
+		[ "${first}" -eq 1 ] && first=0 || printf ','
+		in_iptv="false"
+		case " ${pulled_ports} " in *" ${p} "*) in_iptv="true" ;; esac
+		read_port_json "${p}" "${in_iptv}"
+	done
+	printf ']},'
+
+	printf '"br_iptv":{"present":%s,"up":%s,"igmp_snooping":%d,"multicast_querier":%d,"ipaddr":"%s","ports":' \
+		"${briptv_present}" "${briptv_up}" "${briptv_snooping}" "${briptv_querier}" "$(json_escape "${briptv_ip_disp}")"
+	emit_json_str_array "${briptv_members}"
+	printf '},'
+
+	printf '"ipoe":{"up":%s,"pending":%s,"device":"%s","ipaddr":"%s","mask":"%s","gateway":"%s","dns":' \
+		"${ipoe_up}" "${ipoe_pending}" "$(json_escape "${ipoe_dev}")" \
+		"$(json_escape "${ipoe_ip}")" "$(json_escape "${ipoe_mask}")" "$(json_escape "${ipoe_gw}")"
+	emit_json_str_array "${ipoe_dns}"
+	printf ',"uptime":%d,"lease":%d,"opt121_count":%d,"table_routes":%d,"opt60_hex":"%s","opt60_active_hex":"%s"},' \
+		"${ipoe_uptime}" "${ipoe_lease}" "${opt121_cnt}" "${tbl_route_cnt}" \
+		"$(json_escape "${opt60_prev}")" "$(json_escape "${opt60_act}")"
+
+	printf '"omcproxy":{"installed":%s,"enabled":%s,"running":%s,"uplink_cfg":"%s","downlink_cfg":' \
+		"${omc_inst}" "${omc_en}" "${omc_run}" "$(json_escape "${omc_up_cfg}")"
+	emit_json_str_array "${omc_dl_cfg}"
+	printf ',"daemon":%s},' "${omc_daemon_json}"
+
+	printf '"msd":{"installed":%s,"enabled":%s,"running":%s,"port":%d,"bind_scope":"%s","profile":"%s",' \
+		"${msd_inst}" "${msd_en}" "${msd_run}" "${msd_port}" "$(json_escape "${msd_scope}")" "$(json_escape "${msd_prof}")"
+	printf '"enable_fcc":%s,"default_fcc":"%s","enable_rtsp":%s,"has_token":%s,' \
+		"$([ "${msd_fcc}" = "1" ] && echo true || echo false)" "$(json_escape "${msd_def_fcc}")" \
+		"$([ "${msd_rtsp}" = "1" ] && echo true || echo false)" "$([ -n "${msd_tok}" ] && echo true || echo false)"
+	printf '"url_lan":"http://%s:%d","url_iptv":"http://%s:%d","daemon":%s},' \
+		"$(json_escape "${main_lan_ip}")" "${msd_port}" "$(json_escape "${lan_ip}")" "${msd_port}" "${msd_daemon_json}"
+
+	printf '"pon":{"available":%s,"datapath":%s,"status":%s}' \
+		"${pon_avail}" "${dp_json}" "${pon_st_json}"
+	printf '}\n'
+}
+
+cmd="${1:-status}"
+shift || true
+
+case "${cmd}" in
+	status)
+		emit_status_json
+		;;
+	preview-opt60)
+		hex="$(build_option60_payload_hex 2>/dev/null || true)"
+		printf '{"ok":true,"opt60_hex":"%s"}\n' "$(json_escape "${hex}")"
+		;;
+	boot)
+		acquire_lock
+		if [ "$(uci -q get zte_iptv.main.enabled 2>/dev/null || echo 0)" = "1" ]; then
+			apply_config 1
+		fi
+		reload_companion_daemons
+		;;
+	apply)
+		acquire_lock
+		APPLY_ACTION="applied"
+		APPLY_RESTORED=""
+		apply_config 0
+		printf '{"ok":true,"action":"%s","restored_ports":' "$(json_escape "${APPLY_ACTION}")"
+		emit_json_str_array "${APPLY_RESTORED}"
+		printf '}\n'
+		;;
+	disable|stop)
+		acquire_lock
+		[ -f /etc/config/zte_iptv ] || touch /etc/config/zte_iptv
+		uci -q get zte_iptv.main >/dev/null 2>&1 || uci set zte_iptv.main='iptv'
+		uci set zte_iptv.main.enabled='0'
+		restored_list="$(teardown_and_restore)"
+		printf '{"ok":true,"restored_ports":'
+		emit_json_str_array "${restored_list}"
+		printf '}\n'
+		;;
+	renew)
+		acquire_lock
+		if [ "$(uci -q get zte_iptv.main.enabled 2>/dev/null || echo 0)" = "1" ] && \
+		   uci -q get network.zte_iptv_wan >/dev/null 2>&1; then
+			refresh_dynamic_opt60_if_needed
+			ubus call network.interface.zte_iptv_wan renew >/dev/null 2>&1 9>&- || \
+				ifup zte_iptv_wan >/dev/null 2>&1 9>&- || true
+		fi
+		printf '{"ok":true}\n'
+		;;
+	apply-omc)
+		acquire_lock
+		apply_omc_service
+		printf '{"ok":true}\n'
+		;;
+	stop-omc)
+		acquire_lock
+		stop_omc_service
+		printf '{"ok":true}\n'
+		;;
+	apply-msd)
+		acquire_lock
+		apply_msd_service
+		printf '{"ok":true}\n'
+		;;
+	stop-msd)
+		acquire_lock
+		stop_msd_service
+		printf '{"ok":true}\n'
+		;;
+	disable-all)
+		acquire_lock
+		stop_msd_service
+		stop_omc_service
+		[ -f /etc/config/zte_iptv ] || touch /etc/config/zte_iptv
+		uci -q get zte_iptv.main >/dev/null 2>&1 || uci set zte_iptv.main='iptv'
+		uci set zte_iptv.main.enabled='0'
+		restored_list="$(teardown_and_restore)"
+		printf '{"ok":true,"restored_ports":'
+		emit_json_str_array "${restored_list}"
+		printf '}\n'
+		;;
+	*)
+		printf 'Usage: zte-iptv-ctl {status|apply|disable|renew|apply-omc|stop-omc|apply-msd|stop-msd|disable-all|boot|preview-opt60}\n' >&2
+		exit 1
+		;;
+esac

@@ -1,0 +1,347 @@
+From: ASDguy9527 <ASDguy9527@users.noreply.github.com>
+Subject: [PATCH] net: zx279132: fix G7615 V1 wired Ethernet bring-up
+
+Fix ZX279132 wired Ethernet bring-up issues verified on ZTE ZXHN G7615 V1
+(all changes strictly gated on is_zx279132 / of_machine_is_compatible("zte,zx279132"),
+zero behavioral impact on ZX279133; Wi-Fi/PCIe/WOE/PON/offload untouched):
+
+  1. phy-zx279133-uni-serdes: skip local_reset pulse (0x10e10070 BIT(5) must
+     stay 0 on ZX279132) and preserve factory analog calibration register +0x228
+     (word 10).
+  2. zx279133-mac: program XPCS1 PCS_MODE=0 (2500BASE-X), force XPCS bypass
+     off (0x1b0e0014=0), omit XMAC1 RX_IPC (BIT(9)), and re-run UNI SerDes
+     lane 1 bring-up + NPPT_XMAC_LINK poll after XMAC1/XPCS1 reset.
+  3. zx279133-np: clear stale non-zero ERAM SDT0 rows 1..4095 during
+     vlan_runtime_prepare() so br-lan default PVID admission does not fail
+     with -EBUSY on lan1..lan4.
+  4. zx279133-{main,netdev,ge}: disable NETIF_F_HW_CSUM on ZX279132 and fall
+     back to skb_checksum_help().
+  5. clk-zx279133: mark ZX279132 NPPT/UNI-SerDes gate clocks CLK_IGNORE_UNUSED
+     so clk_disable_unused() does not gate them before modular ethernet loads.
+  6. realtek_main: activate RTL8221B host-side SerDes on ZX279132 cold boot
+     when 30.0x75b5[3:0] != 8.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/phy/zte/phy-zx279133-uni-serdes.c
++++ b/drivers/phy/zte/phy-zx279133-uni-serdes.c
+@@ -274,6 +274,10 @@
+ 	for (i = 0; i < count; i++) {
+ 		u32 val = profile[i];
+ 
++		/* Preserve factory analog calibration word (+0x228) on ZX279132. */
++		if (priv->is_zx279132 && i == 10)
++			continue;
++
+ 		/*
+ 		 * OEM plat_132.ko:uni_serdes1_mode_set() keeps offset +0x258
+ 		 * at 0x08b80050 (whereas uni_serdes_init(0) overrides +0x58 to
+@@ -334,9 +338,15 @@
+ 		zx279133_uni_serdes_disable_hw(priv);
+ 	}
+ 
+-	ret = zx279133_uni_serdes_reset_pulse(priv);
+-	if (ret)
+-		goto err_disable_clocks;
++	/*
++	 * On ZX279132, local_reset (0x10e10070) BIT(5) must remain 0; pulsing
++	 * both RX/TX local_reset bits breaks lane 1 PLL lock on G7615 V1.
++	 */
++	if (!priv->is_zx279132) {
++		ret = zx279133_uni_serdes_reset_pulse(priv);
++		if (ret)
++			goto err_disable_clocks;
++	}
+ 
+ 	if (priv->is_zx279132) {
+ 		u32 lane_off = zx279132_uni_lane_off(priv);
+--- a/drivers/net/ethernet/zte/zx279133-mac.c
++++ b/drivers/net/ethernet/zte/zx279133-mac.c
+@@ -347,6 +347,7 @@
+ 				      ZX279133_XPCS_AN_INTR_EN |
+ 				      ZX279133_XPCS_SGMII_LINK_STS |
+ 				      ZX279133_XPCS_PCS_MODE_MASK,
++				      eth->is_zx279132 ? 0 :
+ 				      FIELD_PREP(ZX279133_XPCS_PCS_MODE_MASK, 2));
+ }
+ 
+@@ -354,6 +355,9 @@
+ {
+ 	int value;
+ 
++	if (eth->is_zx279132)
++		enabled = false;
++
+ 	value = zx279133_xpcs_read(eth, MDIO_MMD_PCS, ZX279133_XPCS_BYPASS_REG);
+ 	if (value < 0)
+ 		return value;
+@@ -473,7 +477,7 @@
+ 	else
+ 		writel(value & ~ZX279133_XMAC_HALF_DUPLEX,
+ 		       xmac + ZX279133_XMAC_DUPLEX);
+-	writel(0x3e800086 | ZX279133_XMAC_RX_IPC,
++	writel(eth->is_zx279132 ? 0x3e800086U : (0x3e800086U | ZX279133_XMAC_RX_IPC),
+ 	       xmac + ZX279133_XMAC_RX_CTRL);
+ 	writel(0x80000001, xmac + ZX279133_XMAC_FRAME_CFG);
+ 	writel(2, xmac + ZX279133_XMAC_MODE_CFG);
+@@ -551,10 +555,37 @@
+ 				   control & ~MDIO_CTRL1_LPOWER);
+ }
+ 
++static int zx279132_xmac_post_uni_rearm(struct zx279133_eth *eth,
++					const char *mode)
++{
++	u32 xmac_link = 0;
++	int ret;
++
++	if (!eth->is_zx279132 || !eth->serdes)
++		return 0;
++
++	if (eth->serdes_powered) {
++		ret = phy_power_off(eth->serdes);
++		if (ret)
++			return ret;
++		eth->serdes_powered = false;
++	}
++	ret = phy_power_on(eth->serdes);
++	if (ret)
++		return ret;
++	eth->serdes_powered = true;
++	readl_poll_timeout(eth->base + 0x84, xmac_link,
++			   xmac_link & BIT(eth->primary_xmac_index),
++			   1000, 1000000);
++	dev_dbg(eth->dev, "ZX279132 XMAC%u %s post-uni link=%#x\n",
++		eth->primary_xmac_index, mode, xmac_link);
++	return 0;
++}
++
+ static int zx279133_xmac_baser_init(struct zx279133_eth *eth,
+ 				    phy_interface_t interface)
+ {
+-	bool restart_uni = eth->zx201_tagging &&
++	bool restart_uni = !eth->is_zx279132 && eth->zx201_tagging &&
+ 			   interface == PHY_INTERFACE_MODE_10GBASER;
+ 	u32 gate, value;
+ 	int ret;
+@@ -592,6 +623,9 @@
+ 
+ 	zx279133_xmac_program(eth,
+ 		interface == PHY_INTERFACE_MODE_10GBASER ? 0 : 6, DUPLEX_FULL);
++	ret = zx279132_xmac_post_uni_rearm(eth, "baser");
++	if (ret)
++		return ret;
+ 	gate = readl(eth->base + 0x00b8);
+ 	if (gate & BIT(4))
+ 		writel(gate & ~BIT(4), eth->base + 0x00b8);
+@@ -635,6 +669,9 @@
+ 
+ 	zx279133_xmac_program(eth, speed_code, duplex);
+ 
++	ret = zx279132_xmac_post_uni_rearm(eth, "sgmii");
++	if (ret)
++		return ret;
+ 	gate = readl(eth->base + 0x00b8);
+ 	if (gate & BIT(4))
+ 		writel(gate & ~BIT(4), eth->base + 0x00b8);
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -2024,8 +2024,8 @@
+ 	ndev->netdev_ops = &zx279133_netdev_ops;
+ 	ndev->ethtool_ops = &zx279133_ethtool_ops;
+ 	ndev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
+-	if (zx279133_tx_hw_csum) {
+-		/* IDM checksum generation is IPv4/TCP-only. */
++	if (zx279133_tx_hw_csum && !eth->is_zx279132) {
++		/* IDM checksum generation is IPv4/TCP-only and absent on ZX279132. */
+ 		ndev->hw_features |= NETIF_F_HW_CSUM;
+ 		ndev->features |= NETIF_F_HW_CSUM;
+ 		ndev->vlan_features |= NETIF_F_HW_CSUM;
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -490,8 +490,8 @@
+ 			(ndev == eth->ndev ||
+ 			 ndev == rcu_access_pointer(eth->miniolt_ndev));
+ 
+-		hw_csum = !is_pon_tx && !zx201_sw_csum && zx279133_tx_hw_csum &&
+-			skb->len >= ETH_ZLEN &&
++		hw_csum = !eth->is_zx279132 && !is_pon_tx && !zx201_sw_csum &&
++			zx279133_tx_hw_csum && skb->len >= ETH_ZLEN &&
+ 			zx279133_tx_csum_supported(skb);
+ 		if (!hw_csum) {
+ 			if (skb_checksum_help(skb))
+--- a/drivers/net/ethernet/zte/zx279133-ge.c
++++ b/drivers/net/ethernet/zte/zx279133-ge.c
+@@ -409,13 +409,18 @@
+ 	ndev->min_mtu = ETH_MIN_MTU;
+ 	ndev->max_mtu = ZX279133_LAN_USER_MAX_MTU;
+ 	ndev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
+-	ndev->hw_features |= NETIF_F_HW_TC | NETIF_F_HW_CSUM |
++	ndev->hw_features |= NETIF_F_HW_TC |
+ 			     NETIF_F_RXCSUM | NETIF_F_RXHASH |
+ 			     NETIF_F_HW_VLAN_CTAG_FILTER;
+-	ndev->features |= NETIF_F_HW_TC | NETIF_F_HW_CSUM |
++	ndev->features |= NETIF_F_HW_TC |
+ 			  NETIF_F_RXCSUM | NETIF_F_RXHASH |
+ 			  NETIF_F_HW_VLAN_CTAG_FILTER;
+-	ndev->vlan_features |= NETIF_F_HW_CSUM | NETIF_F_RXCSUM;
++	ndev->vlan_features |= NETIF_F_RXCSUM;
++	if (!of_machine_is_compatible("zte,zx279132")) {
++		ndev->hw_features |= NETIF_F_HW_CSUM;
++		ndev->features |= NETIF_F_HW_CSUM;
++		ndev->vlan_features |= NETIF_F_HW_CSUM;
++	}
+ 	ndev->tstats = devm_netdev_alloc_pcpu_stats(dev, struct pcpu_sw_netstats);
+ 	if (!ndev->tstats) {
+ 		of_node_put(phy_np);
+--- a/drivers/clk/clk-zx279133.c
++++ b/drivers/clk/clk-zx279133.c
+@@ -928,7 +928,7 @@
+ 
+ 	hw = devm_clk_hw_register_gate_parent_hw(dev, "uni_serdes_pclk",
+ 						 priv->parents[ZX279133_PARENT_SYS_PCLK],
+-						 0,
++						 is_zx279132 ? CLK_IGNORE_UNUSED : 0,
+ 						 base + ZX279133_TOPCRM_UNI_SERDES_GATE_CTRL,
+ 						 8, 0, &priv->lock);
+ 	if (IS_ERR(hw))
+@@ -938,7 +938,7 @@
+ 
+ 	hw = devm_clk_hw_register_gate_parent_hw(dev, "uni_serdes_50m",
+ 						 priv->parents[ZX279133_PARENT_CLK50M],
+-						 0,
++						 is_zx279132 ? CLK_IGNORE_UNUSED : 0,
+ 						 base + ZX279133_TOPCRM_UNI_SERDES_GATE_CTRL,
+ 						 9, 0, &priv->lock);
+ 	if (IS_ERR(hw))
+@@ -959,7 +959,7 @@
+ 	/* NPPT uses the vendor-named PON WOE1 working-clock path. */
+ 	hw = devm_clk_hw_register_gate_parent_hw(dev, "pon_woe1_wclk",
+ 						 priv->parents[ZX279133_PARENT_PON_NPPT_WCLK_MUX],
+-						 0,
++						 is_zx279132 ? CLK_IGNORE_UNUSED : 0,
+ 						 base + ZX279133_TOPCRM_PON_GATE_CTRL,
+ 						 10, 0, &priv->lock);
+ 	if (IS_ERR(hw))
+@@ -982,9 +982,15 @@
+ 								 &priv->lock);
+ 		} else {
+ 			struct clk_hw *parent = priv->parents[desc->parent];
++			unsigned long gflags = desc->flags;
++
++			if (is_zx279132 &&
++			    (desc->reg_offset == ZX279133_TOPCRM_PON_GATE_CTRL ||
++			     desc->reg_offset == ZX279133_TOPCRM_GATE_CTRL))
++				gflags |= CLK_IGNORE_UNUSED;
+ 
+ 			hw = devm_clk_hw_register_gate_parent_hw(dev, desc->name,
+-								 parent, desc->flags,
++								 parent, gflags,
+ 								 reg, desc->bit_idx, 0,
+ 								 &priv->lock);
+ 		}
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -2338,9 +2338,66 @@
+ 	return rtl822x_set_serdes_option_mode(phydev, true);
+ }
+ 
++static int rtl822xb_zx279132_arm_serdes(struct phy_device *phydev)
++{
++	int dly, val, ret, hold_ret;
++
++	dly = phy_read_mmd(phydev, MDIO_MMD_VEND1, 0x75b5);
++	if (dly < 0)
++		return dly;
++	if ((dly & 0x000f) == 0x0008)
++		return 0;
++
++	ret = phy_modify_mmd(phydev, MDIO_MMD_VEND1, 0x75f3, BIT(0), 0);
++	if (ret < 0)
++		return ret;
++	ret = phy_modify_mmd(phydev, MDIO_MMD_VEND1, RTL822X_VND1_SERDES_OPTION,
++			     RTL822X_VND1_SERDES_OPTION_MODE_MASK,
++			     RTL822X_VND1_SERDES_OPTION_MODE_2500BASEX_SGMII);
++	if (ret < 0)
++		return ret;
++	ret = phy_modify_mmd(phydev, MDIO_MMD_VEND2, 0xa400, 0, BIT(14));
++	if (ret < 0)
++		return ret;
++
++	/* Poll PHY hold status (31.0xa434 BIT(2)) up to 2s; always release hold. */
++	ret = phy_read_mmd_poll_timeout(phydev, MDIO_MMD_VEND2, 0xa434, val,
++					val & BIT(2), 10000, 2000000, false);
++
++	hold_ret = phy_modify_mmd(phydev, MDIO_MMD_VEND2, 0xa400, BIT(14), 0);
++	if (hold_ret < 0)
++		return hold_ret;
++	if (ret < 0 && ret != -ETIMEDOUT)
++		return ret;
++
++	ret = phy_modify_mmd(phydev, MDIO_MMD_AN, MDIO_CTRL1, 0,
++			     MDIO_AN_CTRL1_RESTART);
++	if (ret < 0)
++		return ret;
++
++	return phy_modify_mmd(phydev, MDIO_MMD_VEND1, 0x75b5, 0x000f, BIT(3));
++}
++
+ static int rtl822xb_config_init(struct phy_device *phydev)
+ {
+-	return rtl822x_set_serdes_option_mode(phydev, false);
++	int ret;
++
++	ret = rtl822x_set_serdes_option_mode(phydev, false);
++	if (ret < 0)
++		return ret;
++
++	/*
++	 * On ZTE ZX279132 (G7615 V1) cold boot, RTL8221B's host-side SerDes
++	 * stays silent until 30.0x75b5[3:0] == 8 is latched via a PHY_HOLD
++	 * handshake on 31.0xa400. Skip if already armed by U-Boot.
++	 */
++	if (of_machine_is_compatible("zte,zx279132")) {
++		ret = rtl822xb_zx279132_arm_serdes(phydev);
++		if (ret < 0)
++			return ret;
++	}
++
++	return 0;
+ }
+ 
+ static int rtl822x_config_inband(struct phy_device *phydev, unsigned int modes)
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -2069,6 +2069,33 @@
+ 	u16 vid;
+ 	int ret;
+ 
++	/*
++	 * On ZX279132, ERAM SDT0 (blocks 4096..8191) is not zeroed by hardware
++	 * or U-Boot; clear stale VID 1..4095 rows so br-lan PVID/VLAN admission
++	 * does not fail with -EBUSY on stale non-zero ERAM rows.
++	 */
++	if (eth->is_zx279132) {
++		static const u32 zero_row[ZX279133_SMMU0_WORDS] = { 0, 0, 0, 0 };
++		bool paused;
++
++		mutex_lock(&eth->np_ind_lock);
++		paused = zx279133_smmu0_clock_pause(eth);
++		ret = 0;
++		for (vid = 1; vid < 4096; vid++) {
++			ret = __zx279133_smmu0_write(eth,
++						     (vlan_base + vid) << 7,
++						     zero_row,
++						     ZX279133_SMMU0_WORDS,
++						     ZX279133_SMMU0_CMD_WRITE);
++			if (ret)
++				break;
++		}
++		zx279133_smmu0_clock_resume(eth, paused);
++		mutex_unlock(&eth->np_ind_lock);
++		if (ret)
++			return ret;
++	}
++
+ 	/* SDT0 is a 4096-entry, 128-bit VLAN action table. Apply the board-proven
+ 	 * port policy to VID 0 and, on DSA-switched boards, to VIDs 59..62.
+ 	 */

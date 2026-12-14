@@ -1,0 +1,86 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# ZX279132 boot-time CPUFreq governor & 4-core SMP IRQ affinity tuning:
+#  - Strictly gated on `zte,zx279132` in /proc/device-tree/compatible so
+#    dual-core ZX279133 boards are 100% unaffected.
+#  - Promotes the kernel's default `userspace` governor to `schedutil` on
+#    every boot so glitch-free 250..1100 MHz TOPCRM MUX scaling is active
+#    without modifying shared config-7.3.
+#  - Isolates 4-core SMP interrupts without colliding with 99-zte-wifi-fw4:
+#      * CPU0 (0x1): NPU WAN RX (19000000.ethernet) + IDM-RLS + PON MAC
+#      * CPU1 (0x2): NPU punt/LAN RX + dual USB 3.0 xHCI (15008000.usb/15010000.usb3)
+#      * CPU2 (0x4): Band 0 Wi-Fi master HIF (mt7915e) + WOE0 (zx-woe0-tx/rx)
+#      * CPU3 (0x8): Band 1 5 GHz 160 MHz slave HIF (mt7915e-hif) + WOE1 (zx-woe1-tx/rx)
+
+START=18
+
+is_zx279132_soc() {
+	[ -r /proc/device-tree/compatible ] || return 1
+	tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null | grep -qx 'zte,zx279132'
+}
+
+set_irq_affinity_by_pat() {
+	local pat="$1" mask="$2" irq
+
+	for irq in $(awk -v p="$pat" '
+		$1 ~ /^[0-9]+:$/ {
+			irq = $1
+			sub(/:$/, "", irq)
+			desc = ""
+			for (i = 2; i <= NF; i++) {
+				if ($i !~ /^[0-9]+$/) {
+					for (j = i; j <= NF; j++)
+						desc = desc (j > i ? " " : "") $j
+					break
+				}
+			}
+			if (desc ~ p)
+				print irq
+		}
+	' /proc/interrupts 2>/dev/null); do
+		[ -w "/proc/irq/$irq/smp_affinity" ] &&
+			printf '%s' "$mask" > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+	done
+}
+
+apply_zx279132_tuning() {
+	local pol gov avail uci_gov ncpu
+
+	is_zx279132_soc || return 0
+
+	uci_gov=""
+	if command -v uci >/dev/null 2>&1; then
+		uci_gov="$(uci -q get cpufreq.cpufreq.governor0 2>/dev/null)"
+	fi
+
+	if [ -z "$uci_gov" ]; then
+		for pol in /sys/devices/system/cpu/cpufreq/policy*; do
+			[ -r "$pol/scaling_governor" ] && [ -w "$pol/scaling_governor" ] || continue
+			gov="$(cat "$pol/scaling_governor" 2>/dev/null)"
+			avail="$(cat "$pol/scaling_available_governors" 2>/dev/null)"
+			if [ "$gov" = "userspace" ]; then
+				case " $avail " in
+				*" schedutil "*)
+					printf 'schedutil' > "$pol/scaling_governor" 2>/dev/null || true
+					;;
+				esac
+			fi
+		done
+	fi
+
+	ncpu="$(grep -c '^processor[[:space:]]*:' /proc/cpuinfo 2>/dev/null || echo 1)"
+	if [ "$ncpu" -ge 4 ] 2>/dev/null && [ -d /sys/devices/system/cpu/cpu3 ]; then
+		set_irq_affinity_by_pat '15008000\.usb|15010000\.usb3|xhci-hcd' 2
+		set_irq_affinity_by_pat '(^|[[:space:]])mt7915e$|zx-woe0' 4
+		set_irq_affinity_by_pat 'mt7915e[-_]hif|zx-woe1' 8
+	fi
+}
+
+boot() {
+	apply_zx279132_tuning
+}
+
+start() {
+	apply_zx279132_tuning
+}

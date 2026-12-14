@@ -1,0 +1,91 @@
+#!/bin/sh
+# Apply or restore a temporary RAM-test LAN bridge on non-SR1010 ZX279133 ONUs.
+set -eu
+
+BACKUP_DIR=/root/zte-onu-network-backup
+ACTIVE_FILE="$BACKUP_DIR/active"
+NETWORK=/etc/config/network
+
+fail() {
+	echo "zte-onu-bridge-test: $*" >&2
+	exit 1
+}
+
+[ "$(id -u)" = 0 ] || fail "run as root (serial console recommended)"
+case "$(cat /tmp/sysinfo/board_name 2>/dev/null || true)" in
+zte,zx279133-sr1010|zte,zx279133-sr1010-max)
+	fail "this helper is only for direct-GE ONU/gateway boards"
+	;;
+esac
+
+case "${1:-status}" in
+apply)
+	[ -s "$NETWORK" ] || fail "$NETWORK is missing; refusing to create a replacement"
+	mkdir -p "$BACKUP_DIR"
+	chmod 700 "$BACKUP_DIR"
+	if [ ! -s "$ACTIVE_FILE" ] || [ ! -f "$(cat "$ACTIVE_FILE" 2>/dev/null || true)" ]; then
+		stamp=$(date +%Y%m%d-%H%M%S)
+		backup="$BACKUP_DIR/network.$stamp"
+		cp -p "$NETWORK" "$backup"
+		printf '%s\n' "$backup" > "$ACTIVE_FILE"
+		chmod 600 "$backup" "$ACTIVE_FILE"
+		echo "Saved existing network config to $backup"
+	else
+		echo "Keeping existing recovery copy: $(cat "$ACTIVE_FILE")"
+	fi
+	ports=""
+	for p in \
+		/sys/bus/platform/drivers/zx279133-ge/*/net/* \
+		/sys/bus/platform/drivers/zx279133-sg351-ge/*/net/* \
+		/sys/bus/platform/drivers/zx279133-eth/*/net/*; do
+		[ -d "$p" ] || continue
+		dev="${p##*/}"
+		case " $ports " in
+		*" $dev "*) ;;
+		*) ports="${ports:+$ports }$dev" ;;
+		esac
+	done
+	[ -n "$ports" ] || fail "no Ethernet interfaces found"
+	uci -q delete network.br_lan || true
+	uci set network.br_lan='device'
+	uci set network.br_lan.name='br-lan'
+	uci set network.br_lan.type='bridge'
+	uci set network.br_lan.stp='0'
+	for dev in $ports; do
+		uci add_list network.br_lan.ports="$dev"
+	done
+	uci set network.lan='interface'
+	uci -q delete network.lan.ifname || true
+	uci set network.lan.device='br-lan'
+	uci set network.lan.proto='static'
+	uci set network.lan.auto='1'
+	uci set network.lan.ipaddr='192.168.1.1'
+	uci set network.lan.netmask='255.255.255.0'
+	uci commit network
+	/etc/init.d/network reload
+	echo "Applied ONU test bridge ($ports -> 192.168.1.1/24); restore with: $0 restore"
+	;;
+restore)
+	[ -s "$ACTIVE_FILE" ] || fail "no saved network config is recorded"
+	backup=$(cat "$ACTIVE_FILE")
+	[ -s "$backup" ] || fail "saved config $backup is missing"
+	cp -p "$backup" "$NETWORK.restore"
+	mv "$NETWORK.restore" "$NETWORK"
+	/etc/init.d/network reload
+	rm -f "$ACTIVE_FILE"
+	echo "Restored $NETWORK from $backup"
+	;;
+status)
+	if [ -s "$ACTIVE_FILE" ]; then
+		echo "Recovery copy: $(cat "$ACTIVE_FILE")"
+	else
+		echo "No ONU network override backup is active"
+	fi
+	ip -br link 2>/dev/null || true
+	bridge link show 2>/dev/null || true
+	;;
+*)
+	echo "Usage: $0 apply|restore|status" >&2
+	exit 2
+	;;
+esac

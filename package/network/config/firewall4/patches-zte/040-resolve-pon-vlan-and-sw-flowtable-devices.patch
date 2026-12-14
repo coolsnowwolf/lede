@@ -1,0 +1,102 @@
+From: zx279133-unified
+Subject: [PATCH] fw4: resolve implicit/arbitrary VLAN lower devices and SW flowtable physdevs
+
+1. Recognize netifd VLAN types ('VLAN', '8021q', '8021ad') and implicit dotted
+   VLAN subinterfaces (e.g. pon.77 or <custom-label>.<vid>) in
+   resolve_lower_devices() even before netifd populates devstatus, while
+   preserving DSA user ports (no dot, devtype != 'vlan').
+2. Resolve stacked bridge/VLAN/macvlan devices to physical lower devices in
+   software flowtable mode too, matching Linux 7.3 nft_dev_path_info().
+3. Include non-wildcard zone.device entries and net.device fallback in
+   related_physdevs.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -430,9 +430,18 @@
+ 	let devs = [];
+ 
+ 	if (dir) {
+-		/* netifd reports a macvlan as an ethernet device. */
+-		let devtype = (devstatus[devname]?.type == 'macvlan')
+-			? 'macvlan' : devstatus[devname]?.devtype;
++		/* netifd reports a macvlan as an ethernet device, and implicit
++		 * dotted VLAN subinterfaces (e.g. pon.77 or <label>.<vid>) may
++		 * report type 'VLAN'/'8021q' or lack a devstatus entry before
++		 * netifd publishes it; resolve them through sysfs lower_* links
++		 * while keeping DSA user ports (no dot, devtype != vlan) intact.
++		 */
++		let st = devstatus ? devstatus[devname] : null;
++		let devtype = (st?.type == 'macvlan')
++			? 'macvlan'
++			: ((st?.type in [ 'VLAN', '8021q', '8021ad' ])
++				? 'vlan'
++				: (st?.devtype ?? (match(devname, /^.+\.[0-9]+$/) ? 'vlan' : null)));
+ 
+ 		switch (devtype) {
+ 		case 'vlan':
+@@ -444,6 +453,9 @@
+ 				if (index(e, "lower_") === 0)
+ 					push(devs, ...resolve_lower_devices(devstatus, substr(e, 6)));
+ 
++			if (!length(devs) && devtype == 'vlan')
++				push(devs, devname);
++
+ 			break;
+ 
+ 		default:
+@@ -589,12 +601,28 @@
+ 		let devices = this.resolve_hw_offload_devices();
+ 
+ 		if (!devices) {
++			let devstatus = null;
++			let bus = ubus.connect();
++
++			if (bus) {
++				devstatus = bus.call("network.device", "status") || {};
++				bus.disconnect();
++			}
++
+ 			devices = [];
+ 
+-			for (let zone in this.zones())
+-				for (let device in zone.related_physdevs)
+-					if (fs.access(`/sys/class/net/${device}`))
+-						push(devices, device);
++			for (let zone in this.zones()) {
++				for (let device in zone.related_physdevs) {
++					let lowers = resolve_lower_devices(devstatus, device);
++					let cands = length(lowers) ? lowers : [ device ];
++
++					for (let cand in cands) {
++						if (fs.access(`/sys/class/net/${cand}`) &&
++						    !match(cand, /^(pppoe-|ppp|tun|tap|wg|sit|ip6tnl|ip6gre|gre|xfrm)/))
++							push(devices, cand);
++					}
++				}
++			}
+ 
+ 			devices = sort(uniq(devices));
+ 		}
+@@ -2157,13 +2185,18 @@
+ 					});
+ 				}
+ 
+-				if (net.physdev && !e.invert)
+-					push(related_physdevs, net.physdev);
++				let phys = net.physdev ?? net.device;
++				if (phys && !e.invert)
++					push(related_physdevs, phys);
+ 
+ 				push(related_subnets, ...(net.ipaddrs || []));
+ 			}
+ 		}
+ 
++		for (let e in to_array(zone.device))
++			if (!e.invert && e.device && !match(e.device, /\+/))
++				push(related_physdevs, e.device);
++
+ 		push(match_devices, ...to_array(zone.device));
+ 
+ 		match_subnets = subnets_split_af(zone.subnet);

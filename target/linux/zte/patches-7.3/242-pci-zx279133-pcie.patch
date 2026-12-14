@@ -1,0 +1,1407 @@
+From: ZWRT Project <dev@zwrt.local>
+Subject: [PATCH] PCI: dwc: add ZTE ZX279133 / ZX279132 Root Complex and MSI driver
+
+Add DesignWare PCIe Root Complex and companion GICv3 vector-slave MSI
+controller support for ZTE ZX279133 (2x RC, shared SerDes @ 0x15204000)
+and ZTE ZX279132 (3x RC, U-Boot calibrated SerDes @ 0x15206000).
+All controller DT nodes remain disabled unless explicitly enabled by
+Wi-Fi-populated board device trees.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/pci/controller/dwc/Kconfig
++++ b/drivers/pci/controller/dwc/Kconfig
+@@ -577,4 +577,15 @@
+ 	  By default, this symbol is enabled when ARCH_ULTRARISC is active,
+ 	  requiring no further configuration on that platform.
+ 
++config PCIE_ZX279133
++	bool "ZTE ZX279133 / ZX279132 PCIe controller (host mode)"
++	depends on OF && (ARM64 || COMPILE_TEST)
++	depends on PCI_MSI
++	select IRQ_MSI_LIB
++	select IRQ_FASTEOI_HIERARCHY_HANDLERS
++	select PCIE_DW_HOST
++	help
++	  Say Y here to enable DesignWare PCIe Root Complex and MSI controller
++	  support on ZTE ZX279133 and ZX279132 SoCs.
++
+ endmenu
+--- a/drivers/pci/controller/dwc/Makefile
++++ b/drivers/pci/controller/dwc/Makefile
+@@ -40,6 +40,7 @@
+ obj-$(CONFIG_PCIE_STM32_HOST) += pcie-stm32.o
+ obj-$(CONFIG_PCIE_STM32_EP) += pcie-stm32-ep.o
+ obj-$(CONFIG_PCIE_ULTRARISC) += pcie-ultrarisc.o
++obj-$(CONFIG_PCIE_ZX279133) += pcie-zx279133.o
+ 
+ # The following drivers are for devices that use the generic ACPI
+ # pci_root.c driver but don't support standard ECAM config access.
+--- a/drivers/pci/controller/dwc/pcie-zx279133.c
++++ b/drivers/pci/controller/dwc/pcie-zx279133.c
+@@ -0,0 +1,1365 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PCIe Root Complex and MSI controller driver for ZTE ZX279133 / ZX279132 SoCs
++ *
++ * Hardware architecture:
++ *  - DesignWare PCIe RC core with per-controller CSR, DBI, outbound Config/IO/MEM
++ *    windows, and 1 GiB coherent inbound DMA window @ 0x80000000.
++ *  - ZX279133: 2x controllers (pcie0 @ 0x15200000, pcie1 @ 0x15202000) sharing
++ *    the dual-lane PCIe SerDes PHY @ 0x15204000.
++ *  - ZX279132: 3x controllers (pcie0 @ 0x15200000, pcie1 @ 0x15204000,
++ *    pcie2 @ 0x15202000) sharing the tri-lane PCIe SerDes PHY @ 0x15206000
++ *    initialized by U-Boot prior to Linux handoff.
++ *  - Dedicated MSI vector-slave routing per RC: each of the 32 DesignWare
++ *    iMSI-RX status bits (DBI + 0x830) wires 1:1 to 32 consecutive GICv3 SPIs
++ *    declared in the companion msi-controller DT node ("msi_num").
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/irq.h>
++#include <linux/clk.h>
++#include <linux/irqchip/irq-msi-lib.h>
++#include <linux/irqdomain.h>
++#include <linux/kernel.h>
++#include <linux/list.h>
++#include <linux/msi.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_irq.h>
++#include <linux/of_pci.h>
++#include <linux/of_platform.h>
++#include <linux/pci.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++
++#include "pcie-designware.h"
++
++#define ZX_MSI_MAX_VECTORS		32
++
++/* CSR wrapper offsets (APP_OFF = 0x1000) */
++#define ZX_PCIE_CSR_APP_CTRL		0x1008
++#define ZX_PCIE_CSR_LTSSM_EN		BIT(11)
++#define ZX132_PCIE_CSR_INT_EN0		0x1060
++#define ZX132_PCIE_CSR_INT_EN1		0x106c
++#define ZX132_PCIE_CSR_INT_EN2		0x1078
++#define ZX132_PCIE_CSR_INT_EN3		0x1084
++#define ZX132_PCIE_CSR_INT_EN4		0x108c
++#define ZX132_PCIE_CSR_LTSSM_ALT	0x10a4
++#define ZX_PCIE_CSR_PHY_STATUS		0x10cc
++#define ZX_PCIE_PHY_PLL_LOCK_1L		BIT(14)
++#define ZX_PCIE_PHY_PLL_LOCK_2L		(BIT(15) | BIT(14))
++#define ZX_PCIE_CSR_LINK_STATUS		0x1100
++#define ZX_PCIE_CSR_RDLH_XMLH_UP	BIT(0)
++#define ZX132_PCIE_CSR_APP_STATUS	0x1108
++#define ZX132_PCIE_LTSSM_MASK		0x3fU
++#define ZX132_PCIE_LTSSM_L0		0x11U
++
++/* ZX279132 shared PCIe SerDes PHY (0x15206000) status offsets */
++#define ZX132_PHY_STS0			0x03c
++#define ZX132_PHY_STS12			0x1dc
++#define ZX132_PHY_STS12_PLL_READY	BIT(6)
++
++/* SYSCTRL (0x10e00000) PERST#, AXI attributes & CCI coherency offsets */
++#define ZX_SYS_PCIE0_PERST		0x0040
++#define ZX_SYS_PCIE_2000_PERST		0x0048 /* 133: pcie1, 132: pcie2 */
++#define ZX132_SYS_PCIE1_PERST		0x004c /* 132: pcie1 @ 0x15204000 */
++#define ZX_SYS_PERST_RELEASE		BIT(0)
++#define ZX132_SYS_AXI_CFG0		0x0050
++#define ZX132_SYS_AXI_CFG1		0x0054
++#define ZX132_SYS_AXI_CFG_VAL		0x000000aaU
++#define ZX132_SYS_CCI_COH0		0x0078
++#define ZX132_SYS_CCI_COH1		0x007c
++#define ZX132_SYS_CCI_COH_ENABLE	0x00200020U
++
++/* Spimode INTx routing masks (verified from OEM vmlinux zx_pcie_setup_rc) */
++#define ZX132_SPIMODE_PCIE0_MASK	0x00c00000U /* 0x006000c4 [23:22] */
++#define ZX132_SPIMODE_PCIE1_MASK	0x0000000cU /* 0x006000e0 [3:2] */
++#define ZX132_SPIMODE_PCIE2_MASK	0x30000000U /* 0x006000d0 [29:28] */
++#define ZX133_SPIMODE_PCIE0_MASK	0x000c0000U /* 0x00600060 [19:18] */
++#define ZX133_SPIMODE_PCIE1_MASK	0x03000000U /* 0x0060006c [25:24] */
++
++/* TOPCRM (0x10e10000) PCIe refclk mux & fallback gate/reset offsets */
++#define ZX_TOP_PCIE_REF_MUX		0x0010
++#define ZX_TOP_PCIE_REF_MUX_PLL		BIT(0)
++#define ZX_TOP_CLK_GATE3		0x003c
++#define ZX_TOP_PCIE_PCLK_EN		BIT(0)
++#define ZX_TOP_PCIE_CCI_ACLK_EN		BIT(1)
++#define ZX_TOP_RESET_CTRL		0x0060
++#define ZX_TOP_PCIE_PHY_RSTN		BIT(6)
++
++/* ZX279133 ZXIC MSI cap/glue registers in RC DBI window (0x60 = PCI_MSI_MASK_64) */
++#define ZX_PCIE_DBI_MSI_ADDR_LO		0x0054
++#define ZX_PCIE_DBI_MSI_ADDR_HI		0x0058
++#define ZX_PCIE_DBI_MSI_CTRL		0x005c
++#define ZX_PCIE_DBI_MSI_MASK		0x0060
++
++/* DBI Link Control 2 offset (PCIe cap @ 0x70 + PCI_EXP_LNKCTL2 0x30) */
++#define ZX_PCIE_DBI_LNKCTL2		0x00a0
++#define ZX_PCIE_DBI_LNKCTL2_TLS_MASK	GENMASK(3, 0)
++
++/* Gen3 equalization preset DBI values (ZX279132 and ZX279133 Gen3) */
++#define ZX132_PORT_FORCE_VAL		0x00400004
++#define ZX132_GEN3_EQ_PSET_MASK		0x00ffff00
++#define ZX132_GEN3_EQ_PSET_VAL		0x00002200
++
++struct zx279133_msi {
++	struct device		*dev;
++	struct dw_pcie		*pci;
++	phys_addr_t		vector_phys;
++	u32			num_vectors;
++	u32			irq_mask;
++	bool			is_zx279132;
++	raw_spinlock_t		lock;
++	DECLARE_BITMAP(used, ZX_MSI_MAX_VECTORS);
++	struct irq_domain	*domain;
++	u32			spi_num[ZX_MSI_MAX_VECTORS];
++};
++
++struct zx279133_pcie_soc_data {
++	bool			is_zx279132;
++};
++
++struct zx279133_pcie {
++	struct dw_pcie		pci;
++	void __iomem		*csr_base;
++	void __iomem		*phy_base;
++	void __iomem		*sys_base;
++	void __iomem		*top_base;
++	void __iomem		*spimode_base;
++	struct clk		*pclk;
++	struct clk		*cci_aclk;
++	struct clk		*ref_clk;
++	struct reset_control	*phy_rst;
++	phys_addr_t		csr_phys;
++	phys_addr_t		msi_phys;
++	u32			perst_off;
++	u32			spimode_mask;
++	bool			is_zx279132;
++	bool			hw_powered;
++	struct zx279133_msi	*msi;
++	struct list_head	node;
++};
++
++#define to_zx279133_pcie(x)	container_of((x), struct zx279133_pcie, pci)
++
++static DEFINE_MUTEX(zx279133_phy_mutex);
++static LIST_HEAD(zx279133_pcie_ports);
++static bool zx279133_phy_initialized;
++static bool zx279133_phy_cold_boot;
++
++struct zx_serdes_reg {
++	u16	off;
++	u32	val;
++};
++
++/*
++ * ZX279132 (G7615) unified cold-boot PCIe0 + shared PCIe1/2 SerDes PHY
++ * calibration table (base = 0x15206000; verified across G7615 V1 / HX5-FM1Pro
++ * cold boots without writing RO status register 0x03c).
++ */
++static const struct zx_serdes_reg zx132_phy_init_seq[] = {
++	{ 0x02c, 0x01440000 }, { 0x030, 0x10000300 }, { 0x050, 0x00008ac0 },
++	{ 0x060, 0x0000180f }, { 0x064, 0x02070004 }, { 0x068, 0x30000000 },
++	{ 0x06c, 0x33315200 }, { 0x070, 0x203c003e }, { 0x074, 0x00000003 },
++	{ 0x078, 0x000a0202 }, { 0x07c, 0x000000e0 }, { 0x084, 0x032480c1 },
++	{ 0x088, 0x022a40c1 }, { 0x090, 0x111c8684 }, { 0x094, 0x20010044 },
++	{ 0x0a4, 0x02060e0e }, { 0x0ac, 0x03a88812 }, { 0x0cc, 0x00500000 },
++	{ 0x0fc, 0x01444400 }, { 0x100, 0x10000300 }, { 0x114, 0x002000e0 },
++	{ 0x124, 0x008ae000 }, { 0x128, 0x0000008a }, { 0x144, 0x0000180f },
++	{ 0x148, 0x0000180f }, { 0x14c, 0x02070004 }, { 0x150, 0x30000000 },
++	{ 0x154, 0x33315200 }, { 0x158, 0x203c003e }, { 0x15c, 0x00000003 },
++	{ 0x160, 0x000a0202 }, { 0x164, 0x02070004 }, { 0x168, 0x30000000 },
++	{ 0x16c, 0x33315200 }, { 0x170, 0x203c003e }, { 0x174, 0x00000003 },
++	{ 0x178, 0x000a0202 }, { 0x17c, 0x000000e0 }, { 0x184, 0x032480c1 },
++	{ 0x188, 0x022a40c1 }, { 0x190, 0x111c8684 }, { 0x194, 0x20010044 },
++	{ 0x1a4, 0x02060e0e }, { 0x1ac, 0x03a88812 }, { 0x1bc, 0x02060e0e },
++	{ 0x1c4, 0x03a88812 },
++};
++
++/* Verified from OEM zx133_pcie_controller_setup() for 2x 1-lane mode */
++static const struct zx_serdes_reg zx279133_serdes_2x1_tbl[] = {
++	{ 0x000, 0xfffff0f0 },
++	{ 0x174, 0x00752752 },
++	{ 0x338, 0x00752752 },
++	{ 0x17c, 0x00643643 },
++	{ 0x340, 0x00643643 },
++	{ 0x11c, 0x60000d10 },
++	{ 0x0a4, 0x183e0000 },
++	{ 0x0b4, 0x0000d009 },
++	{ 0x15c, 0x07d55000 },
++	{ 0x160, 0x030e3f00 },
++	{ 0x168, 0x102a5880 },
++	{ 0x16c, 0x0000000b },
++	{ 0x180, 0x01970377 },
++	{ 0x184, 0x00190287 },
++	{ 0x188, 0x00190028 },
++	{ 0x2e0, 0x60000d10 },
++	{ 0x2e4, 0x08330100 },
++	{ 0x264, 0x183e0000 },
++	{ 0x274, 0x0000d009 },
++	{ 0x320, 0x07d55000 },
++	{ 0x324, 0x030e3f00 },
++	{ 0x32c, 0x102a5880 },
++	{ 0x330, 0x0000000b },
++	{ 0x344, 0x01970377 },
++	{ 0x348, 0x00190287 },
++	{ 0x34c, 0x00190028 },
++	{ 0x124, 0x00c21407 },
++	{ 0x11c, 0x60000d00 },
++	{ 0x128, 0x017c0010 },
++	{ 0x2e8, 0x00c21407 },
++	{ 0x2e0, 0x60000d00 },
++	{ 0x2ec, 0x017c0010 },
++};
++
++/* Verified from OEM zx133_pcie_controller_setup() for 1x 2-lane mode */
++static const struct zx_serdes_reg zx279133_serdes_1x2_tbl[] = {
++	{ 0x000, 0x7ffff0f0 },
++	{ 0x174, 0x00752752 },
++	{ 0x338, 0x00752752 },
++	{ 0x17c, 0x00643643 },
++	{ 0x340, 0x00643643 },
++	{ 0x00c, 0x00080016 },
++	{ 0x1cc, 0x00080016 },
++	{ 0x11c, 0x60000d10 },
++	{ 0x0a4, 0x183e0000 },
++	{ 0x0b4, 0x0000d009 },
++	{ 0x15c, 0x07d55000 },
++	{ 0x160, 0x030e3f00 },
++	{ 0x168, 0x102a5880 },
++	{ 0x16c, 0x0000000b },
++	{ 0x180, 0x01970377 },
++	{ 0x184, 0x00190287 },
++	{ 0x188, 0x00190028 },
++	{ 0x2e0, 0x60000d10 },
++	{ 0x2e4, 0x08330100 },
++	{ 0x264, 0x183e0000 },
++	{ 0x274, 0x0000d009 },
++	{ 0x320, 0x07d55000 },
++	{ 0x324, 0x030e3f00 },
++	{ 0x32c, 0x102a5880 },
++	{ 0x330, 0x0000000b },
++	{ 0x344, 0x01970377 },
++	{ 0x348, 0x00190287 },
++	{ 0x34c, 0x00190028 },
++	{ 0x124, 0x00c21407 },
++	{ 0x11c, 0x60000d00 },
++	{ 0x128, 0x017c0010 },
++	{ 0x2e8, 0x00c21407 },
++	{ 0x2e0, 0x60000d00 },
++	{ 0x2ec, 0x017c0010 },
++};
++
++static struct resource *zx_get_mem_resource(struct platform_device *pdev,
++					    const char *lo_name,
++					    const char *hi_name)
++{
++	struct resource *res;
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, lo_name);
++	if (!res && hi_name)
++		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, hi_name);
++	return res;
++}
++
++#define ZX_MSI_FLAGS_REQUIRED	(MSI_FLAG_USE_DEF_DOM_OPS | \
++				 MSI_FLAG_USE_DEF_CHIP_OPS | \
++				 MSI_FLAG_PCI_MSI_MASK_PARENT)
++#define ZX_MSI_FLAGS_SUPPORTED	(MSI_FLAG_MULTI_PCI_MSI | \
++				 MSI_FLAG_PCI_MSIX | \
++				 MSI_GENERIC_FLAGS_MASK)
++
++static const struct msi_parent_ops zx279133_msi_parent_ops = {
++	.required_flags		= ZX_MSI_FLAGS_REQUIRED,
++	.supported_flags	= ZX_MSI_FLAGS_SUPPORTED,
++	.chip_flags		= MSI_CHIP_FLAG_SET_ACK | MSI_CHIP_FLAG_SET_EOI,
++	.bus_select_token	= DOMAIN_BUS_PCI_MSI,
++	.prefix			= "ZX-MSI-",
++	.init_dev_msi_info	= msi_lib_init_dev_msi_info,
++};
++
++static void zx279133_msi_compose_msg(struct irq_data *d, struct msi_msg *msg)
++{
++	struct zx279133_msi *msi = irq_data_get_irq_chip_data(d);
++
++	msg->address_lo = lower_32_bits(msi->vector_phys);
++	msg->address_hi = upper_32_bits(msi->vector_phys);
++	msg->data = d->hwirq;
++}
++
++static void zx279133_msi_ack(struct irq_data *d)
++{
++	struct zx279133_msi *msi = irq_data_get_irq_chip_data(d);
++	struct dw_pcie *pci = READ_ONCE(msi->pci);
++
++	if (pci) {
++		dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_STATUS, BIT(d->hwirq));
++		/* Flush posted AXI W1C write before level-triggered SPI EOI */
++		(void)dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_STATUS);
++	}
++}
++
++static struct irq_chip zx279133_msi_bottom_chip = {
++	.name			= "ZX279133-MSI",
++	.irq_ack		= zx279133_msi_ack,
++	.irq_mask		= irq_chip_mask_parent,
++	.irq_unmask		= irq_chip_unmask_parent,
++	.irq_eoi		= irq_chip_eoi_parent,
++	.irq_set_affinity	= irq_chip_set_affinity_parent,
++	.irq_compose_msi_msg	= zx279133_msi_compose_msg,
++};
++
++static void zx279133_msi_release_vectors(struct zx279133_msi *msi,
++					 unsigned int bit,
++					 unsigned int nr_irqs)
++{
++	struct dw_pcie *pci;
++	unsigned long flags;
++	u32 mask = GENMASK(bit + nr_irqs - 1, bit);
++
++	raw_spin_lock_irqsave(&msi->lock, flags);
++	msi->irq_mask |= mask;
++	pci = READ_ONCE(msi->pci);
++	if (pci) {
++		dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_MASK, msi->irq_mask);
++		if (!msi->is_zx279132)
++			dw_pcie_writel_dbi(pci, ZX_PCIE_DBI_MSI_MASK,
++					   msi->irq_mask);
++		dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_STATUS, mask);
++		(void)dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_STATUS);
++	}
++	bitmap_release_region(msi->used, bit, order_base_2(nr_irqs));
++	raw_spin_unlock_irqrestore(&msi->lock, flags);
++}
++
++static int zx279133_msi_domain_alloc(struct irq_domain *domain,
++				     unsigned int virq, unsigned int nr_irqs,
++				     void *args)
++{
++	struct zx279133_msi *msi = domain->host_data;
++	struct irq_fwspec fwspec = {
++		.fwnode = domain->parent->fwnode,
++		.param_count = 3,
++		.param = { 0, 0, IRQ_TYPE_LEVEL_HIGH },
++	};
++	struct irq_data *parent_data;
++	struct dw_pcie *pci;
++	unsigned long flags;
++	unsigned int i;
++	int bit, ret;
++	u32 mask;
++
++	if (!is_power_of_2(nr_irqs) || nr_irqs > msi->num_vectors)
++		return -EINVAL;
++
++	raw_spin_lock_irqsave(&msi->lock, flags);
++	bit = bitmap_find_free_region(msi->used, msi->num_vectors,
++				      order_base_2(nr_irqs));
++	raw_spin_unlock_irqrestore(&msi->lock, flags);
++
++	if (bit < 0)
++		return -ENOSPC;
++
++	for (i = 0; i < nr_irqs; i++) {
++		fwspec.param[1] = msi->spi_num[bit + i];
++		ret = irq_domain_alloc_irqs_parent(domain, virq + i, 1, &fwspec);
++		if (ret)
++			goto err_free_parent;
++
++		parent_data = irq_domain_get_irq_data(domain->parent, virq + i);
++		if (parent_data && parent_data->chip &&
++		    parent_data->chip->irq_set_type) {
++			ret = parent_data->chip->irq_set_type(parent_data,
++							      IRQ_TYPE_LEVEL_HIGH);
++			if (ret) {
++				i++;
++				goto err_free_parent;
++			}
++		}
++
++		irq_domain_set_info(domain, virq + i, bit + i,
++				    &zx279133_msi_bottom_chip, msi,
++				    handle_fasteoi_ack_irq, NULL, NULL);
++	}
++
++	mask = GENMASK(bit + nr_irqs - 1, bit);
++	raw_spin_lock_irqsave(&msi->lock, flags);
++	msi->irq_mask &= ~mask;
++	pci = READ_ONCE(msi->pci);
++	if (pci) {
++		dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_STATUS, mask);
++		(void)dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_STATUS);
++		if (!msi->is_zx279132)
++			dw_pcie_writel_dbi(pci, ZX_PCIE_DBI_MSI_MASK,
++					   msi->irq_mask);
++		dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_MASK, msi->irq_mask);
++	}
++	raw_spin_unlock_irqrestore(&msi->lock, flags);
++
++	return 0;
++
++err_free_parent:
++	if (i > 0)
++		irq_domain_free_irqs_parent(domain, virq, i);
++	zx279133_msi_release_vectors(msi, bit, nr_irqs);
++	return ret;
++}
++
++static void zx279133_msi_domain_free(struct irq_domain *domain,
++				     unsigned int virq, unsigned int nr_irqs)
++{
++	struct irq_data *d = irq_domain_get_irq_data(domain, virq);
++	struct zx279133_msi *msi = domain->host_data;
++
++	irq_domain_free_irqs_parent(domain, virq, nr_irqs);
++	zx279133_msi_release_vectors(msi, d->hwirq, nr_irqs);
++}
++
++static const struct irq_domain_ops zx279133_msi_domain_ops = {
++	.select	= msi_lib_irq_domain_select,
++	.alloc	= zx279133_msi_domain_alloc,
++	.free	= zx279133_msi_domain_free,
++};
++
++static int zx279133_msi_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *np = dev->of_node;
++	struct device_node *gic_np;
++	struct zx279133_msi *msi;
++	struct resource *res;
++	struct irq_domain_info info = {};
++	int count, ret;
++
++	msi = devm_kzalloc(dev, sizeof(*msi), GFP_KERNEL);
++	if (!msi)
++		return -ENOMEM;
++
++	msi->dev = dev;
++	msi->irq_mask = ~0U;
++	raw_spin_lock_init(&msi->lock);
++
++	res = zx_get_mem_resource(pdev, "vector_slave", "Msi");
++	if (!res)
++		return dev_err_probe(dev, -ENODEV, "missing vector_slave reg\n");
++	msi->vector_phys = res->start;
++
++	count = of_property_count_u32_elems(np, "msi_num");
++	if (count > 0) {
++		msi->num_vectors = min_t(u32, count, ZX_MSI_MAX_VECTORS);
++		ret = of_property_read_u32_array(np, "msi_num", msi->spi_num,
++						 msi->num_vectors);
++		if (ret)
++			return ret;
++		gic_np = of_irq_find_parent(np);
++		if (!gic_np)
++			return -ENODEV;
++	} else {
++		struct of_phandle_args args;
++		u32 span, i;
++
++		ret = of_parse_phandle_with_args(np, "msi-ranges",
++						 "#interrupt-cells", 0, &args);
++		if (ret)
++			return dev_err_probe(dev, -EINVAL,
++					     "missing msi_num or msi-ranges\n");
++		gic_np = args.np;
++		if (args.args_count != 3 || args.args[0] != 0) {
++			of_node_put(gic_np);
++			return -EINVAL;
++		}
++		ret = of_property_read_u32_index(np, "msi-ranges", 4, &span);
++		if (ret || !span)
++			span = ZX_MSI_MAX_VECTORS;
++		msi->num_vectors = min_t(u32, span, ZX_MSI_MAX_VECTORS);
++		for (i = 0; i < msi->num_vectors; i++)
++			msi->spi_num[i] = args.args[1] + i;
++	}
++
++	info.parent = irq_find_host(gic_np);
++	of_node_put(gic_np);
++	if (!info.parent)
++		return -EPROBE_DEFER;
++
++	info.fwnode = dev_fwnode(dev);
++	info.ops = &zx279133_msi_domain_ops;
++	info.size = msi->num_vectors;
++	info.host_data = msi;
++	info.dev = dev;
++
++	msi->domain = msi_create_parent_irq_domain(&info,
++						   &zx279133_msi_parent_ops);
++	if (!msi->domain)
++		return -ENOMEM;
++
++	platform_set_drvdata(pdev, msi);
++	return 0;
++}
++
++static const struct of_device_id zx279133_msi_of_match[] = {
++	{ .compatible = "zte,zx279133-msi" },
++	{ .compatible = "zte,zx279132-msi" },
++	{ .compatible = "zte,msi-1.0-zxic-133" },
++	{ .compatible = "zte,msi-1.0-zxic" },
++	{ }
++};
++
++static struct platform_driver zx279133_msi_driver = {
++	.driver = {
++		.name		= "zx279133-pcie-msi",
++		.of_match_table	= zx279133_msi_of_match,
++		.suppress_bind_attrs = true,
++	},
++	.probe = zx279133_msi_probe,
++};
++
++static void zx279133_pcie_power_disable(void *data)
++{
++	struct zx279133_pcie *pcie = data;
++
++	if (!pcie->hw_powered)
++		return;
++
++	reset_control_assert(pcie->phy_rst);
++	clk_disable_unprepare(pcie->ref_clk);
++	clk_disable_unprepare(pcie->cci_aclk);
++	clk_disable_unprepare(pcie->pclk);
++	pcie->hw_powered = false;
++}
++
++/*
++ * Access-order redline: TOP_CRM + 0x3c BIT(0)|BIT(1) clocks MUST be enabled
++ * and TOP_CRM + 0x60 BIT(6) PHY reset MUST be released BEFORE any MMIO read
++ * to PCIe PHY (0x15206000/0x15204000), CSR, or DBI, otherwise unpowered AXI
++ * transactions hang the bus on cold boot.
++ */
++static int zx279133_pcie_enable_clks_and_release_reset(struct zx279133_pcie *pcie)
++{
++	u32 val;
++	int ret;
++
++	if (pcie->hw_powered)
++		return 0;
++
++	if (pcie->pclk || pcie->cci_aclk || pcie->ref_clk) {
++		ret = clk_prepare_enable(pcie->pclk);
++		if (ret)
++			return ret;
++		ret = clk_prepare_enable(pcie->cci_aclk);
++		if (ret) {
++			clk_disable_unprepare(pcie->pclk);
++			return ret;
++		}
++		ret = clk_prepare_enable(pcie->ref_clk);
++		if (ret) {
++			clk_disable_unprepare(pcie->cci_aclk);
++			clk_disable_unprepare(pcie->pclk);
++			return ret;
++		}
++		usleep_range(2000, 2500);
++	} else if (pcie->top_base) {
++		val = readl(pcie->top_base + ZX_TOP_CLK_GATE3);
++		if ((val & (ZX_TOP_PCIE_PCLK_EN | ZX_TOP_PCIE_CCI_ACLK_EN)) !=
++		    (ZX_TOP_PCIE_PCLK_EN | ZX_TOP_PCIE_CCI_ACLK_EN)) {
++			val |= ZX_TOP_PCIE_PCLK_EN | ZX_TOP_PCIE_CCI_ACLK_EN;
++			writel(val, pcie->top_base + ZX_TOP_CLK_GATE3);
++			usleep_range(2000, 2500);
++		}
++	}
++
++	if (pcie->phy_rst) {
++		ret = reset_control_deassert(pcie->phy_rst);
++		if (ret) {
++			clk_disable_unprepare(pcie->ref_clk);
++			clk_disable_unprepare(pcie->cci_aclk);
++			clk_disable_unprepare(pcie->pclk);
++			return ret;
++		}
++		usleep_range(5000, 6000);
++	} else if (pcie->top_base) {
++		val = readl(pcie->top_base + ZX_TOP_RESET_CTRL);
++		if (!(val & ZX_TOP_PCIE_PHY_RSTN)) {
++			writel(val | ZX_TOP_PCIE_PHY_RSTN,
++			       pcie->top_base + ZX_TOP_RESET_CTRL);
++			usleep_range(5000, 6000);
++		}
++	}
++
++	pcie->hw_powered = true;
++	return devm_add_action_or_reset(pcie->pci.dev,
++					zx279133_pcie_power_disable, pcie);
++}
++
++static void zx279133_pcie_phy_reset_pulse(struct zx279133_pcie *pcie,
++					  unsigned int low_ms,
++					  unsigned int high_ms)
++{
++	u32 val;
++
++	if (pcie->phy_rst) {
++		reset_control_assert(pcie->phy_rst);
++		if (low_ms)
++			msleep(low_ms);
++		else
++			usleep_range(500, 600);
++		reset_control_deassert(pcie->phy_rst);
++		if (high_ms)
++			msleep(high_ms);
++		else
++			usleep_range(500, 600);
++		return;
++	}
++
++	if (!pcie->top_base)
++		return;
++
++	val = readl(pcie->top_base + ZX_TOP_RESET_CTRL);
++	writel(val & ~ZX_TOP_PCIE_PHY_RSTN, pcie->top_base + ZX_TOP_RESET_CTRL);
++	if (low_ms)
++		msleep(low_ms);
++	else
++		usleep_range(500, 600);
++	val = readl(pcie->top_base + ZX_TOP_RESET_CTRL);
++	writel(val | ZX_TOP_PCIE_PHY_RSTN, pcie->top_base + ZX_TOP_RESET_CTRL);
++	if (high_ms)
++		msleep(high_ms);
++	else
++		usleep_range(500, 600);
++}
++
++static void zx279132_pcie_serdes_init_locked(struct zx279133_pcie *pcie)
++{
++	u32 val, base_val, phy3c, phy1dc = 0;
++	size_t i;
++	int ret;
++
++	/*
++	 * 1. Select the 25 MHz crystal oscillator for PCIe SerDes refclk
++	 *    (TOPCRM + 0x10 BIT(0) = 0), program PCIe AXI bridge attributes
++	 *    (SYSCTRL + 0x50/0x54 = 0xaa), and enable CCI-400 coherency
++	 *    (SYSCTRL + 0x78/0x7c |= 0x00200020) when dma-coherent is active
++	 *    (omitted by third-party U-Boot builds such as Syzygy M6).
++	 *
++	 *    Access-order redline: NEVER read/write PCIe CSR (0x15200000/2000/
++	 *    4000) or DBI before BOTH TOPCRM + 0x60 BIT(6) and SYSCTRL +
++	 *    0x40/0x48/0x4c BIT(0) have been released and the shared PHY PLL
++	 *    has locked; premature CSR/DBI accesses stall the AXI bus on cold
++	 *    boot.
++	 */
++	if (pcie->top_base) {
++		val = readl(pcie->top_base + ZX_TOP_PCIE_REF_MUX);
++		if (val & ZX_TOP_PCIE_REF_MUX_PLL)
++			writel(val & ~ZX_TOP_PCIE_REF_MUX_PLL,
++			       pcie->top_base + ZX_TOP_PCIE_REF_MUX);
++	}
++	if (pcie->sys_base) {
++		writel(ZX132_SYS_AXI_CFG_VAL,
++		       pcie->sys_base + ZX132_SYS_AXI_CFG0);
++		writel(ZX132_SYS_AXI_CFG_VAL,
++		       pcie->sys_base + ZX132_SYS_AXI_CFG1);
++		if (of_dma_is_coherent(pcie->pci.dev->of_node)) {
++			val = readl(pcie->sys_base + ZX132_SYS_CCI_COH0);
++			writel(val | ZX132_SYS_CCI_COH_ENABLE,
++			       pcie->sys_base + ZX132_SYS_CCI_COH0);
++			val = readl(pcie->sys_base + ZX132_SYS_CCI_COH1);
++			writel(val | ZX132_SYS_CCI_COH_ENABLE,
++			       pcie->sys_base + ZX132_SYS_CCI_COH1);
++		}
++	}
++
++	/*
++	 * 2. Pulse shared PCIe PHY reset (TOPCRM + 0x60 BIT(6): 10 ms low ->
++	 *    10 ms high) before resetting individual controllers or writing
++	 *    SerDes tuning registers.
++	 */
++	zx279133_pcie_phy_reset_pulse(pcie, 10, 10);
++
++	/*
++	 * 3. Pulse all three RC reset/PERST# lines (SYSCTRL + 0x40/0x48/0x4c
++	 *    BIT(0): 10 ms low -> 10 ms high) so controllers exit hardware
++	 *    reset BEFORE PHY lock, CSR reads, and DBI setup.
++	 */
++	if (pcie->sys_base) {
++		writel(readl(pcie->sys_base + ZX_SYS_PCIE0_PERST) &
++		       ~ZX_SYS_PERST_RELEASE,
++		       pcie->sys_base + ZX_SYS_PCIE0_PERST);
++		writel(readl(pcie->sys_base + ZX_SYS_PCIE_2000_PERST) &
++		       ~ZX_SYS_PERST_RELEASE,
++		       pcie->sys_base + ZX_SYS_PCIE_2000_PERST);
++		writel(readl(pcie->sys_base + ZX132_SYS_PCIE1_PERST) &
++		       ~ZX_SYS_PERST_RELEASE,
++		       pcie->sys_base + ZX132_SYS_PCIE1_PERST);
++		msleep(10);
++
++		writel(readl(pcie->sys_base + ZX_SYS_PCIE0_PERST) |
++		       ZX_SYS_PERST_RELEASE,
++		       pcie->sys_base + ZX_SYS_PCIE0_PERST);
++		writel(readl(pcie->sys_base + ZX_SYS_PCIE_2000_PERST) |
++		       ZX_SYS_PERST_RELEASE,
++		       pcie->sys_base + ZX_SYS_PCIE_2000_PERST);
++		writel(readl(pcie->sys_base + ZX132_SYS_PCIE1_PERST) |
++		       ZX_SYS_PERST_RELEASE,
++		       pcie->sys_base + ZX132_SYS_PCIE1_PERST);
++		msleep(10);
++	}
++
++	/*
++	 * 4. Hold PHY0 + PHY1/2 PLL and lane resets low (clear bits [29:19]),
++	 *    program the unified 46-entry SerDes calibration table, then
++	 *    release in three stages: BIT(30) -> BIT(30:28) -> BIT(30:19).
++	 */
++	val = readl(pcie->phy_base + 0x000) & 0xc007ffffU;
++	writel(val, pcie->phy_base + 0x000);
++	usleep_range(1000, 1500);
++
++	for (i = 0; i < ARRAY_SIZE(zx132_phy_init_seq); i++)
++		writel(zx132_phy_init_seq[i].val,
++		       pcie->phy_base + zx132_phy_init_seq[i].off);
++
++	base_val = readl(pcie->phy_base + 0x000);
++	writel(base_val | 0x40000000U, pcie->phy_base + 0x000);
++	usleep_range(1000, 1500);
++	writel(base_val | 0x70000000U, pcie->phy_base + 0x000);
++	usleep_range(2000, 2500);
++	writel(base_val | 0x7ff80000U, pcie->phy_base + 0x000);
++	msleep(10);
++
++	/*
++	 * 5. Poll PHY + 0x1dc BIT(6) == 1 entirely inside the PHY MMIO block
++	 *    (never probing disabled RC CSRs).
++	 */
++	ret = readl_poll_timeout(pcie->phy_base + ZX132_PHY_STS12, phy1dc,
++				 !!(phy1dc & ZX132_PHY_STS12_PLL_READY),
++				 1000, 50000);
++	val = readl(pcie->phy_base + 0x000);
++	phy3c = readl(pcie->phy_base + ZX132_PHY_STS0);
++	if (ret)
++		dev_warn(pcie->pci.dev,
++			 "ZX279132 PCIe PHY ready timeout (phy0=0x%08x phy3c=0x%08x phy1dc=0x%08x)\n",
++			 val, phy3c, phy1dc);
++	else
++		dev_info(pcie->pci.dev,
++			 "ZX279132 PCIe PHY ready (phy0=0x%08x phy3c=0x%08x phy1dc=0x%08x)\n",
++			 val, phy3c, phy1dc);
++
++	zx279133_phy_cold_boot = true;
++	zx279133_phy_initialized = true;
++}
++
++static void zx279133_pcie_serdes_init_once(struct zx279133_pcie *pcie)
++{
++	const struct zx_serdes_reg *tbl;
++	size_t tbl_len, i;
++	u32 val, lock_mask;
++	int ret;
++
++	guard(mutex)(&zx279133_phy_mutex);
++	if (zx279133_phy_initialized)
++		return;
++
++	if (pcie->is_zx279132) {
++		zx279132_pcie_serdes_init_locked(pcie);
++		return;
++	}
++
++	/*
++	 * OEM zx133_pcie_controller_setup() (0xffffffc0103ebb28..0x103ec464):
++	 * Unconditionally reset shared SerDes and hold BOTH SYSCTRL+0x40 and
++	 * +0x48 BIT(0)=0 (PERST# low) across the entire ~511 ms PHY reset +
++	 * SerDes lock window on every boot (never skip on warm-reboot stale
++	 * RDLH_XMLH_UP, which leaves dual-HIF MT7916 slave pcie0 wedged),
++	 * then release BOTH 0x40 and 0x48 BIT(0)=1 right before DBI setup so
++	 * single-RC (pcie0-only) boards also have shared PHY bits enabled.
++	 */
++	val = readl(pcie->csr_base + ZX_PCIE_CSR_APP_CTRL);
++	writel(val & ~ZX_PCIE_CSR_LTSSM_EN,
++	       pcie->csr_base + ZX_PCIE_CSR_APP_CTRL);
++
++	val = readl(pcie->sys_base + ZX_SYS_PCIE0_PERST);
++	writel(val & ~ZX_SYS_PERST_RELEASE, pcie->sys_base + ZX_SYS_PCIE0_PERST);
++	val = readl(pcie->sys_base + ZX_SYS_PCIE_2000_PERST);
++	writel(val & ~ZX_SYS_PERST_RELEASE, pcie->sys_base + ZX_SYS_PCIE_2000_PERST);
++
++	/* Pulse TOPCRM + 0x60 BIT(6) low 500 us -> high 500 us */
++	zx279133_pcie_phy_reset_pulse(pcie, 0, 0);
++
++	if (pcie->pci.num_lanes == 2) {
++		tbl = zx279133_serdes_1x2_tbl;
++		tbl_len = ARRAY_SIZE(zx279133_serdes_1x2_tbl);
++		lock_mask = ZX_PCIE_PHY_PLL_LOCK_2L;
++	} else {
++		tbl = zx279133_serdes_2x1_tbl;
++		tbl_len = ARRAY_SIZE(zx279133_serdes_2x1_tbl);
++		lock_mask = ZX_PCIE_PHY_PLL_LOCK_1L;
++	}
++
++	for (i = 0; i < tbl_len; i++)
++		writel(tbl[i].val, pcie->phy_base + tbl[i].off);
++
++	val = readl(pcie->phy_base + 0x000);
++	writel(val | 0x00000808, pcie->phy_base + 0x000);
++	msleep(10);
++
++	val = readl(pcie->phy_base + 0x000);
++	writel(val | 0x00000707, pcie->phy_base + 0x000);
++	msleep(500);
++
++	/* Bounded poll for PHY ready bits clearing in CSR + 0x10cc */
++	ret = readl_poll_timeout(pcie->csr_base + ZX_PCIE_CSR_PHY_STATUS,
++				 val, (val & lock_mask) == 0, 1000, 100000);
++	if (ret)
++		dev_warn(pcie->pci.dev,
++			 "PCIe SerDes status 0x%08x did not clear 0x%x\n",
++			 val, lock_mask);
++
++	val = readl(pcie->sys_base + ZX_SYS_PCIE0_PERST);
++	writel(val | ZX_SYS_PERST_RELEASE, pcie->sys_base + ZX_SYS_PCIE0_PERST);
++	val = readl(pcie->sys_base + ZX_SYS_PCIE_2000_PERST);
++	writel(val | ZX_SYS_PERST_RELEASE, pcie->sys_base + ZX_SYS_PCIE_2000_PERST);
++
++	zx279133_phy_cold_boot = true;
++	zx279133_phy_initialized = true;
++}
++
++static void zx279133_pcie_program_msi_hw(struct zx279133_pcie *pcie)
++{
++	struct dw_pcie *pci = &pcie->pci;
++	struct zx279133_msi *msi = pcie->msi;
++	u64 target;
++	u32 mask;
++	unsigned long flags;
++
++	if (!msi)
++		return;
++
++	target = msi->vector_phys;
++	writel(0xffffffff, pcie->sys_base + (target & 0xffff));
++
++	raw_spin_lock_irqsave(&msi->lock, flags);
++	msi->is_zx279132 = pcie->is_zx279132;
++	WRITE_ONCE(msi->pci, pci);
++	mask = msi->irq_mask;
++	raw_spin_unlock_irqrestore(&msi->lock, flags);
++
++	dw_pcie_dbi_ro_wr_en(pci);
++	if (!pcie->is_zx279132) {
++		dw_pcie_writel_dbi(pci, ZX_PCIE_DBI_MSI_ADDR_LO,
++				   lower_32_bits(target));
++		dw_pcie_writel_dbi(pci, ZX_PCIE_DBI_MSI_ADDR_HI,
++				   upper_32_bits(target));
++		dw_pcie_writel_dbi(pci, ZX_PCIE_DBI_MSI_CTRL, 1);
++		dw_pcie_writel_dbi(pci, ZX_PCIE_DBI_MSI_MASK, mask);
++	}
++	dw_pcie_writel_dbi(pci, PCIE_MSI_ADDR_LO, lower_32_bits(target));
++	dw_pcie_writel_dbi(pci, PCIE_MSI_ADDR_HI, upper_32_bits(target));
++	dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_STATUS, U32_MAX);
++	(void)dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_STATUS);
++	dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_ENABLE, U32_MAX);
++	dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_MASK, mask);
++	dw_pcie_dbi_ro_wr_dis(pci);
++}
++
++static bool zx279133_pcie_link_up(struct dw_pcie *pci)
++{
++	struct zx279133_pcie *pcie = to_zx279133_pcie(pci);
++
++	if (pcie->is_zx279132) {
++		u32 s1 = readl(pcie->csr_base + ZX132_PCIE_CSR_APP_STATUS) &
++			 ZX132_PCIE_LTSSM_MASK;
++		u32 s2 = readl(pcie->csr_base + ZX132_PCIE_CSR_LTSSM_ALT) &
++			 ZX132_PCIE_LTSSM_MASK;
++
++		return s1 == ZX132_PCIE_LTSSM_L0 || s2 == ZX132_PCIE_LTSSM_L0;
++	}
++
++	return !!(readl(pcie->csr_base + ZX_PCIE_CSR_LINK_STATUS) &
++		  ZX_PCIE_CSR_RDLH_XMLH_UP);
++}
++
++static enum dw_pcie_ltssm zx279133_pcie_get_ltssm(struct dw_pcie *pci)
++{
++	u32 val = dw_pcie_readl_dbi(pci, PCIE_PORT_DEBUG0);
++	enum dw_pcie_ltssm ltssm = FIELD_GET(PORT_LOGIC_LTSSM_STATE_MASK, val);
++
++	/*
++	 * Ensure unoccupied slots return -ENODEV rather than -ETIMEDOUT in
++	 * dw_pcie_wait_for_link() so empty root ports register cleanly.
++	 */
++	if (!zx279133_pcie_link_up(pci) &&
++	    ltssm != DW_PCIE_LTSSM_POLL_ACTIVE &&
++	    ltssm != DW_PCIE_LTSSM_POLL_COMPLIANCE)
++		return DW_PCIE_LTSSM_DETECT_ACT;
++
++	return ltssm;
++}
++
++static void zx279133_pcie_program_spimode(struct zx279133_pcie *pcie)
++{
++	u32 val;
++
++	if (!pcie->spimode_base || !pcie->spimode_mask)
++		return;
++
++	val = readl(pcie->spimode_base);
++	if ((val & pcie->spimode_mask) != pcie->spimode_mask)
++		writel(val | pcie->spimode_mask, pcie->spimode_base);
++}
++
++static void zx279133_pcie_config_dbi_lanes(struct zx279133_pcie *pcie)
++{
++	struct dw_pcie *pci = &pcie->pci;
++	u32 lanes = pci->num_lanes == 2 ? 2 : 1;
++	u32 val;
++
++	dw_pcie_dbi_ro_wr_en(pci);
++
++	/* 0x80c [12:8] = link width (x1 / x2), BIT(17) = direct speed change */
++	val = dw_pcie_readl_dbi(pci, PCIE_LINK_WIDTH_SPEED_CONTROL);
++	val &= ~PORT_LOGIC_LINK_WIDTH_MASK;
++	val |= PORT_LOGIC_LINK_WIDTH(lanes);
++	if (pci->max_link_speed >= 2)
++		val |= PORT_LOGIC_SPEED_CHANGE;
++	dw_pcie_writel_dbi(pci, PCIE_LINK_WIDTH_SPEED_CONTROL, val);
++
++	/* 0x710 [21:16] = lane mode (1=x1, 3=x2) */
++	val = dw_pcie_readl_dbi(pci, PCIE_PORT_LINK_CONTROL);
++	val &= ~PORT_LINK_MODE_MASK;
++	val |= (lanes == 2) ? PORT_LINK_MODE_2_LANES : PORT_LINK_MODE_1_LANES;
++	dw_pcie_writel_dbi(pci, PCIE_PORT_LINK_CONTROL, val);
++
++	/* 0xa0 [3:0] = target link speed (Gen1/Gen2/Gen3) */
++	if (pci->max_link_speed >= 1 && pci->max_link_speed <= 3) {
++		val = dw_pcie_readl_dbi(pci, ZX_PCIE_DBI_LNKCTL2);
++		val &= ~ZX_PCIE_DBI_LNKCTL2_TLS_MASK;
++		val |= pci->max_link_speed;
++		dw_pcie_writel_dbi(pci, ZX_PCIE_DBI_LNKCTL2, val);
++	}
++
++	dw_pcie_dbi_ro_wr_dis(pci);
++}
++
++static int zx279133_pcie_start_link(struct dw_pcie *pci)
++{
++	struct zx279133_pcie *pcie = to_zx279133_pcie(pci);
++	u32 val;
++
++	zx279133_pcie_program_msi_hw(pcie);
++	zx279133_pcie_program_spimode(pcie);
++
++	if (!zx279133_pcie_link_up(pci)) {
++		zx279133_pcie_config_dbi_lanes(pcie);
++
++		/* Toggle then enable hardware LTSSM (CSR + 0x1008 BIT(11)) */
++		val = readl(pcie->csr_base + ZX_PCIE_CSR_APP_CTRL);
++		if (val & ZX_PCIE_CSR_LTSSM_EN) {
++			writel(val & ~ZX_PCIE_CSR_LTSSM_EN,
++			       pcie->csr_base + ZX_PCIE_CSR_APP_CTRL);
++			(void)readl(pcie->csr_base + ZX_PCIE_CSR_APP_CTRL);
++		}
++		writel(val | ZX_PCIE_CSR_LTSSM_EN,
++		       pcie->csr_base + ZX_PCIE_CSR_APP_CTRL);
++
++		if (pcie->is_zx279132)
++			msleep(200);
++
++		/* Ensure Spimode INTx routing is programmed before releasing PERST# */
++		zx279133_pcie_program_spimode(pcie);
++
++		/* Release PERST# (SYSCTRL + 0x40/0x48/0x4c BIT(0)) */
++		val = readl(pcie->sys_base + pcie->perst_off);
++		writel(val | ZX_SYS_PERST_RELEASE,
++		       pcie->sys_base + pcie->perst_off);
++
++		msleep(100);
++	}
++
++	return 0;
++}
++
++static void zx279133_pcie_stop_link(struct dw_pcie *pci)
++{
++	struct zx279133_pcie *pcie = to_zx279133_pcie(pci);
++	u32 val;
++
++	val = readl(pcie->csr_base + ZX_PCIE_CSR_APP_CTRL);
++	writel(val & ~ZX_PCIE_CSR_LTSSM_EN,
++	       pcie->csr_base + ZX_PCIE_CSR_APP_CTRL);
++
++	val = readl(pcie->sys_base + pcie->perst_off);
++	writel(val & ~ZX_SYS_PERST_RELEASE,
++	       pcie->sys_base + pcie->perst_off);
++}
++
++static const struct dw_pcie_ops zx279133_dw_pcie_ops = {
++	.link_up	= zx279133_pcie_link_up,
++	.get_ltssm	= zx279133_pcie_get_ltssm,
++	.start_link	= zx279133_pcie_start_link,
++	.stop_link	= zx279133_pcie_stop_link,
++};
++
++static int zx279133_pcie_host_init(struct dw_pcie_rp *pp)
++{
++	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
++	struct zx279133_pcie *pcie = to_zx279133_pcie(pci);
++	u32 val, target_speed = 0;
++	int ret;
++
++	ret = zx279133_pcie_enable_clks_and_release_reset(pcie);
++	if (ret)
++		return ret;
++
++	zx279133_pcie_serdes_init_once(pcie);
++
++	if (pcie->is_zx279132) {
++		/* Unmask per-RC CSR wrapper interrupt channels on cold boot */
++		writel(1, pcie->csr_base + ZX132_PCIE_CSR_INT_EN0);
++		writel(1, pcie->csr_base + ZX132_PCIE_CSR_INT_EN1);
++		writel(1, pcie->csr_base + ZX132_PCIE_CSR_INT_EN2);
++		writel(1, pcie->csr_base + ZX132_PCIE_CSR_INT_EN3);
++		writel(1, pcie->csr_base + ZX132_PCIE_CSR_INT_EN4);
++	}
++
++	if (pci->max_link_speed < 1 &&
++	    !of_property_read_u32(pci->dev->of_node, "target-speed",
++				  &target_speed) &&
++	    target_speed >= 1 && target_speed <= 3)
++		pci->max_link_speed = target_speed;
++
++	if (pcie->is_zx279132 || pci->max_link_speed >= 3) {
++		dw_pcie_dbi_ro_wr_en(pci);
++		dw_pcie_writel_dbi(pci, PCIE_PORT_FORCE, ZX132_PORT_FORCE_VAL);
++		val = dw_pcie_readl_dbi(pci, GEN3_EQ_CONTROL_OFF);
++		val = (val & ~ZX132_GEN3_EQ_PSET_MASK) | ZX132_GEN3_EQ_PSET_VAL;
++		dw_pcie_writel_dbi(pci, GEN3_EQ_CONTROL_OFF, val);
++		dw_pcie_dbi_ro_wr_dis(pci);
++	}
++
++	zx279133_pcie_program_spimode(pcie);
++	zx279133_pcie_program_msi_hw(pcie);
++
++	/* Root Port itself uses GIC INTx/linkdown SPIs; keep MSI vectors for EP */
++	dw_pcie_remove_capability(pci, PCI_CAP_ID_MSI);
++	dw_pcie_remove_capability(pci, PCI_CAP_ID_MSIX);
++	return 0;
++}
++
++static const struct dw_pcie_host_ops zx279133_pcie_host_ops = {
++	.init	= zx279133_pcie_host_init,
++};
++
++static int zx279133_pcie_bind_msi(struct zx279133_pcie *pcie)
++{
++	struct device *dev = pcie->pci.dev;
++	struct device_node *msi_np;
++	struct platform_device *msi_pdev;
++
++	msi_np = of_parse_phandle(dev->of_node, "msi-parent", 0);
++	if (!msi_np)
++		return 0;
++
++	if (!of_device_is_available(msi_np)) {
++		of_node_put(msi_np);
++		return 0;
++	}
++
++	msi_pdev = of_find_device_by_node(msi_np);
++	of_node_put(msi_np);
++	if (!msi_pdev)
++		return -EPROBE_DEFER;
++
++	pcie->msi = platform_get_drvdata(msi_pdev);
++	put_device(&msi_pdev->dev);
++	if (!pcie->msi)
++		return -EPROBE_DEFER;
++
++	return 0;
++}
++
++static void zx279133_pcie_unregister_port(void *data)
++{
++	struct zx279133_pcie *pcie = data;
++
++	guard(mutex)(&zx279133_phy_mutex);
++	if (!list_empty(&pcie->node))
++		list_del_init(&pcie->node);
++}
++
++/*
++ * Dual-RC MT7916 boards probe slave HIF pcie0 (14c3:790a) before master HIF
++ * pcie1 (14c3:7906). When pcie0 links up only after pcie1 enables master
++ * LTSSM_EN, its initially empty Root Port bridge (0000:00:00.0) has disabled
++ * MEM windows and is already enabled by pcieportdrv, so resize and reprogram
++ * the Root Port bridge windows via pci_assign_unassigned_bridge_resources().
++ */
++static void zx279133_pcie_rescan_one_port(struct zx279133_pcie *port,
++					  bool wait_companion)
++{
++	struct pci_bus *root_bus;
++	struct pci_dev *rp;
++	unsigned int poll;
++
++	if (!port->pci.pp.bridge || !port->pci.pp.bridge->bus)
++		return;
++
++	root_bus = port->pci.pp.bridge->bus;
++
++	pci_lock_rescan_remove();
++	rp = pci_get_slot(root_bus, PCI_DEVFN(0, 0));
++	if (!rp || !rp->subordinate || !list_empty(&rp->subordinate->devices)) {
++		pci_dev_put(rp);
++		pci_unlock_rescan_remove();
++		return;
++	}
++	pci_dev_put(rp);
++	pci_unlock_rescan_remove();
++
++	if (wait_companion) {
++		for (poll = 0; poll < 25; poll++) {
++			if (zx279133_pcie_link_up(&port->pci))
++				break;
++			msleep(10);
++		}
++	}
++
++	if (!zx279133_pcie_link_up(&port->pci))
++		return;
++
++	pci_lock_rescan_remove();
++	rp = pci_get_slot(root_bus, PCI_DEVFN(0, 0));
++	if (rp && rp->subordinate && list_empty(&rp->subordinate->devices)) {
++		pci_scan_child_bus(rp->subordinate);
++		pci_assign_unassigned_bridge_resources(rp);
++		pcie_bus_configure_settings(rp->subordinate);
++		pci_bus_add_devices(rp->subordinate);
++	}
++	pci_dev_put(rp);
++	pci_unlock_rescan_remove();
++}
++
++static void zx279133_pcie_rescan_pending_ports(struct zx279133_pcie *cur)
++{
++	struct zx279133_pcie *ports[4];
++	struct zx279133_pcie *iter;
++	unsigned int cnt = 0, i;
++
++	scoped_guard(mutex, &zx279133_phy_mutex) {
++		list_for_each_entry(iter, &zx279133_pcie_ports, node) {
++			if (cnt < ARRAY_SIZE(ports))
++				ports[cnt++] = iter;
++		}
++	}
++
++	for (i = 0; i < cnt; i++)
++		zx279133_pcie_rescan_one_port(ports[i], ports[i] != cur);
++}
++
++static int zx279133_pcie_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	const struct zx279133_pcie_soc_data *soc;
++	struct zx279133_pcie *pcie;
++	struct dw_pcie *pci;
++	struct resource *res;
++	int ret;
++
++	soc = of_device_get_match_data(dev);
++	if (!soc)
++		return -EINVAL;
++
++	pcie = devm_kzalloc(dev, sizeof(*pcie), GFP_KERNEL);
++	if (!pcie)
++		return -ENOMEM;
++
++	INIT_LIST_HEAD(&pcie->node);
++	pci = &pcie->pci;
++	pci->dev = dev;
++	pci->ops = &zx279133_dw_pcie_ops;
++	pci->pp.ops = &zx279133_pcie_host_ops;
++	pcie->is_zx279132 = soc->is_zx279132;
++
++	ret = zx279133_pcie_bind_msi(pcie);
++	if (ret)
++		return ret;
++
++	res = zx_get_mem_resource(pdev, "csr", "Csr");
++	if (!res)
++		return dev_err_probe(dev, -ENODEV, "missing csr reg\n");
++	pcie->csr_phys = res->start;
++	pcie->csr_base = devm_ioremap_resource(dev, res);
++	if (IS_ERR(pcie->csr_base))
++		return PTR_ERR(pcie->csr_base);
++
++	switch (pcie->csr_phys & 0xffff) {
++	case 0x0000:
++		pcie->perst_off = ZX_SYS_PCIE0_PERST;
++		pcie->spimode_mask = pcie->is_zx279132 ?
++				     ZX132_SPIMODE_PCIE0_MASK :
++				     ZX133_SPIMODE_PCIE0_MASK;
++		break;
++	case 0x2000:
++		pcie->perst_off = ZX_SYS_PCIE_2000_PERST;
++		pcie->spimode_mask = pcie->is_zx279132 ?
++				     ZX132_SPIMODE_PCIE2_MASK :
++				     ZX133_SPIMODE_PCIE1_MASK;
++		break;
++	case 0x4000:
++		if (!pcie->is_zx279132)
++			return dev_err_probe(dev, -EINVAL,
++					     "unexpected ZX279133 CSR base %pa\n",
++					     &pcie->csr_phys);
++		pcie->perst_off = ZX132_SYS_PCIE1_PERST;
++		pcie->spimode_mask = ZX132_SPIMODE_PCIE1_MASK;
++		break;
++	default:
++		return dev_err_probe(dev, -EINVAL,
++				     "unexpected CSR base %pa\n",
++				     &pcie->csr_phys);
++	}
++
++	/*
++	 * PHY, SYSCTRL, TOPCRM, and Spimode blocks may be shared with other RC
++	 * ports or clock/syscon nodes; map non-exclusively via devm_ioremap().
++	 */
++	res = zx_get_mem_resource(pdev, "phy", "Phy");
++	if (!res)
++		return dev_err_probe(dev, -ENODEV, "missing phy reg\n");
++	pcie->phy_base = devm_ioremap(dev, res->start, resource_size(res));
++	if (!pcie->phy_base)
++		return -ENOMEM;
++
++	res = zx_get_mem_resource(pdev, "sys", "Sys");
++	if (!res)
++		return dev_err_probe(dev, -ENODEV, "missing sys reg\n");
++	pcie->sys_base = devm_ioremap(dev, res->start, resource_size(res));
++	if (!pcie->sys_base)
++		return -ENOMEM;
++
++	res = zx_get_mem_resource(pdev, "top", "Top");
++	if (!res)
++		return dev_err_probe(dev, -ENODEV, "missing top reg\n");
++	pcie->top_base = devm_ioremap(dev, res->start, resource_size(res));
++	if (!pcie->top_base)
++		return -ENOMEM;
++
++	res = zx_get_mem_resource(pdev, "spimode", "Spimode");
++	if (res) {
++		pcie->spimode_base = devm_ioremap(dev, res->start,
++						  resource_size(res));
++		if (!pcie->spimode_base)
++			return -ENOMEM;
++	}
++
++	pcie->pclk = devm_clk_get_optional(dev, "pclk");
++	if (IS_ERR(pcie->pclk))
++		return dev_err_probe(dev, PTR_ERR(pcie->pclk),
++				     "failed to get pclk\n");
++
++	pcie->cci_aclk = devm_clk_get_optional(dev, "cci_aclk");
++	if (IS_ERR(pcie->cci_aclk))
++		return dev_err_probe(dev, PTR_ERR(pcie->cci_aclk),
++				     "failed to get cci_aclk\n");
++
++	pcie->ref_clk = devm_clk_get_optional(dev, "ref");
++	if (IS_ERR(pcie->ref_clk))
++		return dev_err_probe(dev, PTR_ERR(pcie->ref_clk),
++				     "failed to get ref clk\n");
++
++	pcie->phy_rst = devm_reset_control_get_optional_shared(dev, "phy");
++	if (IS_ERR(pcie->phy_rst))
++		return dev_err_probe(dev, PTR_ERR(pcie->phy_rst),
++				     "failed to get phy reset\n");
++
++	/* Support legacy OEM capitalized "Dbi" resource name if present */
++	if (!platform_get_resource_byname(pdev, IORESOURCE_MEM, "dbi")) {
++		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "Dbi");
++		if (res) {
++			pci->dbi_base = devm_pci_remap_cfg_resource(dev, res);
++			if (IS_ERR(pci->dbi_base))
++				return PTR_ERR(pci->dbi_base);
++			pci->dbi_phys_addr = res->start;
++		}
++	}
++
++	{
++		u32 lanes = 1;
++
++		if (!of_property_read_u32(dev->of_node, "num-lanes", &lanes) &&
++		    lanes >= 1)
++			pci->num_lanes = (int)lanes;
++		else
++			pci->num_lanes = 1;
++	}
++
++	/* Power up clocks & release PHY reset BEFORE dw_pcie_host_init() touches DBI */
++	ret = zx279133_pcie_enable_clks_and_release_reset(pcie);
++	if (ret)
++		return ret;
++
++	platform_set_drvdata(pdev, pcie);
++
++	ret = dw_pcie_host_init(&pci->pp);
++	if (ret)
++		return ret;
++
++	scoped_guard(mutex, &zx279133_phy_mutex)
++		list_add_tail(&pcie->node, &zx279133_pcie_ports);
++	ret = devm_add_action_or_reset(dev, zx279133_pcie_unregister_port, pcie);
++	if (ret)
++		return ret;
++
++	zx279133_pcie_rescan_pending_ports(pcie);
++
++	return 0;
++}
++
++static const struct zx279133_pcie_soc_data zx279133_soc_data = {
++	.is_zx279132 = false,
++};
++
++static const struct zx279133_pcie_soc_data zx279132_soc_data = {
++	.is_zx279132 = true,
++};
++
++static const struct of_device_id zx279133_pcie_of_match[] = {
++	{ .compatible = "zte,zx279133-pcie", .data = &zx279133_soc_data },
++	{ .compatible = "zte,ZX279133-pcie", .data = &zx279133_soc_data },
++	{ .compatible = "zte,zx279132-pcie", .data = &zx279132_soc_data },
++	{ .compatible = "zte,ZX279132-pcie", .data = &zx279132_soc_data },
++	{ }
++};
++
++static struct platform_driver zx279133_pcie_driver = {
++	.driver = {
++		.name		= "zx279133-pcie",
++		.of_match_table	= zx279133_pcie_of_match,
++		.suppress_bind_attrs = true,
++	},
++	.probe = zx279133_pcie_probe,
++};
++
++static int __init zx279133_pcie_init(void)
++{
++	int ret;
++
++	ret = platform_driver_register(&zx279133_msi_driver);
++	if (ret)
++		return ret;
++
++	ret = platform_driver_register(&zx279133_pcie_driver);
++	if (ret) {
++		platform_driver_unregister(&zx279133_msi_driver);
++		return ret;
++	}
++
++	return 0;
++}
++device_initcall(zx279133_pcie_init);

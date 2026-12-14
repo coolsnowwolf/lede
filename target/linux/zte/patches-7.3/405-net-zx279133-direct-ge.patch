@@ -1,0 +1,536 @@
+Subject: [PATCH] net: zte: add generic ZX279133 direct SMAC Gigabit Ethernet port driver
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/ethernet/zte/zx279133-ge.c
++++ b/drivers/net/ethernet/zte/zx279133-ge.c
+@@ -0,0 +1,529 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ZTE ZX279133 direct SMAC Gigabit Ethernet port driver (STAR SG350H & peers).
++ *
++ * Exposes physical 1G RJ45 ports (lan1..lan4 on SMAC3..SMAC0) over the shared
++ * NPPT IDM/SE/SSCH hardware datapath service.
++ */
++#include <linux/etherdevice.h>
++#include <linux/ethtool.h>
++#include <linux/mii.h>
++#include <linux/module.h>
++#include <linux/netdevice.h>
++#include <linux/of.h>
++#include <linux/of_mdio.h>
++#include <linux/of_net.h>
++#include <linux/platform_device.h>
++#include <linux/phy.h>
++
++#include "zx279133-lan.h"
++
++#define ZX279133_DIRECT_GE_PORTS	4
++
++struct sg351_ge_port {
++	struct device *dev;
++	struct net_device *ndev;
++	struct zx279133_lan_service *service;
++	struct device_node *phy_np;
++	struct phy_device *phydev;
++	unsigned int reg;
++	u8 port_idx;
++	u8 mac_idx;
++	u8 hw_port;
++	phy_interface_t interface;
++	bool phy_started;
++};
++
++struct sg351_ge_context {
++	struct sg351_ge_port *ports[ZX279133_DIRECT_GE_PORTS];
++};
++
++static void sg351_ge_adjust_link(struct net_device *ndev)
++{
++	struct sg351_ge_port *port = netdev_priv(ndev);
++	struct phy_device *phydev = port->phydev;
++
++	if (!phydev || !port->service || !port->service->ops)
++		return;
++
++	if (phydev->link) {
++		if (port->service->ops->sg351_ge_link_up)
++			port->service->ops->sg351_ge_link_up(port->service,
++							     port->mac_idx,
++							     phydev->speed,
++							     phydev->duplex);
++		netif_carrier_on(ndev);
++		netif_tx_wake_all_queues(ndev);
++		netdev_info(ndev, "Link is Up - %dMbps/%s\n",
++			    phydev->speed,
++			    phydev->duplex == DUPLEX_FULL ? "Full" : "Half");
++	} else {
++		netif_carrier_off(ndev);
++		if (port->service->ops->sg351_ge_link_down)
++			port->service->ops->sg351_ge_link_down(port->service,
++							       port->mac_idx);
++		netdev_info(ndev, "Link is Down\n");
++	}
++}
++
++/* Vendor phy_zxicge_init(0x1ddc8) & zte_set_gephy_enable(0x1de28) */
++static void sg351_ge_phy_hw_init(struct phy_device *phydev)
++{
++	int bmcr;
++
++	phy_write(phydev, 0x17, 0x2448);
++	phy_write(phydev, 0x15, 0x0000);
++	bmcr = phy_read(phydev, MII_BMCR);
++	if (bmcr >= 0) {
++		bmcr &= ~BMCR_PDOWN;
++		bmcr |= BMCR_ANENABLE | BMCR_ANRESTART;
++		phy_write(phydev, MII_BMCR, bmcr);
++	}
++}
++
++static int sg351_ge_bind_phy(struct sg351_ge_port *port)
++{
++	struct phy_device *phydev;
++	int ret;
++
++	if (port->phydev)
++		return 0;
++
++	phydev = of_phy_find_device(port->phy_np);
++	if (!phydev)
++		return -EPROBE_DEFER;
++
++	ret = phy_connect_direct(port->ndev, phydev, sg351_ge_adjust_link,
++				 port->interface);
++	put_device(&phydev->mdio.dev);
++	if (ret)
++		return ret;
++
++	port->phydev = phydev;
++	return 0;
++}
++
++static int sg351_ge_open(struct net_device *ndev)
++{
++	struct sg351_ge_port *port = netdev_priv(ndev);
++	int ret = 0;
++
++	if (!port->service || !port->service->ops)
++		return -ENETDOWN;
++
++	if (!port->phydev) {
++		ret = sg351_ge_bind_phy(port);
++		if (ret)
++			return ret;
++	}
++
++	if (port->service->ops->sg351_ge_open) {
++		ret = port->service->ops->sg351_ge_open(port->service,
++							port->port_idx);
++		if (ret)
++			return ret;
++	}
++
++	if (port->phydev && !port->phy_started) {
++		sg351_ge_phy_hw_init(port->phydev);
++		phy_start(port->phydev);
++		phy_start_aneg(port->phydev);
++		port->phy_started = true;
++	}
++
++	netif_tx_start_all_queues(ndev);
++	return 0;
++}
++
++static int sg351_ge_stop(struct net_device *ndev)
++{
++	struct sg351_ge_port *port = netdev_priv(ndev);
++
++	netif_tx_stop_all_queues(ndev);
++	if (port->phydev && port->phy_started) {
++		phy_stop(port->phydev);
++		port->phy_started = false;
++	}
++	netif_carrier_off(ndev);
++
++	if (port->service && port->service->ops &&
++	    port->service->ops->sg351_ge_stop)
++		port->service->ops->sg351_ge_stop(port->service,
++						  port->port_idx);
++
++	return 0;
++}
++
++static netdev_tx_t sg351_ge_xmit(struct sk_buff *skb, struct net_device *ndev)
++{
++	struct sg351_ge_port *port = netdev_priv(ndev);
++
++	if (unlikely(!port->service || !port->service->ops ||
++		     !port->service->ops->sg351_ge_xmit)) {
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++
++	return port->service->ops->sg351_ge_xmit(port->service, skb, ndev,
++						 port->hw_port);
++}
++
++static void sg351_ge_tx_timeout(struct net_device *ndev, unsigned int txqueue)
++{
++	struct sg351_ge_port *port = netdev_priv(ndev);
++
++	if (port->service && port->service->ops &&
++	    port->service->ops->netdev_tx_timeout)
++		port->service->ops->netdev_tx_timeout(port->service, ndev,
++						      txqueue);
++}
++
++static void sg351_ge_get_stats64(struct net_device *ndev,
++				 struct rtnl_link_stats64 *stats)
++{
++	struct sg351_ge_port *port = netdev_priv(ndev);
++
++	if (port->service && port->service->ops &&
++	    port->service->ops->netdev_get_stats64)
++		port->service->ops->netdev_get_stats64(port->service, ndev,
++						       stats);
++	else
++		dev_get_tstats64(ndev, stats);
++}
++
++static int sg351_ge_change_mtu(struct net_device *ndev, int new_mtu)
++{
++	if (new_mtu < ETH_MIN_MTU || new_mtu > ZX279133_LAN_USER_MAX_MTU)
++		return -EINVAL;
++
++	WRITE_ONCE(ndev->mtu, new_mtu);
++	return 0;
++}
++
++static int sg351_ge_set_mac_address(struct net_device *ndev, void *p)
++{
++	struct sg351_ge_port *port = netdev_priv(ndev);
++	int ret = eth_mac_addr(ndev, p);
++
++	if (!ret)
++		zx279133_lan_service_sg351_rx_mode(port->service);
++	return ret;
++}
++
++static void sg351_ge_set_rx_mode(struct net_device *ndev)
++{
++	struct sg351_ge_port *port = netdev_priv(ndev);
++
++	zx279133_lan_service_sg351_rx_mode(port->service);
++}
++
++static int sg351_ge_setup_tc(struct net_device *ndev,
++			     enum tc_setup_type type, void *type_data)
++{
++	struct sg351_ge_port *port = netdev_priv(ndev);
++
++	if (!zx279133_lan_service_valid(port->service))
++		return -EOPNOTSUPP;
++	return zx279133_lan_service_netdev_setup_tc(port->service, ndev,
++						    type, type_data);
++}
++
++static int sg351_ge_vlan_rx_add_vid(struct net_device *ndev, __be16 proto,
++				    u16 vid)
++{
++	struct sg351_ge_port *port = netdev_priv(ndev);
++
++	return zx279133_lan_service_sg351_vlan_update(port->service, proto,
++						      vid, true);
++}
++
++static int sg351_ge_vlan_rx_kill_vid(struct net_device *ndev, __be16 proto,
++				     u16 vid)
++{
++	struct sg351_ge_port *port = netdev_priv(ndev);
++
++	return zx279133_lan_service_sg351_vlan_update(port->service, proto,
++						      vid, false);
++}
++
++static const struct net_device_ops sg351_ge_netdev_ops = {
++	.ndo_open = sg351_ge_open,
++	.ndo_stop = sg351_ge_stop,
++	.ndo_start_xmit = sg351_ge_xmit,
++	.ndo_tx_timeout = sg351_ge_tx_timeout,
++	.ndo_get_stats64 = sg351_ge_get_stats64,
++	.ndo_change_mtu = sg351_ge_change_mtu,
++	.ndo_set_mac_address = sg351_ge_set_mac_address,
++	.ndo_set_rx_mode = sg351_ge_set_rx_mode,
++	.ndo_validate_addr = eth_validate_addr,
++	.ndo_setup_tc = sg351_ge_setup_tc,
++	.ndo_vlan_rx_add_vid = sg351_ge_vlan_rx_add_vid,
++	.ndo_vlan_rx_kill_vid = sg351_ge_vlan_rx_kill_vid,
++};
++
++static int sg351_ge_get_link_ksettings(struct net_device *ndev,
++				       struct ethtool_link_ksettings *cmd)
++{
++	struct sg351_ge_port *port = netdev_priv(ndev);
++
++	if (!port->phydev)
++		return -ENODEV;
++	return phy_ethtool_get_link_ksettings(ndev, cmd);
++}
++
++static int sg351_ge_set_link_ksettings(struct net_device *ndev,
++				       const struct ethtool_link_ksettings *cmd)
++{
++	struct sg351_ge_port *port = netdev_priv(ndev);
++
++	if (!port->phydev)
++		return -ENODEV;
++	return phy_ethtool_set_link_ksettings(ndev, cmd);
++}
++
++static u32 sg351_ge_get_link(struct net_device *ndev)
++{
++	struct sg351_ge_port *port = netdev_priv(ndev);
++
++	return port->phydev ? port->phydev->link : 0;
++}
++
++static const struct ethtool_ops sg351_ge_ethtool_ops = {
++	.get_link = sg351_ge_get_link,
++	.get_link_ksettings = sg351_ge_get_link_ksettings,
++	.set_link_ksettings = sg351_ge_set_link_ksettings,
++};
++
++static void sg351_ge_release_port(void *data)
++{
++	struct sg351_ge_port *port = data;
++
++	if (port->service && port->service->ops &&
++	    port->service->ops->sg351_ge_unregister)
++		port->service->ops->sg351_ge_unregister(port->service,
++							port->port_idx);
++
++	if (port->phydev) {
++		if (port->phy_started) {
++			phy_stop(port->phydev);
++			port->phy_started = false;
++		}
++		phy_disconnect(port->phydev);
++		port->phydev = NULL;
++	}
++	if (port->phy_np) {
++		of_node_put(port->phy_np);
++		port->phy_np = NULL;
++	}
++}
++
++static int sg351_ge_register_port(struct platform_device *pdev,
++				  struct sg351_ge_context *ctx,
++				  struct device_node *port_np,
++				  struct zx279133_lan_service *service)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *phy_np;
++	struct phy_device *phy_probe;
++	struct sg351_ge_port *port;
++	struct net_device *ndev;
++	phy_interface_t iface;
++	u32 reg;
++	int ret;
++	char name[IFNAMSIZ];
++	u8 port_idx, mac_idx, hw_port;
++
++	ret = of_property_read_u32(port_np, "reg", &reg);
++	if (ret)
++		return ret;
++
++	switch (reg) {
++	case 3:
++		strscpy(name, "lan1", sizeof(name));
++		port_idx = 0;
++		mac_idx = 3; /* SMAC3 */
++		hw_port = 4;
++		break;
++	case 2:
++		strscpy(name, "lan2", sizeof(name));
++		port_idx = 1;
++		mac_idx = 2; /* SMAC2 */
++		hw_port = 3;
++		break;
++	case 1:
++		strscpy(name, "lan3", sizeof(name));
++		port_idx = 2;
++		mac_idx = 1; /* SMAC1 */
++		hw_port = 2;
++		break;
++	case 0:
++		strscpy(name, "lan4", sizeof(name));
++		port_idx = 3;
++		mac_idx = 0; /* SMAC0 */
++		hw_port = 1;
++		break;
++	default:
++		return 0;
++	}
++
++	{
++		const char *port_label = NULL;
++
++		if (port_np &&
++		    !of_property_read_string(port_np, "label", &port_label) &&
++		    port_label && port_label[0] && dev_valid_name(port_label) &&
++		    !strchr(port_label, '%'))
++			strscpy(name, port_label, sizeof(name));
++	}
++
++	ret = of_get_phy_mode(port_np, &iface);
++	if (ret)
++		return ret;
++
++	phy_np = of_parse_phandle(port_np, "phy-handle", 0);
++	if (!phy_np)
++		return -EINVAL;
++
++	/* Ensure MDIO bus has finished enumerating the PHY before netdev registration */
++	phy_probe = of_phy_find_device(phy_np);
++	if (!phy_probe) {
++		of_node_put(phy_np);
++		return -EPROBE_DEFER;
++	}
++	put_device(&phy_probe->mdio.dev);
++
++	ndev = devm_alloc_etherdev_mqs(dev, sizeof(*port),
++				       ZX279133_CPU_TX_QUEUES,
++				       ZX279133_CPU_RX_QUEUES);
++	if (!ndev) {
++		of_node_put(phy_np);
++		return -ENOMEM;
++	}
++
++	SET_NETDEV_DEV(ndev, dev);
++	strscpy(ndev->name, name, IFNAMSIZ);
++	eth_hw_addr_random(ndev);
++	ndev->netdev_ops = &sg351_ge_netdev_ops;
++	ndev->ethtool_ops = &sg351_ge_ethtool_ops;
++	ndev->watchdog_timeo = HZ;
++	ndev->min_mtu = ETH_MIN_MTU;
++	ndev->max_mtu = ZX279133_LAN_USER_MAX_MTU;
++	ndev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
++	ndev->hw_features |= NETIF_F_HW_TC | NETIF_F_HW_CSUM |
++			     NETIF_F_RXCSUM | NETIF_F_RXHASH |
++			     NETIF_F_HW_VLAN_CTAG_FILTER;
++	ndev->features |= NETIF_F_HW_TC | NETIF_F_HW_CSUM |
++			  NETIF_F_RXCSUM | NETIF_F_RXHASH |
++			  NETIF_F_HW_VLAN_CTAG_FILTER;
++	ndev->vlan_features |= NETIF_F_HW_CSUM | NETIF_F_RXCSUM;
++	ndev->tstats = devm_netdev_alloc_pcpu_stats(dev, struct pcpu_sw_netstats);
++	if (!ndev->tstats) {
++		of_node_put(phy_np);
++		return -ENOMEM;
++	}
++
++	netif_carrier_off(ndev);
++	netif_tx_stop_all_queues(ndev);
++
++	port = netdev_priv(ndev);
++	port->dev = dev;
++	port->ndev = ndev;
++	port->service = service;
++	port->reg = reg;
++	port->port_idx = port_idx;
++	port->mac_idx = mac_idx;
++	port->hw_port = hw_port;
++	port->interface = iface;
++	port->phy_np = phy_np;
++
++	ctx->ports[port_idx] = port;
++
++	if (service->ops->sg351_ge_register) {
++		ret = service->ops->sg351_ge_register(service, port_idx,
++						      mac_idx, hw_port, ndev);
++		if (ret) {
++			of_node_put(port->phy_np);
++			port->phy_np = NULL;
++			return ret;
++		}
++	}
++
++	/*
++	 * Register port release BEFORE devm_register_netdev so:
++	 * 1) a failed devm_register_netdev unwinds sg351_ge_register instead
++	 *    of leaving a dangling ndev pointer in eth->phys_ports[], and
++	 * 2) devres LIFO teardown unregisters/stops the netdev first before
++	 *    disconnecting the PHY and clearing eth->phys_ports[].
++	 */
++	ret = devm_add_action_or_reset(dev, sg351_ge_release_port, port);
++	if (ret)
++		return ret;
++
++	ret = devm_register_netdev(dev, ndev);
++	if (ret)
++		return ret;
++
++	ret = sg351_ge_bind_phy(port);
++	if (ret)
++		return dev_err_probe(dev, ret, "%s: failed to bind PHY\n", name);
++
++	dev_info(dev, "%s: physical port registered (SMAC%u, HW port %u)\n",
++		 name, mac_idx, hw_port);
++	return 0;
++}
++
++static int sg351_ge_probe(struct platform_device *pdev)
++{
++	struct zx279133_lan_service *service;
++	struct device_node *child;
++	struct sg351_ge_context *ctx;
++	int ret;
++
++	service = dev_get_drvdata(pdev->dev.parent);
++	if (!service || !service->ops)
++		return -EPROBE_DEFER;
++
++	ctx = devm_kzalloc(&pdev->dev, sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++	platform_set_drvdata(pdev, ctx);
++
++	for_each_available_child_of_node(pdev->dev.of_node, child) {
++		if (!of_node_name_eq(child, "port"))
++			continue;
++		ret = sg351_ge_register_port(pdev, ctx, child, service);
++		if (ret) {
++			of_node_put(child);
++			return ret;
++		}
++	}
++	return 0;
++}
++
++static const struct of_device_id sg351_ge_of_match[] = {
++	{ .compatible = "zte,zx279133-direct-ge-ports" },
++	{ .compatible = "zte,zx279133-sg351-ge-ports" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, sg351_ge_of_match);
++
++static struct platform_driver sg351_ge_driver = {
++	.probe = sg351_ge_probe,
++	.driver = {
++		.name = "zx279133-sg351-ge",
++		.of_match_table = sg351_ge_of_match,
++	},
++};
++module_platform_driver(sg351_ge_driver);
++
++/*
++ * Direct SMAC GE Physical Port Topology:
++ * lan1: SMAC3 (HW Port 4, MDIO0 PHY 13)
++ * lan2: SMAC2 (HW Port 3, MDIO0 PHY 12)
++ * lan3: SMAC1 (HW Port 2, MDIO0 PHY 11)
++ * lan4: SMAC0 (HW Port 1, MDIO0 PHY 10, optional 4-GE models)
++ */
++MODULE_DESCRIPTION("ZTE ZX279133 (STAR SG350H) direct Gigabit Ethernet port driver");
++MODULE_AUTHOR("ZX279133 Unified Porting");
++MODULE_ALIAS("platform:zx279133-sg351-ge");
++MODULE_LICENSE("GPL");

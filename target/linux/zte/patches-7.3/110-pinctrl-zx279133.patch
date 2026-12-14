@@ -1,444 +1,39 @@
-Subject: [PATCH] pinctrl: add ZX279133 pin controller
+Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, pon_ben)
 
-Add pin multiplexing and pin configuration support for the ZX279133.
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 
---- a/drivers/pinctrl/Kconfig
-+++ b/drivers/pinctrl/Kconfig
-@@ -653,6 +653,17 @@
- 	select GENERIC_PINCONF
- 	help
- 	  This selects the pinctrl driver for Xilinx Zynq.
-+
-+config PINCTRL_ZX279133
-+	bool "ZTE ZX279133 pin controller support"
-+	depends on ARM64 || COMPILE_TEST
-+	select GENERIC_PINCONF
-+	select PINMUX
-+	help
-+	  Say yes here to support GPIO muxing for the 70 pins in the ZTE
-+	  ZX279133 SoC. Existing firmware-selected peripheral muxes are left
-+	  unchanged until a pin is requested for GPIO use. The driver also
-+	  provides the pin group used by the SPI flash controller.
- 
- config PINCTRL_ZYNQMP
- 	tristate "Pinctrl driver for Xilinx ZynqMP"
---- a/drivers/pinctrl/Makefile
-+++ b/drivers/pinctrl/Makefile
-@@ -63,6 +63,7 @@
- obj-$(CONFIG_PINCTRL_TPS6594)	+= pinctrl-tps6594.o
- obj-$(CONFIG_PINCTRL_TH1520)	+= pinctrl-th1520.o
- obj-$(CONFIG_PINCTRL_UPBOARD)	+= pinctrl-upboard.o
-+obj-$(CONFIG_PINCTRL_ZX279133)	+= pinctrl-zx279133.o
- obj-$(CONFIG_PINCTRL_ZYNQMP)	+= pinctrl-zynqmp.o
- obj-$(CONFIG_PINCTRL_ZYNQ)	+= pinctrl-zynq.o
- 
---- /dev/null
-+++ b/drivers/pinctrl/pinctrl-zx279133.c
-@@ -0,0 +1,378 @@
-+// SPDX-License-Identifier: GPL-2.0-only
-+
-+#include <linux/bitops.h>
-+#include <linux/io.h>
-+#include <linux/mod_devicetable.h>
-+#include <linux/module.h>
-+#include <linux/pinctrl/pinconf-generic.h>
-+#include <linux/pinctrl/pinctrl.h>
-+#include <linux/pinctrl/pinmux.h>
-+#include <linux/platform_device.h>
-+#include <linux/spinlock.h>
-+
-+#include "pinctrl-utils.h"
-+
-+#define ZX279133_NUM_PINS	70
-+
-+struct zx279133_pin_data {
-+	u8 offset;
-+	u8 shift;
-+	u8 width;
-+};
-+
-+struct zx279133_mux_range {
-+	u8 count;
-+	u8 width;
-+};
-+
-+struct zx279133_gpio_mux_range {
-+	u8 start;
-+	u8 count;
-+	u8 value;
-+};
-+
-+struct zx279133_pinctrl {
-+	struct pinctrl_dev *pctldev;
-+	struct pinctrl_desc desc;
-+	struct pinctrl_pin_desc pins[ZX279133_NUM_PINS];
-+	struct zx279133_pin_data pin_data[ZX279133_NUM_PINS];
-+	u8 gpio_mux[ZX279133_NUM_PINS];
-+	void __iomem *base;
-+	spinlock_t lock; /* Protects mux register updates. */
-+};
-+
-+static const char * const zx279133_group_names[] = {
-+	"p0-0", "p0-1", "p0-2", "p0-3", "p0-4",
-+	"p0-5", "p0-6", "p0-7", "p0-8", "p0-9",
-+	"p0-10", "p0-11", "p0-12", "p0-13", "p0-14",
-+	"p1-0", "p1-1", "p1-2", "p1-3", "p1-4",
-+	"p1-5", "p1-6", "p1-7", "p1-8", "p1-9",
-+	"p2-0", "p2-1", "p2-2", "p2-3", "p2-4", "p2-5",
-+	"p2-6", "p2-7", "p2-8", "p2-9", "p2-10", "p2-11",
-+	"p2-12", "p2-13", "p2-14", "p2-15", "p2-16", "p2-17",
-+	"p3-0", "p3-1", "p3-2", "p3-3", "p3-4", "p3-5",
-+	"p3-6", "p3-7", "p3-8", "p3-9", "p3-10", "p3-11",
-+	"p3-12",
-+	"p4-0", "p4-1", "p4-2", "p4-3", "p4-4",
-+	"p4-5", "p4-6", "p4-7", "p4-8", "p4-9",
-+	"p5-0", "p5-1", "p5-2", "p5-3",
-+};
-+
-+static const char * const zx279133_spifc_groups[] = {
-+	"p3-9", "p3-10", "p3-11", "p3-12", "p4-0", "p4-1",
-+};
-+
-+static const char * const zx279133_pwm_groups[] = {
-+	"p0-8", "p0-9", "p0-12", "p0-13",
-+};
-+
-+enum zx279133_mux_function {
-+	ZX279133_MUX_GPIO,
-+	ZX279133_MUX_SPIFC,
-+	ZX279133_MUX_PWM,
-+};
-+
-+static const struct pinfunction zx279133_functions[] = {
-+	PINCTRL_GPIO_PINFUNCTION("gpio", zx279133_group_names,
-+				 ARRAY_SIZE(zx279133_group_names)),
-+	PINCTRL_PINFUNCTION("spifc", zx279133_spifc_groups,
-+			    ARRAY_SIZE(zx279133_spifc_groups)),
-+	PINCTRL_PINFUNCTION("pwm", zx279133_pwm_groups,
-+			    ARRAY_SIZE(zx279133_pwm_groups)),
-+};
-+
-+static const struct zx279133_mux_range zx279133_mux_ranges[][6] = {
-+	{ { 5, 3 }, { 1, 2 }, { 2, 1 }, { 2, 2 }, { 2, 1 }, { 3, 2 } },
-+	{ { 2, 3 }, { 3, 2 }, { 3, 3 }, { 2, 2 } },
-+	{ { 2, 2 }, { 7, 1 }, { 2, 2 }, { 1, 3 }, { 6, 1 } },
-+	{ { 6, 3 }, { 7, 2 } },
-+	{ { 2, 2 }, { 8, 1 } },
-+	{ { 4, 2 } },
-+};
-+
-+static const u8 zx279133_mux_range_counts[] = { 6, 4, 5, 2, 2, 1 };
-+static const u8 zx279133_bank_pins[] = { 15, 10, 18, 13, 10, 4 };
-+
-+static const struct zx279133_gpio_mux_range zx279133_gpio_mux_ranges[] = {
-+	{ 0, 5, 3 }, { 5, 3, 1 }, { 8, 2, 3 }, { 10, 2, 1 },
-+	{ 12, 2, 3 }, { 14, 1, 1 }, { 15, 2, 3 }, { 17, 2, 1 },
-+	{ 19, 4, 3 }, { 23, 1, 1 }, { 24, 1, 2 }, { 25, 2, 3 },
-+	{ 27, 7, 1 }, { 34, 2, 2 }, { 36, 1, 3 }, { 37, 6, 1 },
-+	{ 43, 6, 3 }, { 49, 2, 2 }, { 51, 1, 1 }, { 52, 4, 2 },
-+	{ 56, 2, 2 }, { 58, 8, 1 }, { 66, 1, 3 }, { 67, 1, 2 },
-+	{ 68, 2, 3 },
-+};
-+
-+static int zx279133_get_groups_count(struct pinctrl_dev *pctldev)
-+{
-+	return ARRAY_SIZE(zx279133_group_names);
-+}
-+
-+static const char *zx279133_get_group_name(struct pinctrl_dev *pctldev,
-+					   unsigned int selector)
-+{
-+	if (selector >= ARRAY_SIZE(zx279133_group_names))
-+		return NULL;
-+
-+	return zx279133_group_names[selector];
-+}
-+
-+static int zx279133_get_group_pins(struct pinctrl_dev *pctldev,
-+				   unsigned int selector,
-+				   const unsigned int **pins,
-+				   unsigned int *num_pins)
-+{
-+	struct zx279133_pinctrl *pinctrl = pinctrl_dev_get_drvdata(pctldev);
-+
-+	if (selector >= ARRAY_SIZE(zx279133_group_names))
-+		return -EINVAL;
-+
-+	*pins = &pinctrl->pins[selector].number;
-+	*num_pins = 1;
-+
-+	return 0;
-+}
-+
-+static const struct pinctrl_ops zx279133_pinctrl_ops = {
-+	.get_groups_count = zx279133_get_groups_count,
-+	.get_group_name = zx279133_get_group_name,
-+	.get_group_pins = zx279133_get_group_pins,
-+	.dt_node_to_map = pinconf_generic_dt_node_to_map_pin,
-+	.dt_free_map = pinctrl_utils_free_map,
-+};
-+
-+static int zx279133_get_functions_count(struct pinctrl_dev *pctldev)
-+{
-+	return ARRAY_SIZE(zx279133_functions);
-+}
-+
-+static const char *zx279133_get_function_name(struct pinctrl_dev *pctldev,
-+					      unsigned int selector)
-+{
-+	if (selector >= ARRAY_SIZE(zx279133_functions))
-+		return NULL;
-+
-+	return zx279133_functions[selector].name;
-+}
-+
-+static bool zx279133_function_is_gpio(struct pinctrl_dev *pctldev,
-+				      unsigned int selector)
-+{
-+	if (selector >= ARRAY_SIZE(zx279133_functions))
-+		return false;
-+
-+	return zx279133_functions[selector].flags & PINFUNCTION_FLAG_GPIO;
-+}
-+
-+static int zx279133_get_function_groups(struct pinctrl_dev *pctldev,
-+					unsigned int selector,
-+					const char * const **groups,
-+					unsigned int *num_groups)
-+{
-+	if (selector >= ARRAY_SIZE(zx279133_functions))
-+		return -EINVAL;
-+
-+	*groups = zx279133_functions[selector].groups;
-+	*num_groups = zx279133_functions[selector].ngroups;
-+
-+	return 0;
-+}
-+
-+static int zx279133_set_pin_mux(struct pinctrl_dev *pctldev,
-+				unsigned int pin, u8 mux)
-+{
-+	struct zx279133_pinctrl *pinctrl = pinctrl_dev_get_drvdata(pctldev);
-+	const struct zx279133_pin_data *data;
-+	unsigned long flags;
-+	u32 mask, value;
-+
-+	if (pin >= ZX279133_NUM_PINS)
-+		return -EINVAL;
-+
-+	data = &pinctrl->pin_data[pin];
-+	if (mux >= BIT(data->width))
-+		return -EINVAL;
-+	mask = GENMASK(data->shift + data->width - 1, data->shift);
-+
-+	spin_lock_irqsave(&pinctrl->lock, flags);
-+	value = readl(pinctrl->base + data->offset);
-+	value &= ~mask;
-+	value |= (u32)mux << data->shift;
-+	writel(value, pinctrl->base + data->offset);
-+	spin_unlock_irqrestore(&pinctrl->lock, flags);
-+
-+	return 0;
-+}
-+
-+static int zx279133_set_mux(struct pinctrl_dev *pctldev,
-+			    unsigned int function, unsigned int group)
-+{
-+	struct zx279133_pinctrl *pinctrl = pinctrl_dev_get_drvdata(pctldev);
-+
-+	if (function >= ARRAY_SIZE(zx279133_functions) ||
-+	    group >= ZX279133_NUM_PINS)
-+		return -EINVAL;
-+
-+	switch (function) {
-+	case ZX279133_MUX_GPIO:
-+		return zx279133_set_pin_mux(pctldev, group,
-+					     pinctrl->gpio_mux[group]);
-+	case ZX279133_MUX_SPIFC:
-+		if (group < 52 || group > 57)
-+			return -EINVAL;
-+		return zx279133_set_pin_mux(pctldev, group, 1);
-+	case ZX279133_MUX_PWM:
-+		if (group == 8 || group == 9)
-+			return zx279133_set_pin_mux(pctldev, group, 1);
-+		if (group == 12 || group == 13)
-+			return zx279133_set_pin_mux(pctldev, group, 2);
-+		return -EINVAL;
-+	default:
-+		return -EINVAL;
-+	}
-+}
-+
-+static int zx279133_gpio_request_enable(struct pinctrl_dev *pctldev,
-+					struct pinctrl_gpio_range *range,
-+					unsigned int pin)
-+{
-+	struct zx279133_pinctrl *pinctrl = pinctrl_dev_get_drvdata(pctldev);
-+
-+	if (pin >= ZX279133_NUM_PINS)
-+		return -EINVAL;
-+
-+	return zx279133_set_pin_mux(pctldev, pin, pinctrl->gpio_mux[pin]);
-+}
-+
-+static const struct pinmux_ops zx279133_pinmux_ops = {
-+	.get_functions_count = zx279133_get_functions_count,
-+	.get_function_name = zx279133_get_function_name,
-+	.get_function_groups = zx279133_get_function_groups,
-+	.function_is_gpio = zx279133_function_is_gpio,
-+	.set_mux = zx279133_set_mux,
-+	.gpio_request_enable = zx279133_gpio_request_enable,
-+	.strict = true,
-+};
-+
-+static const struct pinctrl_desc zx279133_pinctrl_desc = {
-+	.name = "zx279133-pinctrl",
-+	.owner = THIS_MODULE,
-+	.pctlops = &zx279133_pinctrl_ops,
-+	.pmxops = &zx279133_pinmux_ops,
-+};
-+
-+static int zx279133_build_pin_data(struct zx279133_pinctrl *pinctrl)
-+{
-+	unsigned int bank, index = 0, range_index;
-+
-+	for (range_index = 0;
-+	     range_index < ARRAY_SIZE(zx279133_gpio_mux_ranges);
-+	     range_index++) {
-+		const struct zx279133_gpio_mux_range *range;
-+		unsigned int pin;
-+
-+		range = &zx279133_gpio_mux_ranges[range_index];
-+		if (range->start + range->count > ZX279133_NUM_PINS)
-+			return -EINVAL;
-+		for (pin = range->start; pin < range->start + range->count; pin++) {
-+			if (pinctrl->gpio_mux[pin])
-+				return -EINVAL;
-+			pinctrl->gpio_mux[pin] = range->value;
-+		}
-+	}
-+
-+	for (bank = 0; bank < ARRAY_SIZE(zx279133_bank_pins); bank++) {
-+		unsigned int pin = 0, shift = 0;
-+
-+		for (range_index = 0;
-+		     range_index < zx279133_mux_range_counts[bank];
-+		     range_index++) {
-+			const struct zx279133_mux_range *range;
-+			unsigned int entry;
-+
-+			range = &zx279133_mux_ranges[bank][range_index];
-+			for (entry = 0; entry < range->count; entry++, pin++, index++) {
-+				if (index >= ZX279133_NUM_PINS)
-+					return -EINVAL;
-+				pinctrl->pin_data[index].offset = bank * sizeof(u32);
-+				pinctrl->pin_data[index].shift = shift + entry * range->width;
-+				pinctrl->pin_data[index].width = range->width;
-+			}
-+			shift += range->count * range->width;
-+		}
-+		if (pin != zx279133_bank_pins[bank] || shift > 32)
-+			return -EINVAL;
-+	}
-+
-+	if (index != ZX279133_NUM_PINS)
-+		return -EINVAL;
-+
-+	for (index = 0; index < ZX279133_NUM_PINS; index++) {
-+		if (!pinctrl->gpio_mux[index] ||
-+		    pinctrl->gpio_mux[index] >= BIT(pinctrl->pin_data[index].width))
-+			return -EINVAL;
-+	}
-+
-+	return 0;
-+}
-+
-+static int zx279133_pinctrl_probe(struct platform_device *pdev)
-+{
-+	struct device *dev = &pdev->dev;
-+	struct zx279133_pinctrl *pinctrl;
-+	unsigned int pin;
-+	int ret;
-+
-+	pinctrl = devm_kzalloc(dev, sizeof(*pinctrl), GFP_KERNEL);
-+	if (!pinctrl)
-+		return -ENOMEM;
-+
-+	pinctrl->base = devm_platform_ioremap_resource(pdev, 0);
-+	if (IS_ERR(pinctrl->base))
-+		return PTR_ERR(pinctrl->base);
-+
-+	spin_lock_init(&pinctrl->lock);
-+	ret = zx279133_build_pin_data(pinctrl);
-+	if (ret)
-+		return dev_err_probe(dev, ret, "invalid pin mux description\n");
-+	for (pin = 0; pin < ZX279133_NUM_PINS; pin++) {
-+		pinctrl->pins[pin].number = pin;
-+		pinctrl->pins[pin].name = zx279133_group_names[pin];
-+	}
-+	pinctrl->desc = zx279133_pinctrl_desc;
-+	pinctrl->desc.pins = pinctrl->pins;
-+	pinctrl->desc.npins = ARRAY_SIZE(pinctrl->pins);
-+
-+	ret = devm_pinctrl_register_and_init(dev, &pinctrl->desc,
-+					     pinctrl, &pinctrl->pctldev);
-+	if (ret)
-+		return dev_err_probe(dev, ret,
-+				     "failed to register pin controller\n");
-+
-+	ret = pinctrl_enable(pinctrl->pctldev);
-+	if (ret)
-+		return dev_err_probe(dev, ret,
-+				     "failed to enable pin controller\n");
-+
-+	dev_info(dev, "registered %u pins\n", ZX279133_NUM_PINS);
-+
-+	return 0;
-+}
-+
-+static const struct of_device_id zx279133_pinctrl_of_match[] = {
-+	{ .compatible = "zte,zx279133-pinctrl" },
-+	{ }
-+};
-+MODULE_DEVICE_TABLE(of, zx279133_pinctrl_of_match);
-+
-+static struct platform_driver zx279133_pinctrl_driver = {
-+	.probe = zx279133_pinctrl_probe,
-+	.driver = {
-+		.name = "zx279133-pinctrl",
-+		.of_match_table = zx279133_pinctrl_of_match,
-+	},
-+};
-+module_platform_driver(zx279133_pinctrl_driver);
-+
-+MODULE_DESCRIPTION("ZTE ZX279133 pin controller driver");
-+MODULE_LICENSE("GPL");
---- /dev/null
+--- a/Documentation/devicetree/bindings/pinctrl/zte,zx279133-pinctrl.yaml
 +++ b/Documentation/devicetree/bindings/pinctrl/zte,zx279133-pinctrl.yaml
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,256 @@
 +# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +%YAML 1.2
 +---
 +$id: http://devicetree.org/schemas/pinctrl/zte,zx279133-pinctrl.yaml#
 +$schema: http://devicetree.org/meta-schemas/core.yaml#
 +
-+title: ZTE ZX279133 pin controller
++title: ZTE ZX279133 and ZX279132 pin controller
 +
 +maintainers:
 +  - ZTE Linux Team <zte.linux@gmail.com>
 +
 +description: |
-+  The ZX279133 pin controller contains 70 pins in six physical pin banks.
-+  This binding describes GPIO muxing, the SPI flash controller pins, and the
-+  PWM outputs. Other peripheral mux selections established by firmware remain
-+  unchanged.
++  The ZX279133 (70 pins) and ZX279132 (72 pins) pin controllers organize pads
++  across six physical pin banks.  This binding describes GPIO muxing and pin
++  functions for I2C0, I2C1, MDIO0, MDIO1, PCIe, the PON burst-enable signal,
++  PWM outputs, SSP0, and the SPI flash controller.
 +
 +properties:
 +  compatible:
-+    const: zte,zx279133-pinctrl
++    enum:
++      - zte,zx279132-pinctrl
++      - zte,zx279133-pinctrl
 +
 +  reg:
 +    maxItems: 1
++
++  zte,pad-cfg:
++    $ref: /schemas/types.yaml#/definitions/uint32-array
++    description: Optional pairs of <reg_offset reg_value> pad configuration words.
 +
 +patternProperties:
 +  '-pins$':
@@ -448,11 +43,11 @@ Add pin multiplexing and pin configuration support for the ZX279133.
 +
 +    properties:
 +      function:
-+        enum: [gpio, pwm, spifc]
++        enum: [gpio, i2c0, i2c1, mdio0, mdio1, pcie0, pcie1, pcie2, pon_ben, pwm, spifc, ssp0]
 +
 +      pins:
 +        minItems: 1
-+        maxItems: 70
++        maxItems: 72
 +        items:
 +          enum:
 +            - p0-0
@@ -521,6 +116,8 @@ Add pin multiplexing and pin configuration support for the ZX279133.
 +            - p4-7
 +            - p4-8
 +            - p4-9
++            - p4-10
++            - p4-11
 +            - p5-0
 +            - p5-1
 +            - p5-2
@@ -544,7 +141,96 @@ Add pin multiplexing and pin configuration support for the ZX279133.
 +          properties:
 +            pins:
 +              items:
-+                enum: [p0-8, p0-9, p0-12, p0-13]
++                enum: [p0-8, p0-9, p0-12, p0-13, p0-14]
++      - if:
++          properties:
++            function:
++              const: pon_ben
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p2-2, p2-3]
++
++      - if:
++          properties:
++            function:
++              const: i2c0
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p0-6, p0-7, p0-8]
++
++      - if:
++          properties:
++            function:
++              const: i2c1
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p0-8, p0-9]
++
++      - if:
++          properties:
++            function:
++              const: mdio0
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p2-10, p2-11, p2-16, p2-17]
++
++      - if:
++          properties:
++            function:
++              const: mdio1
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p2-0, p2-1]
++
++      - if:
++          properties:
++            function:
++              const: pcie0
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p4-2, p4-3]
++
++      - if:
++          properties:
++            function:
++              const: pcie1
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p4-4, p4-5, p4-6, p4-7]
++
++      - if:
++          properties:
++            function:
++              const: pcie2
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p4-4, p4-5]
++
++      - if:
++          properties:
++            function:
++              const: ssp0
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p1-0, p1-1, p1-2, p1-3, p1-4]
 +
 +    required:
 +      - function
@@ -575,3 +261,694 @@ Add pin multiplexing and pin configuration support for the ZX279133.
 +            pins = "p0-9";
 +        };
 +    };
+--- a/drivers/pinctrl/Kconfig
++++ b/drivers/pinctrl/Kconfig
+@@ -654,6 +654,17 @@
+ 	help
+ 	  This selects the pinctrl driver for Xilinx Zynq.
+ 
++config PINCTRL_ZX279133
++	bool "ZTE ZX279133 pin controller support"
++	depends on ARM64 || COMPILE_TEST
++	select GENERIC_PINCONF
++	select PINMUX
++	help
++	  Say yes here to support GPIO muxing for the 70 pins in the ZTE
++	  ZX279133 SoC. Existing firmware-selected peripheral muxes are left
++	  unchanged until a pin is requested for GPIO use. The driver also
++	  provides the pin group used by the SPI flash controller.
++
+ config PINCTRL_ZYNQMP
+ 	tristate "Pinctrl driver for Xilinx ZynqMP"
+ 	depends on ZYNQMP_FIRMWARE
+--- a/drivers/pinctrl/Makefile
++++ b/drivers/pinctrl/Makefile
+@@ -63,6 +63,7 @@
+ obj-$(CONFIG_PINCTRL_TPS6594)	+= pinctrl-tps6594.o
+ obj-$(CONFIG_PINCTRL_TH1520)	+= pinctrl-th1520.o
+ obj-$(CONFIG_PINCTRL_UPBOARD)	+= pinctrl-upboard.o
++obj-$(CONFIG_PINCTRL_ZX279133)	+= pinctrl-zx279133.o
+ obj-$(CONFIG_PINCTRL_ZYNQMP)	+= pinctrl-zynqmp.o
+ obj-$(CONFIG_PINCTRL_ZYNQ)	+= pinctrl-zynq.o
+ 
+--- a/drivers/pinctrl/pinctrl-zx279133.c
++++ b/drivers/pinctrl/pinctrl-zx279133.c
+@@ -0,0 +1,658 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#include <linux/bitops.h>
++#include <linux/io.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/pinctrl/pinconf-generic.h>
++#include <linux/pinctrl/pinctrl.h>
++#include <linux/pinctrl/pinmux.h>
++#include <linux/platform_device.h>
++#include <linux/spinlock.h>
++
++#include "pinctrl-utils.h"
++
++#define ZX279133_NUM_PINS	70
++#define ZX279132_NUM_PINS	72
++#define ZX279133_MAX_PINS	72
++#define ZX279133_MAX_MUX_RANGES	8
++
++struct zx279133_pin_data {
++	u8 offset;
++	u8 shift;
++	u8 width;
++};
++
++struct zx279133_mux_range {
++	u8 count;
++	u8 width;
++};
++
++struct zx279133_gpio_mux_range {
++	u8 start;
++	u8 count;
++	u8 value;
++};
++
++struct zx279133_pinctrl_soc_data {
++	const char *name;
++	bool is_zx279132;
++	unsigned int npins;
++	const char * const *group_names;
++	const struct pinfunction *functions;
++	unsigned int nfunctions;
++	const struct zx279133_mux_range (*mux_ranges)[ZX279133_MAX_MUX_RANGES];
++	const u8 *mux_range_counts;
++	const u8 *bank_pins;
++	unsigned int nbanks;
++	const struct zx279133_gpio_mux_range *gpio_mux_ranges;
++	unsigned int ngpio_mux_ranges;
++};
++
++struct zx279133_pinctrl {
++	struct pinctrl_dev *pctldev;
++	const struct zx279133_pinctrl_soc_data *soc;
++	struct pinctrl_desc desc;
++	struct pinctrl_pin_desc pins[ZX279133_MAX_PINS];
++	struct zx279133_pin_data pin_data[ZX279133_MAX_PINS];
++	u8 gpio_mux[ZX279133_MAX_PINS];
++	void __iomem *base;
++	spinlock_t lock; /* Protects mux register updates. */
++};
++
++static const char * const zx279133_group_names[] = {
++	"p0-0", "p0-1", "p0-2", "p0-3", "p0-4",
++	"p0-5", "p0-6", "p0-7", "p0-8", "p0-9",
++	"p0-10", "p0-11", "p0-12", "p0-13", "p0-14",
++	"p1-0", "p1-1", "p1-2", "p1-3", "p1-4",
++	"p1-5", "p1-6", "p1-7", "p1-8", "p1-9",
++	"p2-0", "p2-1", "p2-2", "p2-3", "p2-4", "p2-5",
++	"p2-6", "p2-7", "p2-8", "p2-9", "p2-10", "p2-11",
++	"p2-12", "p2-13", "p2-14", "p2-15", "p2-16", "p2-17",
++	"p3-0", "p3-1", "p3-2", "p3-3", "p3-4", "p3-5",
++	"p3-6", "p3-7", "p3-8", "p3-9", "p3-10", "p3-11",
++	"p3-12",
++	"p4-0", "p4-1", "p4-2", "p4-3", "p4-4",
++	"p4-5", "p4-6", "p4-7", "p4-8", "p4-9",
++	"p5-0", "p5-1", "p5-2", "p5-3",
++};
++
++static const char * const zx279132_group_names[] = {
++	"p0-0", "p0-1", "p0-2", "p0-3", "p0-4",
++	"p0-5", "p0-6", "p0-7", "p0-8", "p0-9",
++	"p0-10", "p0-11", "p0-12", "p0-13", "p0-14",
++	"p1-0", "p1-1", "p1-2", "p1-3", "p1-4",
++	"p1-5", "p1-6", "p1-7", "p1-8", "p1-9",
++	"p2-0", "p2-1", "p2-2", "p2-3", "p2-4", "p2-5",
++	"p2-6", "p2-7", "p2-8", "p2-9", "p2-10", "p2-11",
++	"p2-12", "p2-13", "p2-14", "p2-15", "p2-16", "p2-17",
++	"p3-0", "p3-1", "p3-2", "p3-3", "p3-4", "p3-5",
++	"p3-6", "p3-7", "p3-8", "p3-9", "p3-10", "p3-11",
++	"p3-12",
++	"p4-0", "p4-1", "p4-2", "p4-3", "p4-4",
++	"p4-5", "p4-6", "p4-7", "p4-8", "p4-9",
++	"p4-10", "p4-11",
++	"p5-0", "p5-1", "p5-2", "p5-3",
++};
++
++static const char * const zx279133_spifc_groups[] = {
++	"p3-9", "p3-10", "p3-11", "p3-12", "p4-0", "p4-1",
++};
++
++static const char * const zx279133_pwm_groups[] = {
++	"p0-8", "p0-9", "p0-12", "p0-13",
++};
++
++static const char * const zx279133_i2c0_groups[] = {
++	"p0-6", "p0-7",
++};
++
++static const char * const zx279133_i2c1_groups[] = {
++	"p0-8", "p0-9",
++};
++
++static const char * const zx279133_pon_ben_groups[] = { "p2-2" };
++static const char * const zx279133_mdio0_groups[] = { "p2-10", "p2-11" };
++static const char * const zx279133_mdio1_groups[] = { "p2-0", "p2-1" };
++static const char * const zx279133_pcie0_groups[] = { "p4-2", "p4-3" };
++static const char * const zx279133_pcie1_groups[] = {
++	"p4-4", "p4-5", "p4-6", "p4-7",
++};
++static const char * const zx279133_pcie2_groups[] = { "p4-4", "p4-5" };
++static const char * const zx279133_ssp0_groups[] = {
++	"p1-0", "p1-1", "p1-2", "p1-3", "p1-4",
++};
++
++/*
++ * On ZX279132, p0-9 and p0-10 drive the SoC vcc0v8_a53 Buck PWM feedback
++ * network (inverted duty cycle: HIGH triggers PMIC UVLO hard reset). Never
++ * expose p0-9/p0-10 in pwm/i2c1 pin groups and reject any mux write to pins
++ * 9 and 10 with -EPERM.
++ */
++static const char * const zx279132_pwm_groups[] = {
++	"p0-13", "p0-14",
++};
++
++static const char * const zx279132_i2c0_groups[] = {
++	"p0-7", "p0-8",
++};
++
++static const char * const zx279132_pon_ben_groups[] = { "p2-3" };
++static const char * const zx279132_mdio0_groups[] = { "p2-16", "p2-17" };
++static const char * const zx279132_pcie1_groups[] = { "p4-6", "p4-7" };
++
++enum zx279133_mux_function {
++	ZX279133_MUX_GPIO,
++	ZX279133_MUX_SPIFC,
++	ZX279133_MUX_PWM,
++	ZX279133_MUX_I2C0,
++	ZX279133_MUX_I2C1,
++	ZX279133_MUX_PON_BEN,
++	ZX279133_MUX_MDIO0,
++	ZX279133_MUX_MDIO1,
++	ZX279133_MUX_PCIE0,
++	ZX279133_MUX_PCIE1,
++	ZX279133_MUX_PCIE2,
++	ZX279133_MUX_SSP0,
++};
++
++static const struct pinfunction zx279133_functions[] = {
++	PINCTRL_GPIO_PINFUNCTION("gpio", zx279133_group_names,
++				 ARRAY_SIZE(zx279133_group_names)),
++	PINCTRL_PINFUNCTION("spifc", zx279133_spifc_groups,
++			    ARRAY_SIZE(zx279133_spifc_groups)),
++	PINCTRL_PINFUNCTION("pwm", zx279133_pwm_groups,
++			    ARRAY_SIZE(zx279133_pwm_groups)),
++	PINCTRL_PINFUNCTION("i2c0", zx279133_i2c0_groups,
++			    ARRAY_SIZE(zx279133_i2c0_groups)),
++	PINCTRL_PINFUNCTION("i2c1", zx279133_i2c1_groups,
++			    ARRAY_SIZE(zx279133_i2c1_groups)),
++	PINCTRL_PINFUNCTION("pon_ben", zx279133_pon_ben_groups,
++			    ARRAY_SIZE(zx279133_pon_ben_groups)),
++	PINCTRL_PINFUNCTION("mdio0", zx279133_mdio0_groups,
++			    ARRAY_SIZE(zx279133_mdio0_groups)),
++	PINCTRL_PINFUNCTION("mdio1", zx279133_mdio1_groups,
++			    ARRAY_SIZE(zx279133_mdio1_groups)),
++	PINCTRL_PINFUNCTION("pcie0", zx279133_pcie0_groups,
++			    ARRAY_SIZE(zx279133_pcie0_groups)),
++	PINCTRL_PINFUNCTION("pcie1", zx279133_pcie1_groups,
++			    ARRAY_SIZE(zx279133_pcie1_groups)),
++	PINCTRL_PINFUNCTION("pcie2", zx279133_pcie2_groups,
++			    ARRAY_SIZE(zx279133_pcie2_groups)),
++	PINCTRL_PINFUNCTION("ssp0", zx279133_ssp0_groups,
++			    ARRAY_SIZE(zx279133_ssp0_groups)),
++};
++
++static const struct pinfunction zx279132_functions[] = {
++	PINCTRL_GPIO_PINFUNCTION("gpio", zx279132_group_names,
++				 ARRAY_SIZE(zx279132_group_names)),
++	PINCTRL_PINFUNCTION("spifc", zx279133_spifc_groups,
++			    ARRAY_SIZE(zx279133_spifc_groups)),
++	PINCTRL_PINFUNCTION("pwm", zx279132_pwm_groups,
++			    ARRAY_SIZE(zx279132_pwm_groups)),
++	PINCTRL_PINFUNCTION("i2c0", zx279132_i2c0_groups,
++			    ARRAY_SIZE(zx279132_i2c0_groups)),
++	PINCTRL_PINFUNCTION("i2c1", NULL, 0),
++	PINCTRL_PINFUNCTION("pon_ben", zx279132_pon_ben_groups,
++			    ARRAY_SIZE(zx279132_pon_ben_groups)),
++	PINCTRL_PINFUNCTION("mdio0", zx279132_mdio0_groups,
++			    ARRAY_SIZE(zx279132_mdio0_groups)),
++	PINCTRL_PINFUNCTION("mdio1", zx279133_mdio1_groups,
++			    ARRAY_SIZE(zx279133_mdio1_groups)),
++	PINCTRL_PINFUNCTION("pcie0", zx279133_pcie0_groups,
++			    ARRAY_SIZE(zx279133_pcie0_groups)),
++	PINCTRL_PINFUNCTION("pcie1", zx279132_pcie1_groups,
++			    ARRAY_SIZE(zx279132_pcie1_groups)),
++	PINCTRL_PINFUNCTION("pcie2", zx279133_pcie2_groups,
++			    ARRAY_SIZE(zx279133_pcie2_groups)),
++	PINCTRL_PINFUNCTION("ssp0", zx279133_ssp0_groups,
++			    ARRAY_SIZE(zx279133_ssp0_groups)),
++};
++
++static const struct zx279133_mux_range zx279133_mux_ranges[][ZX279133_MAX_MUX_RANGES] = {
++	{ { 5, 3 }, { 1, 2 }, { 2, 1 }, { 2, 2 }, { 2, 1 }, { 3, 2 } },
++	{ { 2, 3 }, { 3, 2 }, { 3, 3 }, { 2, 2 } },
++	{ { 2, 2 }, { 7, 1 }, { 2, 2 }, { 1, 3 }, { 6, 1 } },
++	{ { 6, 3 }, { 7, 2 } },
++	{ { 2, 2 }, { 8, 1 } },
++	{ { 4, 2 } },
++};
++
++static const u8 zx279133_mux_range_counts[] = { 6, 4, 5, 2, 2, 1 };
++static const u8 zx279133_bank_pins[] = { 15, 10, 18, 13, 10, 4 };
++
++static const struct zx279133_gpio_mux_range zx279133_gpio_mux_ranges[] = {
++	{ 0, 5, 3 }, { 5, 3, 1 }, { 8, 2, 3 }, { 10, 2, 1 },
++	{ 12, 2, 3 }, { 14, 1, 1 }, { 15, 2, 3 }, { 17, 2, 1 },
++	{ 19, 4, 3 }, { 23, 1, 1 }, { 24, 1, 2 }, { 25, 2, 3 },
++	{ 27, 7, 1 }, { 34, 2, 2 }, { 36, 1, 3 }, { 37, 6, 1 },
++	{ 43, 6, 3 }, { 49, 2, 2 }, { 51, 1, 1 }, { 52, 4, 2 },
++	{ 56, 2, 2 }, { 58, 8, 1 }, { 66, 1, 3 }, { 67, 1, 2 },
++	{ 68, 2, 3 },
++};
++
++/* Verified directly from 7615v1/zx279132.dts pinctrl@10e20000 (72 pins). */
++static const struct zx279133_mux_range zx279132_mux_ranges[][ZX279133_MAX_MUX_RANGES] = {
++	{ { 1, 1 }, { 1, 2 }, { 4, 3 }, { 1, 2 }, { 2, 1 }, { 2, 2 }, { 2, 1 }, { 2, 2 } },
++	{ { 8, 3 }, { 2, 2 } },
++	{ { 2, 2 }, { 5, 1 }, { 1, 2 }, { 8, 1 }, { 1, 2 }, { 1, 3 } },
++	{ { 6, 3 }, { 7, 2 } },
++	{ { 2, 2 }, { 10, 1 } },
++	{ { 4, 2 } },
++};
++
++static const u8 zx279132_mux_range_counts[] = { 8, 2, 6, 2, 2, 1 };
++static const u8 zx279132_bank_pins[] = { 15, 10, 18, 13, 12, 4 };
++
++static const struct zx279133_gpio_mux_range zx279132_gpio_mux_ranges[] = {
++	{ 0, 1, 1 }, { 1, 5, 3 }, { 6, 3, 1 }, { 9, 2, 2 },
++	{ 11, 2, 1 }, { 13, 4, 3 }, { 17, 2, 1 }, { 19, 4, 3 },
++	{ 23, 1, 1 }, { 24, 1, 2 }, { 25, 2, 3 }, { 27, 14, 1 },
++	{ 41, 1, 2 }, { 42, 7, 3 }, { 49, 2, 2 }, { 51, 1, 1 },
++	{ 52, 6, 2 }, { 58, 10, 1 }, { 68, 1, 3 }, { 69, 1, 2 },
++	{ 70, 2, 3 },
++};
++
++static int zx279133_get_groups_count(struct pinctrl_dev *pctldev)
++{
++	struct zx279133_pinctrl *pinctrl = pinctrl_dev_get_drvdata(pctldev);
++
++	return pinctrl->soc->npins;
++}
++
++static const char *zx279133_get_group_name(struct pinctrl_dev *pctldev,
++					   unsigned int selector)
++{
++	struct zx279133_pinctrl *pinctrl = pinctrl_dev_get_drvdata(pctldev);
++
++	if (selector >= pinctrl->soc->npins)
++		return NULL;
++
++	return pinctrl->soc->group_names[selector];
++}
++
++static int zx279133_get_group_pins(struct pinctrl_dev *pctldev,
++				   unsigned int selector,
++				   const unsigned int **pins,
++				   unsigned int *num_pins)
++{
++	struct zx279133_pinctrl *pinctrl = pinctrl_dev_get_drvdata(pctldev);
++
++	if (selector >= pinctrl->soc->npins)
++		return -EINVAL;
++
++	*pins = &pinctrl->pins[selector].number;
++	*num_pins = 1;
++
++	return 0;
++}
++
++static const struct pinctrl_ops zx279133_pinctrl_ops = {
++	.get_groups_count = zx279133_get_groups_count,
++	.get_group_name = zx279133_get_group_name,
++	.get_group_pins = zx279133_get_group_pins,
++	.dt_node_to_map = pinconf_generic_dt_node_to_map_pin,
++	.dt_free_map = pinctrl_utils_free_map,
++};
++
++static int zx279133_get_functions_count(struct pinctrl_dev *pctldev)
++{
++	struct zx279133_pinctrl *pinctrl = pinctrl_dev_get_drvdata(pctldev);
++
++	return pinctrl->soc->nfunctions;
++}
++
++static const char *zx279133_get_function_name(struct pinctrl_dev *pctldev,
++					      unsigned int selector)
++{
++	struct zx279133_pinctrl *pinctrl = pinctrl_dev_get_drvdata(pctldev);
++
++	if (selector >= pinctrl->soc->nfunctions)
++		return NULL;
++
++	return pinctrl->soc->functions[selector].name;
++}
++
++static bool zx279133_function_is_gpio(struct pinctrl_dev *pctldev,
++				      unsigned int selector)
++{
++	struct zx279133_pinctrl *pinctrl = pinctrl_dev_get_drvdata(pctldev);
++
++	if (selector >= pinctrl->soc->nfunctions)
++		return false;
++
++	return pinctrl->soc->functions[selector].flags & PINFUNCTION_FLAG_GPIO;
++}
++
++static int zx279133_get_function_groups(struct pinctrl_dev *pctldev,
++					unsigned int selector,
++					const char * const **groups,
++					unsigned int *num_groups)
++{
++	struct zx279133_pinctrl *pinctrl = pinctrl_dev_get_drvdata(pctldev);
++
++	if (selector >= pinctrl->soc->nfunctions)
++		return -EINVAL;
++
++	*groups = pinctrl->soc->functions[selector].groups;
++	*num_groups = pinctrl->soc->functions[selector].ngroups;
++
++	return 0;
++}
++
++static int zx279133_set_pin_mux(struct pinctrl_dev *pctldev,
++				unsigned int pin, u8 mux)
++{
++	struct zx279133_pinctrl *pinctrl = pinctrl_dev_get_drvdata(pctldev);
++	const struct zx279133_pin_data *data;
++	unsigned long flags;
++	u32 mask, value;
++
++	if (pin >= pinctrl->soc->npins)
++		return -EINVAL;
++
++	/* Hard-lock ZX279132 p0-9/p0-10 CPU Buck PWM feedback pins. */
++	if (pinctrl->soc->is_zx279132 && (pin == 9 || pin == 10))
++		return -EPERM;
++
++	data = &pinctrl->pin_data[pin];
++	if (mux >= BIT(data->width))
++		return -EINVAL;
++	mask = GENMASK(data->shift + data->width - 1, data->shift);
++
++	spin_lock_irqsave(&pinctrl->lock, flags);
++	value = readl(pinctrl->base + data->offset);
++	value &= ~mask;
++	value |= (u32)mux << data->shift;
++	writel(value, pinctrl->base + data->offset);
++	spin_unlock_irqrestore(&pinctrl->lock, flags);
++
++	return 0;
++}
++
++static int zx279133_set_mux(struct pinctrl_dev *pctldev,
++			    unsigned int function, unsigned int group)
++{
++	struct zx279133_pinctrl *pinctrl = pinctrl_dev_get_drvdata(pctldev);
++	bool is_132 = pinctrl->soc->is_zx279132;
++
++	if (function >= pinctrl->soc->nfunctions ||
++	    group >= pinctrl->soc->npins)
++		return -EINVAL;
++
++	switch (function) {
++	case ZX279133_MUX_GPIO:
++		return zx279133_set_pin_mux(pctldev, group,
++					    pinctrl->gpio_mux[group]);
++	case ZX279133_MUX_SPIFC:
++		if (group < 52 || group > 57)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 1);
++	case ZX279133_MUX_PWM:
++		if (is_132) {
++			if (group == 13 || group == 14)
++				return zx279133_set_pin_mux(pctldev, group, 2);
++			return -EINVAL;
++		}
++		if (group == 8 || group == 9)
++			return zx279133_set_pin_mux(pctldev, group, 1);
++		if (group == 12 || group == 13)
++			return zx279133_set_pin_mux(pctldev, group, 2);
++		return -EINVAL;
++	case ZX279133_MUX_I2C0:
++		if (is_132 ? (group != 7 && group != 8) :
++			     (group != 6 && group != 7))
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_I2C1:
++		if (is_132 || (group != 8 && group != 9))
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_PON_BEN:
++		if (group != (is_132 ? 28 : 27))
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_MDIO0:
++		if (is_132 ? (group != 41 && group != 42) :
++			     (group != 35 && group != 36))
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_MDIO1:
++		if (group != 25 && group != 26)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_PCIE0:
++		if (group < 58 || group > 59)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_PCIE1:
++		if (is_132 ? (group < 62 || group > 63) :
++			     (group < 60 || group > 63))
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_PCIE2:
++		if (group < 60 || group > 61)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_SSP0:
++		if (group < 15 || group > 19)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
++	default:
++		return -EINVAL;
++	}
++}
++
++static int zx279133_gpio_request_enable(struct pinctrl_dev *pctldev,
++					struct pinctrl_gpio_range *range,
++					unsigned int pin)
++{
++	struct zx279133_pinctrl *pinctrl = pinctrl_dev_get_drvdata(pctldev);
++
++	if (pin >= pinctrl->soc->npins)
++		return -EINVAL;
++
++	return zx279133_set_pin_mux(pctldev, pin, pinctrl->gpio_mux[pin]);
++}
++
++static const struct pinmux_ops zx279133_pinmux_ops = {
++	.get_functions_count = zx279133_get_functions_count,
++	.get_function_name = zx279133_get_function_name,
++	.get_function_groups = zx279133_get_function_groups,
++	.function_is_gpio = zx279133_function_is_gpio,
++	.set_mux = zx279133_set_mux,
++	.gpio_request_enable = zx279133_gpio_request_enable,
++	.strict = true,
++};
++
++static const struct pinctrl_desc zx279133_pinctrl_desc = {
++	.name = "zx279133-pinctrl",
++	.owner = THIS_MODULE,
++	.pctlops = &zx279133_pinctrl_ops,
++	.pmxops = &zx279133_pinmux_ops,
++};
++
++static int zx279133_build_pin_data(struct zx279133_pinctrl *pinctrl)
++{
++	const struct zx279133_pinctrl_soc_data *soc = pinctrl->soc;
++	unsigned int bank, index = 0, range_index;
++
++	for (range_index = 0;
++	     range_index < soc->ngpio_mux_ranges;
++	     range_index++) {
++		const struct zx279133_gpio_mux_range *range;
++		unsigned int pin;
++
++		range = &soc->gpio_mux_ranges[range_index];
++		if (range->start + range->count > soc->npins)
++			return -EINVAL;
++		for (pin = range->start; pin < range->start + range->count; pin++) {
++			if (pinctrl->gpio_mux[pin])
++				return -EINVAL;
++			pinctrl->gpio_mux[pin] = range->value;
++		}
++	}
++
++	for (bank = 0; bank < soc->nbanks; bank++) {
++		unsigned int pin = 0, shift = 0;
++
++		for (range_index = 0;
++		     range_index < soc->mux_range_counts[bank];
++		     range_index++) {
++			const struct zx279133_mux_range *range;
++			unsigned int entry;
++
++			range = &soc->mux_ranges[bank][range_index];
++			for (entry = 0; entry < range->count; entry++, pin++, index++) {
++				if (index >= soc->npins)
++					return -EINVAL;
++				pinctrl->pin_data[index].offset = bank * sizeof(u32);
++				pinctrl->pin_data[index].shift = shift + entry * range->width;
++				pinctrl->pin_data[index].width = range->width;
++			}
++			shift += range->count * range->width;
++		}
++		if (pin != soc->bank_pins[bank] || shift > 32)
++			return -EINVAL;
++	}
++
++	if (index != soc->npins)
++		return -EINVAL;
++
++	for (index = 0; index < soc->npins; index++) {
++		if (!pinctrl->gpio_mux[index] ||
++		    pinctrl->gpio_mux[index] >= BIT(pinctrl->pin_data[index].width))
++			return -EINVAL;
++	}
++
++	return 0;
++}
++
++static void zx279133_apply_pad_cfg(struct device *dev, void __iomem *base)
++{
++	int count, i;
++
++	count = of_property_count_u32_elems(dev->of_node, "zte,pad-cfg");
++	if (count <= 0)
++		return;
++	if (count & 1) {
++		dev_warn(dev, "ignoring malformed zte,pad-cfg property\n");
++		return;
++	}
++
++	for (i = 0; i < count; i += 2) {
++		u32 offset = 0, value = 0;
++
++		if (of_property_read_u32_index(dev->of_node, "zte,pad-cfg",
++					       i, &offset) ||
++		    of_property_read_u32_index(dev->of_node, "zte,pad-cfg",
++					       i + 1, &value))
++			break;
++		if (offset < 0x50 || offset > 0x7c || (offset & 0x3)) {
++			dev_warn(dev, "ignoring invalid pad-cfg offset %#x\n",
++				 offset);
++			continue;
++		}
++		writel(value, base + offset);
++	}
++}
++
++static int zx279133_pinctrl_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct zx279133_pinctrl *pinctrl;
++	unsigned int pin;
++	int ret;
++
++	pinctrl = devm_kzalloc(dev, sizeof(*pinctrl), GFP_KERNEL);
++	if (!pinctrl)
++		return -ENOMEM;
++
++	pinctrl->soc = of_device_get_match_data(dev);
++	if (!pinctrl->soc || pinctrl->soc->npins > ZX279133_MAX_PINS)
++		return -EINVAL;
++
++	pinctrl->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(pinctrl->base))
++		return PTR_ERR(pinctrl->base);
++
++	zx279133_apply_pad_cfg(dev, pinctrl->base);
++
++	spin_lock_init(&pinctrl->lock);
++	ret = zx279133_build_pin_data(pinctrl);
++	if (ret)
++		return dev_err_probe(dev, ret, "invalid pin mux description\n");
++	for (pin = 0; pin < pinctrl->soc->npins; pin++) {
++		pinctrl->pins[pin].number = pin;
++		pinctrl->pins[pin].name = pinctrl->soc->group_names[pin];
++	}
++	pinctrl->desc = zx279133_pinctrl_desc;
++	pinctrl->desc.name = pinctrl->soc->name;
++	pinctrl->desc.pins = pinctrl->pins;
++	pinctrl->desc.npins = pinctrl->soc->npins;
++
++	ret = devm_pinctrl_register_and_init(dev, &pinctrl->desc,
++					     pinctrl, &pinctrl->pctldev);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "failed to register pin controller\n");
++
++	ret = pinctrl_enable(pinctrl->pctldev);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "failed to enable pin controller\n");
++
++	dev_info(dev, "registered %u pins\n", pinctrl->soc->npins);
++
++	return 0;
++}
++
++static const struct zx279133_pinctrl_soc_data zx279133_pinctrl_data = {
++	.name = "zx279133-pinctrl",
++	.is_zx279132 = false,
++	.npins = ZX279133_NUM_PINS,
++	.group_names = zx279133_group_names,
++	.functions = zx279133_functions,
++	.nfunctions = ARRAY_SIZE(zx279133_functions),
++	.mux_ranges = zx279133_mux_ranges,
++	.mux_range_counts = zx279133_mux_range_counts,
++	.bank_pins = zx279133_bank_pins,
++	.nbanks = ARRAY_SIZE(zx279133_bank_pins),
++	.gpio_mux_ranges = zx279133_gpio_mux_ranges,
++	.ngpio_mux_ranges = ARRAY_SIZE(zx279133_gpio_mux_ranges),
++};
++
++static const struct zx279133_pinctrl_soc_data zx279132_pinctrl_data = {
++	.name = "zx279132-pinctrl",
++	.is_zx279132 = true,
++	.npins = ZX279132_NUM_PINS,
++	.group_names = zx279132_group_names,
++	.functions = zx279132_functions,
++	.nfunctions = ARRAY_SIZE(zx279132_functions),
++	.mux_ranges = zx279132_mux_ranges,
++	.mux_range_counts = zx279132_mux_range_counts,
++	.bank_pins = zx279132_bank_pins,
++	.nbanks = ARRAY_SIZE(zx279132_bank_pins),
++	.gpio_mux_ranges = zx279132_gpio_mux_ranges,
++	.ngpio_mux_ranges = ARRAY_SIZE(zx279132_gpio_mux_ranges),
++};
++
++static const struct of_device_id zx279133_pinctrl_of_match[] = {
++	{ .compatible = "zte,zx279133-pinctrl", .data = &zx279133_pinctrl_data },
++	{ .compatible = "zte,zx279132-pinctrl", .data = &zx279132_pinctrl_data },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, zx279133_pinctrl_of_match);
++
++static struct platform_driver zx279133_pinctrl_driver = {
++	.probe = zx279133_pinctrl_probe,
++	.driver = {
++		.name = "zx279133-pinctrl",
++		.of_match_table = zx279133_pinctrl_of_match,
++	},
++};
++module_platform_driver(zx279133_pinctrl_driver);
++
++MODULE_DESCRIPTION("ZTE ZX279133/ZX279132 pin controller driver");
++MODULE_LICENSE("GPL");

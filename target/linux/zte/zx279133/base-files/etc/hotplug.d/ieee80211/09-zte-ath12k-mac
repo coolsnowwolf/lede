@@ -1,0 +1,85 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# DT-gated dual-MAC seeding (macaddr_base) and initial 5 GHz EHT160 promotion
+# for ath12k PCIe radios with unprogrammed OTP (`qcom,ath12k-dualmac-fallback`).
+# Runs at 09-* before 10-wifi-detect so `ubus call network.wireless retry` sees
+# finalized radio MACs and channel widths on first bring-up without extra restarts.
+
+[ "$ACTION" = "add" ] && [ -n "$DEVPATH" ] || exit 0
+of_dir="/sys/$DEVPATH/device/of_node"
+[ -e "$of_dir/qcom,ath12k-dualmac-fallback" ] || \
+[ -e "$of_dir/qcom,dual-mac-fallback" ] || exit 0
+
+[ -f /etc/board.json ] && /sbin/wifi config
+
+. /lib/functions.sh
+. /lib/functions/system.sh
+
+dev_real="$(readlink -f "/sys/$DEVPATH/device" 2>/dev/null)"
+[ -n "$dev_real" ] || exit 0
+bdf="${dev_real##*/}"
+
+factory_mac=""
+if [ -x /usr/sbin/zte-ponctl ]; then
+	factory_mac="$(/usr/sbin/zte-ponctl factory 2>/dev/null | sed -n 's/^mac=//p')"
+fi
+if [ -z "$factory_mac" ] || [ "$factory_mac" = "00:00:00:00:00:00" ]; then
+	[ -r /sys/class/net/br-lan/address ] && read -r factory_mac < /sys/class/net/br-lan/address 2>/dev/null
+fi
+case "$factory_mac" in
+00:00:00:00:00:00|'') factory_mac="" ;;
+esac
+
+phy_supports_160=0
+if [ -n "$DEVICENAME" ] && command -v iw >/dev/null 2>&1; then
+	iw phy "$DEVICENAME" info 2>/dev/null | grep -q '160 MHz' && phy_supports_160=1
+fi
+
+changed=0
+
+seed_ath12k_radio() {
+	local sec="$1" path phy rpath band existing htmode seeded offset mac
+
+	config_get path "$sec" path
+	if [ -n "$path" ]; then
+		case "$path" in
+		*"$bdf") ;;
+		*) return 0 ;;
+		esac
+	else
+		config_get phy "$sec" phy
+		[ -n "$phy" ] || return 0
+		rpath="$(readlink -f "/sys/class/ieee80211/$phy/device" 2>/dev/null)"
+		[ "$rpath" = "$dev_real" ] || return 0
+	fi
+
+	config_get band "$sec" band
+	config_get existing "$sec" macaddr_base
+	if [ -z "$existing" ] && [ -n "$factory_mac" ]; then
+		case "$band" in
+		2g) offset=16 ;;
+		5g) offset=32 ;;
+		6g) offset=48 ;;
+		*) offset="" ;;
+		esac
+		if [ -n "$offset" ]; then
+			mac="$(macaddr_setbit_la "$(macaddr_add "$factory_mac" "$offset")")"
+			if [ -n "$mac" ] && uci -q set "wireless.$sec.macaddr_base=$mac"; then
+				changed=1
+			fi
+		fi
+	fi
+
+	config_get seeded "$sec" zte_defaults_seeded
+	if [ "$seeded" != "1" ]; then
+		config_get htmode "$sec" htmode
+		if [ "$band" = "5g" ] && [ "$htmode" = "EHT80" ] && [ "$phy_supports_160" = "1" ]; then
+			uci -q set "wireless.$sec.htmode=EHT160" && changed=1
+		fi
+		uci -q set "wireless.$sec.zte_defaults_seeded=1" && changed=1
+	fi
+}
+
+config_load wireless && config_foreach seed_ath12k_radio wifi-device
+[ "$changed" = "0" ] || uci -q commit wireless
+exit 0

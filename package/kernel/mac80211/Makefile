@@ -50,6 +50,7 @@ PKG_DRIVERS = \
 	rsi91x rsi91x-usb rsi91x-sdio\
 	wlcore wl12xx wl18xx
 
+PKG_PREPARED_DEPENDS += CONFIG_TARGET_zte
 PKG_CONFIG_DEPENDS:= \
 	CONFIG_PACKAGE_kmod-mac80211 \
 	CONFIG_PACKAGE_CFG80211_TESTMODE \
@@ -160,7 +161,7 @@ define KernelPackage/mac80211
   TITLE:=Linux 802.11 Wireless Networking Stack
   # +kmod-crypto-cmac is a runtime only dependency of net/mac80211/aes_cmac.c
   DEPENDS+= +kmod-cfg80211 +kmod-crypto-cmac +kmod-crypto-ccm +kmod-crypto-gcm +hostapd-common \
-	+PACKAGE_MAC80211_NSS_SUPPORT:kmod-qca-nss-drv
+	+PACKAGE_MAC80211_NSS_SUPPORT:kmod-qca-nss-drv +TARGET_zte:kmod-crypto-arc4
   KCONFIG:=\
 	CONFIG_AVERAGE=y
   FILES:= $(PKG_BUILD_DIR)/net/mac80211/mac80211.ko
@@ -418,6 +419,7 @@ ifdef CONFIG_ATH11K_NSS_SUPPORT
 	$(call PatchDir,$(PKG_BUILD_DIR),$(PATCH_DIR)/nss/ath11k,nss/ath11k/)
 endif
 	$(call PatchDir,$(PKG_BUILD_DIR),./patches-common,common/)
+	$(if $(CONFIG_TARGET_zte),$(call PatchDir,$(PKG_BUILD_DIR),$(CURDIR)/patches-zte,zte/))
 	$(if $(QUILT),touch $(PKG_BUILD_DIR)/.quilt_used)
 endef
 

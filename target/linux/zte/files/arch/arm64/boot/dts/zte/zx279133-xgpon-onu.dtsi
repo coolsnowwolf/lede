@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Common hardware template for ZTE ZX279133 XG-PON / GPON ONUs with:
+ *  - 3x 1G RJ45 ports on internal SMAC1..3 (MDIO0 PHY 11..13)
+ *  - 1x 2.5G RJ45 port on XMAC0 + UNI SerDes 2500Base-X (MDIO0/MDIO1 external PHY)
+ *  - 10G/2.5G XG-PON/GPON MAC + BOSA optical transceiver on I2C0 pads
+ *  - SoC-wide NPPT flowtable/SQM/NAT66 + BTTL SEC/TRNG hardware crypto
+ *
+ * A new homologous board .dts only needs to #include "zx279133-xgpon-onu.dtsi",
+ * set `model` / `compatible`, declare its external 2.5G PHY (enabling `&mdio1`
+ * only if the external PHY is wired to MDIO1) + flash partitions
+ * (&nand or &spifc), and override `pon_port` GPIOs if different.
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+#include "zx279133.dtsi"
+
+/ {
+	aliases {
+		serial0 = &uart0;
+		watchdog0 = &watchdog0;
+		i2c0 = &pon_i2c;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x20000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		bmu_reserved: bmu-reserved-memory {
+			size = <0x0 0x01300000>;
+			alignment = <0x0 0x1000>;
+			no-map;
+		};
+
+		se_hash_reserved: se-hash-reserved-memory {
+			size = <0x0 0x01000000>;
+			alignment = <0x0 0x1000>;
+			no-map;
+		};
+
+		idm_reserved: idm-reserved-memory {
+			size = <0x0 0x00a00000>;
+			alignment = <0x0 0x1000>;
+			no-map;
+		};
+
+		/* Placed < 256 MiB (8 MiB aligned) so both 256M and 512M boards work. */
+		ipsec_reserved: buffer@8f800000 {
+			reg = <0x0 0x8f800000 0x0 0x00200000>;
+			no-map;
+		};
+
+		/* Reclaim unused OEM 32 MiB woe_ddr carveout in-place for NPU SE-DDR (0 B net RAM loss). */
+		se_ddr_reserved: buffer@91000000 {
+			reg = <0x0 0x91000000 0x0 0x02000000>;
+			no-map;
+		};
+	};
+
+	/* Optical management I2C bus on OEM p0-6 (SCL) / p0-7 (SDA) pads. */
+	pon_i2c: i2c-pon {
+		compatible = "i2c-gpio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		scl-gpios = <&gpio0 7 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		sda-gpios = <&gpio0 8 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <5>;
+	};
+
+	thermal-zones {
+		soc-thermal {
+			thermal-sensors = <&pvt>;
+		};
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&watchdog0 {
+	timeout-sec = <60>;
+	status = "okay";
+};
+
+&pvt {
+	status = "okay";
+};
+
+&ipsec {
+	memory-region = <&ipsec_reserved>;
+	status = "okay";
+};
+
+&usb3 {
+	status = "okay";
+};
+
+&mdio0 {
+	status = "okay";
+
+	phy11: ethernet-phy@b {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0xb>;
+	};
+
+	phy12: ethernet-phy@c {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0xc>;
+	};
+
+	phy13: ethernet-phy@d {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0xd>;
+	};
+};
+
+&nppt {
+	zte,direct-multi-port;
+	zte,primary-xmac = <0>;
+	zte,primary-hw-port = <5>;
+	memory-region = <&bmu_reserved>, <&se_hash_reserved>, <&idm_reserved>,
+			<&se_ddr_reserved>;
+	memory-region-names = "bmu", "se-hash", "idm", "se-ddr";
+	phy-mode = "2500base-x";
+	pcs-handle = <&xpcs0>;
+	phys = <&uni_serdes>;
+	phy-names = "serdes";
+	status = "okay";
+
+	pon_port: pon {
+		compatible = "zte,zx279133-pon";
+		interrupts = <GIC_SPI 6 IRQ_TYPE_LEVEL_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pon_ben_pins>;
+		/* Board-specific txp-gpios / opsd-gpios belong in each board .dts. */
+	};
+
+	direct_ge_ports: ge-ports {
+		compatible = "zte,zx279133-direct-ge-ports";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		port@1 { reg = <1>; phy-handle = <&phy11>; phy-mode = "gmii"; };
+		port@2 { reg = <2>; phy-handle = <&phy12>; phy-mode = "gmii"; };
+		port@3 { reg = <3>; phy-handle = <&phy13>; phy-mode = "gmii"; };
+	};
+};
+
+&pon_serdes {
+	status = "disabled";
+};
+
+&uni_serdes {
+	status = "okay";
+};
+
+&xpcs0 {
+	status = "okay";
+};
+
+&xpcs1 {
+	status = "disabled";
+};
+
+/*
+ * GPIO0 line 9 maps to p0-8 through gpio-ranges. ONU boards repurpose p0-8
+ * for board-specific GPIO functions (e.g. SG350H txp-gpios, HX5-9saLite
+ * led-power, F7005MV3/G7615AV5 I2C1 SCL), so leave it out of pwm_pins.
+ */
+&pwm_pins {
+	pins = "p0-9", "p0-13";
+};

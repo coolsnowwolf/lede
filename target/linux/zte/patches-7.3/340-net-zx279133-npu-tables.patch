@@ -1,22 +1,38 @@
-Subject: [PATCH] net: zte: add PPU and NP table management
+Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, NAT66 and PLCR meters
 
---- /dev/null
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/ethernet/zte/zx279133-meter.c
 +++ b/drivers/net/ethernet/zte/zx279133-meter.c
-@@ -0,0 +1,387 @@
+@@ -0,0 +1,502 @@
 +// SPDX-License-Identifier: GPL-2.0-only
-+/* Managed PLCR leases. No workqueues, packet hooks or probe-time table scan. */
++/*
++ * Managed PLCR leases:
++ *   - 32 legacy 5-bit fast[19] buckets (PLCR 192..223)
++ *   - 64 per-MAC upstream/downstream buckets (PLCR 0x414..0x433 & 0x814..0x833)
++ *   - 1,996 extended 12-bit PLCR-4K buckets (PLCR 2100..4095 via D-07 at
++ *     PC 10800..10807, 100% disjoint from MAC buckets) = 2,028 flow buckets
++ *   - 128-profile shared pool with logarithmic mantissa quantization under load
++ */
 +#include <linux/bitmap.h>
++#include <linux/bitops.h>
 +#include <linux/errno.h>
++#include <linux/export.h>
++#include <linux/mm.h>
 +#include <linux/slab.h>
 +#include <linux/string.h>
-+#include <linux/export.h>
++
++#include "zx279133.h"
 +#include "zx279133-native.h"
 +#include "zx279133-meter.h"
 +
-+#define METER_FAST_BUCKETS 32
-+#define METER_MAC_CLIENTS 32
-+#define METER_BUCKETS (METER_FAST_BUCKETS + 2 * METER_MAC_CLIENTS)
-+#define METER_FLOW_BASE 192
++#define METER_FAST_BUCKETS	32U
++#define METER_MAC_CLIENTS	32U
++#define METER_BASE_BUCKETS	(METER_FAST_BUCKETS + 2U * METER_MAC_CLIENTS)
++#define METER_EXT_FLOW_BASE	2100U
++#define METER_EXT_BUCKETS	(ZTE_NPPT_PLCR_FLOWS - METER_EXT_FLOW_BASE) /* 1996 */
++#define METER_BUCKETS		(METER_BASE_BUCKETS + METER_EXT_BUCKETS)    /* 2092 */
++#define METER_FLOW_BASE		192U
 +
 +struct meter_profile {
 +	struct zte_nppt_plcr_profile config;
@@ -30,10 +46,10 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	const void *scope;
 +	u32 action_index;
 +	unsigned int refs;
-+	u8 bucket;
++	unsigned int orphan_refs;
++	u16 bucket;
 +	u8 profile;
 +	bool used;
-+	bool orphan;
 +	bool binding_restored;
 +	bool uncertain;
 +};
@@ -42,6 +58,8 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	struct meter_profile profiles[ZTE_NPPT_PLCR_PROFILES];
 +	struct zte_nppt_meter buckets[METER_BUCKETS];
 +	DECLARE_BITMAP(external_profiles, ZTE_NPPT_PLCR_PROFILES);
++	u32 active_profiles;
++	u32 active_buckets;
 +	bool inventoried;
 +};
 +
@@ -49,17 +67,63 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +{
 +	if (bucket < METER_FAST_BUCKETS)
 +		return METER_FLOW_BASE + bucket;
-+	bucket -= METER_FAST_BUCKETS;
-+	return (bucket & 1 ? 0x814 : 0x414) + bucket / 2;
++	if (bucket < METER_BASE_BUCKETS) {
++		unsigned int mac = bucket - METER_FAST_BUCKETS;
++
++		return (mac & 1U ? 0x814U : 0x414U) + mac / 2U;
++	}
++	return METER_EXT_FLOW_BASE + (bucket - METER_BASE_BUCKETS);
++}
++
++static bool meter_flow_id_to_bucket(u16 id, unsigned int *slot)
++{
++	if (id >= METER_FLOW_BASE && id < METER_FLOW_BASE + METER_FAST_BUCKETS) {
++		*slot = id - METER_FLOW_BASE;
++		return true;
++	}
++	if (id >= 0x414U && id < 0x414U + METER_MAC_CLIENTS) {
++		*slot = METER_FAST_BUCKETS + (id - 0x414U) * 2U;
++		return true;
++	}
++	if (id >= 0x814U && id < 0x814U + METER_MAC_CLIENTS) {
++		*slot = METER_FAST_BUCKETS + (id - 0x814U) * 2U + 1U;
++		return true;
++	}
++	if (id >= METER_EXT_FLOW_BASE && id < ZTE_NPPT_PLCR_FLOWS) {
++		*slot = METER_BASE_BUCKETS + (id - METER_EXT_FLOW_BASE);
++		return true;
++	}
++	return false;
++}
++
++static void meter_quantize_profile(struct zte_nppt_plcr_profile *p,
++				   u32 active_profiles)
++{
++	if (active_profiles < 48U || p->cir <= 32U)
++		return;
++	{
++		unsigned int msb = fls(p->cir);
++		unsigned int shift = msb > 5 ? msb - 5 : 0;
++
++		p->cir = (p->cir >> shift) << shift;
++		if (!p->cir)
++			p->cir = 1;
++	}
++	if (p->cbs > 64U) {
++		unsigned int cmsb = fls(p->cbs);
++		unsigned int cshift = cmsb > 4 ? cmsb - 4 : 0;
++
++		p->cbs = (p->cbs >> cshift) << cshift;
++	}
 +}
 +
 +static bool meter_profile_equal(const struct zte_nppt_plcr_profile *a,
 +				const struct zte_nppt_plcr_profile *b)
 +{
 +	return a->cir == b->cir && a->eir == b->eir && a->cbs == b->cbs &&
-+	a->ebs == b->ebs && a->cd_mode == b->cd_mode &&
-+	a->cf_flag == b->cf_flag && a->cm_flag == b->cm_flag &&
-+	a->pkt_sign == b->pkt_sign;
++	       a->ebs == b->ebs && a->cd_mode == b->cd_mode &&
++	       a->cf_flag == b->cf_flag && a->cm_flag == b->cm_flag &&
++	       a->pkt_sign == b->pkt_sign;
 +}
 +
 +static int meter_profile_restore(struct zx279133_eth *eth, u8 id, u32 *saved)
@@ -113,9 +177,16 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +		if (ret)
 +			return ret;
 +		profile->dirty = false;
++		if (p->active_profiles)
++			p->active_profiles--;
 +	}
 +	profile->refs--;
++	m->refs = 0;
++	m->orphan_refs = 0;
 +	m->used = false;
++	if (p->active_buckets)
++		p->active_buckets--;
++	WRITE_ONCE(eth->seddr_plcr_active, p->active_buckets);
 +	return 0;
 +}
 +
@@ -123,8 +194,8 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +			    struct zte_nppt_meter *m)
 +{
 +	if (p && m && m->bucket < METER_BUCKETS && m == &p->buckets[m->bucket] &&
-+	    m->used)
-+		m->orphan = true;
++	    m->used && m->orphan_refs < m->refs)
++		m->orphan_refs++;
 +}
 +
 +static int meter_reap(struct zx279133_meter_pool *p, struct zx279133_eth *eth)
@@ -132,12 +203,15 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	unsigned int i;
 +	int ret;
 +
-+	for (i = 0; i < METER_BUCKETS; i++)
-+		if (p->buckets[i].used && p->buckets[i].orphan) {
++	for (i = 0; i < METER_BUCKETS; i++) {
++		while (p->buckets[i].used && p->buckets[i].orphan_refs > 0) {
 +			ret = zx279133_meter_put(p, eth, &p->buckets[i]);
 +			if (ret)
 +				return ret;
++			if (p->buckets[i].used && p->buckets[i].orphan_refs > 0)
++				p->buckets[i].orphan_refs--;
 +		}
++	}
 +	return 0;
 +}
 +
@@ -158,26 +232,15 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	return 0;
 +}
 +
-+/* Scan only on first use or after an unmanaged binding edit. Never per packet
-+ * or from a timer. Do not overwrite a profile referenced by an external meter.
-+ */
 +static int meter_inventory(struct zx279133_meter_pool *p, struct zx279133_eth *eth)
 +{
 +	struct zte_nppt_plcr_binding binding;
-+	unsigned int id;
++	unsigned int id, slot;
 +	int ret;
 +
 +	bitmap_zero(p->external_profiles, ZTE_NPPT_PLCR_PROFILES);
 +	for (id = 0; id < ZTE_NPPT_PLCR_FLOWS; id++) {
-+		unsigned int slot;
-+		bool owned = false;
-+
-+		for (slot = 0; slot < METER_BUCKETS; slot++)
-+			if (meter_flow_id(slot) == id && p->buckets[slot].used) {
-+				owned = true;
-+				break;
-+			}
-+		if (owned)
++		if (meter_flow_id_to_bucket(id, &slot) && p->buckets[slot].used)
 +			continue;
 +		ret = zx279133_native_plcr_binding_get(eth, id, &binding);
 +		if (ret)
@@ -189,14 +252,40 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	return 0;
 +}
 +
++static int zx279133_meter_alloc_range(struct zx279133_meter_pool *p,
++				      struct zx279133_eth *eth,
++				      unsigned int first, unsigned int end,
++				      struct zte_nppt_meter **out_m)
++{
++	struct zte_nppt_plcr_binding binding;
++	unsigned int i;
++	int ret;
++
++	for (i = first; i < end; i++) {
++		if (p->buckets[i].used)
++			continue;
++		ret = zx279133_native_plcr_binding_get(eth, meter_flow_id(i),
++						       &binding);
++		if (ret)
++			return ret;
++		if (!binding.enabled) {
++			*out_m = &p->buckets[i];
++			(*out_m)->bucket = i;
++			return 0;
++		}
++	}
++	return 0;
++}
++
 +static int meter_get(struct zx279133_meter_pool **pool,
 +		     struct zx279133_eth *eth,
-+		     const struct zte_nppt_plcr_profile *wanted,
++		     const struct zte_nppt_plcr_profile *wanted_in,
 +		     const void *scope, u32 action_index,
 +		     unsigned int first, unsigned int end,
++		     bool allow_extended,
 +		     struct zte_nppt_meter **out)
 +{
-+	struct zte_nppt_plcr_profile actual;
++	struct zte_nppt_plcr_profile wanted, actual;
 +	struct zte_nppt_plcr_binding binding;
 +	struct zx279133_meter_pool *p;
 +	struct meter_profile *profile;
@@ -205,17 +294,18 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	int ret;
 +
 +	*out = NULL;
-+	if (!wanted || wanted->cir > 0x3ffff || wanted->eir > 0x3ffff ||
-+	    wanted->cbs > 0x7ffffff || wanted->ebs > 0x7ffffff ||
-+	    wanted->cd_mode != 2 || wanted->cf_flag > 1 || wanted->cm_flag > 1 ||
-+	    wanted->pkt_sign > 1)
++	if (!wanted_in || wanted_in->cir > 0x3ffff || wanted_in->eir > 0x3ffff ||
++	    wanted_in->cbs > 0x7ffffff || wanted_in->ebs > 0x7ffffff ||
++	    wanted_in->cd_mode != 2 || wanted_in->cf_flag > 1 ||
++	    wanted_in->cm_flag > 1 || wanted_in->pkt_sign > 1)
 +		return -EINVAL;
 +	if (!*pool) {
-+		*pool = kzalloc(sizeof(**pool), GFP_KERNEL);
++		*pool = kvzalloc(sizeof(**pool), GFP_KERNEL);
 +		if (!*pool)
 +			return -ENOMEM;
 +	}
 +	p = *pool;
++
 +	ret = meter_reap(p, eth);
 +	if (ret)
 +		return ret;
@@ -224,41 +314,53 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +		if (ret)
 +			return ret;
 +	}
-+	/* One indexed TC action is one shared token bucket, not a rate per flow.
-+	 * Do not update a meter in place while unrelated flows still reference it.
-+	 */
-+	if (scope && action_index)
-+		for (i = first; i < end; i++) {
-+			struct zte_nppt_meter *shared = &p->buckets[i];
++	if (scope && action_index) {
++		unsigned int limit = allow_extended ? METER_BUCKETS : end;
++		struct zte_nppt_plcr_profile q_wanted = *wanted_in;
 +
-+			if (!shared->used || shared->orphan || shared->scope != scope ||
++		meter_quantize_profile(&q_wanted, 48U);
++		for (i = first; i < limit; i++) {
++			struct zte_nppt_meter *shared;
++
++			if (i == end && allow_extended) {
++				i = METER_BASE_BUCKETS - 1;
++				continue;
++			}
++			shared = &p->buckets[i];
++			if (!shared->used || shared->orphan_refs >= shared->refs ||
++			    shared->scope != scope ||
 +			    shared->action_index != action_index)
 +				continue;
 +			profile = &p->profiles[shared->profile];
-+			if (profile->dirty || shared->binding_restored || shared->uncertain ||
-+			    !meter_profile_equal(&profile->config, wanted))
++			if (profile->dirty || shared->binding_restored ||
++			    shared->uncertain ||
++			    (!meter_profile_equal(&profile->config, wanted_in) &&
++			     !meter_profile_equal(&profile->config, &q_wanted)))
 +				return -EBUSY;
 +			shared->refs++;
 +			*out = shared;
 +			return 0;
 +		}
-+	for (i = first; i < end; i++) {
-+		if (p->buckets[i].used)
-+			continue;
-+		ret = zx279133_native_plcr_binding_get(eth, meter_flow_id(i), &binding);
++	}
++
++	wanted = *wanted_in;
++	meter_quantize_profile(&wanted, p->active_profiles);
++
++	ret = zx279133_meter_alloc_range(p, eth, first, end, &m);
++	if (ret)
++		return ret;
++	if (!m && allow_extended) {
++		ret = zx279133_meter_alloc_range(p, eth, METER_BASE_BUCKETS,
++						 METER_BUCKETS, &m);
 +		if (ret)
 +			return ret;
-+		if (!binding.enabled) {
-+			m = &p->buckets[i];
-+			m->bucket = i;
-+			break;
-+		}
 +	}
 +	if (!m)
 +		return -ENOSPC;
++
 +	for (i = 0; i < ZTE_NPPT_PLCR_PROFILES; i++)
 +		if (p->profiles[i].refs && !p->profiles[i].dirty &&
-+		    meter_profile_equal(&p->profiles[i].config, wanted)) {
++		    meter_profile_equal(&p->profiles[i].config, &wanted)) {
 +			id = i;
 +			break;
 +		}
@@ -270,6 +372,7 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +			}
 +	if (id == ZTE_NPPT_PLCR_PROFILES)
 +		return -ENOSPC;
++
 +	profile = &p->profiles[id];
 +	ret = zx279133_native_binding_words(eth, meter_flow_id(m->bucket),
 +					    m->saved, false);
@@ -279,26 +382,30 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +		ret = zx279133_native_profile_words(eth, id, profile->saved, false);
 +		if (ret)
 +			return ret;
-+		profile->config = *wanted;
++		profile->config = wanted;
 +	}
 +	m->scope = scope;
 +	m->action_index = action_index;
 +	m->refs = 1;
++	m->orphan_refs = 0;
 +	m->profile = id;
 +	m->used = true;
-+	m->orphan = false;
 +	m->binding_restored = false;
 +	m->uncertain = false;
 +	profile->refs++;
++	p->active_buckets++;
++	WRITE_ONCE(eth->seddr_plcr_active, p->active_buckets);
++
 +	if (profile->refs == 1) {
++		p->active_profiles++;
 +		profile->dirty = true;
-+		ret = zx279133_native_plcr_profile_set(eth, id, wanted);
++		ret = zx279133_native_plcr_profile_set(eth, id, &wanted);
 +		if (ret)
 +			goto rollback;
 +		ret = zx279133_native_plcr_profile_get(eth, id, &actual);
 +		if (ret)
 +			goto rollback;
-+		if (!meter_profile_equal(&actual, wanted)) {
++		if (!meter_profile_equal(&actual, &wanted)) {
 +			ret = -EIO;
 +			goto rollback;
 +		}
@@ -319,9 +426,8 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	*out = m;
 +	return 0;
 +rollback:
-+	m->orphan = true;
-+	/* Retain failed rollback inside NPU; it is retried before reuse/detach. */
-+	zx279133_meter_put(p, eth, m);
++	if (zx279133_meter_put(p, eth, m))
++		zx279133_meter_abandon(p, m);
 +	return ret;
 +}
 +
@@ -331,8 +437,10 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +		       const void *scope, u32 action_index,
 +		       struct zte_nppt_meter **out)
 +{
++	bool ext_ok = eth && READ_ONCE(eth->ppu_sqm_ext_active);
++
 +	return meter_get(pool, eth, wanted, scope, action_index,
-+			 0, METER_FAST_BUCKETS, out);
++			 0, METER_FAST_BUCKETS, ext_ok, out);
 +}
 +
 +int zx279133_meter_mac_get(struct zx279133_meter_pool **pool,
@@ -340,11 +448,22 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +			   const struct zte_nppt_plcr_profile *wanted,
 +			   u8 slot, bool download, struct zte_nppt_meter **out)
 +{
-+	unsigned int bucket = METER_FAST_BUCKETS + slot * 2 + download;
++	unsigned int bucket = METER_FAST_BUCKETS + slot * 2U + download;
 +
 +	if (slot >= METER_MAC_CLIENTS)
 +		return -EINVAL;
-+	return meter_get(pool, eth, wanted, NULL, 0, bucket, bucket + 1, out);
++	return meter_get(pool, eth, wanted, NULL, 0, bucket, bucket + 1U,
++			 false, out);
++}
++
++bool zx279133_meter_active(struct zx279133_meter_pool *p)
++{
++	return p && p->active_buckets > 0;
++}
++
++void zx279133_meter_destroy(struct zx279133_meter_pool *p)
++{
++	kvfree(p);
 +}
 +
 +bool zx279133_meter_profile_busy(struct zx279133_meter_pool *p, u8 id)
@@ -354,13 +473,9 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +
 +bool zx279133_meter_binding_busy(struct zx279133_meter_pool *p, u16 id)
 +{
-+	unsigned int i;
++	unsigned int slot;
 +
-+	if (p)
-+		for (i = 0; i < METER_BUCKETS; i++)
-+			if (p->buckets[i].used && meter_flow_id(i) == id)
-+				return true;
-+	return false;
++	return p && meter_flow_id_to_bucket(id, &slot) && p->buckets[slot].used;
 +}
 +
 +void zx279133_meter_inventory_changed(struct zx279133_meter_pool *p)
@@ -369,30 +484,32 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +		p->inventoried = false;
 +}
 +
-+u8 zte_nppt_meter_bucket(const struct zte_nppt_meter *m)
++u32 zx279133_meter_active_count(struct zx279133_meter_pool *p)
++{
++	return p ? p->active_buckets : 0;
++}
++
++u32 zx279133_meter_flow_capacity(struct zx279133_eth *eth)
++{
++	if (eth && READ_ONCE(eth->ppu_sqm_ext_active))
++		return METER_FAST_BUCKETS + METER_EXT_BUCKETS;
++	return METER_FAST_BUCKETS;
++}
++
++u16 zte_nppt_meter_bucket(const struct zte_nppt_meter *m)
 +{
 +	return m->bucket;
 +}
 +EXPORT_SYMBOL_GPL(zte_nppt_meter_bucket);
 +
-+void zx279133_meter_destroy(struct zx279133_meter_pool *p)
++u16 zte_nppt_meter_flow_id(const struct zte_nppt_meter *m)
 +{
-+	kfree(p);
++	return meter_flow_id(m->bucket);
 +}
-+
-+bool zx279133_meter_active(struct zx279133_meter_pool *p)
-+{
-+	unsigned int i;
-+
-+	if (p)
-+		for (i = 0; i < METER_BUCKETS; i++)
-+			if (p->buckets[i].used)
-+				return true;
-+	return false;
-+}
---- /dev/null
++EXPORT_SYMBOL_GPL(zte_nppt_meter_flow_id);
+--- a/drivers/net/ethernet/zte/zx279133-meter.h
 +++ b/drivers/net/ethernet/zte/zx279133-meter.h
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,29 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _ZX279133_METER_H
 +#define _ZX279133_METER_H
@@ -419,10 +536,12 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +			   struct zx279133_eth *eth,
 +			   const struct zte_nppt_plcr_profile *profile,
 +			   u8 slot, bool download, struct zte_nppt_meter **out);
++u32 zx279133_meter_active_count(struct zx279133_meter_pool *pool);
++u32 zx279133_meter_flow_capacity(struct zx279133_eth *eth);
 +#endif
---- /dev/null
+--- a/drivers/net/ethernet/zte/zx279133-native.c
 +++ b/drivers/net/ethernet/zte/zx279133-native.c
-@@ -0,0 +1,741 @@
+@@ -0,0 +1,1189 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* CPU133 NP primitives reconstructed from OEM np.ko. No init-time caller.
 + * Source locations and limitations: docs/NP-NATIVE-API-R1.md in the project.
@@ -438,6 +557,7 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +#define PLCR_MODE		0x280016
 +#define PLCR_BASE		0x280017
 +#define PLCR_CONFIGURED_BASE	40960
++#define PLCR_ZX279132_BASE	45056
 +#define SSCH_GATE		0x00b8
 +#define SSCH_GATE_BIT		BIT(6)
 +#define SSCH_COMMAND		0x2c014
@@ -598,20 +718,6 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	return ret;
 +}
 +
-+int zx279133_native_red_usage_get(struct zx279133_eth *eth, u16 queue,
-+				  struct zte_nppt_red_usage *usage)
-+{
-+	struct zte_nppt_red_usage_full sample;
-+	int ret;
-+
-+	if (!usage)
-+		return -EINVAL;
-+	ret = zx279133_native_red_usage_full_get(eth, queue, &sample);
-+	if (!ret)
-+		*usage = sample.shared;
-+	return ret;
-+}
-+
 +static int zx279133_plcr_pack(const struct zte_nppt_plcr_profile *p, u32 *w)
 +{
 +	if (!p || p->cir > GENMASK(17, 0) || p->eir > GENMASK(17, 0) ||
@@ -700,7 +806,7 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	ret = zx279133_native_plcr_io(eth, PLCR_BASE, &base, false);
 +	if (ret)
 +		return ret;
-+	if (mode != 3 || base != PLCR_CONFIGURED_BASE)
++	if (mode != 3 || base != (eth->is_zx279132 ? PLCR_ZX279132_BASE : PLCR_CONFIGURED_BASE))
 +		return -ESTALE;
 +	return zx279133_native_eram_io(eth, base + id, words, write);
 +}
@@ -1164,9 +1270,470 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +{
 +	return zx279133_plcr_binding_io(eth, id, words, restore);
 +}
---- /dev/null
++
++/*
++ * PON Upstream USCH (0x28000) managed QoS primitives:
++ *   - OEM UschRegTable (f7005mv3/np.ko + sg351/np_133.ko) USCH_CFG bit map:
++ *       BIT(0)=pq_sharp_enable, BIT(1)=dwrr_enable, BIT(2)=queue_age_enable,
++ *       BIT(3)=queue_age_mode, BIT(4)=tcont_sharp_enable,
++ *       BIT(5)=quesch_sharp_enable, BIT(6)=secsch_dwrr_enable,
++ *       BIT(7)=pon_sharp_enable (must stay 0 so OMCI T-CONT 0 is unshaped).
++ *     Offset 0x28008 is sw_age_pqid[8:0] / sw_age_enable[9], NOT a shaper reg.
++ *   - GPON/XG-PON/XGS-PON: STRICT OMCI PROTECTION keeps T-CONT 0 (OMCI GEM 46)
++ *     wide open and programs business T-CONTs 1..39 (RAM 0/1/5/6) and 1..15
++ *     (RAM 2/3 PQ shapers).
++ *   - EPON/10G-EPON (pon_mode 0/1/4): LLID 0 maps to T-CONT 0 with no OMCI,
++ *     so T-CONT 0 is included alongside T-CONTs 1..39 (1..15 for RAM 2/3).
++ */
++#define USCH_SQM_TCONT_FIRST	1U
++#define USCH_SQM_TCONT_LAST	(ZX279133_USCH_TCONT_COUNT - 1U)
++#define USCH_SQM_PQ_TCONT_LAST	(ZX279133_USCH_PQ_SHARP_TCONTS - 1U)
++
++static inline bool zx279133_usch_is_epon(const struct zx279133_eth *eth)
++{
++	u8 mode = READ_ONCE(eth->pon_mode);
++
++	return eth->has_pon_port && (mode == 0 || mode == 1 || mode == 4);
++}
++
++static inline bool zx279133_usch_tcont_is_data(bool is_epon, unsigned int tcont)
++{
++	/*
++	 * GPON/XG(S)-PON: T-CONT 0 carries OMCI control, T-CONTs 1..39 data.
++	 * EPON/10G-EPON : Even T-CONTs (2*llid) carry data, odd T-CONTs
++	 *                 (2*llid + 1, esp. T-CONT 1 Q0 = qidx 8) carry OAM.
++	 */
++	return is_epon ? ((tcont & 1U) == 0U) : (tcont >= USCH_SQM_TCONT_FIRST);
++}
++
++static inline unsigned int zx279133_usch_ref_tcont(const struct zx279133_eth *eth,
++						   bool is_epon, bool is_pq)
++{
++	if (!is_epon)
++		return USCH_SQM_TCONT_FIRST;
++	if (is_pq && READ_ONCE(eth->epon_usch_quiesced))
++		return 2U;
++	return 0U;
++}
++
++static int zx279133_native_usch_ind_io(struct zx279133_eth *eth, u8 ram,
++				       u16 index, u32 *val, bool write)
++{
++	u32 cmd, gate, status;
++	int ret;
++
++	mutex_lock(&eth->np_ind_lock);
++	gate = readl(eth->base + ZX279133_SCH_AUTO_GATE_REG);
++	if (gate & ZX279133_SCH_AUTO_GATE_BIT)
++		writel(gate & ~ZX279133_SCH_AUTO_GATE_BIT,
++		       eth->base + ZX279133_SCH_AUTO_GATE_REG);
++
++	ret = readl_poll_timeout_atomic(eth->base + ZX279133_USCH_IND_DONE,
++					status,
++					status & ZX279133_USCH_IND_DONE_BIT,
++					1, 1000);
++	if (ret)
++		goto out_gate;
++
++	/* OEM np.ko:usch_ind_read (0x5efc8) + 0x5e920: BIT(27) = read, 0 = write */
++	cmd = (readl(eth->base + ZX279133_USCH_IND_CMD) &
++	       ~ZX279133_USCH_IND_CMD_MASK) |
++	      (write ? 0U : BIT(27)) | ((u32)(ram & 0xfU) << 22) |
++	      (index & 0x1ffU);
++	writel(cmd, eth->base + ZX279133_USCH_IND_CMD);
++
++	ret = readl_poll_timeout_atomic(eth->base + ZX279133_USCH_IND_DONE,
++					status,
++					status & ZX279133_USCH_IND_DONE_BIT,
++					1, 1000);
++	if (ret)
++		goto out_gate;
++
++	if (write)
++		writel(*val, eth->base + ZX279133_USCH_IND_DATA);
++	else
++		*val = readl(eth->base + ZX279133_USCH_IND_DATA);
++
++out_gate:
++	if (gate & ZX279133_SCH_AUTO_GATE_BIT)
++		writel(readl(eth->base + ZX279133_SCH_AUTO_GATE_REG) |
++		       ZX279133_SCH_AUTO_GATE_BIT,
++		       eth->base + ZX279133_SCH_AUTO_GATE_REG);
++	mutex_unlock(&eth->np_ind_lock);
++	return ret;
++}
++
++int zx279133_native_usch_global_get(struct zx279133_eth *eth,
++				    struct zte_nppt_ssch_global *config)
++{
++	u32 cfg;
++
++	if (!config || !eth->usch_prepared)
++		return -EINVAL;
++	cfg = readl(eth->base + ZX279133_USCH_CFG);
++	config->fill_time = readl(eth->base + ZX279133_USCH_FILL_TIME) &
++			    ZX279133_USCH_FILL_TIME_MASK;
++	config->shaping = true;
++	config->dwrr = !!(cfg & ZX279133_USCH_DWRR_EN);
++	return 0;
++}
++
++int zx279133_native_usch_mode_get(struct zx279133_eth *eth, u8 queue,
++				  u8 *mode_bit)
++{
++	unsigned int ref = zx279133_usch_ref_tcont(eth,
++						   zx279133_usch_is_epon(eth),
++						   false);
++	u32 mask = 0;
++	int ret;
++
++	if (!mode_bit || queue >= 8)
++		return -EINVAL;
++	ret = zx279133_native_usch_ind_io(eth, 0, ref, &mask, false);
++	if (!ret)
++		*mode_bit = !!(mask & BIT(queue));
++	return ret;
++}
++
++int zx279133_native_usch_mode_set(struct zx279133_eth *eth, u8 queue,
++				  u8 mode_bit)
++{
++	bool is_epon = zx279133_usch_is_epon(eth);
++	unsigned int ref = zx279133_usch_ref_tcont(eth, is_epon, false);
++	unsigned int tcont;
++	u32 mask = 0;
++	int ret;
++
++	if (queue >= 8 || mode_bit > 1)
++		return -EINVAL;
++	ret = zx279133_native_usch_ind_io(eth, 0, ref, &mask, false);
++	if (ret)
++		return ret;
++	if (mode_bit)
++		mask |= BIT(queue);
++	else
++		mask &= ~BIT(queue);
++	mask &= 0xffU;
++
++	for (tcont = 0; tcont <= USCH_SQM_TCONT_LAST; tcont++) {
++		u32 v = zx279133_usch_tcont_is_data(is_epon, tcont) ? mask : 0U;
++
++		ret = zx279133_native_usch_ind_io(eth, 0, tcont, &v, true);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++int zx279133_native_usch_weight_get(struct zx279133_eth *eth, u8 queue,
++				    u32 *weight)
++{
++	unsigned int ref = zx279133_usch_ref_tcont(eth,
++						   zx279133_usch_is_epon(eth),
++						   false);
++	u32 raw = 0;
++	int ret;
++
++	if (!weight || queue >= 8)
++		return -EINVAL;
++	ret = zx279133_native_usch_ind_io(eth, 1, ref * 8U + queue,
++					  &raw, false);
++	if (!ret)
++		*weight = raw & GENMASK(17, 0);
++	return ret;
++}
++
++int zx279133_native_usch_weight_set(struct zx279133_eth *eth, u8 queue,
++				    u32 weight)
++{
++	bool is_epon = zx279133_usch_is_epon(eth);
++	unsigned int tcont;
++	int ret;
++
++	if (queue >= 8 || !weight || weight > GENMASK(17, 0))
++		return -EINVAL;
++	for (tcont = 0; tcont <= USCH_SQM_TCONT_LAST; tcont++) {
++		u32 v = zx279133_usch_tcont_is_data(is_epon, tcont) ?
++			weight : 0x100U;
++
++		ret = zx279133_native_usch_ind_io(eth, 1, tcont * 8U + queue,
++						  &v, true);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++int zx279133_native_usch_shaper_get(struct zx279133_eth *eth, u8 queue,
++				    struct zte_nppt_ssch_shaper *shaper)
++{
++	bool is_epon = zx279133_usch_is_epon(eth);
++	u32 fill = 0, cap = 0, cfg;
++	int ret;
++
++	if (!shaper || queue > ZTE_NPPT_SHAPER_PORT)
++		return -EINVAL;
++
++	cfg = readl(eth->base + ZX279133_USCH_CFG);
++	if (queue == ZTE_NPPT_SHAPER_PORT) {
++		unsigned int ref = zx279133_usch_ref_tcont(eth, is_epon, false);
++
++		ret = zx279133_native_usch_ind_io(eth, 5, ref, &fill, false);
++		if (ret)
++			return ret;
++		ret = zx279133_native_usch_ind_io(eth, 6, ref, &cap, false);
++		if (ret)
++			return ret;
++		shaper->enabled = !!(cfg & ZX279133_USCH_TCONT_SHARP_EN);
++	} else {
++		unsigned int ref = zx279133_usch_ref_tcont(eth, is_epon, true);
++		u16 qidx = ref * 8U + queue;
++
++		ret = zx279133_native_usch_ind_io(eth, 2, qidx, &fill, false);
++		if (ret)
++			return ret;
++		ret = zx279133_native_usch_ind_io(eth, 3, qidx, &cap, false);
++		if (ret)
++			return ret;
++		shaper->enabled = !!(cfg & ZX279133_USCH_PQ_SHARP_EN) &&
++				  ((fill & ZX279133_USCH_SHARP_FILL_MASK) <
++				   ZX279133_USCH_SHARP_FILL_MASK);
++	}
++	shaper->fill = fill & ZX279133_USCH_SHARP_FILL_MASK;
++	shaper->cap = cap & ZX279133_USCH_SHARP_MAX_MASK;
++	return 0;
++}
++
++int zx279133_native_usch_exact_set(struct zx279133_eth *eth, u8 queue,
++				   const struct zte_nppt_ssch_shaper *shaper)
++{
++	bool is_epon = zx279133_usch_is_epon(eth);
++	bool quiesced = is_epon && READ_ONCE(eth->epon_usch_quiesced);
++	u32 open_fill = ZX279133_USCH_SHARP_FILL_MASK;
++	u32 open_cap = ZX279133_USCH_SHARP_MAX_MASK;
++	u32 fill, cap, cfg;
++	unsigned int tcont, q;
++	bool any_pq = false;
++	int ret;
++
++	if (!shaper || queue > ZTE_NPPT_SHAPER_PORT)
++		return -EINVAL;
++
++	fill = shaper->enabled ?
++	       min_t(u32, shaper->fill, ZX279133_USCH_SHARP_FILL_MASK) :
++	       ZX279133_USCH_SHARP_FILL_MASK;
++	cap = shaper->enabled ?
++	      min_t(u32, shaper->cap, ZX279133_USCH_SHARP_MAX_MASK) :
++	      ZX279133_USCH_SHARP_MAX_MASK;
++
++	if (queue == ZTE_NPPT_SHAPER_PORT) {
++		for (tcont = 0; tcont <= USCH_SQM_TCONT_LAST; tcont++) {
++			bool data = zx279133_usch_tcont_is_data(is_epon, tcont);
++			u32 f = data ? fill : open_fill;
++			u32 c = data ? cap : open_cap;
++
++			ret = zx279133_native_usch_ind_io(eth, 5, tcont, &f, true);
++			if (ret)
++				return ret;
++			ret = zx279133_native_usch_ind_io(eth, 6, tcont, &c, true);
++			if (ret)
++				return ret;
++		}
++		cfg = readl(eth->base + ZX279133_USCH_CFG);
++		cfg &= ~(ZX279133_USCH_PON_SHARP_EN |
++			 ZX279133_USCH_QUESCH_SHARP_EN);
++		cfg |= ZX279133_USCH_FLAT_CFG_MASK;
++		if (shaper->enabled)
++			cfg |= ZX279133_USCH_TCONT_SHARP_EN;
++		else
++			cfg &= ~ZX279133_USCH_TCONT_SHARP_EN;
++		writel(cfg, eth->base + ZX279133_USCH_CFG);
++		return 0;
++	}
++
++	for (tcont = 0; tcont <= USCH_SQM_PQ_TCONT_LAST; tcont++) {
++		bool data = zx279133_usch_tcont_is_data(is_epon, tcont);
++		u32 f = data ? fill : open_fill;
++		u32 c = data ? cap : open_cap;
++		u16 qidx = tcont * 8U + queue;
++
++		/* Preserve offline USCH quiesce (0/0) on EPON LLID0 T-CONT 0 */
++		if (quiesced && tcont == 0U)
++			continue;
++		ret = zx279133_native_usch_ind_io(eth, 2, qidx, &f, true);
++		if (ret)
++			return ret;
++		ret = zx279133_native_usch_ind_io(eth, 3, qidx, &c, true);
++		if (ret)
++			return ret;
++	}
++	if (!shaper->enabled) {
++		unsigned int ref = zx279133_usch_ref_tcont(eth, is_epon, true);
++
++		if (quiesced) {
++			any_pq = true;
++		} else {
++			for (q = 0; q < 8; q++) {
++				u32 qf = ZX279133_USCH_SHARP_FILL_MASK;
++
++				if (!zx279133_native_usch_ind_io(
++					    eth, 2, ref * 8U + q, &qf, false) &&
++				    (qf & ZX279133_USCH_SHARP_FILL_MASK) <
++					    ZX279133_USCH_SHARP_FILL_MASK) {
++					any_pq = true;
++					break;
++				}
++			}
++		}
++	}
++	cfg = readl(eth->base + ZX279133_USCH_CFG);
++	cfg &= ~(ZX279133_USCH_PON_SHARP_EN | ZX279133_USCH_QUESCH_SHARP_EN);
++	cfg |= ZX279133_USCH_FLAT_CFG_MASK;
++	if (shaper->enabled || any_pq)
++		cfg |= ZX279133_USCH_PQ_SHARP_EN;
++	else
++		cfg &= ~ZX279133_USCH_PQ_SHARP_EN;
++	writel(cfg, eth->base + ZX279133_USCH_CFG);
++	return 0;
++}
++
++void zx279133_native_usch_disable(struct zx279133_eth *eth, u8 queue)
++{
++	struct zte_nppt_ssch_shaper open = {
++		.fill = ZX279133_USCH_SHARP_FILL_MASK,
++		.cap = ZX279133_USCH_SHARP_MAX_MASK,
++		.enabled = false,
++	};
++
++	(void)zx279133_native_usch_exact_set(eth, queue, &open);
++}
++
++int zx279133_native_usch_sync_tcont0(struct zx279133_eth *eth, bool is_epon)
++{
++	bool quiesced;
++	u32 open_fill = ZX279133_USCH_SHARP_FILL_MASK;
++	u32 open_cap = ZX279133_USCH_SHARP_MAX_MASK;
++	u32 mode = 0, fill = open_fill, cap = open_cap;
++	u32 q_w[8], q_f[8], q_c[8];
++	unsigned int src_tcont, src_pq_tcont, tcont, q;
++	int ret;
++
++	if (!eth || !eth->usch_prepared)
++		return 0;
++
++	quiesced = is_epon && READ_ONCE(eth->epon_usch_quiesced);
++
++	/*
++	 * If USCH already uses the requested EPON/GPON control-vs-data layout,
++	 * only re-assert open control T-CONTs (odd T-CONTs / OAM Q8 in EPON;
++	 * T-CONT 0 / OMCI in GPON) without disturbing active data shapers or
++	 * offline T-CONT 0 quiesce.
++	 */
++	if (eth->usch_epon_layout == is_epon) {
++		for (tcont = 0; tcont <= USCH_SQM_TCONT_LAST; tcont++) {
++			u32 f = open_fill, c = open_cap, m = 0U;
++
++			if (zx279133_usch_tcont_is_data(is_epon, tcont))
++				continue;
++			ret = zx279133_native_usch_ind_io(eth, 0, tcont, &m, true);
++			if (ret)
++				return ret;
++			ret = zx279133_native_usch_ind_io(eth, 5, tcont, &f, true);
++			if (ret)
++				return ret;
++			ret = zx279133_native_usch_ind_io(eth, 6, tcont, &c, true);
++			if (ret)
++				return ret;
++			for (q = 0; q < 8; q++) {
++				u32 w = 0x100U, qf = open_fill, qc = open_cap;
++				u16 qidx = tcont * 8U + q;
++
++				ret = zx279133_native_usch_ind_io(eth, 1, qidx, &w, true);
++				if (ret)
++					return ret;
++				if (tcont <= USCH_SQM_PQ_TCONT_LAST) {
++					ret = zx279133_native_usch_ind_io(eth, 2, qidx, &qf, true);
++					if (ret)
++						return ret;
++					ret = zx279133_native_usch_ind_io(eth, 3, qidx, &qc, true);
++					if (ret)
++						return ret;
++				}
++			}
++		}
++		return 0;
++	}
++
++	/* Switching layout: copy live data profile from old canonical data T-CONT */
++	src_tcont = is_epon ? USCH_SQM_TCONT_FIRST : 0U;
++	src_pq_tcont = (!is_epon && READ_ONCE(eth->epon_usch_quiesced)) ? 2U : src_tcont;
++
++	ret = zx279133_native_usch_ind_io(eth, 0, src_tcont, &mode, false);
++	if (ret)
++		return ret;
++	ret = zx279133_native_usch_ind_io(eth, 5, src_tcont, &fill, false);
++	if (ret)
++		return ret;
++	ret = zx279133_native_usch_ind_io(eth, 6, src_tcont, &cap, false);
++	if (ret)
++		return ret;
++	for (q = 0; q < 8; q++) {
++		u16 src_w = src_tcont * 8U + q;
++		u16 src_pq = src_pq_tcont * 8U + q;
++
++		ret = zx279133_native_usch_ind_io(eth, 1, src_w, &q_w[q], false);
++		if (ret)
++			return ret;
++		ret = zx279133_native_usch_ind_io(eth, 2, src_pq, &q_f[q], false);
++		if (ret)
++			return ret;
++		ret = zx279133_native_usch_ind_io(eth, 3, src_pq, &q_c[q], false);
++		if (ret)
++			return ret;
++	}
++
++	for (tcont = 0; tcont <= USCH_SQM_TCONT_LAST; tcont++) {
++		bool data = zx279133_usch_tcont_is_data(is_epon, tcont);
++		u32 m = data ? mode : 0U;
++		u32 f = data ? fill : open_fill;
++		u32 c = data ? cap : open_cap;
++
++		ret = zx279133_native_usch_ind_io(eth, 0, tcont, &m, true);
++		if (ret)
++			return ret;
++		ret = zx279133_native_usch_ind_io(eth, 5, tcont, &f, true);
++		if (ret)
++			return ret;
++		ret = zx279133_native_usch_ind_io(eth, 6, tcont, &c, true);
++		if (ret)
++			return ret;
++		for (q = 0; q < 8; q++) {
++			u32 w = data ? q_w[q] : 0x100U;
++			u32 qf = data ? q_f[q] : open_fill;
++			u32 qc = data ? q_c[q] : open_cap;
++			u16 qidx = tcont * 8U + q;
++
++			ret = zx279133_native_usch_ind_io(eth, 1, qidx, &w, true);
++			if (ret)
++				return ret;
++			if (tcont <= USCH_SQM_PQ_TCONT_LAST) {
++				if (quiesced && tcont == 0U)
++					continue;
++				ret = zx279133_native_usch_ind_io(eth, 2, qidx, &qf, true);
++				if (ret)
++					return ret;
++				ret = zx279133_native_usch_ind_io(eth, 3, qidx, &qc, true);
++				if (ret)
++					return ret;
++			}
++		}
++	}
++	eth->usch_epon_layout = is_epon;
++	return 0;
++}
+--- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -0,0 +1,3108 @@
+@@ -0,0 +1,3912 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
@@ -1189,7 +1756,7 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +#include "zx279133-rx-hash-ipv6.h"
 +
 +/* Cold-load only: key layout and SE mask must never change under live flows. */
-+static bool vlan_offload;
++static bool vlan_offload = true;
 +module_param(vlan_offload, bool, 0444);
 +MODULE_PARM_DESC(vlan_offload, "Enable single-tag LAN/WAN IPv4 VID keys with calibrated firmware; cold load only");
 +/* Keep existing module options and read-only diagnostic scripts compatible. */
@@ -1216,8 +1783,8 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	return (u64)high << 32 | low;
 +}
 +
-+int zx279133_ppu_me_stats_read(struct zx279133_eth *eth,
-+			       struct zte_nppt_me_stats *stats)
++static int zx279133_ppu_me_stats_read(struct zx279133_eth *eth,
++				      struct zte_nppt_me_stats *stats)
 +{
 +	unsigned int me;
 +
@@ -1279,6 +1846,22 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +{
 +	u32 value;
 +
++	if (eth->multi_port_mode) {
++		/*
++		 * SG351 PON mode (np_133.ko:ponserdes_to_xmac1_en_set(0) @ 0x1c4):
++		 *  - greg_sdet_share_clk_cfg (0x1900019c BIT(0)) = 0
++		 *  - pon_glb + 0x80 (0x17000080 BIT(0)) = 1
++		 *  - sdet_pon_select (0x19002438 BIT(2)) = 1
++		 */
++		value = readl(eth->base + ZX279133_ROUTE_CLK);
++		writel(value & ~ZX279133_ROUTE_CLK_EN,
++		       eth->base + ZX279133_ROUTE_CLK);
++		regmap_write(eth->pon_route, 0, 1);
++		value = readl(eth->base + ZX279133_ROUTE_CTRL);
++		writel(value | BIT(2), eth->base + ZX279133_ROUTE_CTRL);
++		return;
++	}
++
 +	value = readl(eth->base + ZX279133_ROUTE_CLK);
 +	writel(enabled ? value | ZX279133_ROUTE_CLK_EN :
 +			 value & ~ZX279133_ROUTE_CLK_EN,
@@ -1312,66 +1895,82 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	ZX279133_SMCT_NP1_TH,
 +	ZX279133_SMCT_IDM_SSCH_TH,
 +};
++static_assert(ARRAY_SIZE(zx279133_smct_offsets) ==
++	      ARRAY_SIZE(((struct zx279133_eth *)0)->smct_saved));
 +
-+static const u32 zx279133_smct_cos_pairs[] = {
-+	ZX279133_SMCT_COS_TH_VALUE |
-+		ZX279133_SMCT_COS_TH_VALUE << ZX279133_SMCT_PAIR_HI_SHIFT,
-+	ZX279133_SMCT_COS_TH_VALUE |
-+		ZX279133_SMCT_COS_TH_VALUE << ZX279133_SMCT_PAIR_HI_SHIFT,
-+	ZX279133_SMCT_COS_TH_VALUE |
-+		ZX279133_SMCT_COS_TH_VALUE << ZX279133_SMCT_PAIR_HI_SHIFT,
-+	ZX279133_SMCT_COS_LAST_VALUE |
-+		ZX279133_SMCT_COS7_TH_VALUE << ZX279133_SMCT_PAIR_HI_SHIFT,
-+};
++static inline u32 zx279133_smct_scale_th(u32 base_th, u32 delta)
++{
++	if (delta >= base_th || base_th - delta < 0x100U)
++		return 0x100U;
++	return (base_th - delta) & ZX279133_SMCT_MC_TH_MASK;
++}
 +
-+static const u32 zx279133_smct_inport_pairs[] = {
-+	ZX279133_SMCT_INPORT_TH_VALUE |
-+		ZX279133_SMCT_INPORT_TH_VALUE << ZX279133_SMCT_PAIR_HI_SHIFT,
-+	ZX279133_SMCT_INPORT_TH_VALUE |
-+		ZX279133_SMCT_INPORT_TH_VALUE << ZX279133_SMCT_PAIR_HI_SHIFT,
-+	ZX279133_SMCT_INPORT_TH_VALUE |
-+		ZX279133_SMCT_INPORT_TH_VALUE << ZX279133_SMCT_PAIR_HI_SHIFT,
-+	ZX279133_SMCT_INPORT_TH_VALUE |
-+		ZX279133_SMCT_INPORT_TH_VALUE << ZX279133_SMCT_PAIR_HI_SHIFT,
-+	ZX279133_SMCT_COS7_TH_VALUE |
-+		ZX279133_SMCT_INPORT_TH_VALUE << ZX279133_SMCT_PAIR_HI_SHIFT,
-+	ZX279133_SMCT_INPORT_TH_VALUE |
-+		ZX279133_SMCT_COS7_TH_VALUE << ZX279133_SMCT_PAIR_HI_SHIFT,
-+	ZX279133_SMCT_COS_LAST_VALUE |
-+		ZX279133_SMCT_COS_LAST_VALUE << ZX279133_SMCT_PAIR_HI_SHIFT,
-+	ZX279133_SMCT_COS_LAST_VALUE |
-+		ZX279133_SMCT_INPORT_TH_VALUE << ZX279133_SMCT_PAIR_HI_SHIFT,
-+};
-+
++/*
++ * F7005MV3 np.ko smct_init (0xd3a4..0xd698):
++ *  - On 8,192-buffer BMU pools (delta = 0), program exact OEM watermarks
++ *    (0x1a00..0x1fff).
++ *  - On smaller BMU pools (e.g. 6,144 buffers, delta = 0x800), shift all
++ *    14-bit watermarks down by delta (0x1200..0x17ff) so tail-drop always
++ *    fires strictly before exhausting the physical BMU pool.
++ */
 +static void zx279133_smct_prepare(struct zx279133_eth *eth)
 +{
++	u32 normal_count = eth->bmu_normal_count ?: ZX279133_BMU_NORMAL_COUNT;
++	u32 delta = (normal_count < ZX279133_BMU_SMCT_REF_COUNT) ?
++		    (ZX279133_BMU_SMCT_REF_COUNT - normal_count) : 0;
++	u32 sel_cfg0 = zx279133_smct_scale_th(ZX279133_SMCT_SEL_CFG0_VALUE,
++					      delta);
++	u32 sel_cfg1 = zx279133_smct_scale_th(ZX279133_SMCT_SEL_CFG1_VALUE,
++					      delta);
++	u32 cos_th = zx279133_smct_scale_th(ZX279133_SMCT_COS_TH_VALUE, delta);
++	u32 cos7_th = zx279133_smct_scale_th(ZX279133_SMCT_COS7_TH_VALUE,
++					     delta);
++	u32 cos_last = zx279133_smct_scale_th(ZX279133_SMCT_COS_LAST_VALUE,
++					      delta);
++	u32 inport_th = zx279133_smct_scale_th(ZX279133_SMCT_INPORT_TH_VALUE,
++					       delta);
++	u32 mc_th = zx279133_smct_scale_th(ZX279133_SMCT_MC_TH_VALUE, delta);
++	u32 np1_th = zx279133_smct_scale_th(ZX279133_SMCT_NP1_TH_VALUE, delta);
++	u32 cos_pairs[4] = {
++		cos_th | cos_th << ZX279133_SMCT_PAIR_HI_SHIFT,
++		cos_th | cos_th << ZX279133_SMCT_PAIR_HI_SHIFT,
++		cos_th | cos_th << ZX279133_SMCT_PAIR_HI_SHIFT,
++		cos_last | cos7_th << ZX279133_SMCT_PAIR_HI_SHIFT,
++	};
++	u32 inport_pairs[8] = {
++		inport_th | inport_th << ZX279133_SMCT_PAIR_HI_SHIFT,
++		inport_th | inport_th << ZX279133_SMCT_PAIR_HI_SHIFT,
++		inport_th | inport_th << ZX279133_SMCT_PAIR_HI_SHIFT,
++		inport_th | inport_th << ZX279133_SMCT_PAIR_HI_SHIFT,
++		cos7_th | inport_th << ZX279133_SMCT_PAIR_HI_SHIFT,
++		inport_th | cos7_th << ZX279133_SMCT_PAIR_HI_SHIFT,
++		cos_last | cos_last << ZX279133_SMCT_PAIR_HI_SHIFT,
++		cos_last | inport_th << ZX279133_SMCT_PAIR_HI_SHIFT,
++	};
 +	unsigned int i;
 +
 +	for (i = 0; i < ARRAY_SIZE(zx279133_smct_offsets); i++)
 +		eth->smct_saved[i] = readl(eth->base + zx279133_smct_offsets[i]);
 +
-+	writel(ZX279133_SMCT_SEL_CFG0_VALUE,
++	writel((eth->smct_saved[0] & ~ZX279133_SMCT_MC_TH_MASK) | sel_cfg0,
 +	       eth->base + ZX279133_SMCT_SEL_CFG0);
-+	writel(ZX279133_SMCT_SEL_CFG1_VALUE,
++	writel((eth->smct_saved[1] & ~ZX279133_SMCT_MC_TH_MASK) | sel_cfg1,
 +	       eth->base + ZX279133_SMCT_SEL_CFG1);
 +	writel(ZX279133_SMCT_CTRL_VALUE, eth->base + ZX279133_SMCT_CTRL);
-+	for (i = 0; i < ARRAY_SIZE(zx279133_smct_cos_pairs); i++)
++	for (i = 0; i < ARRAY_SIZE(cos_pairs); i++)
 +		writel((eth->smct_saved[3 + i] &
-+			ZX279133_SMCT_PAIR_PRESERVE_MASK) |
-+		       zx279133_smct_cos_pairs[i],
++			ZX279133_SMCT_PAIR_PRESERVE_MASK) | cos_pairs[i],
 +		       eth->base + ZX279133_SMCT_COS_TH0 + 4 * i);
-+	for (i = 0; i < ARRAY_SIZE(zx279133_smct_inport_pairs); i++)
++	for (i = 0; i < ARRAY_SIZE(inport_pairs); i++)
 +		writel((eth->smct_saved[7 + i] &
-+			ZX279133_SMCT_PAIR_PRESERVE_MASK) |
-+		       zx279133_smct_inport_pairs[i],
++			ZX279133_SMCT_PAIR_PRESERVE_MASK) | inport_pairs[i],
 +		       eth->base + ZX279133_SMCT_INPORT_TH0 + 4 * i);
-+	writel((eth->smct_saved[15] & ~ZX279133_SMCT_MC_TH_MASK) |
-+	       ZX279133_SMCT_MC_TH_VALUE,
++	writel((eth->smct_saved[15] & ~ZX279133_SMCT_MC_TH_MASK) | mc_th,
 +	       eth->base + ZX279133_SMCT_MC_TH);
-+	writel(ZX279133_SMCT_NP1_TH_VALUE, eth->base + ZX279133_SMCT_NP1_TH);
-+	writel((eth->smct_saved[17] & GENMASK(31, 30)) |
-+	       ZX279133_SMCT_NP1_TH_VALUE |
-+	       ZX279133_SMCT_NP1_TH_VALUE << ZX279133_SMCT_PAIR_HI_SHIFT,
++	writel((eth->smct_saved[16] & ~ZX279133_SMCT_MC_TH_MASK) | np1_th,
++	       eth->base + ZX279133_SMCT_NP1_TH);
++	writel((eth->smct_saved[17] & ZX279133_SMCT_PAIR_PRESERVE_MASK) |
++	       np1_th | np1_th << ZX279133_SMCT_PAIR_HI_SHIFT,
 +	       eth->base + ZX279133_SMCT_IDM_SSCH_TH);
 +	eth->smct_prepared = true;
 +}
@@ -1666,6 +2265,7 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	writel((cmd & ZX279133_SMMU0_CMD_MASK) |
 +	       (reg & ~ZX279133_SMMU0_CMD_MASK),
 +	       eth->pps_base + ZX279133_SMMU0_CMD);
++	ret = zx279133_smmu0_wait(eth);
 +
 +out:
 +	if (agclk == 1)
@@ -1702,7 +2302,7 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +#define ZX279133_VLAN_ERAM_BASE_BLOCK	12288
 +
 +static const u32 zx279133_vlan0_entry[ZX279133_SMMU0_WORDS] = {
-+	0xffc00000, 0x0000ffff, 0xffffffff, 0x00003003,
++	0xffc00000, 0x0000ffff, 0xffffffff, 0x00003fff,
 +};
 +
 +/*
@@ -1728,13 +2328,87 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +void zx279133_program_spa_cpu_mac(struct zx279133_eth *eth, const u8 *addr)
 +{
 +	u8 cpu_mac[ETH_ALEN];
-+	unsigned int i;
++	unsigned int i, count;
 +
++	count = eth->multi_port_mode ? 1 : ZX279133_WANID_CPU_MAC_COUNT;
 +	ether_addr_copy(cpu_mac, addr);
-+	for (i = 0; i < ZX279133_WANID_CPU_MAC_COUNT; i++) {
++	for (i = 0; i < count; i++) {
 +		zx279133_spa_onu_mac_write(eth, i, cpu_mac);
 +		eth_addr_inc(cpu_mac);
 +	}
++}
++
++static bool zx279133_spa_mac_seen(const u8 addrs[][ETH_ALEN], unsigned int n,
++				  const u8 *primary, const u8 *addr)
++{
++	unsigned int i;
++
++	if (!is_valid_ether_addr(addr))
++		return true;
++	if (primary && ether_addr_equal(primary, addr))
++		return true;
++	for (i = 0; i < n; i++)
++		if (ether_addr_equal(addrs[i], addr))
++			return true;
++	return false;
++}
++
++static void zx279133_spa_add_dev_macs(struct net_device *ndev,
++				      u8 addrs[][ETH_ALEN], unsigned int *n,
++				      unsigned int max_n, const u8 *primary)
++{
++	struct net_device *upper, *master;
++	struct netdev_hw_addr *ha;
++	struct list_head *iter;
++
++	if (!ndev)
++		return;
++	if (!zx279133_spa_mac_seen(addrs, *n, primary, ndev->dev_addr)) {
++		if (*n < max_n)
++			ether_addr_copy(addrs[(*n)++], ndev->dev_addr);
++		else
++			netdev_warn_once(ndev, "SPA ONU MAC slots full\n");
++	}
++	rcu_read_lock();
++	master = netdev_master_upper_dev_get_rcu(ndev);
++	if (master &&
++	    !zx279133_spa_mac_seen(addrs, *n, primary, master->dev_addr)) {
++		if (*n < max_n)
++			ether_addr_copy(addrs[(*n)++], master->dev_addr);
++		else
++			netdev_warn_once(master, "SPA ONU MAC slots full\n");
++	}
++	netdev_for_each_upper_dev_rcu(ndev, upper, iter) {
++		if (!zx279133_spa_mac_seen(addrs, *n, primary, upper->dev_addr)) {
++			if (*n < max_n)
++				ether_addr_copy(addrs[(*n)++], upper->dev_addr);
++			else
++				netdev_warn_once(upper, "SPA ONU MAC slots full\n");
++		}
++		master = netdev_master_upper_dev_get_rcu(upper);
++		if (master &&
++		    !zx279133_spa_mac_seen(addrs, *n, primary, master->dev_addr)) {
++			if (*n < max_n)
++				ether_addr_copy(addrs[(*n)++], master->dev_addr);
++			else
++				netdev_warn_once(master, "SPA ONU MAC slots full\n");
++		}
++	}
++	rcu_read_unlock();
++
++	netif_addr_lock_bh(ndev);
++	netdev_for_each_uc_addr(ha, ndev) {
++		if (zx279133_spa_mac_seen(addrs, *n, primary, ha->addr))
++			continue;
++		if (*n == max_n) {
++			netdev_warn_once(ndev,
++					 "%u unicast addresses, SPA ONU MAC slots full\n",
++					 netdev_uc_count(ndev));
++			break;
++		}
++		ether_addr_copy(addrs[(*n)++], ha->addr);
++	}
++	netif_addr_unlock_bh(ndev);
 +}
 +
 +/*
@@ -1743,32 +2417,57 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 + * Slots 0 and 1 hold the WAN address. A macvlan on the WAN, such as one
 + * PPPoE session of several each with its own MAC, puts its address on the
 + * unicast list of the WAN device: give those the remaining slots, so that
-+ * their offloaded flows are forwarded downstream too. Caller holds
-+ * datapath_lock, with the hardware prepared.
++ * their offloaded flows are forwarded downstream too. On multi-port SG351,
++ * direct GE ports also run the direct PPU ingress program, so slots 1..7
++ * must hold every LAN/WAN physical port MAC, bridge MAC, and unicast MAC.
++ * Caller holds datapath_lock, with the hardware prepared.
 + */
 +void zx279133_program_spa_uc_macs(struct zx279133_eth *eth)
 +{
-+	u8 addrs[ZX279133_SPA_ONU_MAC_SLOTS - ZX279133_WANID_CPU_MAC_COUNT][ETH_ALEN];
++	u8 addrs[ZX279133_SPA_ONU_MAC_SLOTS - 1][ETH_ALEN];
 +	struct net_device *ndev = eth->ndev;
 +	struct netdev_hw_addr *ha;
-+	unsigned int i, n = 0;
++	unsigned int base_slot, max_slots, i, n = 0;
 +
++	if (eth->multi_port_mode) {
++		struct net_device *pon = READ_ONCE(eth->pon_ndev);
++
++		zx279133_program_spa_cpu_mac(eth, ndev->dev_addr);
++		base_slot = 1;
++		max_slots = ZX279133_SPA_ONU_MAC_SLOTS - base_slot;
++		for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++)
++			zx279133_spa_add_dev_macs(eth->phys_ports[i].ndev,
++						  addrs, &n, max_slots,
++						  ndev->dev_addr);
++		zx279133_spa_add_dev_macs(ndev, addrs, &n, max_slots,
++					  ndev->dev_addr);
++		zx279133_spa_add_dev_macs(pon, addrs, &n, max_slots,
++					  ndev->dev_addr);
++		for (i = 0; i < max_slots; i++)
++			zx279133_spa_onu_mac_write(eth, base_slot + i,
++						   i < n ? addrs[i] : NULL);
++		return;
++	}
++
++	base_slot = ZX279133_WANID_CPU_MAC_COUNT;
++	max_slots = ZX279133_SPA_ONU_MAC_SLOTS - base_slot;
 +	netif_addr_lock_bh(ndev);
 +	netdev_for_each_uc_addr(ha, ndev) {
-+		if (n == ARRAY_SIZE(addrs)) {
++		if (n == max_slots) {
 +			netdev_warn(ndev,
-+				    "%u unicast addresses, only %zu forwarded in hardware\n",
-+				    netdev_uc_count(ndev), ARRAY_SIZE(addrs));
++				    "%u unicast addresses, only %u forwarded in hardware\n",
++				    netdev_uc_count(ndev), max_slots);
 +			break;
 +		}
 +		ether_addr_copy(addrs[n++], ha->addr);
 +	}
 +	netif_addr_unlock_bh(ndev);
 +
-+	for (i = 0; i < ARRAY_SIZE(addrs); i++)
-+		zx279133_spa_onu_mac_write(eth, ZX279133_WANID_CPU_MAC_COUNT + i,
++	for (i = 0; i < max_slots; i++)
++		zx279133_spa_onu_mac_write(eth, base_slot + i,
 +					   i < n ? addrs[i] : NULL);
 +}
++EXPORT_SYMBOL_GPL(zx279133_program_spa_uc_macs);
 +
 +static int __zx279133_program_one_wanid_cpu_mac(struct zx279133_eth *eth,
 +						unsigned int wanid,
@@ -1825,42 +2524,168 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	return zx279133_program_one_wanid_cpu_mac(eth, 16, addr);
 +}
 +
++#define ZX279133_WANID_BASE_BLOCK	16386
++/* np.ko dslite_sip_table_set (SDT 0x14) / dslite_dip_table_set (SDT 0x15) /
++ * dslite_hl_table_set (SDT 0x19, 32 x 64-bit packed 2-per-128b SMMU0 row).
++ */
++#define ZX279133_NAT66_SIP_BASE_BLOCK	16418
++#define ZX279133_NAT66_DIP_BASE_BLOCK	16450
++#define ZX279133_DSLITE_HL_BASE_BLOCK	16482
++#define ZX279133_DSLITE_HL_HOPLIMIT	GENMASK(31, 24)
++#define ZX279133_DSLITE_HL_FLOWLABEL	GENMASK(31, 12)
++#define ZX279133_DSLITE_HL_TCLASS	GENMASK(11, 4)
 +#define ZX279133_WANID_PPPOE_SID	GENMASK(31, 16)
++#define ZX279133_WANID_4IN6_MODE	GENMASK(31, 30)
++#define ZX279133_WANID_VXLAN_MODE	GENMASK(25, 24)
 +#define ZX279133_WANID_PPPOE_MODE	GENMASK(27, 26)
++#define ZX279133_WANID_NAT_MASK		(ZX279133_WANID_USER_SNAT | \
++					 ZX279133_WANID_USER_SNAT6 | \
++					 ZX279133_WANID_USER_DNAT6 | \
++					 ZX279133_WANID_USER_4IN6)
++
++static int zx279133_wanid_ext_write(struct zx279133_eth *eth, u32 base_block,
++				    unsigned int wanid, const u32 *words)
++{
++	return zx279133_smmu0_write(eth, (base_block + wanid) << 7, words,
++				    ZX279133_SMMU0_WORDS,
++				    ZX279133_SMMU0_CMD_WRITE);
++}
++
++static int zx279133_wanid_ext_read(struct zx279133_eth *eth, u32 base_block,
++				   unsigned int wanid, u32 *words)
++{
++	return zx279133_smmu0_read(eth, (base_block + wanid) << 7, words,
++				   ZX279133_SMMU0_WORDS,
++				   ZX279133_SMMU0_CMD_READ);
++}
++
++/* Caller holds eth->wanid_lock to serialize even/odd half-block RMW. */
++static int zx279133_wanid_hl_read(struct zx279133_eth *eth, unsigned int wanid,
++				  u32 hl[2])
++{
++	u32 block = ZX279133_DSLITE_HL_BASE_BLOCK + (wanid >> 1);
++	u32 row[ZX279133_SMMU0_WORDS];
++	int ret;
++
++	ret = zx279133_smmu0_read(eth, block << 7, row, ARRAY_SIZE(row),
++				  ZX279133_SMMU0_CMD_READ);
++	if (ret)
++		return ret;
++
++	if ((wanid & 1) == 0) {
++		hl[0] = row[0];
++		hl[1] = row[1];
++	} else {
++		hl[0] = row[2];
++		hl[1] = row[3];
++	}
++	return 0;
++}
++
++static int zx279133_wanid_hl_write(struct zx279133_eth *eth, unsigned int wanid,
++				   const u32 hl[2])
++{
++	u32 block = ZX279133_DSLITE_HL_BASE_BLOCK + (wanid >> 1);
++	u32 row[ZX279133_SMMU0_WORDS];
++	int ret;
++
++	ret = zx279133_smmu0_read(eth, block << 7, row, ARRAY_SIZE(row),
++				  ZX279133_SMMU0_CMD_READ);
++	if (ret)
++		return ret;
++
++	if ((wanid & 1) == 0) {
++		row[0] = hl[0];
++		row[1] = hl[1];
++	} else {
++		row[2] = hl[0];
++		row[3] = hl[1];
++	}
++
++	return zx279133_smmu0_write(eth, block << 7, row, ARRAY_SIZE(row),
++				    ZX279133_SMMU0_CMD_WRITE);
++}
 +
 +static int zx279133_wanid_write(struct zx279133_eth *eth, unsigned int wanid,
 +				const struct zx279133_wanid_profile *profile,
 +				const u32 *base)
 +{
-+	u32 data[ZX279133_SMMU0_WORDS];
++	u32 data[ZX279133_SMMU0_WORDS], rd[ZX279133_SMMU0_WORDS];
++	u16 mtu = profile->mtu ?: ZX279133_WANID_L3_MTU;
++	u8 nat = profile->nat_users |
++		 (profile->sip ? ZX279133_WANID_USER_SNAT : 0);
++	int ret;
 +
 +	memcpy(data, base, sizeof(data));
-+	data[0] &= ~ZX279133_WANID_PPPOE_SID;
-+	data[0] |= FIELD_PREP(ZX279133_WANID_PPPOE_SID, profile->sid);
-+	if (profile->sip)
-+		data[1] = profile->sip;
++	data[0] &= ~(ZX279133_WANID_PPPOE_SID | GENMASK(15, 0));
++	data[0] |= FIELD_PREP(ZX279133_WANID_PPPOE_SID, profile->sid) | mtu;
++	data[1] = (nat & ZX279133_WANID_USER_SNAT) ? profile->sip : 0;
 +	data[2] = get_unaligned_be32(profile->mac + 2);
-+	data[3] &= ~(ZX279133_WANID_PPPOE_MODE | GENMASK(15, 0));
-+	data[3] |= FIELD_PREP(ZX279133_WANID_PPPOE_MODE, profile->pppoe) |
++	data[3] &= ~(ZX279133_WANID_4IN6_MODE | ZX279133_WANID_PPPOE_MODE |
++		     ZX279133_WANID_VXLAN_MODE | GENMASK(15, 0));
++	data[3] |= FIELD_PREP(ZX279133_WANID_4IN6_MODE, profile->tun_4in6) |
++		   FIELD_PREP(ZX279133_WANID_PPPOE_MODE, profile->pppoe) |
 +		   get_unaligned_be16(profile->mac);
 +
-+	return zx279133_smmu0_write(eth, (16386 + wanid) << 7, data,
-+				    ARRAY_SIZE(data), ZX279133_SMMU0_CMD_WRITE);
++	ret = zx279133_smmu0_write(eth, (ZX279133_WANID_BASE_BLOCK + wanid) << 7,
++				   data, ARRAY_SIZE(data),
++				   ZX279133_SMMU0_CMD_WRITE);
++	if (ret)
++		return ret;
++	ret = zx279133_smmu0_read(eth, (ZX279133_WANID_BASE_BLOCK + wanid) << 7,
++				  rd, ARRAY_SIZE(rd),
++				  ZX279133_SMMU0_CMD_READ);
++	if (ret)
++		return ret;
++	return memcmp(rd, data, sizeof(data)) ? -EIO : 0;
 +}
 +
 +/*
-+ * A flow may share an entry whose MAC and PPPoE rewrite match its own. The
-+ * source address matters only to flows that source-NAT, so a flow that does
-+ * not ignores it, and an entry nobody source-NATs through takes a new one.
++ * A flow may share an entry whose MAC, PPPoE and 4in6 mode match its own.
++ * Keep IPv4 SNAT (nonzero sip in word 1) and non-SNAT (e.g. IPv6 PPPoE with
++ * sip = 0) in separate WANID slots so dual-stack PPPoE never mutates word 1
++ * in place under active hardware traffic. NAT66 (<= /64 prefix rewrite) and
++ * upstream 4in6 encapsulation both consume SDT 0x14/0x15, so they are strictly
++ * mutually exclusive per WANID slot.
 + */
 +static bool zx279133_wanid_fits(const struct zx279133_wanid_slot *slot,
 +				const struct zx279133_wanid_profile *profile)
 +{
++	u8 nat = profile->nat_users |
++		 (profile->sip ? ZX279133_WANID_USER_SNAT : 0);
++
++	if ((nat & ZX279133_WANID_USER_4IN6) &&
++	    (slot->snat6_users || slot->dnat6_users))
++		return false;
++	if ((nat & (ZX279133_WANID_USER_SNAT6 | ZX279133_WANID_USER_DNAT6)) &&
++	    slot->tun4in6_users)
++		return false;
++	if ((nat & ZX279133_WANID_USER_4IN6) &&
++	    profile->tun_4in6 == ZX279133_WANID_4IN6_ENCAP &&
++	    slot->tun4in6_users &&
++	    (memcmp(slot->profile.sipv6, profile->sipv6,
++		    sizeof(profile->sipv6)) ||
++	     memcmp(slot->profile.dipv6, profile->dipv6,
++		    sizeof(profile->dipv6)) ||
++	     memcmp(slot->profile.hl_words, profile->hl_words,
++		    sizeof(profile->hl_words))))
++		return false;
++
 +	return ether_addr_equal(slot->profile.mac, profile->mac) &&
++	       (slot->profile.mtu ?: ZX279133_WANID_L3_MTU) ==
++	       (profile->mtu ?: ZX279133_WANID_L3_MTU) &&
 +	       slot->profile.pppoe == profile->pppoe &&
++	       slot->profile.tun_4in6 == profile->tun_4in6 &&
 +	       slot->profile.sid == profile->sid &&
-+	       (!profile->sip || !slot->snat_users ||
-+		slot->profile.sip == profile->sip);
++	       (!!(nat & ZX279133_WANID_USER_SNAT) == !!slot->snat_users) &&
++	       (!(nat & ZX279133_WANID_USER_SNAT) ||
++		slot->profile.sip == profile->sip) &&
++	       (!(nat & ZX279133_WANID_USER_SNAT6) || !slot->snat6_users ||
++		!memcmp(slot->profile.snat6, profile->snat6,
++			sizeof(profile->snat6))) &&
++	       (!(nat & ZX279133_WANID_USER_DNAT6) || !slot->dnat6_users ||
++		!memcmp(slot->profile.dnat6, profile->dnat6,
++			sizeof(profile->dnat6)));
 +}
 +
 +/*
@@ -1875,10 +2700,23 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	unsigned int first = downstream ? ZX279133_WANID_DOWNSTREAM : 0;
 +	unsigned int i, free = ZX279133_WANID_COUNT;
 +	struct zx279133_wanid_slot *slot;
++	u8 nat = profile->nat_users |
++		 (profile->sip ? ZX279133_WANID_USER_SNAT : 0);
++	bool encap_4in6;
 +	int ret = 0;
 +
-+	if (profile->pppoe > 3)
++	if (profile->pppoe > 3 ||
++	    profile->tun_4in6 > ZX279133_WANID_4IN6_DECAP ||
++	    (nat & ~ZX279133_WANID_NAT_MASK) ||
++	    ((nat & ZX279133_WANID_USER_SNAT) && (!profile->sip || downstream)) ||
++	    (!!profile->tun_4in6 != !!(nat & ZX279133_WANID_USER_4IN6)) ||
++	    ((nat & ZX279133_WANID_USER_4IN6) &&
++	     (nat & (ZX279133_WANID_USER_SNAT6 | ZX279133_WANID_USER_DNAT6))) ||
++	    (profile->tun_4in6 == ZX279133_WANID_4IN6_ENCAP && downstream) ||
++	    (profile->tun_4in6 == ZX279133_WANID_4IN6_DECAP && !downstream))
 +		return -EINVAL;
++
++	encap_4in6 = profile->tun_4in6 == ZX279133_WANID_4IN6_ENCAP;
 +
 +	mutex_lock(&eth->wanid_lock);
 +	for (i = first; i < first + ZX279133_WANID_DOWNSTREAM; i++) {
@@ -1893,36 +2731,190 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	}
 +
 +	if (i < first + ZX279133_WANID_DOWNSTREAM) {
-+		if (profile->sip && slot->profile.sip != profile->sip) {
++		bool saved_s6_now = false, saved_d6_now = false;
++		bool upd_sip = (nat & ZX279133_WANID_USER_SNAT) &&
++			       slot->profile.sip != profile->sip;
++		bool upd_s6 = (nat & ZX279133_WANID_USER_SNAT6) &&
++			      (!slot->snat6_users ||
++			       memcmp(slot->profile.snat6, profile->snat6,
++				      sizeof(profile->snat6)));
++		bool upd_d6 = (nat & ZX279133_WANID_USER_DNAT6) &&
++			      (!slot->dnat6_users ||
++			       memcmp(slot->profile.dnat6, profile->dnat6,
++				      sizeof(profile->dnat6)));
++
++		if (upd_s6 && !slot->snat6_saved) {
++			ret = zx279133_wanid_ext_read(eth,
++						      ZX279133_NAT66_SIP_BASE_BLOCK,
++						      i, slot->saved_snat6);
++			if (ret)
++				goto out_unlock;
++			saved_s6_now = true;
++		}
++		if (upd_d6 && !slot->dnat6_saved) {
++			ret = zx279133_wanid_ext_read(eth,
++						      ZX279133_NAT66_DIP_BASE_BLOCK,
++						      i, slot->saved_dnat6);
++			if (ret)
++				goto out_unlock;
++			saved_d6_now = true;
++		}
++
++		if (upd_sip) {
 +			struct zx279133_wanid_profile update = slot->profile;
 +
 +			update.sip = profile->sip;
 +			ret = zx279133_wanid_write(eth, i, &update, slot->saved);
 +			if (ret)
 +				goto out_unlock;
-+			slot->profile.sip = profile->sip;
 +		}
++		if (upd_s6) {
++			ret = zx279133_wanid_ext_write(eth,
++						       ZX279133_NAT66_SIP_BASE_BLOCK,
++						       i, profile->snat6);
++			if (ret) {
++				if (upd_sip)
++					zx279133_wanid_write(eth, i,
++							     &slot->profile,
++							     slot->saved);
++				goto out_unlock;
++			}
++		}
++		if (upd_d6) {
++			ret = zx279133_wanid_ext_write(eth,
++						       ZX279133_NAT66_DIP_BASE_BLOCK,
++						       i, profile->dnat6);
++			if (ret) {
++				if (upd_s6)
++					zx279133_wanid_ext_write(eth,
++						ZX279133_NAT66_SIP_BASE_BLOCK, i,
++						slot->snat6_users ?
++						slot->profile.snat6 :
++						slot->saved_snat6);
++				if (upd_sip)
++					zx279133_wanid_write(eth, i,
++							     &slot->profile,
++							     slot->saved);
++				goto out_unlock;
++			}
++		}
++		if (saved_s6_now)
++			slot->snat6_saved = true;
++		if (saved_d6_now)
++			slot->dnat6_saved = true;
++		if (upd_sip)
++			slot->profile.sip = profile->sip;
++		if (upd_s6)
++			memcpy(slot->profile.snat6, profile->snat6,
++			       sizeof(slot->profile.snat6));
++		if (upd_d6)
++			memcpy(slot->profile.dnat6, profile->dnat6,
++			       sizeof(slot->profile.dnat6));
++		slot->profile.nat_users |= nat;
 +	} else {
++		bool need_s6 = (nat & ZX279133_WANID_USER_SNAT6) || encap_4in6;
++		bool need_d6 = (nat & ZX279133_WANID_USER_DNAT6) || encap_4in6;
++
 +		if (free == ZX279133_WANID_COUNT) {
 +			ret = -ENOSPC;
 +			goto out_unlock;
 +		}
 +		i = free;
 +		slot = &eth->wanid[i];
-+		ret = zx279133_smmu0_read(eth, (16386 + i) << 7, slot->saved,
-+					  ARRAY_SIZE(slot->saved),
-+					  ZX279133_SMMU0_CMD_READ);
++		ret = zx279133_wanid_ext_read(eth, ZX279133_WANID_BASE_BLOCK,
++					      i, slot->saved);
 +		if (ret)
 +			goto out_unlock;
++		if (need_s6) {
++			ret = zx279133_wanid_ext_read(eth,
++						      ZX279133_NAT66_SIP_BASE_BLOCK,
++						      i, slot->saved_snat6);
++			if (ret)
++				goto out_unlock;
++		}
++		if (need_d6) {
++			ret = zx279133_wanid_ext_read(eth,
++						      ZX279133_NAT66_DIP_BASE_BLOCK,
++						      i, slot->saved_dnat6);
++			if (ret)
++				goto out_unlock;
++		}
++		if (encap_4in6) {
++			ret = zx279133_wanid_hl_read(eth, i, slot->saved_hl);
++			if (ret)
++				goto out_unlock;
++		}
++
++		/* Program SDT 0x14/0x15/0x19 before activating SDT 0x02 mode. */
++		if (need_s6) {
++			const u32 *s6_words = encap_4in6 ? profile->sipv6 :
++							   profile->snat6;
++
++			ret = zx279133_wanid_ext_write(eth,
++						       ZX279133_NAT66_SIP_BASE_BLOCK,
++						       i, s6_words);
++			if (ret)
++				goto out_unlock;
++		}
++		if (need_d6) {
++			const u32 *d6_words = encap_4in6 ? profile->dipv6 :
++							   profile->dnat6;
++
++			ret = zx279133_wanid_ext_write(eth,
++						       ZX279133_NAT66_DIP_BASE_BLOCK,
++						       i, d6_words);
++			if (ret) {
++				if (need_s6)
++					zx279133_wanid_ext_write(eth,
++						ZX279133_NAT66_SIP_BASE_BLOCK,
++						i, slot->saved_snat6);
++				goto out_unlock;
++			}
++		}
++		if (encap_4in6) {
++			ret = zx279133_wanid_hl_write(eth, i, profile->hl_words);
++			if (ret) {
++				zx279133_wanid_ext_write(eth,
++					ZX279133_NAT66_DIP_BASE_BLOCK,
++					i, slot->saved_dnat6);
++				zx279133_wanid_ext_write(eth,
++					ZX279133_NAT66_SIP_BASE_BLOCK,
++					i, slot->saved_snat6);
++				goto out_unlock;
++			}
++		}
++
 +		ret = zx279133_wanid_write(eth, i, profile, slot->saved);
-+		if (ret)
++		if (ret) {
++			if (encap_4in6)
++				zx279133_wanid_hl_write(eth, i, slot->saved_hl);
++			if (need_d6)
++				zx279133_wanid_ext_write(eth,
++					ZX279133_NAT66_DIP_BASE_BLOCK,
++					i, slot->saved_dnat6);
++			if (need_s6)
++				zx279133_wanid_ext_write(eth,
++					ZX279133_NAT66_SIP_BASE_BLOCK,
++					i, slot->saved_snat6);
 +			goto out_unlock;
++		}
++
++		slot->snat6_saved = need_s6;
++		slot->dnat6_saved = need_d6;
++		slot->hl_saved = encap_4in6;
 +		slot->profile = *profile;
++		slot->profile.nat_users = nat;
 +	}
 +
 +	slot->users++;
-+	if (profile->sip)
++	if (nat & ZX279133_WANID_USER_SNAT)
 +		slot->snat_users++;
++	if (nat & ZX279133_WANID_USER_SNAT6)
++		slot->snat6_users++;
++	if (nat & ZX279133_WANID_USER_DNAT6)
++		slot->dnat6_users++;
++	if (nat & ZX279133_WANID_USER_4IN6)
++		slot->tun4in6_users++;
 +	*wanid = i;
 +
 +out_unlock:
@@ -1930,21 +2922,80 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	return ret;
 +}
 +
-+void zx279133_wanid_put(struct zx279133_eth *eth, u8 wanid, bool snat)
++void zx279133_wanid_put(struct zx279133_eth *eth, u8 wanid, u8 nat_users)
 +{
-+	struct zx279133_wanid_slot *slot = &eth->wanid[wanid];
++	struct zx279133_wanid_slot *slot;
++
++	if (WARN_ON(wanid >= ZX279133_WANID_COUNT))
++		return;
++	slot = &eth->wanid[wanid];
 +
 +	mutex_lock(&eth->wanid_lock);
-+	if (WARN_ON(!slot->users || (snat && !slot->snat_users)))
++	if (WARN_ON(!slot->users ||
++		    ((nat_users & ZX279133_WANID_USER_SNAT) && !slot->snat_users) ||
++		    ((nat_users & ZX279133_WANID_USER_SNAT6) && !slot->snat6_users) ||
++		    ((nat_users & ZX279133_WANID_USER_DNAT6) && !slot->dnat6_users) ||
++		    ((nat_users & ZX279133_WANID_USER_4IN6) && !slot->tun4in6_users)))
 +		goto out_unlock;
-+	if (snat)
-+		slot->snat_users--;
++	if ((nat_users & ZX279133_WANID_USER_SNAT) && !--slot->snat_users)
++		slot->profile.nat_users &= ~ZX279133_WANID_USER_SNAT;
++	if ((nat_users & ZX279133_WANID_USER_SNAT6) && !--slot->snat6_users) {
++		if (slot->users > 1 && slot->snat6_saved) {
++			if (zx279133_wanid_ext_write(eth,
++						     ZX279133_NAT66_SIP_BASE_BLOCK,
++						     wanid, slot->saved_snat6))
++				dev_warn(eth->dev,
++					 "failed to restore WANID %u SDT 0x14\n",
++					 wanid);
++			slot->snat6_saved = false;
++		}
++		memset(slot->profile.snat6, 0, sizeof(slot->profile.snat6));
++		slot->profile.nat_users &= ~ZX279133_WANID_USER_SNAT6;
++	}
++	if ((nat_users & ZX279133_WANID_USER_DNAT6) && !--slot->dnat6_users) {
++		if (slot->users > 1 && slot->dnat6_saved) {
++			if (zx279133_wanid_ext_write(eth,
++						     ZX279133_NAT66_DIP_BASE_BLOCK,
++						     wanid, slot->saved_dnat6))
++				dev_warn(eth->dev,
++					 "failed to restore WANID %u SDT 0x15\n",
++					 wanid);
++			slot->dnat6_saved = false;
++		}
++		memset(slot->profile.dnat6, 0, sizeof(slot->profile.dnat6));
++		slot->profile.nat_users &= ~ZX279133_WANID_USER_DNAT6;
++	}
++	if ((nat_users & ZX279133_WANID_USER_4IN6) && !--slot->tun4in6_users)
++		slot->profile.nat_users &= ~ZX279133_WANID_USER_4IN6;
 +	if (--slot->users)
 +		goto out_unlock;
-+	if (zx279133_smmu0_write(eth, (16386 + wanid) << 7, slot->saved,
-+				 ARRAY_SIZE(slot->saved),
-+				 ZX279133_SMMU0_CMD_WRITE))
++	/* Deactivate SDT 0x02 mode first before restoring SDT 0x19/0x15/0x14. */
++	if (zx279133_wanid_ext_write(eth, ZX279133_WANID_BASE_BLOCK, wanid,
++				     slot->saved))
 +		dev_warn(eth->dev, "failed to restore WANID %u\n", wanid);
++	if (slot->hl_saved) {
++		if (zx279133_wanid_hl_write(eth, wanid, slot->saved_hl))
++			dev_warn(eth->dev,
++				 "failed to restore WANID %u SDT 0x19\n",
++				 wanid);
++		slot->hl_saved = false;
++	}
++	if (slot->dnat6_saved) {
++		if (zx279133_wanid_ext_write(eth, ZX279133_NAT66_DIP_BASE_BLOCK,
++					     wanid, slot->saved_dnat6))
++			dev_warn(eth->dev,
++				 "failed to restore WANID %u SDT 0x15\n",
++				 wanid);
++		slot->dnat6_saved = false;
++	}
++	if (slot->snat6_saved) {
++		if (zx279133_wanid_ext_write(eth, ZX279133_NAT66_SIP_BASE_BLOCK,
++					     wanid, slot->saved_snat6))
++			dev_warn(eth->dev,
++				 "failed to restore WANID %u SDT 0x14\n",
++				 wanid);
++		slot->snat6_saved = false;
++	}
 +	memset(&slot->profile, 0, sizeof(slot->profile));
 +
 +out_unlock:
@@ -1957,6 +3008,8 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +{
 +	struct zx279133_eth *eth = s->private;
 +	u32 data[ZX279133_SMMU0_WORDS];
++	u32 s6[ZX279133_SMMU0_WORDS], d6[ZX279133_SMMU0_WORDS];
++	u32 hl[2];
 +	unsigned int i;
 +	__be32 sip;
 +	u8 mac[ETH_ALEN];
@@ -1970,22 +3023,58 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	mutex_lock(&eth->wanid_lock);
 +	for (i = 0; i < ZX279133_WANID_COUNT; i++) {
 +		const struct zx279133_wanid_slot *slot = &eth->wanid[i];
++		unsigned long mode4in6;
 +
-+		ret = zx279133_smmu0_read(eth, (16386 + i) << 7, data,
-+					  ARRAY_SIZE(data),
-+					  ZX279133_SMMU0_CMD_READ);
++		ret = zx279133_wanid_ext_read(eth, ZX279133_WANID_BASE_BLOCK,
++					      i, data);
++		if (ret)
++			break;
++		ret = zx279133_wanid_ext_read(eth, ZX279133_NAT66_SIP_BASE_BLOCK,
++					      i, s6);
++		if (ret)
++			break;
++		ret = zx279133_wanid_ext_read(eth, ZX279133_NAT66_DIP_BASE_BLOCK,
++					      i, d6);
++		if (ret)
++			break;
++		ret = zx279133_wanid_hl_read(eth, i, hl);
 +		if (ret)
 +			break;
 +		put_unaligned_be16(data[3], mac);
 +		put_unaligned_be32(data[2], mac + 2);
 +		sip = cpu_to_be32(data[1]);
-+		seq_printf(s, "%2u %08x %08x %08x %08x mtu %lu sid %lu sip %pI4 mac %pM pppoe %lu users %u snat %u\n",
++		mode4in6 = FIELD_GET(ZX279133_WANID_4IN6_MODE, data[3]);
++		seq_printf(s, "%2u %08x %08x %08x %08x mtu %lu sid %lu sip %pI4 mac %pM pppoe %lu 4in6 %lu users %u snat %u snat6 %u dnat6 %u tun4in6 %u",
 +			   i, data[0], data[1], data[2], data[3],
 +			   data[0] & GENMASK(15, 0),
 +			   FIELD_GET(ZX279133_WANID_PPPOE_SID, data[0]),
 +			   &sip, mac,
 +			   FIELD_GET(ZX279133_WANID_PPPOE_MODE, data[3]),
-+			   slot->users, slot->snat_users);
++			   mode4in6, slot->users, slot->snat_users,
++			   slot->snat6_users, slot->dnat6_users,
++			   slot->tun4in6_users);
++		if (slot->snat6_users || slot->dnat6_users)
++			seq_printf(s, " s6 %08x:%08x/%08x:%08x d6 %08x:%08x/%08x:%08x",
++				   s6[3], s6[2], s6[1], s6[0],
++				   d6[3], d6[2], d6[1], d6[0]);
++		if (slot->tun4in6_users && mode4in6 == ZX279133_WANID_4IN6_ENCAP) {
++			struct in6_addr sip6, dip6;
++
++			put_unaligned_be32(s6[3], &sip6.s6_addr[0]);
++			put_unaligned_be32(s6[2], &sip6.s6_addr[4]);
++			put_unaligned_be32(s6[1], &sip6.s6_addr[8]);
++			put_unaligned_be32(s6[0], &sip6.s6_addr[12]);
++			put_unaligned_be32(d6[3], &dip6.s6_addr[0]);
++			put_unaligned_be32(d6[2], &dip6.s6_addr[4]);
++			put_unaligned_be32(d6[1], &dip6.s6_addr[8]);
++			put_unaligned_be32(d6[0], &dip6.s6_addr[12]);
++			seq_printf(s, " sip6 %pI6c dip6 %pI6c hl %lu tc %#lx label %#lx",
++				   &sip6, &dip6,
++				   FIELD_GET(ZX279133_DSLITE_HL_HOPLIMIT, hl[0]),
++				   FIELD_GET(ZX279133_DSLITE_HL_TCLASS, hl[1]),
++				   FIELD_GET(ZX279133_DSLITE_HL_FLOWLABEL, hl[1]));
++		}
++		seq_putc(s, '\n');
 +	}
 +	mutex_unlock(&eth->wanid_lock);
 +out_unlock:
@@ -1994,6 +3083,89 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +}
 +DEFINE_SHOW_ATTRIBUTE(zx279133_wanid);
 +
++static int zx279133_tm_debug_show(struct seq_file *s, void *unused)
++{
++	struct zx279133_eth *eth = s->private;
++	u32 smct_c108, smct_c150, red_c0, red_bc;
++	unsigned int q;
++
++	mutex_lock(&eth->datapath_lock);
++	if (!READ_ONCE(eth->hardware_prepared)) {
++		seq_puts(s, "hardware not prepared\n");
++		goto out_unlock;
++	}
++
++	smct_c108 = readl(eth->base + 0xc108);
++	smct_c150 = readl(eth->base + 0xc150);
++	red_c0 = readl(eth->base + 0x200c0);
++	red_bc = readl(eth->base + 0x200bc);
++
++	seq_printf(s, "bmu normal_count=%u reg_20030=%u jumbo_20034=%u enable=%#x cfg=%08x idx_max=%u rls=%08x bppe_cnt=%u bppi_cnt=%u bppi_ptr=%08x fifo_cnt=%u\n",
++		   eth->bmu_normal_count,
++		   readl(eth->base + ZX279133_BMU_NORMAL_COUNT_REG),
++		   readl(eth->base + ZX279133_BMU_JUMBO_COUNT_REG),
++		   readl(eth->base + ZX279133_BMU_ENABLE),
++		   readl(eth->base + ZX279133_BMU_NORMAL_CFG),
++		   readl(eth->base + ZX279133_BMU_NORMAL_INDEX_MAX),
++		   readl(eth->base + ZX279133_BMU_NORMAL_RLS_CFG),
++		   (u32)(readl(eth->base + ZX279133_BMU_BPPE_CNT) & 0x3fffU),
++		   (u32)(readl(eth->base + ZX279133_BMU_BPPI_CNT) & 0x3fffU),
++		   readl(eth->base + ZX279133_BMU_BPPI_PTR),
++		   (u32)(readl(eth->base + ZX279133_BMU_FIFO_STATUS) & 0xffU));
++	seq_printf(s, "smct sel0=%04x sel1=%04x ctrl=%#x mc=%04x np1=%04x idm_ssch=%08x c108=%08x(eth_eop=%u,eth_sop=%u,np1_eop=%u,np1_sop=%u) c150=%08x(omci_bud=%u,omci_drop=%u)\n",
++		   readl(eth->base + ZX279133_SMCT_SEL_CFG0),
++		   readl(eth->base + ZX279133_SMCT_SEL_CFG1),
++		   readl(eth->base + ZX279133_SMCT_CTRL),
++		   (u32)(readl(eth->base + ZX279133_SMCT_MC_TH) &
++			 ZX279133_SMCT_MC_TH_MASK),
++		   readl(eth->base + ZX279133_SMCT_NP1_TH),
++		   readl(eth->base + ZX279133_SMCT_IDM_SSCH_TH),
++		   smct_c108, (smct_c108 >> 24) & 0xffU,
++		   (smct_c108 >> 16) & 0xffU,
++		   (smct_c108 >> 8) & 0xffU, smct_c108 & 0xffU,
++		   smct_c150, smct_c150 & 0xffffU, smct_c150 >> 16);
++	seq_printf(s, "red cfg=%#x in_share=%#x up_in_share=%#x c0=%08x(dn=%u,up=%u) bc=%08x(omci_drop=%u)\n",
++		   (u32)(readl(eth->base + ZX279133_RED_CFG) &
++			 ZX279133_RED_CFG_MASK),
++		   (u32)(readl(eth->base + ZX279133_RED_IN_SHARE_MAX) &
++			 ZX279133_RED_SHARE14_MASK),
++		   (u32)(readl(eth->base + ZX279133_RED_UP_IN_SHARE_MAX) &
++			 ZX279133_RED_SHARE14_MASK),
++		   red_c0, red_c0 & 0xffffU, red_c0 >> 16,
++		   red_bc, red_bc & 0xffffU);
++	for (q = 0; q < ZX279133_RED_NP1_QUEUE_COUNT; q++) {
++		u32 q_th = readl(eth->base +
++				 (q ? (ZX279133_RED_NP1_Q1_TH + 4 * (q - 1)) :
++				      ZX279133_RED_NP1_Q0_TH));
++		u32 desc_wm = readl(eth->base + ZX279133_RED_NP1_DESC_WM +
++				    4 * q);
++		u32 left_isu = readl(eth->base + ZX279133_RED_NP1_ISU_TH +
++				     4 * q);
++
++		seq_printf(s, "np1_q%u th=%u desc_wm=%#x left_th=%u isu_th=%#x wsch_fill=%#x wsch_max=%#x\n",
++			   q,
++			   (u32)(q_th & ZX279133_RED_NP1_TH_MASK),
++			   (u32)(desc_wm & ZX279133_RED_NP1_DESC_MASK),
++			   (u32)FIELD_GET(ZX279133_RED_NP1_LEFT_MASK, left_isu),
++			   (u32)(left_isu & ZX279133_RED_NP1_TH_MASK),
++			   (u32)(readl(eth->base + ZX279133_WSCH_NP1_FILL(q)) &
++				 ZX279133_WSCH_NP1_FILL_MASK),
++			   (u32)(readl(eth->base + ZX279133_WSCH_NP1_MAX(q)) &
++				 ZX279133_WSCH_NP1_MAX_MASK));
++	}
++	seq_printf(s, "wsch cfg=%08x spend_byte=%04x fill_time=%#x\n",
++		   readl(eth->base + ZX279133_WSCH_CFG),
++		   (u32)(readl(eth->base + ZX279133_WSCH_SPEND_BYTE) &
++			 ZX279133_WSCH_SPEND_BYTE_MASK),
++		   (u32)(readl(eth->base + ZX279133_WSCH_FILL_TIME) &
++			 ZX279133_WSCH_FILL_TIME_MASK));
++
++out_unlock:
++	mutex_unlock(&eth->datapath_lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(zx279133_tm_debug);
++
 +static void zx279133_wanid_debugfs_remove(void *data)
 +{
 +	debugfs_remove(data);
@@ -2001,12 +3173,21 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +
 +int zx279133_wanid_debugfs_init(struct zx279133_eth *eth)
 +{
-+	struct dentry *dentry;
++	struct dentry *dentry, *tm_dentry;
++	int ret;
 +
 +	dentry = debugfs_create_file("zx279133-wanid", 0400, NULL, eth,
 +				     &zx279133_wanid_fops);
++	ret = devm_add_action_or_reset(eth->dev,
++				       zx279133_wanid_debugfs_remove, dentry);
++	if (ret)
++		return ret;
++
++	tm_dentry = debugfs_create_file("zx279133-tm", 0400, NULL, eth,
++					&zx279133_tm_debug_fops);
 +	return devm_add_action_or_reset(eth->dev,
-+					zx279133_wanid_debugfs_remove, dentry);
++					zx279133_wanid_debugfs_remove,
++					tm_dentry);
 +}
 +#endif
 +
@@ -2023,6 +3204,16 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +				    (ZX279133_FAST_IKEY_BASE_BLOCK + index) << 7,
 +				    data, ZX279133_SMMU0_WORDS,
 +				    ZX279133_SMMU0_CMD_WRITE);
++}
++
++int zx279133_fast_ikey_read(struct zx279133_eth *eth, u32 index, u32 *data)
++{
++	if (!data || index >= 4096)
++		return -EINVAL;
++	return zx279133_smmu0_read(eth,
++				   (ZX279133_FAST_IKEY_BASE_BLOCK + index) << 7,
++				   data, ZX279133_SMMU0_WORDS,
++				   ZX279133_SMMU0_CMD_READ);
 +}
 +
 +static int zx279133_fast_stat_counter_read(struct zx279133_eth *eth,
@@ -2093,14 +3284,14 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	int ret;
 +
 +	/* SDT0 is a 4096-entry, 128-bit VLAN action table. Apply the board-proven
-+	 * port policy to VID 0 and to the switch's private service tags.
++	 * port policy to VID 0 and, on DSA-switched boards, to VIDs 59..62.
 +	 */
 +	ret = zx279133_smmu0_write(eth,
 +				  ZX279133_VLAN_ERAM_BASE_BLOCK << 7,
 +				  zx279133_vlan0_entry,
 +				  ARRAY_SIZE(zx279133_vlan0_entry),
 +				  ZX279133_SMMU0_CMD_WRITE);
-+	if (ret)
++	if (ret || eth->multi_port_mode)
 +		return ret;
 +
 +	for (vid = ZX279133_LAN_TRANSPORT_VID_MIN;
@@ -2130,9 +3321,12 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	 * in reverse order from WDATA.  global_mf_cnt is the low nibble of
 +	 * data[0].
 +	 */
-+	u32 data[4] = { 0x04500600, 0x01f30036, 0, 0x40904400 };
++	u32 data[4] = { 0x04500600, 0x01f30036, 0, 0x40905400 };
 +	u32 reg;
 +	int ret, i;
++
++	if (eth->multi_port_mode)
++		data[1] = 0x01f30030U;
 +
 +	/* ppu_cluster_set_ikey_rsp_fifo_afull_cfg(0): PPS 0x9043c [4:0]. */
 +	reg = readl(eth->pps_base + 0x9043c);
@@ -2355,9 +3549,10 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	return 0;
 +}
 +
-+static int zx279133_spa_pkt_type_runtime(struct zx279133_eth *eth)
++int zx279133_spa_pkt_type_runtime(struct zx279133_eth *eth)
 +{
 +	static const u16 idx[] = { 0, 1, 128, 129 };
++	static const u16 omci_idx[] = { 256, 257, 384, 385 };
 +	int i;
 +
 +	for (i = 0; i < ARRAY_SIZE(idx); i++) {
@@ -2366,6 +3561,24 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +
 +		if (ret)
 +			return ret;
++	}
++
++	/*
++	 * mcode_intel.bin (v0x10001.0x1) includes a native bare-OMCI upstream
++	 * handler at PC 1 -> PC 3934..3955, but its trailer leaves SPA mem 0x40
++	 * indices {256, 257, 384, 385} zeroed (valid=0). Activate them with
++	 * valid=BIT(23) | flow=0x3df | start_pc=1 (0x00f7c001) on SG351 so IDM
++	 * TX Queue 0 frames carrying metadata[0]=0x00400001 enter PC 1 cleanly.
++	 */
++	if (eth->multi_port_mode) {
++		for (i = 0; i < ARRAY_SIZE(omci_idx); i++) {
++			int ret = zx279133_spa_indirect_write(eth, 0x40,
++							      omci_idx[i],
++							      0x00f7c001);
++
++			if (ret)
++				return ret;
++		}
 +	}
 +
 +	return 0;
@@ -2499,6 +3712,72 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	return ret;
 +}
 +
++static int zx279133_direct_port_mode_write(struct zx279133_eth *eth,
++					   u32 hw_port, bool wan)
++{
++	u32 table[ZX279133_PRO_BLOCKS_PER_PORT][ZX279133_SMMU0_WORDS];
++	u32 attr19 = wan ? 0x148e0000U : 0x148c0000U;
++	u32 mf_entry[ZX279133_SMMU0_WORDS] = {
++		0, 0x0e014400, 0x000001f1, attr19,
++	};
++	u32 sdt6_entry[ZX279133_SMMU0_WORDS] = {
++		0x00000040, 0, 0, wan ? 0U : ZX279133_PORT_TYPE_LAN,
++	};
++	int ret;
++
++	memcpy(table, wan ? zx279133_wan_proto_table : zx279133_lan_proto_table,
++	       sizeof(table));
++	if (hw_port >= 1 && hw_port <= 5) {
++		table[30 / 8][(30 % 8) / 2] |= BIT(1);
++		table[33 / 8][(33 % 8) / 2] |= BIT(17);
++	}
++	ret = zx279133_proto_table_write(eth, hw_port, table);
++	if (ret)
++		return ret;
++
++	ret = zx279133_spa_indirect_write(eth, hw_port, 19, attr19);
++	if (ret)
++		return ret;
++	if (hw_port == 5) {
++		ret = zx279133_proto_table_write(eth,
++						 ZX279133_LAN_COMPANION_PORT,
++						 table);
++		if (ret)
++			return ret;
++		zx279133_spa_indirect_write(eth, 10, 0, 0x00c0800b);
++		zx279133_spa_indirect_write(eth, 10, 1, 0x0000088e);
++		zx279133_spa_indirect_write(eth, 10, 10, 0x01f4000c);
++		zx279133_spa_indirect_write(eth, 10, 13, 0x00008008);
++		zx279133_spa_indirect_write(eth, 10, 17, 0x0e014400);
++		zx279133_spa_indirect_write(eth, 10, 18, 0x000001f1);
++		zx279133_spa_indirect_write(eth, 10, 19, attr19);
++		ret = zx279133_mf_eram_entry_write(eth,
++						   ZX279133_LAN_COMPANION_PORT,
++						   mf_entry);
++		if (ret)
++			return ret;
++		ret = zx279133_smmu0_write(eth,
++					   (ZX279133_PORT_TYPE_ERAM_BASE_BLOCK +
++					    ZX279133_LAN_COMPANION_PORT) << 7,
++					   sdt6_entry, ARRAY_SIZE(sdt6_entry),
++					   ZX279133_SMMU0_CMD_WRITE);
++		if (ret)
++			return ret;
++	} else if (hw_port == 0) {
++		zx279133_spa_indirect_write(eth, 14, 19, attr19);
++	}
++
++	ret = zx279133_mf_eram_entry_write(eth, hw_port, mf_entry);
++	if (ret)
++		return ret;
++
++	return zx279133_smmu0_write(eth,
++				    (ZX279133_PORT_TYPE_ERAM_BASE_BLOCK +
++				     hw_port) << 7,
++				    sdt6_entry, ARRAY_SIZE(sdt6_entry),
++				    ZX279133_SMMU0_CMD_WRITE);
++}
++
 +/*
 + * LAN-side PPU state: the ingress start PC of the RTL8372N path, the protocol
 + * action tables of the LAN ports and the SPA attributes of their memories.
@@ -2589,6 +3868,90 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +		return ret;
 +
 +	return zx279133_lan_vport_bringup(eth);
++}
++
++int zx279133_direct_port_bringup(struct zx279133_eth *eth, u32 hw_port)
++{
++	bool wan = (hw_port == 0 || hw_port == 6);
++	u32 reg;
++	int ret;
++
++	/* Program CPU port memory 0 with start PC 561 (0x463) */
++	ret = zx279133_spa_indirect_read(eth, 0, 0, &reg);
++	if (ret)
++		return ret;
++	reg = (reg & ~GENMASK(23, 0)) | 0x463;
++	ret = zx279133_spa_indirect_write(eth, 0, 0, reg);
++	if (ret)
++		return ret;
++	ret = zx279133_spa_indirect_write(eth, 0, 10, 0x01f4000c);
++	if (ret)
++		return ret;
++
++	ret = zx279133_mf_port_startpc_copy(eth, hw_port, 0);
++	if (ret)
++		return ret;
++
++	ret = zx279133_spa_indirect_write(eth, hw_port, 1, 0x0000088f);
++	if (ret)
++		return ret;
++	ret = zx279133_spa_indirect_write(eth, hw_port, 10, 0x01f4000c);
++	if (ret)
++		return ret;
++	ret = zx279133_spa_indirect_write(eth, hw_port, 13, 0x00008008);
++	if (ret)
++		return ret;
++	ret = zx279133_spa_indirect_write(eth, hw_port, 17, 0x0e014400);
++	if (ret)
++		return ret;
++	ret = zx279133_spa_indirect_write(eth, hw_port, 18, 0x000001f1);
++	if (ret)
++		return ret;
++
++	ret = zx279133_direct_port_mode_write(eth, hw_port, wan);
++	if (ret)
++		return ret;
++
++	return zx279133_spa_pkt_type_runtime(eth);
++}
++
++int zx279133_sg351_ports_bringup(struct zx279133_eth *eth)
++{
++	int ret;
++
++	/* Initialize Port 0 (PON ingress), Port 1..5 (GE/2.5G), and Port 6 (PON WAN) */
++	ret = zx279133_direct_port_bringup(eth, 0);
++	if (ret)
++		return ret;
++	if (READ_ONCE(eth->phys_ports[3].ndev)) {
++		ret = zx279133_direct_port_bringup(eth, 1);
++		if (ret)
++			return ret;
++	}
++	ret = zx279133_direct_port_bringup(eth, 2);
++	if (ret)
++		return ret;
++	ret = zx279133_direct_port_bringup(eth, 3);
++	if (ret)
++		return ret;
++	ret = zx279133_direct_port_bringup(eth, 4);
++	if (ret)
++		return ret;
++	ret = zx279133_direct_port_bringup(eth, 5);
++	if (ret)
++		return ret;
++	ret = zx279133_direct_port_bringup(eth, 6);
++	if (ret)
++		return ret;
++
++	writel(readl(eth->base + ZX279133_SPA_IPV6_CRC_MODE) &
++	       ~(GENMASK(11, 6) | BIT(27)),
++	       eth->base + ZX279133_SPA_IPV6_CRC_MODE);
++	writel((readl(eth->base + 0x10) &
++		~(0x107U | BIT(3) | ZX279133_GLB_OAM_MASK)) |
++	       ZX279133_GLB_OAM_SG351_VALUE,
++	       eth->base + 0x10);
++	return 0;
 +}
 +
 +int zx279133_wan_port_bringup(struct zx279133_eth *eth)
@@ -3628,11 +4991,13 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +
 +	inst_num = get_unaligned_be32(fw->data + 8);
 +	first = get_unaligned_be32(fw->data + 12);
-+	if (!first || first > ZX279133_MCODE_INST_NUM - 80 ||
++	if (!first || first > ZX279133_MCODE_INST_NUM - 80)
++		goto err_fw;
++	first = ALIGN(first, 4);
++	if (first > ZX279133_MCODE_INST_NUM - 80 ||
 +	    first * 8 + 16 > fw->size || inst_num * 8 < 624 ||
 +	    inst_num * 8 + 16 > fw->size)
 +		goto err_fw;
-+	first = ALIGN(first, 4);
 +	fw_crc = crc32_le(~0U, fw->data, fw->size) ^ ~0U;
 +	hash = rx_hash && fw->size == 103456 && fw_crc == 0xef1d7647;
 +	if (rx_hash && !hash)
@@ -4040,7 +5405,8 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	       ZX279133_SPA_TCP_CTRL_VALUE << 12,
 +	       eth->base + ZX279133_SPA_IPV6_CRC_MODE);
 +	writel((eth->nppu_late_saved[1] & ~ZX279133_GLB_OAM_MASK) |
-+	       ZX279133_GLB_OAM_VALUE,
++	       (eth->multi_port_mode ? ZX279133_GLB_OAM_SG351_VALUE :
++				       ZX279133_GLB_OAM_VALUE),
 +	       eth->base + ZX279133_GLB_OAM_EN);
 +	eth->nppu_late_prepared = true;
 +}
@@ -4176,8 +5542,13 @@ Subject: [PATCH] net: zte: add PPU and NP table management
 +	}
 +	dev_info(eth->dev, "NP init: MF port PPU setup done\n");
 +
-+	dev_info(eth->dev, "NP init: LAN port bring-up begin\n");
-+	ret = zx279133_lan_port_bringup(eth);
++	if (eth->multi_port_mode) {
++		dev_info(eth->dev, "NP init: SG351 ports bring-up begin\n");
++		ret = zx279133_sg351_ports_bringup(eth);
++	} else {
++		dev_info(eth->dev, "NP init: LAN port bring-up begin\n");
++		ret = zx279133_lan_port_bringup(eth);
++	}
 +	if (ret) {
 +		dev_err(eth->dev, "NP init: LAN port bring-up failed: %d\n", ret);
 +		goto err_route_off;

@@ -1,0 +1,188 @@
+From: ZWRT Maintainers <zwrt@local>
+Subject: [PATCH] net: bridge: export br_fdb_replay and br_port_get_stp_state_rcu
+
+Export RCU-safe STP port state lookup and RTNL-guarded switchdev FDB replay
+so hardware offload hosts can resynchronize bridge unicast entries safely.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/include/linux/if_bridge.h
++++ b/include/linux/if_bridge.h
+@@ -208,14 +208,55 @@
+ #endif
+ 
+ #if IS_ENABLED(CONFIG_BRIDGE)
++struct notifier_block;
++#if IS_ENABLED(CONFIG_NET_SWITCHDEV)
++int br_fdb_replay(const struct net_device *br_dev, struct notifier_block *nb);
++#else
++static inline int br_fdb_replay(const struct net_device *br_dev,
++				struct notifier_block *nb)
++{
++	return 0;
++}
++#endif
+ struct net_device *br_fdb_find_port(const struct net_device *br_dev,
+ 				    const unsigned char *addr,
+ 				    __u16 vid);
+ void br_fdb_clear_offload(const struct net_device *dev, u16 vid);
+ bool br_port_flag_is_set(const struct net_device *dev, unsigned long flag);
+ u8 br_port_get_stp_state(const struct net_device *dev);
++u8 br_port_get_stp_state_rcu(const struct net_device *dev);
+ clock_t br_get_ageing_time(const struct net_device *br_dev);
++
++#define BR_MDB_SNAPSHOT_MAX_PORTS	16
++
++struct br_mdb_snapshot_entry {
++	struct br_ip addr;
++	bool host_joined;
++	bool has_src_filter;
++	bool port_overflow;
++	u8 port_count;
++	int port_ifindexes[BR_MDB_SNAPSHOT_MAX_PORTS];
++};
++
++#if IS_ENABLED(CONFIG_BRIDGE_IGMP_SNOOPING)
++int br_mdb_snapshot(const struct net_device *br_dev,
++		    struct br_mdb_snapshot_entry *entries,
++		    unsigned int max_entries);
++#else
++static inline int br_mdb_snapshot(const struct net_device *br_dev,
++				  struct br_mdb_snapshot_entry *entries,
++				  unsigned int max_entries)
++{
++	return 0;
++}
++#endif
+ #else
++struct notifier_block;
++static inline int br_fdb_replay(const struct net_device *br_dev,
++				struct notifier_block *nb)
++{
++	return 0;
++}
+ static inline struct net_device *
+ br_fdb_find_port(const struct net_device *br_dev,
+ 		 const unsigned char *addr,
+@@ -239,10 +280,33 @@
+ 	return BR_STATE_DISABLED;
+ }
+ 
++static inline u8 br_port_get_stp_state_rcu(const struct net_device *dev)
++{
++	return BR_STATE_DISABLED;
++}
++
+ static inline clock_t br_get_ageing_time(const struct net_device *br_dev)
+ {
+ 	return 0;
+ }
++
++#define BR_MDB_SNAPSHOT_MAX_PORTS	16
++
++struct br_mdb_snapshot_entry {
++	struct br_ip addr;
++	bool host_joined;
++	bool has_src_filter;
++	bool port_overflow;
++	u8 port_count;
++	int port_ifindexes[BR_MDB_SNAPSHOT_MAX_PORTS];
++};
++
++static inline int br_mdb_snapshot(const struct net_device *br_dev,
++				  struct br_mdb_snapshot_entry *entries,
++				  unsigned int max_entries)
++{
++	return 0;
++}
+ #endif
+ 
+ #endif
+--- a/net/bridge/br_stp.c
++++ b/net/bridge/br_stp.c
+@@ -84,6 +84,14 @@
+ }
+ EXPORT_SYMBOL_GPL(br_port_get_stp_state);
+ 
++u8 br_port_get_stp_state_rcu(const struct net_device *dev)
++{
++	const struct net_bridge_port *port = br_port_get_rcu(dev);
++
++	return port ? READ_ONCE(port->state) : BR_STATE_DISABLED;
++}
++EXPORT_SYMBOL_GPL(br_port_get_stp_state_rcu);
++
+ /* called under bridge lock */
+ struct net_bridge_port *br_get_port(struct net_bridge *br, u16 port_no)
+ {
+--- a/net/bridge/br_switchdev.c
++++ b/net/bridge/br_switchdev.c
+@@ -362,6 +362,13 @@
+ 	return err;
+ }
+ 
++int br_fdb_replay(const struct net_device *br_dev, struct notifier_block *nb)
++{
++	ASSERT_RTNL();
++	return br_switchdev_fdb_replay(br_dev, nb, true, nb);
++}
++EXPORT_SYMBOL_GPL(br_fdb_replay);
++
+ static int br_switchdev_vlan_attr_replay(struct net_device *br_dev,
+ 					 const void *ctx,
+ 					 struct notifier_block *nb,
+--- a/net/bridge/br_mdb.c
++++ b/net/bridge/br_mdb.c
+@@ -1732,3 +1732,52 @@
+ 	spin_unlock_bh(&br->multicast_lock);
+ 	return err;
+ }
++
++int br_mdb_snapshot(const struct net_device *br_dev,
++		    struct br_mdb_snapshot_entry *entries,
++		    unsigned int max_entries)
++{
++	const struct net_bridge *br;
++	struct net_bridge_mdb_entry *mp;
++	unsigned int count = 0;
++
++	if (!br_dev || !netif_is_bridge_master(br_dev))
++		return -EINVAL;
++	if (!entries || !max_entries)
++		return 0;
++
++	br = netdev_priv(br_dev);
++	rcu_read_lock();
++	hlist_for_each_entry_rcu(mp, &br->mdb_list, mdb_node) {
++		struct net_bridge_port_group *p;
++		struct net_bridge_port_group __rcu **pp;
++		struct br_mdb_snapshot_entry *out;
++
++		if (count >= max_entries)
++			break;
++
++		out = &entries[count];
++		memset(out, 0, sizeof(*out));
++		out->addr = mp->addr;
++		out->host_joined = mp->host_joined;
++
++		for (pp = &mp->ports; (p = rcu_dereference(*pp)) != NULL;
++		     pp = &p->next) {
++			if (!p->key.port || !p->key.port->dev)
++				continue;
++			if (p->filter_mode == MCAST_INCLUDE ||
++			    !hlist_empty(&p->src_list))
++				out->has_src_filter = true;
++			if (out->port_count < BR_MDB_SNAPSHOT_MAX_PORTS)
++				out->port_ifindexes[out->port_count++] =
++					p->key.port->dev->ifindex;
++			else
++				out->port_overflow = true;
++		}
++		count++;
++	}
++	rcu_read_unlock();
++
++	return (int)count;
++}
++EXPORT_SYMBOL_GPL(br_mdb_snapshot);

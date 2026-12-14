@@ -1,0 +1,176 @@
+Subject: [PATCH] net: usb: r8152: stop bulk URBs when inaccessible and gate LPM on lpm_capable
+
+When a control register transfer times out (-ETIMEDOUT), r8152_control_msg()
+sets RTL8152_INACCESSIBLE and queues usb_queue_reset_device(). During the
+ensuing rtl8152_pre_reset() -> rtl_ops.disable() -> rtl_disable() sequence,
+the early return on RTL8152_INACCESSIBLE skips killing active Bulk-OUT TX
+URBs and Bulk-IN RX URBs. Issuing TRB_RESET_DEV while bulk transfer rings
+still have live URBs wedges embedded xHCI controllers (e.g. ZX279133) into
+command-ring abort timeout ('HC died'). The same omission affects
+rtl815*_down() and rtl8152_close() (which also omits killing TX URBs before
+free_all_mem()).
+
+Additionally, r8153/r8153b/r8156/r8157 unconditionally enable device-side
+USB3 U1/U2/U2P3 LPM registers without checking tp->udev->lpm_capable, which
+causes link/EP0 timeouts on xHCI host controllers that do not support LPM.
+
+Stop all active Bulk TX/RX URBs on the RTL8152_INACCESSIBLE paths and clear
+device-side U1/U2/U2P3 LPM whenever !tp->udev->lpm_capable.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/usb/r8152.c
++++ b/drivers/net/usb/r8152.c
+@@ -1309,6 +1309,15 @@
+ 	ret = usb_control_msg(udev, pipe, request, requesttype,
+ 			      value, index, data, size,
+ 			      USB_CTRL_GET_TIMEOUT);
++	if (ret < 0 && (requesttype & USB_DIR_IN) &&
++	    (ret == -EPROTO || ret == -EILSEQ || ret == -ECOMM) &&
++	    !test_bit(RTL8152_INACCESSIBLE, &tp->flags) &&
++	    !test_bit(IN_PRE_RESET, &tp->flags)) {
++		usleep_range(1000, 2000);
++		ret = usb_control_msg(udev, pipe, request, requesttype,
++				      value, index, data, size,
++				      USB_CTRL_GET_TIMEOUT);
++	}
+ 
+ 	/* No need to issue a reset to report an error if the USB device got
+ 	 * unplugged; just return immediately.
+@@ -3743,6 +3752,16 @@
+ 	return rtl_enable(tp);
+ }
+ 
++static void rtl_stop_tx_rx_urbs(struct r8152 *tp)
++{
++	int i;
++
++	for (i = 0; i < RTL8152_MAX_TX; i++)
++		usb_kill_urb(tp->tx_info[i].urb);
++
++	rtl_stop_rx(tp);
++}
++
+ static void rtl_disable(struct r8152 *tp)
+ {
+ 	u32 ocp_data;
+@@ -3750,6 +3769,7 @@
+ 
+ 	if (test_bit(RTL8152_INACCESSIBLE, &tp->flags)) {
+ 		rtl_drop_queued_tx(tp);
++		rtl_stop_tx_rx_urbs(tp);
+ 		return;
+ 	}
+ 
+@@ -3954,6 +3974,10 @@
+ {
+ 	u8 u1u2[8];
+ 
++	/* Never enable device-side U1/U2 LPM on non-LPM hosts or NO_LPM devices */
++	if (enable && !tp->udev->lpm_capable)
++		enable = false;
++
+ 	if (enable)
+ 		memset(u1u2, 0xff, sizeof(u1u2));
+ 	else
+@@ -3964,6 +3988,9 @@
+ 
+ static void r8153b_u1u2en(struct r8152 *tp, bool enable)
+ {
++	if (enable && !tp->udev->lpm_capable)
++		enable = false;
++
+ 	if (enable)
+ 		ocp_word_set_bits(tp, MCU_TYPE_USB, USB_LPM_CONFIG,
+ 				  LPM_U1U2_EN);
+@@ -3974,6 +4001,9 @@
+ 
+ static void r8153_u2p3en(struct r8152 *tp, bool enable)
+ {
++	if (enable && !tp->udev->lpm_capable)
++		enable = false;
++
+ 	if (enable)
+ 		ocp_word_set_bits(tp, MCU_TYPE_USB, USB_U2P3_CTRL, U2P3_ENABLE);
+ 	else
+@@ -3982,6 +4012,9 @@
+ 
+ static int r8157_u2p3en(struct r8152 *tp, bool enable)
+ {
++	if (enable && !tp->udev->lpm_capable)
++		enable = false;
++
+ 	if (enable)
+ 		return rtl_ip_set_bits(tp, USB_U2P3_V2_CTRL, U2P3_V2_ENABLE);
+ 	else
+@@ -6641,6 +6674,7 @@
+ {
+ 	if (test_bit(RTL8152_INACCESSIBLE, &tp->flags)) {
+ 		rtl_drop_queued_tx(tp);
++		rtl_stop_tx_rx_urbs(tp);
+ 		return;
+ 	}
+ 
+@@ -6686,6 +6720,7 @@
+ {
+ 	if (test_bit(RTL8152_INACCESSIBLE, &tp->flags)) {
+ 		rtl_drop_queued_tx(tp);
++		rtl_stop_tx_rx_urbs(tp);
+ 		return;
+ 	}
+ 
+@@ -6724,6 +6759,7 @@
+ {
+ 	if (test_bit(RTL8152_INACCESSIBLE, &tp->flags)) {
+ 		rtl_drop_queued_tx(tp);
++		rtl_stop_tx_rx_urbs(tp);
+ 		return;
+ 	}
+ 
+@@ -6890,6 +6926,7 @@
+ {
+ 	if (test_bit(RTL8152_INACCESSIBLE, &tp->flags)) {
+ 		rtl_drop_queued_tx(tp);
++		rtl_stop_tx_rx_urbs(tp);
+ 		return;
+ 	}
+ 
+@@ -7190,7 +7227,7 @@
+ 	res = usb_autopm_get_interface(tp->intf);
+ 	if (res < 0 || test_bit(RTL8152_INACCESSIBLE, &tp->flags)) {
+ 		rtl_drop_queued_tx(tp);
+-		rtl_stop_rx(tp);
++		rtl_stop_tx_rx_urbs(tp);
+ 	} else {
+ 		mutex_lock(&tp->control);
+ 
+@@ -7614,8 +7651,12 @@
+ 		/* EEE parameter */
+ 		ocp_write_word(tp, MCU_TYPE_PLA, PLA_EEE_TXTWSYS_2P5G, 0x0056);
+ 
+-		ocp_word_set_bits(tp, MCU_TYPE_PLA, PLA_USB_CFG,
+-				  EN_XG_LIP | EN_G_LIP);
++		if (tp->udev->lpm_capable)
++			ocp_word_set_bits(tp, MCU_TYPE_PLA, PLA_USB_CFG,
++					  EN_XG_LIP | EN_G_LIP);
++		else
++			ocp_word_clr_bits(tp, MCU_TYPE_PLA, PLA_USB_CFG,
++					  EN_XG_LIP | EN_G_LIP);
+ 
+ 		sram_write(tp, 0x8257, 0x020f); /*  XG PLL */
+ 		sram_write(tp, 0x80ea, 0x7843); /* GIGA Master */
+@@ -7838,8 +7879,12 @@
+ 		sram2_write(tp, 0x8fd6, 0xff00);
+ 		sram2_write(tp, 0x8fd8, 0xf600);
+ 
+-		ocp_byte_set_bits(tp, MCU_TYPE_PLA, PLA_USB_CFG,
+-				  EN_XG_LIP | EN_G_LIP);
++		if (tp->udev->lpm_capable)
++			ocp_byte_set_bits(tp, MCU_TYPE_PLA, PLA_USB_CFG,
++					  EN_XG_LIP | EN_G_LIP);
++		else
++			ocp_byte_clr_bits(tp, MCU_TYPE_PLA, PLA_USB_CFG,
++					  EN_XG_LIP | EN_G_LIP);
+ 
+ 		sram2_write(tp, 0x813d, 0x390e);
+ 		sram2_write(tp, 0x814f, 0x790e);

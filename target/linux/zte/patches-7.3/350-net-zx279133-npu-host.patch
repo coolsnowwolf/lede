@@ -1,15 +1,16 @@
-Subject: [PATCH] net: zte: add NP host resource management
+Subject: [PATCH] net: zte: add ZX279133 NPPT L2 host table synchronization
 
-Provide host resources and synchronization within the NP driver.
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 
---- /dev/null
+--- a/drivers/net/ethernet/zte/zx279133-host.c
 +++ b/drivers/net/ethernet/zte/zx279133-host.c
-@@ -0,0 +1,525 @@
+@@ -0,0 +1,531 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Existing VID0 SDT9 Host format and shared ZCAM ownership for NPPT. */
 +#include <linux/bitmap.h>
 +#include <linux/device.h>
 +#include <linux/etherdevice.h>
++#include <linux/if_arp.h>
 +#include <linux/module.h>
 +#include <linux/netdevice.h>
 +#include <linux/seq_file.h>
@@ -157,8 +158,8 @@ Provide host resources and synchronization within the NP driver.
 +	u32 words[4];
 +	int i, ret;
 +
-+	if (!is_valid_ether_addr(mac) || port < ZX279133_HOST_PORT_MIN ||
-+	    port > ZX279133_HOST_PORT_MAX)
++	if (!is_valid_ether_addr(mac) ||
++	    !zx279133_nppt_host_port_valid(manager->np, port))
 +		return ERR_PTR(-EOPNOTSUPP);
 +	if (atomic_read(&manager->sync_pending))
 +		return ERR_PTR(-EAGAIN);
@@ -293,7 +294,7 @@ Provide host resources and synchronization within the NP driver.
 +	for (parent = &dev->dev; parent; parent = parent->parent)
 +		if (parent == manager->dev)
 +			return true;
-+	return false;
++	return zx279133_nppt_dev_owned(manager->np, dev);
 +}
 +
 +static int zx279133_host_lower_owned(struct net_device *dev, struct netdev_nested_priv *priv)
@@ -339,12 +340,17 @@ Provide host resources and synchronization within the NP driver.
 +
 +	switch (event) {
 +	case NETDEV_CHANGE:
-+	case NETDEV_CHANGEADDR:
 +	case NETDEV_CHANGEUPPER:
++		if (zx279133_host_path_owned(manager, dev))
++			zx279133_hosts_queue_sync(manager);
++		break;
++	case NETDEV_CHANGEADDR:
 +	case NETDEV_CHANGEMTU:
 +	case NETDEV_DOWN:
 +	case NETDEV_UNREGISTER:
-+		if (zx279133_host_path_owned(manager, dev))
++		if (zx279133_host_path_owned(manager, dev) ||
++		    dev->type == ARPHRD_PPP || dev->type == ARPHRD_TUNNEL6 ||
++		    dev->type == ARPHRD_IP6GRE || dev->type == ARPHRD_SIT)
 +			zx279133_hosts_queue_sync(manager);
 +		break;
 +	default:
@@ -530,9 +536,9 @@ Provide host resources and synchronization within the NP driver.
 +		eth_zero_addr(manager->policy_watch[slot]);
 +	spin_unlock_bh(&manager->event_lock);
 +}
---- /dev/null
+--- a/drivers/net/ethernet/zte/zx279133-host.h
 +++ b/drivers/net/ethernet/zte/zx279133-host.h
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,43 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _ZX279133_HOST_H
 +#define _ZX279133_HOST_H
@@ -565,6 +571,8 @@ Provide host resources and synchronization within the NP driver.
 +		      struct zte_nppt_host *host);
 +void zx279133_hosts_show(struct zx279133_host_manager *manager, struct seq_file *s);
 +int zx279133_nppt_topology_reset(struct zte_nppt *np);
++bool zx279133_nppt_host_port_valid(struct zte_nppt *np, u16 port);
++bool zx279133_nppt_dev_owned(struct zte_nppt *np, struct net_device *dev);
 +
 +struct zte_nppt_host *
 +zx279133_host_lookup_get(struct zx279133_host_manager *manager, const u8 *mac);

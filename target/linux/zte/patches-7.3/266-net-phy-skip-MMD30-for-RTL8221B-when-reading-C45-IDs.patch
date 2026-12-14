@@ -1,0 +1,98 @@
+From: nKsyn <1430644+nKsyn@users.noreply.github.com>
+Subject: [PATCH] net: phy: skip MMD 30 when probing RTL8221B C45 IDs
+
+Port of OpenWrt commit 88dcd8c303b688b344c8f22c24df6a49f6b6b707
+("kernel: add hack to avoid killing RTL8221B PHYs") by Jan Hoffmann
+<jan@3e8.eu>:
+
+  Issue:  https://github.com/openwrt/openwrt/issues/22140
+  PR:     https://github.com/openwrt/openwrt/pull/25017
+
+The RTL8221B has a hardware bug: once bit 0 of vendor register
+30.0x75f3 is set -- which happens a few seconds after the link comes
+up -- reading any MMD 30 register outside the SerDes access window
+kills the PHY. It then answers 0xdead to (almost) every register and
+only a hardware reset recovers it. With a cable plugged in at
+power-on, the link-up window overlaps the kernel bus scan, and
+get_phy_c45_ids() reads the ID of every MMD announced in Devices In
+Package -- MMD 30 included -- killing the PHY while its driver is
+still attaching.
+
+Skip MMD 30 once the PMA/PMD ID identifies an RTL8221B (0x001cc849 /
+0x001cc84a). Probe the PMA/PMD ID up front into local temporaries
+before the scan loops so MMD 30 can be skipped in both loops even if
+Devices In Package fails to announce MMD 1, and only populate
+c45_ids->device_ids[MDIO_MMD_PMAPMD] early when an RTL8221B is
+identified so non-RTL8221B PHYs remain untouched.
+
+Signed-off-by: nKsyn <1430644+nKsyn@users.noreply.github.com>
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/phy/phy_device.c
++++ b/drivers/net/phy/phy_device.c
+@@ -901,11 +901,16 @@
+ 	return 0;
+ }
+ 
+-static bool phy_c45_skip_mmd_read(int mmd, struct phy_c45_device_ids *c45_ids)
++static bool phy_c45_is_rtl8221b(u32 phy_id)
+ {
+-	if (c45_ids->device_ids[MDIO_MMD_PMAPMD] == 0x001cc849 ||
+-	    c45_ids->device_ids[MDIO_MMD_PMAPMD] == 0x001cc84a) {
+-		/* Reading MMD 30 on RTL8221B may cause the PHY to stop working. */
++	return phy_id == 0x001cc849 || phy_id == 0x001cc84a;
++}
++
++static bool phy_c45_skip_mmd_read(int mmd,
++				  const struct phy_c45_device_ids *c45_ids)
++{
++	if (phy_c45_is_rtl8221b(c45_ids->device_ids[MDIO_MMD_PMAPMD])) {
++		/* Reading MMD 30 on RTL8221B after link-up kills the PHY. */
+ 		return mmd == MDIO_MMD_VEND1;
+ 	}
+ 
+@@ -932,11 +937,44 @@
+ 	u32 devs_in_pkg = 0;
+ 	int i, ret, phy_reg;
+ 
++	/*
++	 * The RTL8221B answers 0xdead to (almost) every MMD 30 register once
++	 * bit 0 of vendor register 30.0x75f3 has been set -- which happens a
++	 * few seconds after the link comes up, and the link can come up while
++	 * the kernel is still scanning the bus. Reading MMD 30 during the
++	 * scan loops below then kills the PHY outright; only a hardware reset
++	 * recovers it.
++	 *
++	 * Probe the PMA/PMD ID up front into local temporaries so MMD 30 can
++	 * be skipped in both loops even if Devices In Package fails to
++	 * announce MMD 1. Only populate device_ids[MDIO_MMD_PMAPMD] early when
++	 * an RTL8221B is identified so non-RTL8221B PHYs remain untouched.
++	 */
++	if (c45_ids->device_ids[MDIO_MMD_PMAPMD] == 0xffffffff) {
++		int id1, id2;
++
++		id1 = mdiobus_c45_read(bus, addr, MDIO_MMD_PMAPMD, MII_PHYSID1);
++		if (id1 >= 0) {
++			id2 = mdiobus_c45_read(bus, addr, MDIO_MMD_PMAPMD,
++					       MII_PHYSID2);
++			if (id2 >= 0) {
++				u32 pmapmd_id = ((u32)id1 << 16) | (u32)id2;
++
++				if (phy_c45_is_rtl8221b(pmapmd_id))
++					c45_ids->device_ids[MDIO_MMD_PMAPMD] =
++						pmapmd_id;
++			}
++		}
++	}
++
+ 	/* Find first non-zero Devices In package. Device zero is reserved
+ 	 * for 802.3 c45 complied PHYs, so don't probe it at first.
+ 	 */
+ 	for (i = 1; i < MDIO_MMD_NUM && (devs_in_pkg == 0 ||
+ 	     (devs_in_pkg & 0x1fffffff) == 0x1fffffff); i++) {
++		if (phy_c45_skip_mmd_read(i, c45_ids))
++			continue;
++
+ 		if (i == MDIO_MMD_VEND1 || i == MDIO_MMD_VEND2) {
+ 			/* Check that there is a device present at this
+ 			 * address before reading the devices-in-package

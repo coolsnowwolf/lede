@@ -1,0 +1,2420 @@
+From: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
+Subject: [PATCH] net: zte: add USB WAN D-22 NPU offload and SMAC0 SQM shaping
+
+Add hardware NPU flow offload and SSCH Port 0 shaping for USB Ethernet/tethering
+WAN interfaces on direct multi-port ZX279133 gateways with an unclaimed SMAC0 /
+internal GE PHY 10 loopback channel:
+
+- Install D-22 (PC 7876..7907) chaining PC 1936 for downstream USB WAN ingress
+  (dedicated vport 47 -> PC 561) and steering SMAC0 shaped loopback frames to
+  IDM RX Q11 (metadata[3] = 0x55538000) without overlapping QCN9224 D-18a/b.
+- Decouple netdev binding from SMAC0/PHY10 datapath activation so SSCH Port 0
+  QoS policies survive interface restarts, clear GRO/LRO under RTNL outside
+  datapath_lock, and synchronize stacked 802.1Q WAN VLANs into SDT 0.
+- Isolate USB vport 47 from MTK/QCA Wi-Fi WOE tables, XDP/XSK, and tstats=NULL
+  per-CPU stats updates while integrating SMAC0 RED telemetry into SE-DDR.
+
+Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -10,7 +10,7 @@
+ obj-$(CONFIG_ZTE_ZX279133_ETH) += npu.o
+ npu-y := zx279133-main.o zx279133-tm.o zx279133-np.o zx279133-idm.o \
+ 	       zx279133-mac.o zx279133-netdev.o zx279133-offload-api.o \
+-	       zx279133-ptp.o
++	       zx279133-ptp.o zx279133-usb.o
+ 
+ npu-y += zx279133-host.o zx279133-native.o zx279133-meter.o zx279133-qos.o \
+ 	 zx279133-seddr.o zx279133-wifi.o zx279133-woe.o zx279133-qca-woe.o
+--- a/include/linux/zte_nppt_offload.h
++++ b/include/linux/zte_nppt_offload.h
+@@ -50,6 +50,7 @@
+ #define ZTE_NPPT_CAP_TUN_4IN6		BIT_ULL(11)
+ #define ZTE_NPPT_CAP_IPV6_VID_KEY	BIT_ULL(12)
+ #define ZTE_NPPT_CAP_WIFI_OFFLOAD	BIT_ULL(13)
++#define ZTE_NPPT_CAP_USB_OFFLOAD	BIT_ULL(14)
+ 
+ enum zx279133_flow_port {
+ 	ZX279133_FLOW_PORT_NONE,
+@@ -197,4 +198,7 @@
+ int zte_nppt_sync_wan_ports(struct zte_nppt *np, struct zte_npu_wan_ports_req *req);
+ int zte_nppt_tun_op(struct zte_nppt *np, struct zte_npu_tun_op_req *req);
+ bool zte_nppt_is_wifi_dev(struct zte_nppt *np, struct net_device *dev);
++bool zte_nppt_is_vport_dev(struct zte_nppt *np, struct net_device *dev);
++void zte_nppt_rx_flow_get(struct zte_nppt *np);
++void zte_nppt_rx_flow_put(struct zte_nppt *np);
+ #endif
+--- a/drivers/net/ethernet/zte/zx279133-usb.h
++++ b/drivers/net/ethernet/zte/zx279133-usb.h
+@@ -0,0 +1,81 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _ZX279133_USB_H
++#define _ZX279133_USB_H
++
++#include <linux/atomic.h>
++#include <linux/bitmap.h>
++#include <linux/if_vlan.h>
++#include <linux/netdev_features.h>
++#include <linux/notifier.h>
++#include <linux/types.h>
++#include <linux/workqueue.h>
++
++/*
++ * D-22 (PC 7876..7907, 32 words in < 8192 bank):
++ *  - 7876..7887: SMAC0 (hw_port 1) shaped loopback egress -> IDM RX Q11
++ *                stamped with desc->metadata[3] = 0x55538000 ('US' | BIT(15)).
++ *  - 7888..7891: PC 1936 dispatch (meta4[31:28] == 6 -> 7892, else D-15b 7196).
++ *  - 7892..7907: USB WAN downstream ingress -> PC 561 (in_port = 47, WAN attr).
++ */
++#define ZX279133_PPU_USB_D22_PC		7876U
++#define ZX279133_PPU_META3_USB_MASK	0xffff8000U
++#define ZX279133_PPU_META3_USB_MAGIC	0x55538000U
++#define ZX279133_IDM_TX_META4_USB_DN	0x68000000U
++#define ZX279133_USB_SPA1_SAVED_WORDS	7U
++
++struct zx279133_eth;
++struct net_device;
++struct mii_bus;
++struct sk_buff;
++
++struct zx279133_usb_state {
++	struct net_device __rcu *usb_ndev;
++	struct mii_bus *phy_bus;
++	struct notifier_block netdev_nb;
++	struct work_struct work;
++	struct dentry *debugfs;
++	DECLARE_BITMAP(synced_vlans, VLAN_N_VID);
++	netdev_features_t gro_lro_saved;
++	bool initialized;
++	bool nb_registered;
++	bool hook_enabled;
++	bool blocked;
++	u8 vport;
++	bool smac0_active;
++	bool phy_saved;
++	bool np_saved;
++	bool vport_hw_active;
++	u16 phy_bmcr;
++	u16 phy_reg15;
++	u16 phy_reg17;
++	u32 spa_saved[ZX279133_USB_SPA1_SAVED_WORDS];
++	u32 mf_saved[4];
++	u32 proto_saved[16][4];
++	atomic64_t dn_packets;
++	atomic64_t dn_bytes;
++	atomic64_t dn_drop;
++	atomic64_t slow_tx_packets;
++	atomic64_t slow_tx_bytes;
++	atomic64_t slow_tx_drop;
++};
++
++bool zx279133_usb_is_candidate_dev(const struct net_device *dev);
++bool zx279133_usb_dev_owned(const struct zx279133_eth *eth,
++			    const struct net_device *dev);
++bool zx279133_usb_smac0_available(const struct zx279133_eth *eth);
++int zx279133_usb_smac0_loopback_enable_locked(struct zx279133_eth *eth);
++void zx279133_usb_smac0_loopback_disable_locked(struct zx279133_eth *eth);
++void zx279133_usb_idm_egress_xmit(struct zx279133_eth *eth,
++				  struct sk_buff *skb);
++int zx279133_usb_init(struct zx279133_eth *eth);
++void zx279133_usb_exit(struct zx279133_eth *eth);
++int zx279133_usb_start_locked(struct zx279133_eth *eth);
++void zx279133_usb_stop_locked(struct zx279133_eth *eth);
++int zx279133_usb_on_hw_prepare_locked(struct zx279133_eth *eth);
++void zx279133_usb_on_hw_unprepare_locked(struct zx279133_eth *eth);
++int zx279133_np_usb_smac0_setup_locked(struct zx279133_eth *eth, bool enable);
++int zx279133_np_usb_port_teardown(struct zx279133_eth *eth, u8 vport);
++int zx279133_idm_usb_smac0_xmit(struct zx279133_eth *eth,
++				struct sk_buff *skb, u8 hw_q);
++
++#endif
+--- a/drivers/net/ethernet/zte/zx279133-usb.c
++++ b/drivers/net/ethernet/zte/zx279133-usb.c
+@@ -0,0 +1,848 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ZTE ZX279133 USB WAN NPU hardware flow offload & SMAC0/PHY10 SQM shaper
++ * loopback adapter (D-22 @ PC 7876..7907, dedicated vport 47 / SSCH Port 0).
++ */
++
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/device/bus.h>
++#include <linux/device/driver.h>
++#include <linux/etherdevice.h>
++#include <linux/if_arp.h>
++#include <linux/if_bridge.h>
++#include <linux/if_vlan.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_mdio.h>
++#include <linux/phy.h>
++#include <linux/rtnetlink.h>
++#include <linux/seq_file.h>
++#include <net/gso.h>
++#include <net/net_namespace.h>
++
++#include "zx279133.h"
++#include "zx279133-host.h"
++
++#define ZX279133_MDIO0_PHYS_ADDR	0x14f01000ULL
++#define ZX279133_USB_LOOP_PHY_ADDR	10
++#define ZX279133_ZXIC_PHY_ID1		0x84b9
++#define ZX279133_ZXIC_PHY_ID2		0x5032
++
++static struct zx279133_eth __rcu *zx279133_usb_primary_eth;
++static DEFINE_MUTEX(zx279133_usb_hook_lock);
++
++static const char *zx279133_usb_driver(const struct net_device *dev)
++{
++	return dev && dev->dev.parent && dev->dev.parent->driver &&
++	       dev->dev.parent->driver->name ?
++	       dev->dev.parent->driver->name : "none";
++}
++
++static bool zx279133_usb_has_usb_bus_ancestor(const struct net_device *dev)
++{
++	const struct device *p;
++
++	if (!dev)
++		return false;
++	for (p = dev->dev.parent; p; p = p->parent) {
++		if (p->bus && p->bus->name && !strcmp(p->bus->name, "usb"))
++			return true;
++	}
++	return false;
++}
++
++bool zx279133_usb_is_candidate_dev(const struct net_device *dev)
++{
++	static const char * const drivers[] = {
++		"cdc_ncm", "cdc_mbim", "cdc_ether", "rndis_host",
++		"huawei_cdc_ncm", "cdc_eem", "cdc_subset",
++		"r8152", "ax88179_178a", "asix", "aqc111", "ipheth",
++	};
++	unsigned int index;
++	const char *name;
++
++	if (!dev || dev->type != ARPHRD_ETHER || dev->ieee80211_ptr ||
++	    (dev->flags & (IFF_LOOPBACK | IFF_POINTOPOINT)) ||
++	    netif_is_bridge_master(dev) || is_vlan_dev(dev) ||
++	    netif_is_bond_master(dev) || netif_is_macvlan(dev) ||
++	    (dev->priv_flags & IFF_EBRIDGE))
++		return false;
++	name = dev->name;
++	if (!strncmp(name, "pon", 3) || !strncmp(name, "br-", 3) ||
++	    !strncmp(name, "wlan", 4) || !strncmp(name, "phy", 3) ||
++	    !strncmp(name, "apcli", 5) || !strncmp(name, "ra", 2) ||
++	    !strncmp(name, "wds", 3))
++		return false;
++	if (!zx279133_usb_has_usb_bus_ancestor(dev))
++		return false;
++	name = zx279133_usb_driver(dev);
++	for (index = 0; index < ARRAY_SIZE(drivers); index++) {
++		if (!strcmp(name, drivers[index]))
++			return true;
++	}
++	return false;
++}
++
++bool zx279133_usb_dev_owned(const struct zx279133_eth *eth,
++			    const struct net_device *dev)
++{
++	unsigned int depth;
++
++	if (!eth || !dev)
++		return false;
++	for (depth = 0; dev && is_vlan_dev(dev) && depth < 4; depth++)
++		dev = vlan_dev_real_dev(dev);
++	return dev && rcu_access_pointer(eth->usb.usb_ndev) == dev;
++}
++
++/*
++ * Check DT ge-ports / sg351-ge-ports for an enabled port@0 (reg = <0>), which
++ * maps to SMAC0 / HW Port 1 / internal GE PHY 10 in zx279133-ge.c.
++ */
++static bool zx279133_usb_dt_uses_smac0(const struct zx279133_eth *eth)
++{
++	struct device_node *ge_np, *child;
++	bool used = false;
++
++	if (!eth || !eth->dev || !eth->dev->of_node)
++		return true;
++	ge_np = of_get_child_by_name(eth->dev->of_node, "ge-ports");
++	if (!ge_np)
++		ge_np = of_get_child_by_name(eth->dev->of_node,
++					     "sg351-ge-ports");
++	if (!ge_np)
++		return false;
++	if (of_device_is_available(ge_np)) {
++		for_each_available_child_of_node(ge_np, child) {
++			u32 reg = U32_MAX;
++
++			if (!of_node_name_eq(child, "port"))
++				continue;
++			if (!of_property_read_u32(child, "reg", &reg) &&
++			    reg == 0U) {
++				used = true;
++				of_node_put(child);
++				break;
++			}
++		}
++	}
++	of_node_put(ge_np);
++	return used;
++}
++
++bool zx279133_usb_smac0_available(const struct zx279133_eth *eth)
++{
++	unsigned int port;
++
++	if (!eth || !eth->multi_port_mode || eth->is_zx279132 ||
++	    eth->primary_hw_port == 1U)
++		return false;
++	if (zx279133_usb_dt_uses_smac0(eth))
++		return false;
++	for (port = 0; port < ARRAY_SIZE(eth->phys_ports); port++) {
++		if (READ_ONCE(eth->phys_ports[port].ndev) &&
++		    (eth->phys_ports[port].mac_index == 0U ||
++		     eth->phys_ports[port].hw_port == 1U))
++			return false;
++	}
++	return true;
++}
++
++static bool zx279133_usb_is_mdio0(struct device_node *node)
++{
++	struct resource resource;
++
++	return node && !of_address_to_resource(node, 0, &resource) &&
++	       resource.start == ZX279133_MDIO0_PHYS_ADDR;
++}
++
++static struct mii_bus *zx279133_usb_phy_bus(struct zx279133_eth *eth)
++{
++	struct device_node *node;
++	struct mii_bus *bus;
++	unsigned int port;
++
++	for (port = 0; port < ARRAY_SIZE(eth->phys_ports); port++) {
++		struct net_device *ndev = READ_ONCE(eth->phys_ports[port].ndev);
++
++		if (!ndev || !ndev->phydev)
++			continue;
++		bus = ndev->phydev->mdio.bus;
++		if (bus && zx279133_usb_is_mdio0(bus->dev.of_node)) {
++			get_device(&bus->dev);
++			return bus;
++		}
++	}
++	for_each_compatible_node(node, NULL, "zte,zx279133-mdio") {
++		if (!zx279133_usb_is_mdio0(node))
++			continue;
++		bus = of_mdio_find_bus(node);
++		of_node_put(node);
++		return bus;
++	}
++	return NULL;
++}
++
++int zx279133_usb_smac0_loopback_enable_locked(struct zx279133_eth *eth)
++{
++	struct zx279133_usb_state *usb = &eth->usb;
++	struct mii_bus *bus;
++	int bmcr, reg15, reg17, ret;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	if (!zx279133_usb_smac0_available(eth))
++		return -EBUSY;
++	if (usb->smac0_active)
++		return 0;
++	if (!eth->hardware_prepared || !eth->ppu_usb_d22_loaded)
++		return -ENETDOWN;
++
++	bus = zx279133_usb_phy_bus(eth);
++	if (!bus)
++		return -ENODEV;
++	if (mdiobus_read(bus, ZX279133_USB_LOOP_PHY_ADDR, MII_PHYSID1) !=
++		    ZX279133_ZXIC_PHY_ID1 ||
++	    mdiobus_read(bus, ZX279133_USB_LOOP_PHY_ADDR, MII_PHYSID2) !=
++		    ZX279133_ZXIC_PHY_ID2) {
++		ret = -ENODEV;
++		goto put_bus;
++	}
++	bmcr = mdiobus_read(bus, ZX279133_USB_LOOP_PHY_ADDR, MII_BMCR);
++	reg15 = mdiobus_read(bus, ZX279133_USB_LOOP_PHY_ADDR, 0x15);
++	reg17 = mdiobus_read(bus, ZX279133_USB_LOOP_PHY_ADDR, 0x17);
++	if (bmcr < 0 || reg15 < 0 || reg17 < 0) {
++		ret = -EIO;
++		goto put_bus;
++	}
++
++	usb->phy_bus = bus;
++	usb->phy_bmcr = (u16)bmcr;
++	usb->phy_reg15 = (u16)reg15;
++	usb->phy_reg17 = (u16)reg17;
++	usb->phy_saved = true;
++
++	ret = mdiobus_write(bus, ZX279133_USB_LOOP_PHY_ADDR, 0x17, 0x2448);
++	if (!ret)
++		ret = mdiobus_write(bus, ZX279133_USB_LOOP_PHY_ADDR, 0x15, 0);
++	if (!ret)
++		ret = mdiobus_write(bus, ZX279133_USB_LOOP_PHY_ADDR, MII_BMCR,
++				    BMCR_LOOPBACK | BMCR_SPEED1000 |
++				    BMCR_FULLDPLX);
++	if (ret)
++		goto restore;
++
++	msleep(10);
++	mutex_lock(&eth->xmac_lock);
++	zx279133_smac_link_up(eth, 0, SPEED_1000, DUPLEX_FULL);
++	mutex_unlock(&eth->xmac_lock);
++
++	ret = zx279133_np_usb_smac0_setup_locked(eth, true);
++	if (ret)
++		goto restore;
++
++	WRITE_ONCE(usb->smac0_active, true);
++	return 0;
++
++restore:
++	zx279133_usb_smac0_loopback_disable_locked(eth);
++	return ret;
++put_bus:
++	put_device(&bus->dev);
++	return ret;
++}
++
++void zx279133_usb_smac0_loopback_disable_locked(struct zx279133_eth *eth)
++{
++	struct zx279133_usb_state *usb = &eth->usb;
++	int ret;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	if (!usb->phy_saved)
++		return;
++	WRITE_ONCE(usb->smac0_active, false);
++	if (eth->hardware_prepared) {
++		ret = zx279133_np_usb_smac0_setup_locked(eth, false);
++		if (ret)
++			dev_warn(eth->dev, "USB SMAC0 NP restore failed: %d\n", ret);
++		mutex_lock(&eth->xmac_lock);
++		zx279133_smac_link_down(eth, 0);
++		mutex_unlock(&eth->xmac_lock);
++	} else {
++		usb->np_saved = false;
++	}
++	ret = mdiobus_write(usb->phy_bus, ZX279133_USB_LOOP_PHY_ADDR, 0x17,
++			    usb->phy_reg17);
++	ret |= mdiobus_write(usb->phy_bus, ZX279133_USB_LOOP_PHY_ADDR, 0x15,
++			     usb->phy_reg15);
++	ret |= mdiobus_write(usb->phy_bus, ZX279133_USB_LOOP_PHY_ADDR, MII_BMCR,
++			     usb->phy_bmcr);
++	if (ret)
++		dev_warn(eth->dev, "USB PHY10 restore failed: %d\n", ret);
++	usb->phy_saved = false;
++	put_device(&usb->phy_bus->dev);
++	usb->phy_bus = NULL;
++}
++
++void zx279133_usb_idm_egress_xmit(struct zx279133_eth *eth,
++				  struct sk_buff *skb)
++{
++	struct net_device *ndev;
++	unsigned int len = skb->len;
++	unsigned int hroom, troom, nhoff;
++	__be16 proto;
++	int ret;
++
++	rcu_read_lock_bh();
++	ndev = rcu_dereference_bh(eth->usb.usb_ndev);
++	if (!ndev || !netif_running(ndev) || !netif_carrier_ok(ndev) ||
++	    unlikely(!pskb_may_pull(skb, ETH_HLEN))) {
++		atomic64_inc(&eth->usb.dn_drop);
++		dev_kfree_skb_any(skb);
++		goto unlock;
++	}
++	hroom = LL_RESERVED_SPACE(ndev);
++	troom = READ_ONCE(ndev->needed_tailroom);
++	if (unlikely(skb_headroom(skb) < hroom || skb_tailroom(skb) < troom ||
++		     skb_cloned(skb))) {
++		unsigned int add_head = skb_headroom(skb) < hroom ?
++					hroom - skb_headroom(skb) : 0U;
++		unsigned int add_tail = skb_tailroom(skb) < troom ?
++					troom - skb_tailroom(skb) : 0U;
++
++		if (pskb_expand_head(skb, add_head, add_tail, GFP_ATOMIC)) {
++			atomic64_inc(&eth->usb.dn_drop);
++			dev_kfree_skb_any(skb);
++			goto unlock;
++		}
++	}
++	skb->dev = ndev;
++	skb->ip_summed = CHECKSUM_NONE;
++	skb->zte_wifi_punted = 0;
++	skb->zte_usb_shaped = 1;
++	skb_reset_mac_header(skb);
++	proto = eth_hdr(skb)->h_proto;
++	nhoff = ETH_HLEN;
++	if ((proto == htons(ETH_P_8021Q) || proto == htons(ETH_P_8021AD)) &&
++	    skb->len >= VLAN_ETH_HLEN)
++		nhoff = VLAN_ETH_HLEN;
++	skb_set_network_header(skb, nhoff);
++	skb_reset_mac_len(skb);
++	skb->protocol = proto;
++	ret = dev_queue_xmit(skb);
++	if (net_xmit_eval(ret)) {
++		atomic64_inc(&eth->usb.dn_drop);
++	} else {
++		atomic64_inc(&eth->usb.dn_packets);
++		atomic64_add(len, &eth->usb.dn_bytes);
++	}
++unlock:
++	rcu_read_unlock_bh();
++}
++
++static void zx279133_usb_slow_xmit(struct zx279133_eth *eth,
++				   struct sk_buff *skb)
++{
++	unsigned int len = skb->len;
++	u8 hw_q = zx279133_skb_sqm_qid(skb, 0, false);
++
++	if (zx279133_idm_usb_smac0_xmit(eth, skb, hw_q)) {
++		atomic64_inc(&eth->usb.slow_tx_drop);
++		dev_kfree_skb_any(skb);
++	} else {
++		atomic64_inc(&eth->usb.slow_tx_packets);
++		atomic64_add(len, &eth->usb.slow_tx_bytes);
++	}
++}
++
++static bool zx279133_usb_offload_tx_cb(struct sk_buff *skb)
++{
++	struct zx279133_eth *eth = rcu_dereference_bh(zx279133_usb_primary_eth);
++	struct sk_buff *segments, *segment, *next;
++	u32 orig_prio;
++
++	if (!eth || skb->zte_usb_shaped ||
++	    skb->dev != rcu_dereference_bh(eth->usb.usb_ndev) ||
++	    !READ_ONCE(eth->usb.smac0_active) ||
++	    !zx279133_qos_port_shaped(eth, 0))
++		return false;
++	if (unlikely(!skb_frags_readable(skb)))
++		return false;
++
++	if (skb_vlan_tag_present(skb)) {
++		if (skb_cow_head(skb, VLAN_HLEN))
++			return false;
++		skb = __vlan_hwaccel_push_inside(skb);
++		if (unlikely(!skb)) {
++			atomic64_inc(&eth->usb.slow_tx_drop);
++			return true;
++		}
++	}
++	skb_reset_mac_header(skb);
++	skb_reset_mac_len(skb);
++
++	if (!skb_is_gso(skb)) {
++		zx279133_usb_slow_xmit(eth, skb);
++		return true;
++	}
++
++	orig_prio = skb->priority;
++	if (skb->ip_summed == CHECKSUM_UNNECESSARY)
++		skb->ip_summed = CHECKSUM_NONE;
++	segments = skb_gso_segment(skb, 0);
++	if (IS_ERR_OR_NULL(segments)) {
++		atomic64_inc(&eth->usb.slow_tx_drop);
++		dev_kfree_skb_any(skb);
++		return true;
++	}
++	skb_list_walk_safe(segments, segment, next) {
++		skb_mark_not_on_list(segment);
++		segment->priority = orig_prio;
++		zx279133_usb_slow_xmit(eth, segment);
++	}
++	consume_skb(skb);
++	return true;
++}
++
++int zx279133_usb_start_locked(struct zx279133_eth *eth)
++{
++	struct zx279133_usb_state *usb = &eth->usb;
++	struct net_device *ndev;
++	int ret = 0;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	if (!usb->initialized || !rcu_access_pointer(usb->usb_ndev) ||
++	    usb->hook_enabled || usb->blocked || !eth->hardware_prepared ||
++	    !eth->ppu_usb_d22_loaded)
++		return 0;
++
++	ndev = rcu_dereference_protected(usb->usb_ndev,
++					 lockdep_is_held(&eth->datapath_lock));
++	if (!netif_running(ndev) || netif_is_bridge_port(ndev) ||
++	    !zx279133_usb_is_candidate_dev(ndev))
++		return 0;
++
++	mutex_lock(&zx279133_usb_hook_lock);
++	if (rcu_access_pointer(zx279133_usb_primary_eth) &&
++	    rcu_access_pointer(zx279133_usb_primary_eth) != eth) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++	ret = zx279133_np_wifi_port_setup(eth, usb->vport, true);
++	if (ret)
++		goto unlock;
++	usb->vport_hw_active = true;
++
++	ret = zx279133_usb_smac0_loopback_enable_locked(eth);
++	if (ret) {
++		(void)zx279133_np_usb_port_teardown(eth, usb->vport);
++		usb->vport_hw_active = false;
++		goto unlock;
++	}
++
++	rcu_assign_pointer(zx279133_usb_primary_eth, eth);
++	ret = zte_usb_offload_set_tx_hook(zx279133_usb_offload_tx_cb);
++	if (ret) {
++		RCU_INIT_POINTER(zx279133_usb_primary_eth, NULL);
++		synchronize_rcu();
++		zx279133_usb_smac0_loopback_disable_locked(eth);
++		(void)zx279133_np_usb_port_teardown(eth, usb->vport);
++		usb->vport_hw_active = false;
++		goto unlock;
++	}
++	static_branch_enable(&zte_usb_offload_needed_key);
++	usb->hook_enabled = true;
++	zx279133_wifi_set_usb_slot_up(eth, true);
++unlock:
++	mutex_unlock(&zx279133_usb_hook_lock);
++	return ret;
++}
++
++void zx279133_usb_stop_locked(struct zx279133_eth *eth)
++{
++	struct zx279133_usb_state *usb = &eth->usb;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	mutex_lock(&zx279133_usb_hook_lock);
++	zx279133_wifi_set_usb_slot_up(eth, false);
++	if (usb->hook_enabled) {
++		static_branch_disable(&zte_usb_offload_needed_key);
++		zte_usb_offload_clear_tx_hook(zx279133_usb_offload_tx_cb);
++		if (rcu_access_pointer(zx279133_usb_primary_eth) == eth) {
++			RCU_INIT_POINTER(zx279133_usb_primary_eth, NULL);
++			synchronize_rcu();
++		}
++		usb->hook_enabled = false;
++	}
++	zx279133_usb_smac0_loopback_disable_locked(eth);
++	if (usb->vport_hw_active) {
++		if (eth->hardware_prepared && usb->vport >= ZX279133_WIFI_VPORT_BASE)
++			(void)zx279133_np_usb_port_teardown(eth, usb->vport);
++		usb->vport_hw_active = false;
++	}
++	mutex_unlock(&zx279133_usb_hook_lock);
++}
++
++int zx279133_usb_on_hw_prepare_locked(struct zx279133_eth *eth)
++{
++	int ret = zx279133_usb_start_locked(eth);
++
++	if (eth->usb.initialized &&
++	    (rcu_access_pointer(eth->usb.usb_ndev) || eth->usb.blocked))
++		queue_work(system_long_wq, &eth->usb.work);
++	return ret;
++}
++
++void zx279133_usb_on_hw_unprepare_locked(struct zx279133_eth *eth)
++{
++	zx279133_usb_stop_locked(eth);
++	bitmap_zero(eth->usb.synced_vlans, VLAN_N_VID);
++}
++
++static bool zx279133_usb_bind_eligible(struct zx279133_eth *eth,
++				       struct net_device *ndev)
++{
++	return ndev && ndev->reg_state == NETREG_REGISTERED &&
++	       zx279133_usb_is_candidate_dev(ndev) &&
++	       !netif_is_bridge_port(ndev) &&
++	       zx279133_usb_smac0_available(eth);
++}
++
++/*
++ * Sync 802.1Q VLAN subinterfaces stacked on usb_ndev into SDT 0 WAN VLAN
++ * admission. Caller MUST hold rtnl_lock() and MUST NOT hold datapath_lock
++ * (zx279133_wan_vlan_update acquires np->access -> datapath_lock).
++ */
++static bool zx279133_usb_sync_vlans_rtnl(struct zx279133_eth *eth,
++					 struct net_device *usb_ndev)
++{
++	struct zx279133_usb_state *usb = &eth->usb;
++	DECLARE_BITMAP(desired, VLAN_N_VID);
++	struct net_device *vdev;
++	unsigned long vid;
++	bool changed = false;
++
++	ASSERT_RTNL();
++	bitmap_zero(desired, VLAN_N_VID);
++	if (usb_ndev && usb_ndev->reg_state == NETREG_REGISTERED) {
++		for_each_netdev(&init_net, vdev) {
++			u16 v;
++
++			if (vdev->reg_state != NETREG_REGISTERED ||
++			    !is_vlan_dev(vdev) ||
++			    vlan_dev_vlan_proto(vdev) != htons(ETH_P_8021Q) ||
++			    vlan_dev_real_dev(vdev) != usb_ndev)
++				continue;
++			v = vlan_dev_vlan_id(vdev);
++			if (v >= 1U && v < VLAN_VID_MASK)
++				__set_bit(v, desired);
++		}
++	}
++
++	for_each_set_bit(vid, usb->synced_vlans, VLAN_VID_MASK) {
++		if (!test_bit(vid, desired)) {
++			if (!zx279133_wan_vlan_update(eth, htons(ETH_P_8021Q),
++						      (u16)vid, false))
++				__clear_bit(vid, usb->synced_vlans);
++			changed = true;
++		}
++	}
++	for_each_set_bit(vid, desired, VLAN_VID_MASK) {
++		if (!test_bit(vid, usb->synced_vlans)) {
++			if (!zx279133_wan_vlan_update(eth, htons(ETH_P_8021Q),
++						      (u16)vid, true))
++				__set_bit(vid, usb->synced_vlans);
++			changed = true;
++		}
++	}
++	return changed;
++}
++
++static void zx279133_usb_unbind_rtnl(struct zx279133_eth *eth)
++{
++	struct zx279133_usb_state *usb = &eth->usb;
++	struct net_device *ndev;
++	netdev_features_t saved_feat;
++
++	ASSERT_RTNL();
++	(void)zx279133_usb_sync_vlans_rtnl(eth, NULL);
++
++	mutex_lock(&eth->datapath_lock);
++	ndev = rcu_dereference_protected(usb->usb_ndev,
++					 lockdep_is_held(&eth->datapath_lock));
++	if (!ndev) {
++		mutex_unlock(&eth->datapath_lock);
++		return;
++	}
++	saved_feat = usb->gro_lro_saved;
++	if (zx279133_flow_offload_reset(eth)) {
++		usb->blocked = true;
++		dev_err(eth->dev, "USB flow invalidation failed; rebind blocked\n");
++	}
++	zx279133_usb_stop_locked(eth);
++	zx279133_qos_forget_dev(eth, ndev);
++	zx279133_wifi_unbind_usb_vport(eth, ndev);
++	RCU_INIT_POINTER(usb->usb_ndev, NULL);
++	usb->vport = 0;
++	usb->gro_lro_saved = 0;
++	if (eth->hardware_prepared)
++		zx279133_program_spa_uc_macs(eth);
++	mutex_unlock(&eth->datapath_lock);
++
++	synchronize_rcu();
++	if (ndev->reg_state == NETREG_REGISTERED) {
++		ndev->wanted_features =
++			(ndev->wanted_features & ~(NETIF_F_GRO | NETIF_F_LRO)) |
++			saved_feat;
++		netdev_update_features(ndev);
++	}
++	dev_put(ndev);
++}
++
++static void zx279133_usb_work(struct work_struct *work)
++{
++	struct zx279133_usb_state *usb = container_of(work,
++					struct zx279133_usb_state, work);
++	struct zx279133_eth *eth = container_of(usb, struct zx279133_eth, usb);
++	struct net_device *ndev, *cand = NULL;
++	bool changed = false;
++	int ret;
++
++	rtnl_lock();
++	mutex_lock(&eth->datapath_lock);
++	if (usb->blocked && eth->hardware_prepared &&
++	    !zx279133_flow_offload_reset(eth)) {
++		usb->blocked = false;
++		dev_info(eth->dev,
++			 "USB flow invalidation recovered; rebind unblocked\n");
++	}
++	ndev = rcu_dereference_protected(usb->usb_ndev,
++					 lockdep_is_held(&eth->datapath_lock));
++	if (ndev && !zx279133_usb_bind_eligible(eth, ndev)) {
++		mutex_unlock(&eth->datapath_lock);
++		zx279133_usb_unbind_rtnl(eth);
++		changed = true;
++		mutex_lock(&eth->datapath_lock);
++		ndev = NULL;
++	}
++	if (!ndev && !usb->blocked && zx279133_usb_smac0_available(eth)) {
++		struct net_device *iter;
++
++		/* Prefer a running carrier-ready candidate if multiple exist */
++		for_each_netdev(&init_net, iter) {
++			if (!zx279133_usb_bind_eligible(eth, iter))
++				continue;
++			if (!cand ||
++			    (netif_running(iter) && !netif_running(cand)))
++				cand = iter;
++		}
++		if (cand)
++			dev_hold(cand);
++	}
++	mutex_unlock(&eth->datapath_lock);
++
++	if (cand) {
++		netdev_features_t saved_feat =
++			cand->wanted_features & (NETIF_F_GRO | NETIF_F_LRO);
++
++		cand->wanted_features &= ~(NETIF_F_GRO | NETIF_F_LRO);
++		netdev_update_features(cand);
++
++		mutex_lock(&eth->datapath_lock);
++		if (!rcu_access_pointer(usb->usb_ndev) && !usb->blocked &&
++		    zx279133_usb_bind_eligible(eth, cand) &&
++		    !zx279133_wifi_bind_usb_vport(eth, cand, &usb->vport)) {
++			usb->gro_lro_saved = saved_feat;
++			rcu_assign_pointer(usb->usb_ndev, cand);
++			ndev = cand;
++			cand = NULL;
++			changed = true;
++		}
++		mutex_unlock(&eth->datapath_lock);
++
++		if (cand) {
++			if (cand->reg_state == NETREG_REGISTERED) {
++				cand->wanted_features =
++					(cand->wanted_features &
++					 ~(NETIF_F_GRO | NETIF_F_LRO)) |
++					saved_feat;
++				netdev_update_features(cand);
++			}
++			dev_put(cand);
++			cand = NULL;
++		}
++	}
++
++	mutex_lock(&eth->datapath_lock);
++	ndev = rcu_dereference_protected(usb->usb_ndev,
++					 lockdep_is_held(&eth->datapath_lock));
++	if (ndev) {
++		zx279133_wifi_sync_usb_ifname(eth, ndev);
++		if (eth->hardware_prepared) {
++			bool prev_active = READ_ONCE(usb->smac0_active);
++
++			if (netif_running(ndev) && !netif_is_bridge_port(ndev)) {
++				ret = zx279133_usb_start_locked(eth);
++				if (ret)
++					dev_warn(eth->dev,
++						 "USB SMAC0 activation failed: %d\n",
++						 ret);
++			} else {
++				zx279133_usb_stop_locked(eth);
++			}
++			if (READ_ONCE(usb->smac0_active) != prev_active)
++				changed = true;
++			zx279133_program_spa_uc_macs(eth);
++		}
++	}
++	mutex_unlock(&eth->datapath_lock);
++
++	if (zx279133_usb_sync_vlans_rtnl(eth, ndev))
++		changed = true;
++	rtnl_unlock();
++
++	if (changed) {
++		if (eth->flow_offload)
++			(void)zx279133_nppt_topology_reset(eth->flow_offload);
++		zx279133_tun_schedule_refresh(eth);
++	}
++}
++
++static int zx279133_usb_netdev_event(struct notifier_block *nb,
++				     unsigned long event, void *ptr)
++{
++	struct zx279133_usb_state *usb = container_of(nb,
++					struct zx279133_usb_state, netdev_nb);
++	struct zx279133_eth *eth = container_of(usb, struct zx279133_eth, usb);
++	struct net_device *ndev = netdev_notifier_info_to_dev(ptr);
++
++	if (!ndev || !net_eq(dev_net(ndev), &init_net))
++		return NOTIFY_DONE;
++
++	switch (event) {
++	case NETDEV_REGISTER:
++	case NETDEV_UP:
++	case NETDEV_DOWN:
++	case NETDEV_GOING_DOWN:
++	case NETDEV_UNREGISTER:
++	case NETDEV_CHANGE:
++	case NETDEV_CHANGEUPPER:
++	case NETDEV_CHANGENAME:
++	case NETDEV_CHANGEADDR:
++		if (zx279133_usb_dev_owned(eth, ndev) ||
++		    zx279133_usb_is_candidate_dev(ndev))
++			queue_work(system_long_wq, &usb->work);
++		break;
++	default:
++		break;
++	}
++	return NOTIFY_DONE;
++}
++
++#ifdef CONFIG_DEBUG_FS
++static int zx279133_usb_debugfs_show(struct seq_file *seq, void *unused)
++{
++	struct zx279133_eth *eth = seq->private;
++	struct zx279133_usb_state *usb = &eth->usb;
++	struct zx279133_wifi_slot *slot = NULL;
++	struct net_device *ndev;
++	struct mii_bus *bus;
++	int bmcr = -ENODEV;
++
++	rtnl_lock();
++	mutex_lock(&eth->datapath_lock);
++	ndev = rcu_dereference_protected(usb->usb_ndev,
++					 lockdep_is_held(&eth->datapath_lock));
++	if (usb->vport >= ZX279133_WIFI_VPORT_BASE &&
++	    usb->vport <= ZX279133_WIFI_VPORT_MAX)
++		slot = &eth->wifi_slots[usb->vport - ZX279133_WIFI_VPORT_BASE];
++	bus = usb->phy_bus ? usb->phy_bus : zx279133_usb_phy_bus(eth);
++	if (bus) {
++		bmcr = mdiobus_read(bus, ZX279133_USB_LOOP_PHY_ADDR, MII_BMCR);
++		if (bus != usb->phy_bus)
++			put_device(&bus->dev);
++	}
++	seq_printf(seq,
++		   "ifname=%s driver=%s vport=%u d22_pc=%u..%u smac0_active=%u shaped=%u blocked=%u max_loop_mbps=940\n",
++		   ndev ? ndev->name : "none", zx279133_usb_driver(ndev),
++		   usb->vport, ZX279133_PPU_USB_D22_PC,
++		   ZX279133_PPU_USB_D22_PC + 31U, usb->smac0_active ? 1U : 0U,
++		   zx279133_qos_port_shaped(eth, 0) ? 1U : 0U,
++		   usb->blocked ? 1U : 0U);
++	seq_printf(seq, "rx_ppu_pkts=%lld rx_ppu_bytes=%lld rx_punt_pkts=%lld\n",
++		   slot ? (long long)atomic64_read(&slot->up_ppu_packets) : 0LL,
++		   slot ? (long long)atomic64_read(&slot->up_ppu_bytes) : 0LL,
++		   slot ? (long long)atomic64_read(&slot->up_punt_packets) : 0LL);
++	seq_printf(seq, "slow_tx_pkts=%lld slow_tx_bytes=%lld slow_tx_drops=%lld\n",
++		   (long long)atomic64_read(&usb->slow_tx_packets),
++		   (long long)atomic64_read(&usb->slow_tx_bytes),
++		   (long long)atomic64_read(&usb->slow_tx_drop));
++	seq_printf(seq, "d22_egress_pkts=%lld d22_egress_bytes=%lld d22_egress_drops=%lld\n",
++		   (long long)atomic64_read(&usb->dn_packets),
++		   (long long)atomic64_read(&usb->dn_bytes),
++		   (long long)atomic64_read(&usb->dn_drop));
++	seq_printf(seq, "phy10_saved_bmcr=0x%04x ", usb->phy_bmcr);
++	if (bmcr < 0)
++		seq_printf(seq, "phy10_bmcr=unavailable(%d)\n", bmcr);
++	else
++		seq_printf(seq, "phy10_bmcr=0x%04x\n", bmcr);
++	mutex_unlock(&eth->datapath_lock);
++	rtnl_unlock();
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(zx279133_usb_debugfs);
++#endif
++
++void zx279133_usb_exit(struct zx279133_eth *eth)
++{
++	if (!eth->usb.initialized)
++		return;
++	debugfs_remove(eth->usb.debugfs);
++	eth->usb.debugfs = NULL;
++	if (eth->usb.nb_registered) {
++		unregister_netdevice_notifier(&eth->usb.netdev_nb);
++		eth->usb.nb_registered = false;
++	}
++	cancel_work_sync(&eth->usb.work);
++	rtnl_lock();
++	zx279133_usb_unbind_rtnl(eth);
++	eth->usb.initialized = false;
++	rtnl_unlock();
++}
++
++static void zx279133_usb_cleanup(void *data)
++{
++	zx279133_usb_exit(data);
++}
++
++int zx279133_usb_init(struct zx279133_eth *eth)
++{
++	int ret;
++
++	/*
++	 * Zero-overhead bypass on DSA boards (SR1010), ZX279132 (G7615), or
++	 * any board where SMAC0 / HW Port 1 is wired to a physical GE port.
++	 */
++	if (!zx279133_usb_smac0_available(eth))
++		return 0;
++
++	INIT_WORK(&eth->usb.work, zx279133_usb_work);
++	eth->usb.netdev_nb.notifier_call = zx279133_usb_netdev_event;
++	eth->usb.initialized = true;
++	ret = devm_add_action_or_reset(eth->dev, zx279133_usb_cleanup, eth);
++	if (ret)
++		return ret;
++	ret = register_netdevice_notifier(&eth->usb.netdev_nb);
++	if (ret) {
++		devm_release_action(eth->dev, zx279133_usb_cleanup, eth);
++		zx279133_usb_exit(eth);
++		return ret;
++	}
++	eth->usb.nb_registered = true;
++#ifdef CONFIG_DEBUG_FS
++	eth->usb.debugfs = debugfs_create_file("zx279133-usb", 0400, NULL, eth,
++					       &zx279133_usb_debugfs_fops);
++#endif
++	queue_work(system_long_wq, &eth->usb.work);
++	return 0;
++}
+--- a/drivers/net/ethernet/zte/zx279133-wifi.h
++++ b/drivers/net/ethernet/zte/zx279133-wifi.h
+@@ -13,7 +13,10 @@
+ 
+ /* Hardware SPA & SDT 6 WiFi logical ports: 16..47 (32 vports) */
+ #define ZX279133_WIFI_VPORT_BASE	16U
++#define ZX279133_WIFI_DYN_VPORT_MAX	46U
++#define ZX279133_USB_WAN_VPORT		47U
+ #define ZX279133_WIFI_VPORT_MAX		47U
++#define ZX279133_WIFI_DYN_VPORT_COUNT	31U
+ #define ZX279133_WIFI_VPORT_COUNT	32U
+ #define ZX279133_WIFI_MAX_WCIDS		1024U
+ #define ZX279133_WIFI_MAX_STA_SLOTS	148U /* SDT 0x67: 1200/8 = 150 (148..149 MC/BC) */
+@@ -115,6 +118,7 @@
+ 	bool explicit_reg;
+ 	bool up;
+ 	bool is_wan;
++	bool is_usb;
+ 	bool hw_programmed;
+ 	bool isolate;
+ 	bool hairpin_cpu;
+@@ -135,6 +139,13 @@
+ };
+ 
+ int zx279133_wifi_init(struct zx279133_eth *eth);
++int zx279133_wifi_bind_usb_vport(struct zx279133_eth *eth,
++				 struct net_device *ndev, u8 *vport);
++void zx279133_wifi_unbind_usb_vport(struct zx279133_eth *eth,
++				    struct net_device *ndev);
++void zx279133_wifi_set_usb_slot_up(struct zx279133_eth *eth, bool up);
++void zx279133_wifi_sync_usb_ifname(struct zx279133_eth *eth,
++				   struct net_device *ndev);
+ void zx279133_wifi_hw_reprogram_locked(struct zx279133_eth *eth);
+ int zx279133_wifi_dev_vport(const struct zx279133_eth *eth,
+ 			    const struct net_device *dev,
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -21,6 +21,7 @@
+ #include "zx279133-stats.h"
+ #include "zx279133-lan.h"
+ #include "zx279133-wifi.h"
++#include "zx279133-usb.h"
+ #include "zx279133-qos.h"
+ #include "zx279133-seddr.h"
+ 
+@@ -1018,6 +1019,7 @@
+ 	u8 primary_xmac_index;
+ 	u8 primary_hw_port;
+ 	struct zx279133_phys_port phys_ports[ZX279133_MAX_PHYS_PORTS];
++	struct zx279133_usb_state usb;
+ 	struct net_device *pon_ndev;
+ 	struct zx279133_netdev_stats pon_stats;
+ 	struct zx279133_netdev_stats stats;
+@@ -1232,6 +1234,7 @@
+ 	bool se_hash_prepared;
+ 	bool se_age_done;
+ 	bool ppu_mcode_prepared;
++	bool ppu_usb_d22_loaded;
+ 	u32 ppu_firmware_crc32;
+ 	bool vid_key_active;
+ 	bool ppu_version_valid;
+@@ -1589,6 +1592,7 @@
+ void zx279133_flow_offload_flush(struct zx279133_eth *eth);
+ int zx279133_flow_offload_reset(struct zx279133_eth *eth);
+ bool zx279133_flow_offload_active(struct zx279133_eth *eth);
++bool zx279133_flow_offload_rx_active(const struct zx279133_eth *eth);
+ int zx279133_flow_offload_setup_tc(struct zx279133_eth *eth,
+ 				   struct net_device *ndev,
+ 				   enum tc_setup_type type, void *type_data);
+--- a/drivers/net/ethernet/zte/zx279133-qos.h
++++ b/drivers/net/ethernet/zte/zx279133-qos.h
+@@ -52,6 +52,7 @@
+ struct zte_npu_qos_op_req;
+ 
+ bool zx279133_qos_enabled(void);
++bool zx279133_qos_port_shaped(const struct zx279133_eth *eth, u8 slot);
+ int zx279133_qos_set_enabled(bool val);
+ bool zx279133_qos_split_enabled(void);
+ int zx279133_qos_set_split_enabled(struct zx279133_eth *eth, bool val);
+--- a/drivers/net/ethernet/zte/zx279133-qos.c
++++ b/drivers/net/ethernet/zte/zx279133-qos.c
+@@ -155,6 +155,12 @@
+ }
+ EXPORT_SYMBOL_GPL(zx279133_qos_enabled);
+ 
++bool zx279133_qos_port_shaped(const struct zx279133_eth *eth, u8 slot)
++{
++	return eth && slot < ZX279133_QOS_PORTS && zx279133_qos_enabled() &&
++	       READ_ONCE(eth->qos.policy[slot][ZTE_NPPT_SHAPER_PORT].status.applied);
++}
++
+ static const u8 zx279133_qos_ports[ZX279133_QOS_PORTS] = {
+ 	0, 1, 2, 3, 4, 5, ZX279133_QOS_PORT_PON
+ };
+@@ -168,6 +174,9 @@
+ 
+ 	if (!dev)
+ 		return -EOPNOTSUPP;
++	if (zx279133_usb_dev_owned(eth, dev) &&
++	    zx279133_usb_smac0_available(eth))
++		return 0;
+ 	if (eth->has_pon_port && dev == eth->pon_ndev)
+ 		return ZX279133_QOS_PORT_PON;
+ 	if (dev == eth->ndev) {
+@@ -202,6 +211,8 @@
+ 		if (ndev && eth->phys_ports[i].mac_index == slot)
+ 			return ndev;
+ 	}
++	if (slot == 0U && zx279133_usb_smac0_available(eth))
++		return rcu_access_pointer(eth->usb.usb_ndev);
+ 	return NULL;
+ }
+ 
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1032,6 +1032,12 @@
+ 		 * by unused slave random MACs on 5-port + multi-VLAN setups.
+ 		 * Tier 3: Remaining spare slots for enslaved port MACs.
+ 		 */
++		if (READ_ONCE(eth->usb.smac0_active)) {
++			struct net_device *usb = rcu_access_pointer(eth->usb.usb_ndev);
++
++			zx279133_spa_add_dev_macs(usb, addrs, &n, max_slots,
++						  ndev->dev_addr);
++		}
+ 		if (pon && (wan_mask & BIT(zx279133_pon_hw_port(eth))))
+ 			zx279133_spa_add_dev_macs(pon, addrs, &n, max_slots,
+ 						  ndev->dev_addr);
+@@ -3291,6 +3297,109 @@
+ 	return ret;
+ }
+ 
++int zx279133_np_usb_smac0_setup_locked(struct zx279133_eth *eth, bool enable)
++{
++	static const u8 spa_addrs[ZX279133_USB_SPA1_SAVED_WORDS] = {
++		0, 1, 10, 13, 17, 18, 19,
++	};
++	struct zx279133_usb_state *usb = &eth->usb;
++	u32 table[ZX279133_PRO_BLOCKS_PER_PORT][ZX279133_SMMU0_WORDS];
++	u32 mf[ZX279133_SMMU0_WORDS];
++	u32 mf_addr = (1U + zx279133_eram_pre_qmg_block(
++		eth, ZX279133_MF_ERAM_BASE_BLOCK)) << 7;
++	u32 pro_block = zx279133_eram_post_qmg_block(
++		eth, ZX279133_PRO_ERAM_BASE_BLOCK) + ZX279133_PRO_BLOCKS_PER_PORT;
++	u32 start = 0x00c00000U | (ZX279133_PPU_USB_D22_PC << 1) | BIT(0);
++	unsigned int idx, word, block;
++	int ret;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	if (!zx279133_usb_smac0_available(eth))
++		return -EBUSY;
++	if (!enable) {
++		if (!usb->np_saved)
++			return 0;
++		ret = zx279133_spa_indirect_write(eth, 1, 0, 0);
++		if (ret)
++			return ret;
++		ret = zx279133_proto_table_write(eth, 1, usb->proto_saved);
++		if (ret)
++			return ret;
++		ret = zx279133_mf_eram_entry_write(eth, 1, usb->mf_saved);
++		if (ret)
++			return ret;
++		for (idx = 1; idx < ARRAY_SIZE(spa_addrs); idx++) {
++			ret = zx279133_spa_indirect_write(eth, 1, spa_addrs[idx],
++							  usb->spa_saved[idx]);
++			if (ret)
++				return ret;
++		}
++		ret = zx279133_spa_indirect_write(eth, 1, 0, usb->spa_saved[0]);
++		if (!ret)
++			usb->np_saved = false;
++		return ret;
++	}
++	if (!eth->ppu_usb_d22_loaded)
++		return -EOPNOTSUPP;
++	if (usb->np_saved)
++		return -EBUSY;
++	for (idx = 0; idx < ARRAY_SIZE(spa_addrs); idx++) {
++		ret = zx279133_spa_indirect_read(eth, 1, spa_addrs[idx],
++						 &usb->spa_saved[idx]);
++		if (ret)
++			return ret;
++	}
++	ret = zx279133_smmu0_read(eth, mf_addr, usb->mf_saved,
++				  ARRAY_SIZE(usb->mf_saved),
++				  ZX279133_SMMU0_CMD_READ);
++	if (ret)
++		return ret;
++	for (block = 0; block < ARRAY_SIZE(usb->proto_saved); block++) {
++		ret = zx279133_smmu0_read(eth, (pro_block + block) << 7,
++					  usb->proto_saved[block],
++					  ZX279133_SMMU0_WORDS,
++					  ZX279133_SMMU0_CMD_READ);
++		if (ret)
++			return ret;
++	}
++	usb->np_saved = true;
++	ret = zx279133_spa_indirect_write(eth, 1, 0, 0);
++	if (ret)
++		return ret;
++	for (block = 0; block < ARRAY_SIZE(table); block++)
++		for (word = 0; word < ZX279133_SMMU0_WORDS; word++)
++			table[block][word] = 0x30303030U;
++	ret = zx279133_proto_table_write(eth, 1, table);
++	if (ret)
++		return ret;
++	ret = zx279133_spa_indirect_write(eth, 1, 1, 0x0000088eU);
++	if (ret)
++		return ret;
++	ret = zx279133_spa_indirect_write(eth, 1, 10, 0x01f4000cU);
++	if (ret)
++		return ret;
++	ret = zx279133_spa_indirect_write(eth, 1, 13, 0x00008008U);
++	if (ret)
++		return ret;
++	ret = zx279133_spa_indirect_write(eth, 1, 17, 0x0e014400U);
++	if (ret)
++		return ret;
++	ret = zx279133_spa_indirect_write(eth, 1, 18, 0x000001f1U);
++	if (ret)
++		return ret;
++	ret = zx279133_spa_indirect_write(eth, 1, 19, 0x148c0000U);
++	if (ret)
++		return ret;
++	mf[0] = start;
++	mf[1] = 0x0e014400U;
++	mf[2] = 0x000001f1U;
++	mf[3] = 0x148c0000U;
++	ret = zx279133_mf_eram_entry_write(eth, 1, mf);
++	if (ret)
++		return ret;
++	return zx279133_spa_indirect_write(eth, 1, 0, start);
++}
++
+ int zx279133_sg351_ports_bringup(struct zx279133_eth *eth)
+ {
+ 	u8 active_wan;
+@@ -5540,6 +5649,36 @@
+ 	return zx279133_spa_indirect_write(eth, vport, 19, attr19 | BIT(18));
+ }
+ 
++int zx279133_np_usb_port_teardown(struct zx279133_eth *eth, u8 vport)
++{
++	u32 mf_entry[ZX279133_SMMU0_WORDS] = {
++		0, 0x0e014400U, 0x000001f1U, 0x148c0000U,
++	};
++	u32 sdt6_entry[ZX279133_SMMU0_WORDS] = {
++		vport < 32U ? (0x10000U << (vport - 16U)) : 0U,
++		vport >= 32U ? (1U << (vport - 32U)) : 0U,
++		0U, ZX279133_PORT_TYPE_LAN,
++	};
++	u32 pt_blk;
++	int ret;
++
++	if (!eth || vport != ZX279133_USB_WAN_VPORT)
++		return -EINVAL;
++	ret = zx279133_spa_indirect_write(eth, vport, 19, 0x148c0000U);
++	if (ret)
++		return ret;
++	ret = zx279133_mf_eram_entry_write(eth, vport, mf_entry);
++	if (ret)
++		return ret;
++	pt_blk = zx279133_eram_post_qmg_block(
++		eth, ZX279133_PORT_TYPE_ERAM_BASE_BLOCK) + vport;
++	ret = zx279133_smmu0_write(eth, pt_blk << 7, sdt6_entry, 4,
++				   ZX279133_SMMU0_CMD_WRITE);
++	if (ret)
++		return ret;
++	return zx279133_proto_table_write(eth, vport, zx279133_lan_proto_table);
++}
++
+ int zx279133_np_qca_woe_mode_sync_locked(struct zx279133_eth *eth, bool active)
+ {
+ 	u32 gate;
+@@ -7867,6 +8006,67 @@
+ 	return 0;
+ }
+ 
++static int zx279133_ppu_usb_d22_prepare(struct zx279133_eth *eth,
++					const struct firmware *fw)
++{
++	static const u64 program[32] = {
++		/* 7876..7887: SMAC0 shaped egress -> IDM RX Q11 (meta3 = 0x55538000) */
++		0x0701400018280523ULL, 0x0707800018100523ULL,
++		0x010401000000052fULL, 0x010420aaa600052fULL,
++		0x010144001e000525ULL, 0x01078e033c000528ULL,
++		0x0000000000000000ULL, 0x040000280000029bULL,
++		0x040000f00000011bULL, 0x040000800000061bULL,
++		0x0018000000000000ULL, 0x0000000000000000ULL,
++		/* 7888..7891: PC 1936 dispatch (meta4[31:28]==6 -> 7892, else D-15b 7196) */
++		0x0290f64f000280c3ULL, 0x01080f690e0e0520ULL,
++		0x0000000000000000ULL, 0x0000000000000000ULL,
++		/* 7892..7907: USB WAN downstream ingress -> PC 561 (in_port=47, WAN attr) */
++		0x0700c00018580523ULL, 0x0701000018500523ULL,
++		0x010140000000052fULL, 0x010160291c00052fULL,
++		0x0500f44c00000525ULL, 0x0101300002000520ULL,
++		0x010400000000852fULL, 0x040000180000059bULL,
++		0x040000200000051bULL, 0x0400002800000b9bULL,
++		0x0408000018d8061fULL, 0x040000800000061bULL,
++		0x01080f7081188520ULL, 0x0000000000000000ULL,
++		0x0000000000000000ULL, 0x0000000000000000ULL,
++	};
++	u64 block[4];
++	unsigned int slot;
++	int ret;
++
++	if (!zx279133_usb_smac0_available(eth) || !eth->ppu_wifi_d15_loaded)
++		return 0;
++	if (fw->size != 103456)
++		return -EINVAL;
++	if (get_unaligned_be64(fw->data + 16 + 1936 * 8) !=
++	    ZX279133_PPU_PC1936_ORIG)
++		return -EINVAL;
++	for (slot = 0; slot < ARRAY_SIZE(program); slot++) {
++		if (get_unaligned_be64(fw->data + 16 +
++			(ZX279133_PPU_USB_D22_PC + slot) * 8) !=
++		    ZX279133_PPU_IDLE_INSN)
++			return -EINVAL;
++	}
++	for (slot = 0; slot < ARRAY_SIZE(program); slot += 4) {
++		ret = zx279133_ppu_hash_write(eth,
++					      ZX279133_PPU_USB_D22_PC + slot,
++					      &program[slot]);
++		if (ret)
++			return ret;
++	}
++	ret = zx279133_ppu_instruction_read(eth, 1936, block);
++	if (ret)
++		return ret;
++	if (block[0] != ZX279133_PPU_PC1936_HOOK)
++		return -ESTALE;
++	block[0] = 0x010803c88f680520ULL;
++	ret = zx279133_ppu_hash_write(eth, 1936, block);
++	if (ret)
++		return ret;
++	eth->ppu_usb_d22_loaded = true;
++	return 0;
++}
++
+ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+ {
+ 	const struct firmware *fw;
+@@ -7881,6 +8081,7 @@
+ 	int ret;
+ 
+ 	WRITE_ONCE(eth->ppu_firmware_crc32, 0);
++	eth->ppu_usb_d22_loaded = false;
+ 	WRITE_ONCE(eth->vid_key_active, false);
+ 	WRITE_ONCE(eth->ipv6_vid_key_active, false);
+ 	eth->ppu_version_valid = false;
+@@ -8031,6 +8232,9 @@
+ 		ret = zx279133_ppu_wifi_d15_prepare(eth, fw);
+ 		if (ret)
+ 			goto out_gate;
++		ret = zx279133_ppu_usb_d22_prepare(eth, fw);
++		if (ret)
++			goto out_gate;
+ 		if (eth->zx201_tagging) {
+ 			ret = zx279133_ppu_companion_prepare(eth, fw);
+ 			if (ret)
+@@ -8154,6 +8358,7 @@
+ {
+ 	if (READ_ONCE(eth->ppu_sqm_ext_active))
+ 		(void)zx279133_ppu_sqm_hooks_set(eth, false);
++	eth->ppu_usb_d22_loaded = false;
+ 	eth->ppu_mcode_prepared = false;
+ 	eth->ppu_sqm_ext_loaded = false;
+ 	eth->ppu_wifi_d15_loaded = false;
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -1178,6 +1178,7 @@
+ 		bool lan_source;
+ 		bool valid_dma;
+ 		bool xdp_ran = false;
++		bool usb_frame;
+ 
+ 		desc = eth->rx_descs + queue * ZX279133_IDM_RX_RING_SIZE +
+ 			desc_index;
+@@ -1189,6 +1190,9 @@
+ 		eth->rx_cons[queue] = (eth->rx_cons[queue] + 1) &
+ 					      (ZX279133_IDM_RX_RING_SIZE - 1);
+ 		dma_rmb();
++		usb_frame = (le32_to_cpu(READ_ONCE(desc->metadata[3])) &
++			     ZX279133_PPU_META3_USB_MASK) ==
++			    ZX279133_PPU_META3_USB_MAGIC;
+ 		valid_dma = eth->xsk_pool ||
+ 			    (dma >= ZX279133_IDM_RX_PAYLOAD_OFFSET &&
+ 			     IS_ALIGNED(dma - ZX279133_IDM_RX_PAYLOAD_OFFSET,
+@@ -1346,7 +1350,7 @@
+ 			xsk_buff_set_size(xdp, len);
+ 			xsk_buff_dma_sync_for_cpu(xdp);
+ 			data = xdp->data;
+-			if (!lan_source &&
++			if (!lan_source && !usb_frame &&
+ 			    ((word1 >> 16) & 0x3fU) < ZX279133_WIFI_VPORT_BASE)
+ 				xdp_prog = rcu_dereference_bh(eth->xdp_prog);
+ 			if (xdp_prog) {
+@@ -1433,7 +1437,7 @@
+ 		zx279133_idm_rx_prefetch_payload(page);
+ 		data = page_address(page) + ZX279133_IDM_RX_PAYLOAD_OFFSET;
+ 
+-		if (!lan_source &&
++		if (!lan_source && !usb_frame &&
+ 		    ((word1 >> 16) & 0x3fU) < ZX279133_WIFI_VPORT_BASE) {
+ 			struct bpf_prog *xdp_prog =
+ 				rcu_dereference_bh(eth->xdp_prog);
+@@ -1524,11 +1528,11 @@
+ 				    (eth->woe_ext_desc_32b &&
+ 				     ((src_wifi >= 49U && src_wifi <= 54U) ||
+ 				      (src_wifi >= ZX279133_WIFI_VPORT_BASE &&
+-				       src_wifi <= ZX279133_WIFI_VPORT_MAX))))
++				       src_wifi <= ZX279133_WIFI_DYN_VPORT_MAX))))
+ 					skip_tun_wifi = true;
+ 			}
+ 
+-			if (!xdp_ran && tun_ctx && !skip_tun_wifi &&
++			if (!xdp_ran && tun_ctx && !skip_tun_wifi && !usb_frame &&
+ 			    zx279133_idm_rx_try_tun(eth, tun_ctx, secondary,
+ 						    queue, page, data, len,
+ 						    word1, desc, stats))
+@@ -1575,6 +1579,16 @@
+ 				READ_ONCE(eth->wifi_woe_ppu_armed) ||
+ 				rcu_access_pointer(eth->woe_rx_client) != NULL);
+ 
++			if (unlikely(usb_frame)) {
++				if (READ_ONCE(eth->usb.smac0_active)) {
++					zx279133_usb_idm_egress_xmit(eth, skb);
++				} else {
++					atomic64_inc(&eth->usb.dn_drop);
++					dev_kfree_skb_any(skb);
++				}
++				goto release_desc;
++			}
++
+ 			if (static_branch_unlikely(&zte_wifi_offload_needed_key) ||
+ 			    woe_active) {
+ 				u32 meta0_wifi = le32_to_cpu(READ_ONCE(desc->metadata[0]));
+@@ -1691,8 +1705,21 @@
+ 				goto release_desc;
+ 			}
+ 
+-			if (source_port >= ZX279133_WIFI_VPORT_BASE &&
+-			    source_port <= ZX279133_WIFI_VPORT_MAX) {
++			if (source_port == ZX279133_USB_WAN_VPORT) {
++				struct zx279133_wifi_slot *uslot =
++					&eth->wifi_slots[ZX279133_USB_WAN_VPORT -
++							 ZX279133_WIFI_VPORT_BASE];
++
++				rx_ndev = rcu_dereference_bh(eth->usb.usb_ndev);
++				if (!rx_ndev || !netif_running(rx_ndev) ||
++				    !READ_ONCE(eth->usb.smac0_active)) {
++					dev_kfree_skb_any(skb);
++					goto release_desc;
++				}
++				skb->zte_wifi_punted = 1;
++				atomic64_inc(&uslot->up_punt_packets);
++			} else if (source_port >= ZX279133_WIFI_VPORT_BASE &&
++				   source_port <= ZX279133_WIFI_DYN_VPORT_MAX) {
+ 				if (eth->woe_ext_desc_32b) {
+ 					if (!zx279133_qca_woe_rx_copy(eth, napi,
+ 								      desc, skb))
+@@ -1825,7 +1852,8 @@
+ 							       skb);
+ 			skb->protocol = eth_type_trans(skb, rx_ndev);
+ 			napi_gro_receive(napi, skb);
+-			dev_sw_netstats_rx_add(rx_ndev, len);
++			if (source_port < ZX279133_WIFI_VPORT_BASE && rx_ndev->tstats)
++				dev_sw_netstats_rx_add(rx_ndev, len);
+ 		}
+ 		goto release_desc;
+ 
+@@ -3022,6 +3050,96 @@
+ }
+ EXPORT_SYMBOL_GPL(zx279133_idm_omci_xmit_ppu);
+ 
++int zx279133_idm_usb_smac0_xmit(struct zx279133_eth *eth,
++				struct sk_buff *skb, u8 hw_q)
++{
++	unsigned int queue = raw_smp_processor_id() % ZX279133_CPU_TX_QUEUES;
++	struct zx279133_tx_ring *tx;
++	struct zx279133_idm_desc *desc;
++	struct zx279133_tx_slot *slot;
++	bool arm_reclaim;
++	dma_addr_t dma;
++	u16 producer;
++	int ret;
++
++	if (!eth || !skb || skb->len < ETH_HLEN || skb_is_gso(skb))
++		return -EINVAL;
++	if (skb->len > ZX279133_IDM_RX_FRAME_LIMIT)
++		return -EMSGSIZE;
++	if (!READ_ONCE(eth->usb.smac0_active))
++		return -ENETDOWN;
++	ret = skb_linearize(skb);
++	if (ret)
++		return ret;
++	if (skb->ip_summed == CHECKSUM_PARTIAL) {
++		if (skb_cloned(skb)) {
++			ret = pskb_expand_head(skb, 0, 0, GFP_ATOMIC);
++			if (ret)
++				return ret;
++		}
++		ret = skb_checksum_help(skb);
++		if (ret)
++			return ret;
++	}
++	if (skb->len < ETH_ZLEN) {
++		unsigned int pad = ETH_ZLEN - skb->len;
++
++		if (skb_cloned(skb) || skb_tailroom(skb) < pad) {
++			ret = pskb_expand_head(skb, 0, pad, GFP_ATOMIC);
++			if (ret)
++				return ret;
++		}
++		memset(__skb_put(skb, pad), 0, pad);
++	}
++	dma = dma_map_single(eth->dev, skb->data, skb->len, DMA_TO_DEVICE);
++	if (dma_mapping_error(eth->dev, dma))
++		return -ENOMEM;
++
++	tx = &eth->tx[queue];
++	spin_lock_bh(&eth->tx_lock);
++	ret = -ENETDOWN;
++	if (!eth->tx_prepared || READ_ONCE(eth->tx_stopping) ||
++	    !READ_ONCE(eth->usb.smac0_active))
++		goto unmap;
++	if (tx->pending >= ZX279133_IDM_TX_DEPTH - 1)
++		zx279133_idm_tx_reclaim_queue_locked(eth, queue);
++	ret = -EBUSY;
++	if (tx->pending >= ZX279133_IDM_TX_DEPTH - 1) {
++		zx279133_idm_tx_flush_queue_locked(eth, queue);
++		goto unmap;
++	}
++	producer = tx->producer;
++	desc = eth->tx_descs + (ZX279133_IDM_CPU_TX_FIRST + queue) *
++	       ZX279133_IDM_TX_DEPTH + producer;
++	slot = &tx->slots[producer];
++	memset(desc, 0, sizeof(*desc));
++	desc->address = cpu_to_le32(lower_32_bits(dma));
++	desc->length_flags = cpu_to_le32((skb->len << 1) |
++					 ((zx279133_tx_selector & 0xffU) << 24));
++	desc->metadata[0] = cpu_to_le32(ZX279133_IDM_TX_CONTROL | (1U << 16));
++	desc->metadata[4] = cpu_to_le32(0x08000000U | ((u32)(hw_q & 7U) << 16));
++	slot->skb = skb;
++	slot->ndev = NULL;
++	slot->dma = dma;
++	slot->len = skb->len;
++	slot->dma_mapped = true;
++	arm_reclaim = !tx->pending;
++	tx->producer = (producer + 1) & (ZX279133_IDM_TX_DEPTH - 1);
++	tx->pending++;
++	tx->notify_pending++;
++	zx279133_idm_tx_flush_queue_locked(eth, queue);
++	spin_unlock_bh(&eth->tx_lock);
++	if (arm_reclaim)
++		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
++				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
++	return 0;
++
++unmap:
++	spin_unlock_bh(&eth->tx_lock);
++	dma_unmap_single(eth->dev, dma, skb->len, DMA_TO_DEVICE);
++	return ret;
++}
++
+ int zx279133_idm_wifi_xmit_ppu(struct zx279133_eth *eth, struct sk_buff *skb,
+ 			       u8 vport)
+ {
+@@ -3068,7 +3186,12 @@
+ 	desc->metadata[0] = cpu_to_le32(ZX279133_IDM_TX_CONTROL);
+ 	desc->metadata[1] = cpu_to_le32(ZX279133_IDM_TX_META1_WIFI_UP |
+ 					((u32)(vport & 0x3fU) << 16));
+-	desc->metadata[4] = cpu_to_le32(0x08000000U);
++	if (vport == ZX279133_USB_WAN_VPORT &&
++	    READ_ONCE(eth->usb.smac0_active))
++		desc->metadata[4] = cpu_to_le32(ZX279133_IDM_TX_META4_USB_DN |
++						((u32)vport << 16));
++	else
++		desc->metadata[4] = cpu_to_le32(0x08000000U);
+ 
+ 	slot->skb = skb;
+ 	slot->ndev = NULL;
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -127,8 +127,9 @@
+ {
+ 	unsigned int i;
+ 
+-	for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
++	for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
+ 		if (READ_ONCE(eth->wifi_slots[i].used) &&
++		    !READ_ONCE(eth->wifi_slots[i].is_usb) &&
+ 		    READ_ONCE(eth->wifi_slots[i].up) &&
+ 		    READ_ONCE(eth->wifi_slots[i].mc2uc))
+ 			return true;
+@@ -322,7 +323,7 @@
+ 
+ 	rcu_read_lock();
+ 	s = zx279133_wifi_find_slot_by_dev_rcu(eth, cur);
+-	if (!s) {
++	if (!s || READ_ONCE(s->is_usb)) {
+ 		rcu_read_unlock();
+ 		return -ENODEV;
+ 	}
+@@ -400,10 +401,11 @@
+ 	unsigned int idx;
+ 
+ 	if (!eth || vport < ZX279133_WIFI_VPORT_BASE ||
+-	    vport > ZX279133_WIFI_VPORT_MAX)
++	    vport > ZX279133_WIFI_DYN_VPORT_MAX)
+ 		return NULL;
+ 	idx = vport - ZX279133_WIFI_VPORT_BASE;
+ 	if (!READ_ONCE(eth->wifi_slots[idx].used) ||
++	    READ_ONCE(eth->wifi_slots[idx].is_usb) ||
+ 	    !READ_ONCE(eth->wifi_slots[idx].up))
+ 		return NULL;
+ 	return rcu_dereference_bh(eth->wifi_slots[idx].ndev);
+@@ -484,27 +486,42 @@
+ 		     READ_ONCE(eth->tx_stopping)))
+ 		return false;
+ 
+-	/* Under active HW WOE (D-16/D-18), punted SKBs stay on Linux stack */
+-	if (READ_ONCE(eth->wifi_woe_hw_active))
+-		return false;
+-
+-	if (!zx279133_flow_offload_active(eth))
++	if (!zx279133_flow_offload_rx_active(eth))
+ 		return false;
+ 
+ 	slot = zx279133_wifi_find_slot_by_dev_rcu(eth, skb->dev);
+ 	if (likely(!slot) || unlikely(!READ_ONCE(slot->up)))
+ 		return false;
+ 
++	/* Under active HW WOE (D-16/D-18), non-MTK backend, or D-15 opt-out, Wi-Fi SKBs stay on Linux stack */
++	if (!READ_ONCE(slot->is_usb) &&
++	    (READ_ONCE(eth->woe_ops) != &zx279133_mtk_woe_ops ||
++	     READ_ONCE(eth->wifi_woe_hw_active) ||
++	     !READ_ONCE(wifi_d15_en)))
++		return false;
++
+ 	if (unlikely(skb->pkt_type != PACKET_HOST &&
+ 		     skb->pkt_type != PACKET_OTHERHOST))
+ 		return false;
+-	if (unlikely(skb_is_nonlinear(skb) || skb_cloned(skb) ||
+-		     skb_vlan_tag_present(skb) || !skb_mac_header_was_set(skb)))
++	if (unlikely(skb_vlan_tag_present(skb) || !skb_mac_header_was_set(skb)))
+ 		return false;
+ 	if (unlikely(skb->data - skb_mac_header(skb) != ETH_HLEN ||
+ 		     skb->len < 28U ||
+ 		     skb->len + ETH_HLEN > ZX279133_IDM_RX_FRAME_LIMIT))
+ 		return false;
++	if (unlikely(skb_is_gso(skb) ||
++		     skb->ip_summed == CHECKSUM_PARTIAL ||
++		     !skb_frags_readable(skb)))
++		return false;
++	if (READ_ONCE(slot->is_usb)) {
++		if (!netif_running(skb->dev) ||
++		    netif_is_bridge_port(skb->dev) ||
++		    !READ_ONCE(eth->usb.smac0_active))
++			return false;
++	}
++	if (unlikely(skb_is_nonlinear(skb) && skb_headlen(skb) < 64U &&
++		     skb_linearize(skb)))
++		return false;
+ 
+ 	eh = eth_hdr(skb);
+ 	if (unlikely(is_multicast_ether_addr(eh->h_dest) ||
+@@ -614,10 +631,30 @@
+ 	}
+ 
+ 	pkt_bytes = skb->len + ETH_HLEN;
+-	__skb_push(skb, ETH_HLEN);
+-	if (unlikely(zx279133_idm_wifi_xmit_ppu(eth, skb, slot->vport))) {
+-		__skb_pull(skb, ETH_HLEN);
+-		return false;
++	{
++		unsigned int orig_len = skb->len;
++		unsigned int pad = pkt_bytes < ETH_ZLEN ?
++				   ETH_ZLEN - pkt_bytes : 0U;
++
++		if (unlikely(skb_is_nonlinear(skb) && skb_linearize(skb)))
++			return false;
++		if (unlikely(skb_cloned(skb) ||
++			     (pad && skb_tailroom(skb) < pad))) {
++			if (pskb_expand_head(skb, 0, pad, GFP_ATOMIC))
++				return false;
++		}
++		if (pad) {
++			memset(__skb_put(skb, pad), 0, pad);
++			pkt_bytes = ETH_ZLEN;
++		}
++		__skb_push(skb, ETH_HLEN);
++		if (unlikely(zx279133_idm_wifi_xmit_ppu(eth, skb,
++							slot->vport))) {
++			__skb_pull(skb, ETH_HLEN);
++			if (skb->len != orig_len)
++				__skb_trim(skb, orig_len);
++			return false;
++		}
+ 	}
+ 
+ 	atomic64_inc(&slot->up_ppu_packets);
+@@ -769,8 +806,9 @@
+ 	    !zte_woe_available()) {
+ 		bool any_slot = false;
+ 
+-		for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
+-			if (READ_ONCE(eth->wifi_slots[i].used)) {
++		for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
++			if (READ_ONCE(eth->wifi_slots[i].used) &&
++			    !READ_ONCE(eth->wifi_slots[i].is_usb)) {
+ 				any_slot = true;
+ 				break;
+ 			}
+@@ -799,10 +837,10 @@
+ 				eth, base + t, b, 0, false, woe_hw);
+ 	}
+ 
+-	for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
++	for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
+ 		struct zx279133_wifi_slot *s = &eth->wifi_slots[i];
+ 
+-		if (!READ_ONCE(s->used))
++		if (!READ_ONCE(s->used) || READ_ONCE(s->is_usb))
+ 			continue;
+ 		if (!zx279133_np_wifi_port_setup(eth, s->vport,
+ 						 READ_ONCE(s->is_wan))) {
+@@ -1085,7 +1123,7 @@
+ 		      !zte_woe_any_enabled() &&
+ 		      READ_ONCE(eth->woe_ops) == &zx279133_mtk_woe_ops;
+ 
+-	for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
++	for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
+ 		struct zx279133_wifi_slot *sl = &eth->wifi_slots[i];
+ 		struct net_device *ndev = NULL;
+ 		netdev_features_t saved = 0;
+@@ -1093,7 +1131,7 @@
+ 		bool do_restore = false;
+ 
+ 		mutex_lock(&zx279133_wifi_reg_lock);
+-		if (sl->used) {
++		if (sl->used && !sl->is_usb) {
+ 			ndev = rcu_dereference_protected(
+ 				sl->ndev,
+ 				lockdep_is_held(&zx279133_wifi_reg_lock));
+@@ -1195,16 +1233,20 @@
+ 		}
+ 	}
+ 
++	if (slot && slot->is_usb) {
++		mutex_unlock(&zx279133_wifi_reg_lock);
++		return -EBUSY;
++	}
+ 	if (!slot) {
+ 		want_parity = band_idx & 1U;
+-		for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
++		for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
+ 			if (!eth->wifi_slots[i].used && (i & 1U) == want_parity) {
+ 				slot = &eth->wifi_slots[i];
+ 				break;
+ 			}
+ 		}
+ 		if (!slot) {
+-			for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
++			for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
+ 				if (!eth->wifi_slots[i].used) {
+ 					slot = &eth->wifi_slots[i];
+ 					break;
+@@ -1248,7 +1290,7 @@
+ 				struct zx279133_wifi_slot *ns = NULL;
+ 
+ 				want_parity = band_idx & 1U;
+-				for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
++				for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
+ 					if (!eth->wifi_slots[i].used &&
+ 					    (i & 1U) == want_parity) {
+ 						ns = &eth->wifi_slots[i];
+@@ -1322,7 +1364,7 @@
+ 			break;
+ 		}
+ 	}
+-	if (!slot) {
++	if (!slot || slot->is_usb) {
+ 		mutex_unlock(&zx279133_wifi_reg_lock);
+ 		return;
+ 	}
+@@ -1356,11 +1398,97 @@
+ 	queue_work(system_percpu_wq, &eth->wifi_sync_work);
+ }
+ 
++int zx279133_wifi_bind_usb_vport(struct zx279133_eth *eth,
++				 struct net_device *ndev, u8 *vport)
++{
++	struct zx279133_wifi_slot *slot;
++	unsigned int idx = ZX279133_USB_WAN_VPORT - ZX279133_WIFI_VPORT_BASE;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	mutex_lock(&zx279133_wifi_reg_lock);
++	slot = &eth->wifi_slots[idx];
++	if (slot->used) {
++		mutex_unlock(&zx279133_wifi_reg_lock);
++		return -ENOSPC;
++	}
++	memset(slot, 0, sizeof(*slot));
++	slot->vport = ZX279133_USB_WAN_VPORT;
++	slot->ifindex = ndev->ifindex;
++	slot->is_wan = true;
++	slot->is_usb = true;
++	slot->up = false;
++	strscpy(slot->ifname, ndev->name, sizeof(slot->ifname));
++	rcu_assign_pointer(slot->ndev, ndev);
++	WRITE_ONCE(slot->used, true);
++	*vport = ZX279133_USB_WAN_VPORT;
++	mutex_unlock(&zx279133_wifi_reg_lock);
++	return 0;
++}
++
++void zx279133_wifi_set_usb_slot_up(struct zx279133_eth *eth, bool up)
++{
++	struct zx279133_wifi_slot *slot =
++		&eth->wifi_slots[ZX279133_USB_WAN_VPORT - ZX279133_WIFI_VPORT_BASE];
++
++	lockdep_assert_held(&eth->datapath_lock);
++	mutex_lock(&zx279133_wifi_reg_lock);
++	if (slot->used && slot->is_usb && slot->up != up) {
++		WRITE_ONCE(slot->up, up);
++		WRITE_ONCE(slot->hw_programmed, up);
++		if (up) {
++			if (atomic_inc_return(&zx279133_wifi_static_key_refs) == 1)
++				static_branch_enable(&zte_wifi_offload_needed_key);
++		} else {
++			if (atomic_dec_and_test(&zx279133_wifi_static_key_refs))
++				static_branch_disable(&zte_wifi_offload_needed_key);
++		}
++	}
++	mutex_unlock(&zx279133_wifi_reg_lock);
++}
++
++void zx279133_wifi_sync_usb_ifname(struct zx279133_eth *eth,
++				   struct net_device *ndev)
++{
++	struct zx279133_wifi_slot *slot =
++		&eth->wifi_slots[ZX279133_USB_WAN_VPORT - ZX279133_WIFI_VPORT_BASE];
++
++	lockdep_assert_held(&eth->datapath_lock);
++	mutex_lock(&zx279133_wifi_reg_lock);
++	if (slot->used && slot->is_usb &&
++	    rcu_access_pointer(slot->ndev) == ndev)
++		strscpy(slot->ifname, ndev->name, sizeof(slot->ifname));
++	mutex_unlock(&zx279133_wifi_reg_lock);
++}
++
++void zx279133_wifi_unbind_usb_vport(struct zx279133_eth *eth,
++				    struct net_device *ndev)
++{
++	struct zx279133_wifi_slot *slot =
++		&eth->wifi_slots[ZX279133_USB_WAN_VPORT - ZX279133_WIFI_VPORT_BASE];
++
++	lockdep_assert_held(&eth->datapath_lock);
++	mutex_lock(&zx279133_wifi_reg_lock);
++	if (slot->used && slot->is_usb &&
++	    rcu_access_pointer(slot->ndev) == ndev) {
++		if (slot->up) {
++			WRITE_ONCE(slot->up, false);
++			if (atomic_dec_and_test(&zx279133_wifi_static_key_refs))
++				static_branch_disable(&zte_wifi_offload_needed_key);
++		}
++		WRITE_ONCE(slot->hw_programmed, false);
++		RCU_INIT_POINTER(slot->ndev, NULL);
++		synchronize_rcu();
++		WRITE_ONCE(slot->is_usb, false);
++		WRITE_ONCE(slot->used, false);
++	}
++	mutex_unlock(&zx279133_wifi_reg_lock);
++}
++
+ int zte_wifi_vport_register(struct net_device *dev, u8 bss_idx, u8 band_idx)
+ {
+ 	struct zx279133_eth *eth;
+ 
+-	if (!dev)
++	if (!dev || zx279133_usb_is_candidate_dev(dev))
+ 		return -EINVAL;
+ 	rcu_read_lock();
+ 	eth = rcu_dereference(zx279133_wifi_primary_eth);
+@@ -1546,10 +1674,10 @@
+ 	rcu_read_lock();
+ 	eth = rcu_dereference(zx279133_wifi_primary_eth);
+ 	if (eth) {
+-		for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
++		for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
+ 			struct zx279133_wifi_slot *sl = &eth->wifi_slots[i];
+ 
+-			if (!READ_ONCE(sl->used) ||
++			if (!READ_ONCE(sl->used) || READ_ONCE(sl->is_usb) ||
+ 			    rcu_dereference(sl->ndev) != dev)
+ 				continue;
+ 			ret = 0;
+@@ -1675,7 +1803,8 @@
+ 	u32 extra_flags;
+ 	int ret = -ENODEV;
+ 
+-	if (vport < ZX279133_WIFI_VPORT_BASE || vport > ZX279133_WIFI_VPORT_MAX)
++	if (vport < ZX279133_WIFI_VPORT_BASE ||
++	    vport > ZX279133_WIFI_DYN_VPORT_MAX)
+ 		return -EINVAL;
+ 	rcu_read_lock();
+ 	eth = rcu_dereference(zx279133_wifi_primary_eth);
+@@ -1917,7 +2046,7 @@
+ 				bool mul_ok = false;
+ 				bool want_mul =
+ 					snap.vport >= ZX279133_WIFI_VPORT_BASE &&
+-					snap.vport <= ZX279133_WIFI_VPORT_MAX &&
++					snap.vport <= ZX279133_WIFI_DYN_VPORT_MAX &&
+ 					READ_ONCE(eth->wifi_slots[snap.vport -
+ 						ZX279133_WIFI_VPORT_BASE].mc2uc);
+ 
+@@ -2587,6 +2716,9 @@
+ 
+ 	if (!dev || !net_eq(dev_net(dev), &init_net))
+ 		return NOTIFY_DONE;
++	if (zx279133_usb_is_candidate_dev(dev) ||
++	    zx279133_usb_dev_owned(eth, dev))
++		return NOTIFY_DONE;
+ 	if (ops && ops->netdev_event)
+ 		ops->netdev_event(eth, event, dev);
+ 	return NOTIFY_DONE;
+@@ -2738,10 +2870,10 @@
+ 	seq_puts(s, "vport\tifname\tband\trole\tup\tflags\tbssid\tup_ppu_pkts\tup_ppu_bytes\tup_punt_pkts\tdn_xmit_pkts\tdn_xmit_bytes\tdn_drops\n");
+ 
+ 	mutex_lock(&zx279133_wifi_reg_lock);
+-	for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
++	for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
+ 		const struct zx279133_wifi_slot *sl = &eth->wifi_slots[i];
+ 
+-		if (!sl->used)
++		if (!sl->used || sl->is_usb)
+ 			continue;
+ 		seq_printf(s, "%u\t%s\t%s\t%s\t%u\t%c%c%c\t%pM\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\n",
+ 			   sl->vport, sl->ifname,
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -56,6 +56,8 @@
+ 	struct device *dev;
+ 	const struct zte_nppt_client_ops *ops;
+ 	void *client;
++	atomic_t rx_flows;
++	bool rx_attached;
+ 	struct zx279133_host_manager *hosts;
+ 	struct zx279133_meter_pool *meters;
+ 	struct list_head vlans;
+@@ -171,7 +173,9 @@
+ 				 ZTE_NPPT_CAP_MULTI_PORT : 0) |
+ 				(np->eth && (np->eth->ppu_wifi_d15_loaded ||
+ 					     np->eth->ppu_wifi_d18_loaded) ?
+-				 ZTE_NPPT_CAP_WIFI_OFFLOAD : 0),
++				 ZTE_NPPT_CAP_WIFI_OFFLOAD : 0) |
++				(np->eth && np->eth->ppu_usb_d22_loaded ?
++				 ZTE_NPPT_CAP_USB_OFFLOAD : 0),
+ 		.ppu_version_major = np->eth ? np->eth->ppu_version_major : 0,
+ 		.ppu_version_minor = np->eth ? np->eth->ppu_version_minor : 0,
+ 		.ppu_version_valid = np->eth && np->eth->ppu_mcode_prepared &&
+@@ -198,6 +202,7 @@
+ 	if (!IS_ERR(client)) {
+ 		np->client = client;
+ 		np->ops = ops;
++		WRITE_ONCE(np->rx_attached, true);
+ 	}
+ 	up_write(&np->driver_lock);
+ 	return PTR_ERR_OR_ZERO(client);
+@@ -209,6 +214,7 @@
+ 	int host_ret;
+ 
+ 	down_write(&np->driver_lock);
++	WRITE_ONCE(np->rx_attached, false);
+ 	if (np->ops)
+ 		ret = np->ops->detach(np->client);
+ 	if (!ret && !list_empty(&np->vlans))
+@@ -343,6 +349,28 @@
+ 	return active;
+ }
+ 
++bool zx279133_flow_offload_rx_active(const struct zx279133_eth *eth)
++{
++	struct zte_nppt *np = eth ? READ_ONCE(eth->flow_offload) : NULL;
++
++	return np && READ_ONCE(np->rx_attached) &&
++	       atomic_read(&np->rx_flows) > 0;
++}
++
++void zte_nppt_rx_flow_get(struct zte_nppt *np)
++{
++	if (np)
++		atomic_inc(&np->rx_flows);
++}
++EXPORT_SYMBOL_GPL(zte_nppt_rx_flow_get);
++
++void zte_nppt_rx_flow_put(struct zte_nppt *np)
++{
++	if (np)
++		atomic_dec(&np->rx_flows);
++}
++EXPORT_SYMBOL_GPL(zte_nppt_rx_flow_put);
++
+ int zx279133_flow_offload_reset(struct zx279133_eth *eth)
+ {
+ 	struct zte_nppt *np = eth->flow_offload;
+@@ -556,6 +584,18 @@
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_is_wifi_dev);
+ 
++bool zte_nppt_is_vport_dev(struct zte_nppt *np, struct net_device *dev)
++{
++	struct zx279133_eth *eth = np ? np->eth : NULL;
++
++	return eth && (zx279133_wifi_dev_owned(eth, dev) ||
++		zx279133_usb_dev_owned(eth, dev) ||
++		(zx279133_usb_is_candidate_dev(dev) &&
++		 !netif_is_bridge_port(dev) &&
++		 zx279133_usb_smac0_available(eth)));
++}
++EXPORT_SYMBOL_GPL(zte_nppt_is_vport_dev);
++
+ bool zx279133_nppt_dev_owned(struct zte_nppt *np, struct net_device *dev)
+ {
+ 	struct zx279133_eth *eth = np ? np->eth : NULL;
+@@ -563,7 +603,8 @@
+ 
+ 	if (!eth || !dev)
+ 		return false;
+-	if (zx279133_wifi_dev_owned(eth, dev))
++	if (zx279133_wifi_dev_owned(eth, dev) ||
++	    zx279133_usb_dev_owned(eth, dev))
+ 		return true;
+ 	if (eth->multi_port_mode) {
+ 		for (depth = 0; dev && is_vlan_dev(dev) && depth < 4; depth++)
+@@ -587,7 +628,8 @@
+  */
+ static enum zx279133_flow_port
+ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
+-			    u16 vlan_id, u8 pcp, u16 *gemport, u8 *pon_tcont,
++			    u16 vlan_id, u8 pcp, bool egress,
++			    u16 *gemport, u8 *pon_tcont,
+ 			    int *pon_rc)
+ {
+ 	unsigned long wan_vports;
+@@ -599,6 +641,26 @@
+ 		*pon_rc = 0;
+ 	if (!eth || !dev || !gemport)
+ 		return ZX279133_FLOW_PORT_NONE;
++	if (zx279133_usb_dev_owned(eth, dev)) {
++		struct net_device *usb_dev;
++		u16 usb_port;
++		bool ready;
++
++		rcu_read_lock();
++		usb_dev = rcu_dereference(eth->usb.usb_ndev);
++		usb_port = egress ? 1U : READ_ONCE(eth->usb.vport);
++		ready = READ_ONCE(eth->usb.smac0_active) && usb_dev &&
++			usb_port != 0U && netif_running(usb_dev) &&
++			!netif_is_bridge_port(usb_dev) &&
++			!netif_is_bridge_port(dev);
++		rcu_read_unlock();
++		if (!ready)
++			return ZX279133_FLOW_PORT_NONE;
++		*gemport = usb_port;
++		if (egress && pon_tcont)
++			*pon_tcont = ZX279133_PON_TCONT_SSCH_WAN;
++		return ZX279133_FLOW_PORT_WAN;
++	}
+ 	{
+ 		u8 wifi_vport = 0;
+ 		bool wifi_wan = false;
+@@ -747,7 +809,8 @@
+ zx279133_flow_dev_port(struct zx279133_eth *eth, struct net_device *dev,
+ 		       u16 *gemport)
+ {
+-	return zx279133_flow_dev_vlan_port(eth, dev, 0, 0, gemport, NULL, NULL);
++	return zx279133_flow_dev_vlan_port(eth, dev, 0, 0, false,
++					   gemport, NULL, NULL);
+ }
+ 
+ enum zx279133_flow_port zte_nppt_dev_port(struct zte_nppt *np,
+@@ -761,7 +824,7 @@
+ 					       u16 vid, u16 *port)
+ {
+ 	return zx279133_flow_dev_vlan_port(np ? np->eth : NULL, dev, vid, 0,
+-					   port, NULL, NULL);
++					   false, port, NULL, NULL);
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_dev_vlan_port);
+ 
+@@ -771,7 +834,7 @@
+ 						   u8 *pon_tcont, int *pon_rc)
+ {
+ 	return zx279133_flow_dev_vlan_port(np ? np->eth : NULL, dev, vid, pcp,
+-					   port, pon_tcont, pon_rc);
++					   true, port, pon_tcont, pon_rc);
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_dev_vlan_port_pon);
+ EXPORT_SYMBOL_GPL(zte_nppt_dev_port);
+@@ -3547,9 +3610,24 @@
+ 		unsigned long wan_mask = READ_ONCE(eth->multi_wan_ports);
+ 		u8 active_wan = zx279133_multi_active_wan_port(eth);
+ 		struct net_device *pon = READ_ONCE(eth->pon_ndev);
++		bool pon_online = pon && netif_running(pon) &&
++				  netif_carrier_ok(pon);
+ 		unsigned int pass, i;
+ 
+-		if (eth->has_pon_port &&
++		if (pon_online && eth->has_pon_port &&
++		    (wan_mask & BIT(zx279133_pon_hw_port(eth))) &&
++		    req->active_count < ZTE_NPU_WAN_MAX_PORTS)
++			strscpy(req->active_ifnames[req->active_count++],
++				pon->name, sizeof(req->active_ifnames[0]));
++		rcu_read_lock();
++		ndev = rcu_dereference(eth->usb.usb_ndev);
++		if (ndev && zx279133_usb_dev_owned(eth, ndev) &&
++		    !netif_is_bridge_port(ndev) &&
++		    req->active_count < ZTE_NPU_WAN_MAX_PORTS)
++			strscpy(req->active_ifnames[req->active_count++],
++				ndev->name, sizeof(req->active_ifnames[0]));
++		rcu_read_unlock();
++		if (!pon_online && eth->has_pon_port &&
+ 		    (wan_mask & BIT(zx279133_pon_hw_port(eth))) &&
+ 		    req->active_count < ZTE_NPU_WAN_MAX_PORTS)
+ 			strscpy(req->active_ifnames[req->active_count++],
+@@ -3658,6 +3736,22 @@
+ 	if (eth->multi_port_mode) {
+ 		u8 hw_port = 0;
+ 
++		nlen = strnlen(raw_name, IFNAMSIZ);
++		if (!nlen || nlen >= sizeof(name))
++			return -EINVAL;
++		memcpy(name, raw_name, nlen);
++		name[nlen] = '\0';
++		ndev = dev_get_by_name(&init_net, name);
++		if (ndev) {
++			bool is_usb = zx279133_usb_dev_owned(eth, ndev) ||
++				      (zx279133_usb_is_candidate_dev(ndev) &&
++				       zx279133_usb_smac0_available(eth));
++			bool bridged = netif_is_bridge_port(ndev);
++
++			dev_put(ndev);
++			if (is_usb)
++				return (wan && bridged) ? -EBUSY : 0;
++		}
+ 		ret = zx279133_wan_resolve_hw_port(eth, raw_name, wan,
+ 						   &hw_port);
+ 		if (ret)
+@@ -3716,13 +3810,39 @@
+ 	case ZTE_NPU_WAN_OP_SYNC:
+ 		if (eth->multi_port_mode) {
+ 			unsigned long new_mask = 0;
++			bool saw_usb = false;
+ 			int first_err = 0;
+ 			unsigned int i;
+ 
+ 			for (i = 0; i < req->count; i++) {
++				struct net_device *ndev;
+ 				u8 hw_port = 0;
+ 				int r;
+ 
++				if (strnlen(req->ifnames[i], IFNAMSIZ) == IFNAMSIZ) {
++					if (!first_err)
++						first_err = -EINVAL;
++					continue;
++				}
++				ndev = dev_get_by_name(&init_net, req->ifnames[i]);
++				if (ndev) {
++					bool usb = zx279133_usb_dev_owned(eth, ndev) ||
++						   (zx279133_usb_is_candidate_dev(ndev) &&
++						    zx279133_usb_smac0_available(eth));
++					bool bridged = netif_is_bridge_port(ndev);
++
++					dev_put(ndev);
++					if (usb) {
++						if (bridged) {
++							if (!first_err)
++								first_err = -EBUSY;
++						} else {
++							saw_usb = true;
++						}
++						continue;
++					}
++				}
++
+ 				r = zx279133_wan_resolve_hw_port(
+ 					eth, req->ifnames[i], true, &hw_port);
+ 				if (r) {
+@@ -3738,7 +3858,7 @@
+ 			 * clearing existing WAN roles so the dataplane is not
+ 			 * dropped to an empty wan_mask.
+ 			 */
+-			if (req->count > 0 && !new_mask && first_err) {
++			if (req->count > 0 && !new_mask && !saw_usb && first_err) {
+ 				ret = first_err;
+ 			} else {
+ 				ret = zx279133_multi_port_wan_sync_mask(
+@@ -4041,6 +4161,12 @@
+ 		    (wan_mask & BIT(zx279133_pon_hw_port(eth))))
+ 			n += sysfs_emit_at(buf, n, "%s ",
+ 					   pon ? pon->name : "pon");
++		rcu_read_lock();
++		ndev = rcu_dereference(eth->usb.usb_ndev);
++		if (ndev && zx279133_usb_dev_owned(eth, ndev) &&
++		    !netif_is_bridge_port(ndev))
++			n += sysfs_emit_at(buf, n, "%s ", ndev->name);
++		rcu_read_unlock();
+ 		if (eth->ndev && (wan_mask & BIT(eth->primary_hw_port)))
+ 			n += sysfs_emit_at(buf, n, "%s ", eth->ndev->name);
+ 		for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
+@@ -4095,6 +4221,14 @@
+ 		struct net_device *base_dev = NULL;
+ 		u8 hw_port = 0;
+ 
++		if (zx279133_usb_dev_owned(eth, ndev) ||
++		    (zx279133_usb_is_candidate_dev(ndev) &&
++		     zx279133_usb_smac0_available(eth))) {
++			bool bridged = netif_is_bridge_port(ndev);
++
++			dev_put(ndev);
++			return (wan && bridged) ? -EBUSY : count;
++		}
+ 		ret = zx279133_multi_dev_hw_port(eth, ndev, &hw_port, &base_dev);
+ 		if (!ret && wan && base_dev != READ_ONCE(eth->pon_ndev) &&
+ 		    (netif_is_bridge_port(ndev) ||
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -248,6 +248,7 @@
+ 
+ struct zx279133_flow_entry {
+ 	struct zx279133_stat_group *stat_group;
++	bool rx_counted;
+ #ifdef CONFIG_DEBUG_FS
+ 	unsigned long debug_cookie;
+ 	u64 debug_generation;
+@@ -1472,7 +1473,7 @@
+ 		spec->wifi_sqm_qos = spec->multi_port &&
+ 				     (*egress == ZX279133_FLOW_PORT_LAN ||
+ 				      spec->wan_egress_ssch) &&
+-				     *gemport >= 16U && *gemport <= 47U &&
++				     *gemport >= 16U && *gemport <= 46U &&
+ 				     zte_nppt_qos_split_enabled(offload->np);
+ 	}
+ 	if (*pppoe_sid && *ingress != ZX279133_FLOW_PORT_LAN) {
+@@ -2366,6 +2367,8 @@
+ 			true);
+ 	__module_get(THIS_MODULE);
+ 	entry->module_pinned = true;
++	entry->rx_counted = true;
++	zte_nppt_rx_flow_get(offload->np);
+ 	zx279133_clients_sync(offload);
+ 	mutex_unlock(&offload->lock);
+ 	return 0;
+@@ -2522,6 +2525,10 @@
+ 	zte_nppt_wanid_put(offload->np, entry->wanid, entry->nat_users);
+ 	if (zte_nppt_host_put(offload->np, entry->host))
+ 		dev_warn(offload->dev, "Host deletion failed; npu retained the slot\n");
++	if (entry->rx_counted) {
++		entry->rx_counted = false;
++		zte_nppt_rx_flow_put(offload->np);
++	}
+ 	if (retire) {
+ 		/* Only cookie, identity and the final delta survive; no HW resources. */
+ 		entry->host = NULL;
+@@ -2777,8 +2784,8 @@
+ 	struct flow_block_cb *block_cb;
+ 	flow_setup_cb_t *cb = zx279133_flow_block_cb;
+ 
+-	if ((!tc_can_offload(ndev) &&
+-	     !zte_nppt_is_wifi_dev(offload->np, ndev)) ||
++	if ((f->command != FLOW_BLOCK_UNBIND && !tc_can_offload(ndev) &&
++	     !zte_nppt_is_vport_dev(offload->np, ndev)) ||
+ 	    f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
+ 		return -EOPNOTSUPP;
+ 	f->driver_block_list = &offload->block_cb_list;
+@@ -2866,17 +2873,36 @@
+ 	void (*cleanup)(struct flow_block_cb *block_cb))
+ {
+ 	struct zx279133_flow_offload *offload, *target = NULL;
++	struct flow_block_offload *block_offload = type_data;
++	struct flow_block_cb *block_cb;
++	bool bound;
+ 	int ret;
+ 
+ 	(void)sch;
+ 	(void)cb_priv;
+-	if (!ndev || (type != TC_SETUP_FT && type != TC_SETUP_BLOCK))
++	if (!ndev || !block_offload ||
++	    (type != TC_SETUP_FT && type != TC_SETUP_BLOCK))
+ 		return -EOPNOTSUPP;
+ 
+ 	mutex_lock(&zx279133_offload_instances_lock);
+ 	list_for_each_entry(offload, &zx279133_offload_instances, instance_node) {
++		bound = false;
++		if (block_offload->command == FLOW_BLOCK_UNBIND) {
++			mutex_lock(&offload->lock);
++			list_for_each_entry(block_cb, &offload->block_cb_list,
++					    driver_list) {
++				struct zx279133_flow_block *block = block_cb->cb_priv;
++
++				if (block->ndev == ndev &&
++				    block->fblock == block_offload->block) {
++					bound = true;
++					break;
++				}
++			}
++			mutex_unlock(&offload->lock);
++		}
+ 		if (!READ_ONCE(offload->detached) &&
+-		    zte_nppt_is_wifi_dev(offload->np, ndev)) {
++		    (bound || zte_nppt_is_vport_dev(offload->np, ndev))) {
+ 			kref_get(&offload->ref);
+ 			target = offload;
+ 			break;
+@@ -3297,7 +3323,7 @@
+ 					(new_spec.egress == ZX279133_FLOW_PORT_LAN ||
+ 					 new_spec.wan_egress_ssch) &&
+ 					new_spec.gemport >= 16U &&
+-					new_spec.gemport <= 47U && split;
++					new_spec.gemport <= 46U && split;
+ 		if (!split || !entry->spec.data.prio_explicit) {
+ 			new_spec.data.prio_explicit = false;
+ 			new_spec.data.egress_queue = zx279133_sqm_queue(
+--- a/drivers/net/ethernet/zte/zx279133-seddr.c
++++ b/drivers/net/ethernet/zte/zx279133-seddr.c
+@@ -218,7 +218,7 @@
+ 	struct zte_seddr_sqm_telemetry __iomem *out;
+ 	u64 ul_bytes = 0, dl_bytes = 0;
+ 	bool hw_ready, sample_red, red_aborted = false;
+-	bool has_pon, multi_port;
++	bool has_pon, multi_port, usb_ul_active;
+ 	u8 pon_mode, primary_xmac;
+ 	unsigned int p, q;
+ 	u32 seq;
+@@ -260,6 +260,15 @@
+ 		if (eth->has_pon_port && pon)
+ 			ul_bytes += zx279133_seddr_dev_tx_bytes(pon);
+ 	}
++	if (READ_ONCE(eth->usb.smac0_active)) {
++		struct net_device *usb_dev;
++
++		rcu_read_lock();
++		usb_dev = rcu_dereference(eth->usb.usb_ndev);
++		if (usb_dev)
++			ul_bytes += zx279133_seddr_dev_tx_bytes(usb_dev);
++		rcu_read_unlock();
++	}
+ 	if (eth->ndev) {
+ 		if (!eth->multi_port_mode ||
+ 		    test_bit(eth->primary_hw_port, &eth->multi_wan_ports))
+@@ -285,6 +294,8 @@
+ 	hw_ready = eth->hardware_prepared;
+ 	has_pon = eth->has_pon_port;
+ 	multi_port = eth->multi_port_mode;
++	usb_ul_active = READ_ONCE(eth->usb.smac0_active) &&
++			zx279133_qos_port_shaped(eth, 0);
+ 	primary_xmac = eth->primary_xmac_index;
+ 	pon_mode = READ_ONCE(eth->pon_mode);
+ 	sample_red = hw_ready && eth->red_prepared &&
+@@ -346,9 +357,32 @@
+ 			}
+ 		}
+ 
++		if (!red_aborted && usb_ul_active) {
++			for (q = 0; q < 8; q++) {
++				struct zte_nppt_red_usage_full u;
++				u32 cur;
++
++				if (READ_ONCE(eth->se_ddr_stopping) ||
++				    !READ_ONCE(eth->se_ddr_prepared)) {
++					red_aborted = true;
++					break;
++				}
++				if (zx279133_native_red_usage_full_get(
++					    eth, 320U + q, &u))
++					continue;
++				cur = u.output_self_raw;
++				snap.usch_red_qlen_sum += cur;
++				if (cur > snap.usch_red_qlen_max)
++					snap.usch_red_qlen_max = cur;
++				if (cur > snap.usch_q_blocks[q])
++					snap.usch_q_blocks[q] =
++						min_t(u32, cur, U16_MAX);
++			}
++		}
++
+ 		/* Active LAN SSCH ports (0..5); strictly skip Port 8 (RED 384..391) */
+ 		for (p = 0; !red_aborted && p <= 5; p++) {
+-			if (p == wan_ssch)
++			if (p == wan_ssch || (usb_ul_active && p == 0))
+ 				continue;
+ 			if (!multi_port && p != 4)
+ 				continue;
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -283,6 +283,9 @@
+ 	}
+ 	zx279133_xmac_stats_start(eth);
+ 	zx279133_ptp_start(eth);
++	ret = zx279133_usb_on_hw_prepare_locked(eth);
++	if (ret)
++		dev_warn(eth->dev, "USB SMAC0 resume failed: %d\n", ret);
+ 	if (eth->multi_port_mode)
+ 		zx279133_wan_port_schedule_sync(eth);
+ 
+@@ -312,6 +315,7 @@
+ 	zx279133_ptp_stop(eth);
+ 	zx279133_xmac_set_enabled(eth, false);
+ 	zx279133_flow_offload_flush(eth);
++	zx279133_usb_on_hw_unprepare_locked(eth);
+ 	if (READ_ONCE(eth->ppu_sqm_ext_active))
+ 		(void)zx279133_ppu_sqm_hooks_set(eth, false);
+ 	zx279133_qos_stop(eth);
+@@ -1016,7 +1020,8 @@
+ 	if (netif_is_bridge_master(base))
+ 		return true;
+ 	if (base == eth->ndev || base == eth->lan_ndev ||
+-	    base == READ_ONCE(eth->pon_ndev))
++	    base == READ_ONCE(eth->pon_ndev) ||
++	    zx279133_usb_dev_owned(eth, base))
+ 		return true;
+ 	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
+ 		if (READ_ONCE(eth->phys_ports[i].ndev) == base)
+@@ -2213,6 +2218,10 @@
+ 		return dev_err_probe(dev, ret,
+ 				     "failed to register companion mini-OLT netdev\n");
+ 
++	ret = zx279133_usb_init(eth);
++	if (ret)
++		dev_warn(dev, "USB WAN offload init skipped: %d\n", ret);
++
+ 	/* An active child datapath owns its own independent clock reference. */
+ 	devm_release_action(dev, zx279133_probe_clocks_disable, eth);
+ 	dev_info(dev, "WAN netdev and LAN child devices registered\n");

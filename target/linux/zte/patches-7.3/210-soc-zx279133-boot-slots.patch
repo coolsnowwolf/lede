@@ -1,7 +1,43 @@
-Subject: [PATCH] soc: zte: add boot information and firmware slot rootfs
+Subject: [PATCH] soc: zte: add ZX279133 dual-slot and generic kernel1/kernel0 rootfs mount
 
-Decode vendor boot information and locate the selected slot rootfs.
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 
+--- a/Documentation/ABI/testing/sysfs-firmware-zx279133
++++ b/Documentation/ABI/testing/sysfs-firmware-zx279133
+@@ -0,0 +1,33 @@
++What:		/sys/firmware/zx279133/slot
++Date:		September 2026
++Contact:	Linux ARM Kernel Mailing List <linux-arm-kernel@lists.infradead.org>
++Description:
++		Read-only, zero-based firmware slot reported by SR1010 U-Boot.
++		The directory exists only when /chosen/versioninfo contains a
++		supported, valid boot information record. Absence is normal for
++		RAM boots without vendor boot information or after cspboot alone,
++		before firmware selection. A manual RAM boot may retain bootloader
++		state; this attribute does not establish the running image's origin.
++
++What:		/sys/firmware/zx279133/slot_offset
++What:		/sys/firmware/zx279133/kernel_offset
++What:		/sys/firmware/zx279133/rootfs_offset
++What:		/sys/firmware/zx279133/header_offset
++Date:		September 2026
++Contact:	Linux ARM Kernel Mailing List <linux-arm-kernel@lists.infradead.org>
++Description:
++		Read-only hexadecimal byte offsets from the start of the whole
++		flash for the selected slot, kernel, rootfs and firmware header.
++		Values are decoded from the bootloader's little-endian structure;
++		they are not MTD device numbers. rootfs_offset has no filesystem
++		meaning when rootfs_size is zero. Reading these files neither
++		accesses flash nor changes the partition layout.
++
++What:		/sys/firmware/zx279133/rootfs_size
++Date:		September 2026
++Contact:	Linux ARM Kernel Mailing List <linux-arm-kernel@lists.infradead.org>
++Description:
++		Read-only hexadecimal rootfs payload size in bytes, as declared
++		by the selected firmware header. This is not necessarily the
++		physical span between rootfs_offset and header_offset, which may
++		include skipped bad blocks or padding. Zero means no flash rootfs.
 --- a/drivers/soc/Kconfig
 +++ b/drivers/soc/Kconfig
 @@ -31,5 +31,6 @@
@@ -18,9 +54,9 @@ Decode vendor boot information and locate the selected slot rootfs.
  obj-y				+= vt8500/
  obj-y				+= xilinx/
 +obj-y				+= zte/
---- /dev/null
+--- a/drivers/soc/zte/Kconfig
 +++ b/drivers/soc/zte/Kconfig
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,20 @@
 +# SPDX-License-Identifier: GPL-2.0-only
 +
 +config ZTE_ZX279133_BOOTINFO
@@ -36,22 +72,21 @@ Decode vendor boot information and locate the selected slot rootfs.
 +	depends on ZTE_ZX279133_BOOTINFO && MTD
 +	help
 +	  Register a read-only MTD device named "rootfs" covering the root
-+	  filesystem payload of the SR1010 firmware slot selected by the vendor
-+	  bootloader. Bad erase blocks skipped by the vendor flasher are skipped
-+	  here as well, so a block filesystem such as squashfs can be mounted
-+	  through mtdblock. The device only exists when the bootloader reports
-+	  a selected slot with a non-empty rootfs.
-+
---- /dev/null
++	  filesystem payload of the SR1010 or STAR SG350H firmware slot selected
++	  by the vendor bootloader. Bad erase blocks skipped by the vendor flasher
++	  are skipped here as well, so a block filesystem such as squashfs can
++	  be mounted through mtdblock. The device only exists when the
++	  bootloader reports a selected slot with a non-empty rootfs.
+--- a/drivers/soc/zte/Makefile
 +++ b/drivers/soc/zte/Makefile
 @@ -0,0 +1,4 @@
 +# SPDX-License-Identifier: GPL-2.0-only
 +
 +obj-$(CONFIG_ZTE_ZX279133_BOOTINFO) += zx279133-bootinfo.o
 +obj-$(CONFIG_ZTE_ZX279133_ROOTFS) += zx279133-rootfs.o
---- /dev/null
+--- a/drivers/soc/zte/zx279133-bootinfo.c
 +++ b/drivers/soc/zte/zx279133-bootinfo.c
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,161 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* SR1010 U-Boot passes a little-endian structure, not DT cells. */
 +#include <linux/export.h>
@@ -143,7 +178,8 @@ Decode vendor boot information and locate the selected slot rootfs.
 +	const void *data;
 +	int len;
 +
-+	if (!of_machine_is_compatible("zte,zx279133-sr1010"))
++	if (!of_machine_is_compatible("zte,zx279133-sr1010") &&
++	    !of_machine_is_compatible("zte,zx279133-sr1010-max"))
 +		return -ENODEV;
 +
 +	data = of_get_property(of_chosen, "versioninfo", &len);
@@ -212,34 +248,35 @@ Decode vendor boot information and locate the selected slot rootfs.
 +	return ret;
 +}
 +subsys_initcall(zx279133_bootinfo_init);
---- /dev/null
+--- a/drivers/soc/zte/zx279133-rootfs.c
 +++ b/drivers/soc/zte/zx279133-rootfs.c
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,367 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
-+ * Read-only view of the root filesystem stored in the SR1010 firmware slot
-+ * that the vendor bootloader selected.
++ * Read-only view of the root filesystem stored in the SR1010 or SG351 firmware
++ * slot that the vendor bootloader selected.
 + *
 + * The vendor flasher and U-Boot place the rootfs payload in good erase blocks
 + * only, skipping bad ones. Expose those blocks as a contiguous MTD device named
 + * "rootfs" so that a block filesystem such as squashfs can be mounted from it.
-+ *
-+ * The device is registered after the fixed partitions, so it takes the next
-+ * free MTD index (7 on this board). MTD calls its notifiers with mtd_table_mutex
-+ * held, and registering a device takes that mutex again, so nothing is ever
-+ * registered from a notifier: the notifier only schedules work.
 + */
 +#include <linux/err.h>
 +#include <linux/init.h>
 +#include <linux/kernel.h>
++#include <linux/major.h>
 +#include <linux/math.h>
 +#include <linux/mtd/mtd.h>
 +#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/root_dev.h>
 +#include <linux/slab.h>
 +#include <linux/soc/zte/zx279133-bootinfo.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
 +#include <linux/workqueue.h>
 +
 +#define ZX279133_MAX_MTD	64
++#define SG351_HEADER_SIZE	0x1e0
 +
 +struct zx279133_rootfs {
 +	struct mtd_info mtd;
@@ -252,6 +289,7 @@ Decode vendor boot information and locate the selected slot rootfs.
 +static struct zx279133_rootfs *rootfs;
 +static DEFINE_MUTEX(rootfs_lock);
 +static bool rootfs_ready;	/* set once the fixed partitions are registered */
++static bool sg351_mode;
 +
 +static int zx279133_rootfs_read(struct mtd_info *mtd, loff_t from, size_t len,
 +				size_t *retlen, u_char *buf)
@@ -298,6 +336,101 @@ Decode vendor boot information and locate the selected slot rootfs.
 +
 +	return mtd_is_partition(mtd) && start == bootinfo.slot_offset &&
 +	       bootinfo.header_offset <= start + mtd->size;
++}
++
++static bool zx279133_sg351_probe_slot_mtd(struct mtd_info *mtd, u32 slot_idx)
++{
++	u8 *hdr;
++	u32 rootfs_rel, rootfs_sz;
++	u64 slot_ofs = mtd_get_master_ofs(mtd, 0);
++	loff_t read_ofs = 0;
++	size_t retlen = 0;
++	bool ok = false;
++	int err;
++
++	if (!mtd->erasesize)
++		return false;
++
++	/* Skip any leading bad block in the kernel slot partition */
++	while (read_ofs < mtd->size && mtd_block_isbad(mtd, read_ofs) > 0)
++		read_ofs += mtd->erasesize;
++	if (read_ofs + SG351_HEADER_SIZE > mtd->size)
++		return false;
++
++	hdr = kzalloc(SG351_HEADER_SIZE, GFP_KERNEL);
++	if (!hdr)
++		return false;
++
++	err = mtd_read(mtd, read_ofs, SG351_HEADER_SIZE, &retlen, hdr);
++	if ((err && err != -EUCLEAN && !mtd_is_eccerr(err)) ||
++	    retlen != SG351_HEADER_SIZE)
++		goto out;
++
++	if (get_unaligned_le32(hdr + 0x00) != 0x99999999 ||
++	    get_unaligned_le32(hdr + 0x04) != 0x44444444 ||
++	    get_unaligned_le32(hdr + 0x08) != 0x55555555 ||
++	    get_unaligned_le32(hdr + 0x0c) != 0xaaaaaaaa)
++		goto out;
++
++	rootfs_rel = get_unaligned_le32(hdr + 0x64);
++	rootfs_sz = get_unaligned_le32(hdr + 0x6c);
++	if (!rootfs_rel || !rootfs_sz || (rootfs_rel % mtd->erasesize) ||
++	    (u64)rootfs_rel + rootfs_sz > mtd->size)
++		goto out;
++
++	bootinfo.slot = slot_idx;
++	bootinfo.slot_offset = (u32)slot_ofs;
++	bootinfo.kernel_offset = (u32)slot_ofs + SG351_HEADER_SIZE;
++	bootinfo.rootfs_offset = (u32)slot_ofs + rootfs_rel;
++	bootinfo.rootfs_size = rootfs_sz;
++	bootinfo.header_offset = (u32)(slot_ofs + mtd->size);
++
++	pr_info("zx279133-rootfs: SG351 slot %u (%s) rootfs at %#x+%#x\n",
++		slot_idx, mtd->name, bootinfo.rootfs_offset,
++		bootinfo.rootfs_size);
++	ok = true;
++out:
++	kfree(hdr);
++	return ok;
++}
++
++static struct mtd_info *zx279133_sg351_find_slot(void)
++{
++	const char *bootargs = NULL;
++	u32 pref_slot = 1; /* Default to kernel1 */
++	const char *slot_names[2] = { "kernel0", "kernel1" };
++	u32 order[2];
++	int pass, i;
++
++	if (of_chosen)
++		bootargs = of_get_property(of_chosen, "bootargs", NULL);
++
++	if (bootargs) {
++		if (strstr(bootargs, " 0x200000 0x0"))
++			pref_slot = 0;
++		else if (strstr(bootargs, " 0x2200000 0x1"))
++			pref_slot = 1;
++	}
++
++	order[0] = pref_slot;
++	order[1] = pref_slot ^ 1;
++
++	for (pass = 0; pass < 2; pass++) {
++		u32 s = order[pass];
++
++		for (i = 0; i < ZX279133_MAX_MTD; i++) {
++			struct mtd_info *mtd = get_mtd_device(NULL, i);
++
++			if (IS_ERR(mtd))
++				continue;
++			if (mtd_is_partition(mtd) && mtd->name &&
++			    !strcmp(mtd->name, slot_names[s]) &&
++			    zx279133_sg351_probe_slot_mtd(mtd, s))
++				return mtd;
++			put_mtd_device(mtd);
++		}
++	}
++	return NULL;
 +}
 +
 +static struct zx279133_rootfs *zx279133_rootfs_create(struct mtd_info *slot)
@@ -373,15 +506,19 @@ Decode vendor boot information and locate the selected slot rootfs.
 +	if (rootfs)
 +		goto out;
 +
-+	for (i = 0; i < ZX279133_MAX_MTD && !slot; i++) {
-+		struct mtd_info *mtd = get_mtd_device(NULL, i);
++	if (sg351_mode) {
++		slot = zx279133_sg351_find_slot();
++	} else {
++		for (i = 0; i < ZX279133_MAX_MTD && !slot; i++) {
++			struct mtd_info *mtd = get_mtd_device(NULL, i);
 +
-+		if (IS_ERR(mtd))
-+			continue;
-+		if (zx279133_is_selected_slot(mtd))
-+			slot = mtd;
-+		else
-+			put_mtd_device(mtd);
++			if (IS_ERR(mtd))
++				continue;
++			if (zx279133_is_selected_slot(mtd))
++				slot = mtd;
++			else
++				put_mtd_device(mtd);
++		}
 +	}
 +	if (!slot)
 +		goto out;
@@ -402,9 +539,10 @@ Decode vendor boot information and locate the selected slot rootfs.
 +	}
 +
 +	rootfs = rfs;
-+	pr_info("zx279133-rootfs: mtd%d: slot %u rootfs at %#x, %u blocks\n",
++	ROOT_DEV = MKDEV(MTD_BLOCK_MAJOR, rfs->mtd.index);
++	pr_info("zx279133-rootfs: mtd%d: slot %u rootfs at %#x, %u blocks (ROOT_DEV=%u:%u)\n",
 +		rfs->mtd.index, bootinfo.slot, bootinfo.rootfs_offset,
-+		rfs->nr_blocks);
++		rfs->nr_blocks, MAJOR(ROOT_DEV), MINOR(ROOT_DEV));
 +out:
 +	mutex_unlock(&rootfs_lock);
 +}
@@ -418,13 +556,19 @@ Decode vendor boot information and locate the selected slot rootfs.
 +
 +/*
 + * Runs with mtd_table_mutex held. Only a slot that shows up after the fixed
-+ * partitions were registered (a late SPI-NAND probe) needs this path.
++ * partitions were registered (a late NAND probe) needs this path.
 + */
 +static void zx279133_rootfs_notify_add(struct mtd_info *mtd)
 +{
-+	if (READ_ONCE(rootfs_ready) && !READ_ONCE(rootfs) &&
-+	    zx279133_is_selected_slot(mtd))
++	if (!READ_ONCE(rootfs_ready) || READ_ONCE(rootfs))
++		return;
++	if (sg351_mode) {
++		if (mtd_is_partition(mtd) && mtd->name &&
++		    (!strcmp(mtd->name, "kernel1") || !strcmp(mtd->name, "kernel0")))
++			schedule_work(&zx279133_rootfs_work_item);
++	} else if (zx279133_is_selected_slot(mtd)) {
 +		schedule_work(&zx279133_rootfs_work_item);
++	}
 +}
 +
 +static void zx279133_rootfs_notify_remove(struct mtd_info *mtd)
@@ -438,6 +582,23 @@ Decode vendor boot information and locate the selected slot rootfs.
 +
 +static int __init zx279133_rootfs_init(void)
 +{
++	/* Never probe flash rootfs or override ROOT_DEV on RAM / initramfs boot */
++	if (of_chosen && of_get_property(of_chosen, "linux,initrd-start", NULL))
++		return 0;
++
++	/*
++	 * SR1010 passes a custom U-Boot slot record via zx279133_get_bootinfo().
++	 * All other ZX279133 boards using ZTE dual-image MTD partitions
++	 * (kernel1 / kernel0 with 0x99999999 header, such as SG351 and
++	 * homologous ONUs/routers) probe kernel1/kernel0 automatically.
++	 */
++	if (of_machine_is_compatible("zte,zx279133") &&
++	    zx279133_get_bootinfo(&bootinfo)) {
++		sg351_mode = true;
++		register_mtd_user(&zx279133_rootfs_notifier);
++		return 0;
++	}
++
 +	if (zx279133_get_bootinfo(&bootinfo) || !bootinfo.rootfs_size)
 +		return 0;
 +
@@ -446,10 +607,10 @@ Decode vendor boot information and locate the selected slot rootfs.
 +}
 +device_initcall(zx279133_rootfs_init);
 +
-+/* By now the SPI-NAND driver has registered its fixed partitions. */
++/* By now the NAND driver has registered its fixed partitions. */
 +static int __init zx279133_rootfs_late(void)
 +{
-+	if (!bootinfo.rootfs_size)
++	if (!sg351_mode && !bootinfo.rootfs_size)
 +		return 0;
 +
 +	WRITE_ONCE(rootfs_ready, true);
@@ -457,7 +618,7 @@ Decode vendor boot information and locate the selected slot rootfs.
 +	return 0;
 +}
 +late_initcall(zx279133_rootfs_late);
---- /dev/null
+--- a/include/linux/soc/zte/zx279133-bootinfo.h
 +++ b/include/linux/soc/zte/zx279133-bootinfo.h
 @@ -0,0 +1,28 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
@@ -488,39 +649,3 @@ Decode vendor boot information and locate the selected slot rootfs.
 +#endif
 +
 +#endif
---- /dev/null
-+++ b/Documentation/ABI/testing/sysfs-firmware-zx279133
-@@ -0,0 +1,33 @@
-+What:		/sys/firmware/zx279133/slot
-+Date:		September 2026
-+Contact:	Linux ARM Kernel Mailing List <linux-arm-kernel@lists.infradead.org>
-+Description:
-+		Read-only, zero-based firmware slot reported by SR1010 U-Boot.
-+		The directory exists only when /chosen/versioninfo contains a
-+		supported, valid boot information record. Absence is normal for
-+		RAM boots without vendor boot information or after cspboot alone,
-+		before firmware selection. A manual RAM boot may retain bootloader
-+		state; this attribute does not establish the running image's origin.
-+
-+What:		/sys/firmware/zx279133/slot_offset
-+What:		/sys/firmware/zx279133/kernel_offset
-+What:		/sys/firmware/zx279133/rootfs_offset
-+What:		/sys/firmware/zx279133/header_offset
-+Date:		September 2026
-+Contact:	Linux ARM Kernel Mailing List <linux-arm-kernel@lists.infradead.org>
-+Description:
-+		Read-only hexadecimal byte offsets from the start of the whole
-+		flash for the selected slot, kernel, rootfs and firmware header.
-+		Values are decoded from the bootloader's little-endian structure;
-+		they are not MTD device numbers. rootfs_offset has no filesystem
-+		meaning when rootfs_size is zero. Reading these files neither
-+		accesses flash nor changes the partition layout.
-+
-+What:		/sys/firmware/zx279133/rootfs_size
-+Date:		September 2026
-+Contact:	Linux ARM Kernel Mailing List <linux-arm-kernel@lists.infradead.org>
-+Description:
-+		Read-only hexadecimal rootfs payload size in bytes, as declared
-+		by the selected firmware header. This is not necessarily the
-+		physical span between rootfs_offset and header_offset, which may
-+		include skipped bad blocks or padding. Zero means no flash rootfs.

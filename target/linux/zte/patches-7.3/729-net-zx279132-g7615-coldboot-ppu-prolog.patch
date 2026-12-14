@@ -1,0 +1,287 @@
+From: ASDguy9527 <ASDguy9527@users.noreply.github.com>
+Subject: [PATCH] net: zx279132: fix G7615 V1 cold-boot IDM enable and PPU SPR zero-prologue
+
+Fix cold-boot wired Ethernet bring-up on ZTE ZXHN G7615 V1 (ZX279132) when
+booting directly from U-Boot without prior warm kernel handoff (all changes
+strictly gated on is_zx279132 / zte,zx279132, zero impact on ZX279133):
+
+  1. zx279133-idm: ensure IDM+0x0000 low enable bits [2:0] (0x7) are set on
+     ZX279132 when U-Boot cleanly quiesces IDM DMA to 0 before handoff
+     (otherwise IDM TX stalls indefinitely).
+  2. zx279133-np / zx279133.h: install a ZX279132 PPU entry prologue at
+     PC 7936..8031 (< 8192, unused IDLE pool between D13u and D14v2): a shared
+     clr.hi r3..r31; jr r1 subroutine (PC 7936..7951) plus 20x 4-word call+br
+     stubs (PC 7952..8031), remapping SPA PORT_FLOW / PKT_TYPE and PPU DUP
+     entry PCs through it. Unlike ZX279133, ZX279132 PPU hardware does not
+     auto-zero microthread SPRs on cold boot or between packets; clearing
+     r2..r31 on every packet entry eliminates cold-boot wb_eccept_code3 drops
+     (stale r6[15:8]) and RSS queue scattering (stale r18[15]/r18[7]/r20),
+     allowing unmodified native 8-queue IPv4/IPv6 PPU rx_hash and
+     NETIF_F_RXHASH to work cleanly on ZX279132.
+  3. zx279133-{main,ge}: omit NETIF_F_RXCSUM on ZX279132 because XMAC1 RX_IPC
+     is disabled, while keeping NETIF_F_RXHASH enabled.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1248,6 +1248,7 @@
+ 	bool se_hash_prepared;
+ 	bool se_age_done;
+ 	bool ppu_mcode_prepared;
++	bool ppu_prolog_active;
+ 	bool ppu_usb_d22_loaded;
+ 	u32 ppu_firmware_crc32;
+ 	bool vid_key_active;
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -2037,9 +2037,12 @@
+ 		set_bit(zx279133_pon_hw_port(eth), &eth->multi_wan_ports);
+ 	ndev->hw_features |= NETIF_F_HW_VLAN_CTAG_FILTER;
+ 	ndev->features |= NETIF_F_HW_VLAN_CTAG_FILTER;
+-	ndev->hw_features |= NETIF_F_RXCSUM;
+-	ndev->features |= NETIF_F_RXCSUM;
+-	ndev->vlan_features |= NETIF_F_RXCSUM;
++	if (!eth->is_zx279132) {
++		/* XMAC1 RX_IPC is disabled on ZX279132; do not mark RX CSUM unnecessary. */
++		ndev->hw_features |= NETIF_F_RXCSUM;
++		ndev->features |= NETIF_F_RXCSUM;
++		ndev->vlan_features |= NETIF_F_RXCSUM;
++	}
+ 	ndev->hw_features |= NETIF_F_RXHASH;
+ 	ndev->features |= NETIF_F_RXHASH;
+ 	if (eth->zx201_tagging)
+--- a/drivers/net/ethernet/zte/zx279133-ge.c
++++ b/drivers/net/ethernet/zte/zx279133-ge.c
+@@ -409,17 +409,14 @@
+ 	ndev->min_mtu = ETH_MIN_MTU;
+ 	ndev->max_mtu = ZX279133_LAN_USER_MAX_MTU;
+ 	ndev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
+-	ndev->hw_features |= NETIF_F_HW_TC |
+-			     NETIF_F_RXCSUM | NETIF_F_RXHASH |
++	ndev->hw_features |= NETIF_F_HW_TC | NETIF_F_RXHASH |
+ 			     NETIF_F_HW_VLAN_CTAG_FILTER;
+-	ndev->features |= NETIF_F_HW_TC |
+-			  NETIF_F_RXCSUM | NETIF_F_RXHASH |
++	ndev->features |= NETIF_F_HW_TC | NETIF_F_RXHASH |
+ 			  NETIF_F_HW_VLAN_CTAG_FILTER;
+-	ndev->vlan_features |= NETIF_F_RXCSUM;
+ 	if (!of_machine_is_compatible("zte,zx279132")) {
+-		ndev->hw_features |= NETIF_F_HW_CSUM;
+-		ndev->features |= NETIF_F_HW_CSUM;
+-		ndev->vlan_features |= NETIF_F_HW_CSUM;
++		ndev->hw_features |= NETIF_F_HW_CSUM | NETIF_F_RXCSUM;
++		ndev->features |= NETIF_F_HW_CSUM | NETIF_F_RXCSUM;
++		ndev->vlan_features |= NETIF_F_HW_CSUM | NETIF_F_RXCSUM;
+ 	}
+ 	ndev->tstats = devm_netdev_alloc_pcpu_stats(dev, struct pcpu_sw_netstats);
+ 	if (!ndev->tstats) {
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -481,12 +481,50 @@
+ }
+ EXPORT_SYMBOL_GPL(zx279133_pps_agclk_put);
+ 
++#define ZX279132_PPU_PROLOG_SUB_PC	7936U
++#define ZX279132_PPU_PROLOG_STUB_PC	7952U
++
++static const u16 zx279132_ppu_entry_pcs[] = {
++	0, 4, 5, 10, 546, 556, 561, 1802, 2056, 3270,
++	3878, 3980, 4713, 4948, 5174, 6828, 6848, 7296, 7636, 7876,
++};
++
++static u16 zx279132_ppu_entry_remap(const struct zx279133_eth *eth, u16 pc)
++{
++	unsigned int i;
++
++	if (!eth->ppu_prolog_active)
++		return pc;
++	for (i = 0; i < ARRAY_SIZE(zx279132_ppu_entry_pcs); i++) {
++		if (zx279132_ppu_entry_pcs[i] == pc)
++			return ZX279132_PPU_PROLOG_STUB_PC + 4U * i;
++	}
++	return pc;
++}
++
+ static int __zx279133_spa_indirect_write(struct zx279133_eth *eth, u32 mem_id,
+ 					 u32 addr, u32 value)
+ {
+ 	u32 gate, status;
+ 	int ret;
+ 
++	if (eth->ppu_prolog_active) {
++		if (mem_id < 64 && addr == 0 && (value & BIT(0))) {
++			u16 pc = (value >> 1) & 0x3fffU;
++			u16 tpc = zx279132_ppu_entry_remap(eth, pc);
++
++			if (tpc != pc)
++				value = (value & ~GENMASK(14, 1)) |
++					((u32)tpc << 1);
++		} else if (mem_id == 64 && (value & BIT(23))) {
++			u16 pc = value & 0x3fffU;
++			u16 tpc = zx279132_ppu_entry_remap(eth, pc);
++
++			if (tpc != pc)
++				value = (value & ~GENMASK(13, 0)) | tpc;
++		}
++	}
++
+ 	gate = zx279133_nppt_gate_get(eth, ZX279133_SPA_AUTO_GATE_BIT);
+ 
+ 	ret = readl_poll_timeout_atomic(eth->base + ZX279133_SPA_IND_STATUS,
+@@ -4024,10 +4062,20 @@
+ static int zx279133_ppu_dup_entry(struct zx279133_eth *eth, u32 index,
+ 				  u32 value)
+ {
+-	u32 agclk = zx279133_pps_agclk_get(eth, ZX279133_PPU_REORDER_AGCLK);
++	u32 agclk;
+ 	u32 status;
+ 	int ret;
+ 
++	if (eth->ppu_prolog_active && (value & BIT(23))) {
++		u16 pc = (value >> 6) & 0xffffU;
++		u16 tpc = zx279132_ppu_entry_remap(eth, pc);
++
++		if (tpc != pc)
++			value = (value & ~GENMASK(21, 6)) | ((u32)tpc << 6);
++	}
++
++	agclk = zx279133_pps_agclk_get(eth, ZX279133_PPU_REORDER_AGCLK);
++
+ 	ret = readl_poll_timeout_atomic(eth->pps_base +
+ 					ZX279133_PPU_BLOCK_RDY,
+ 					status, status & BIT(0), 1, 1000);
+@@ -8148,6 +8196,80 @@
+ 	return 0;
+ }
+ 
++/*
++ * ZX279132 PPU hardware does not auto-zero microthread SPRs on cold boot or
++ * between packets (factory mcode_mtk.bin runs an 8-instruction clr.hi pair-
++ * clear prologue at every entry point). Install a shared clr.hi r3..r31
++ * subroutine (zeroing r2..r31 in pairs) at PC 7936..7951 plus 4-word call+br
++ * stubs at PC 7952..8031 (< 8192) for all mcode_intel.bin and ZWRT entry PCs.
++ */
++static int zx279132_ppu_prolog_prepare(struct zx279133_eth *eth,
++				       const struct firmware *fw)
++{
++	static const u64 sub[16] = {
++		0x0010c0000001001fULL, /* 7936: clr.hi r3  (r2,  r3)  */
++		0x001140000001001fULL, /* 7937: clr.hi r5  (r4,  r5)  */
++		0x0011c0000001001fULL, /* 7938: clr.hi r7  (r6,  r7)  */
++		0x001240000001001fULL, /* 7939: clr.hi r9  (r8,  r9)  */
++		0x0012c0000001001fULL, /* 7940: clr.hi r11 (r10, r11) */
++		0x001340000001001fULL, /* 7941: clr.hi r13 (r12, r13) */
++		0x0013c0000001001fULL, /* 7942: clr.hi r15 (r14, r15) */
++		0x001440000001001fULL, /* 7943: clr.hi r17 (r16, r17) */
++		0x0014c0000001001fULL, /* 7944: clr.hi r19 (r18, r19) */
++		0x001540000001001fULL, /* 7945: clr.hi r21 (r20, r21) */
++		0x0015c0000001001fULL, /* 7946: clr.hi r23 (r22, r23) */
++		0x001640000001001fULL, /* 7947: clr.hi r25 (r24, r25) */
++		0x0016c0000001001fULL, /* 7948: clr.hi r27 (r26, r27) */
++		0x001740000001001fULL, /* 7949: clr.hi r29 (r28, r29) */
++		0x0017c0000001001fULL, /* 7950: clr.hi r31 (r30, r31) */
++		0x0508000800000520ULL, /* 7951: jr r1                 */
++	};
++	u32 end_pc = ZX279132_PPU_PROLOG_STUB_PC +
++		     4U * ARRAY_SIZE(zx279132_ppu_entry_pcs);
++	u32 i;
++	int ret;
++
++	if (fw->size != 103456)
++		return -EINVAL;
++	for (i = ZX279132_PPU_PROLOG_SUB_PC; i < end_pc; i++) {
++		if (get_unaligned_be64(fw->data + 16 + i * 8) !=
++		    ZX279133_PPU_IDLE_INSN) {
++			dev_err(eth->dev,
++				"ZX279132 PPU prologue slot PC %u not IDLE\n", i);
++			return -EINVAL;
++		}
++	}
++	for (i = 0; i < ARRAY_SIZE(sub); i += 4) {
++		ret = zx279133_ppu_hash_write(eth,
++					      ZX279132_PPU_PROLOG_SUB_PC + i,
++					      &sub[i]);
++		if (ret)
++			return ret;
++	}
++	for (i = 0; i < ARRAY_SIZE(zx279132_ppu_entry_pcs); i++) {
++		u32 tpc = ZX279132_PPU_PROLOG_STUB_PC + 4U * i;
++		u16 orig = zx279132_ppu_entry_pcs[i];
++		u64 blk[4] = {
++			0x0110000000000520ULL |
++				((u64)ZX279132_PPU_PROLOG_SUB_PC << 15),
++			0x0108000000000520ULL |
++				((u64)(tpc + 2) << 31) | ((u64)orig << 15),
++			0,
++			0,
++		};
++
++		ret = zx279133_ppu_hash_write(eth, tpc, blk);
++		if (ret)
++			return ret;
++	}
++	eth->ppu_prolog_active = true;
++	dev_info(eth->dev,
++		 "ZX279132 PPU SPR zero-prologue installed at PC %u..%u (%zu entries)\n",
++		 ZX279132_PPU_PROLOG_SUB_PC, end_pc - 1,
++		 ARRAY_SIZE(zx279132_ppu_entry_pcs));
++	return 0;
++}
++
+ static int zx279133_ppu_usb_d22_prepare(struct zx279133_eth *eth,
+ 					const struct firmware *fw)
+ {
+@@ -8223,6 +8345,7 @@
+ 	int ret;
+ 
+ 	WRITE_ONCE(eth->ppu_firmware_crc32, 0);
++	eth->ppu_prolog_active = false;
+ 	eth->ppu_usb_d22_loaded = false;
+ 	WRITE_ONCE(eth->vid_key_active, false);
+ 	WRITE_ONCE(eth->ipv6_vid_key_active, false);
+@@ -8384,6 +8507,11 @@
+ 			if (ret)
+ 				goto out_gate;
+ 		}
++		if (eth->is_zx279132) {
++			ret = zx279132_ppu_prolog_prepare(eth, fw);
++			if (ret)
++				goto out_gate;
++		}
+ 	}
+ 	p = fw->data + 8 * inst_num + 16;
+ 	end = fw->data + fw->size;
+@@ -8484,6 +8612,8 @@
+ 	}
+ 
+ out_gate:
++	if (ret)
++		eth->ppu_prolog_active = false;
+ 	zx279133_pps_agclk_put(eth, agclk);
+ 	release_firmware(fw);
+ 	return ret;
+@@ -8502,6 +8632,7 @@
+ {
+ 	if (READ_ONCE(eth->ppu_sqm_ext_active))
+ 		(void)zx279133_ppu_sqm_hooks_set(eth, false);
++	eth->ppu_prolog_active = false;
+ 	eth->ppu_usb_d22_loaded = false;
+ 	eth->ppu_mcode_prepared = false;
+ 	eth->ppu_sqm_ext_loaded = false;
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -2772,6 +2772,13 @@
+ 	 * unlatched and causes IDM to fetch garbage DMA addresses on RX.
+ 	 */
+ 	value = eth->idm_cfg_saved[0];
++	/*
++	 * Bootloaders that cleanly quiesce IDM DMA before Linux handoff
++	 * write 0 to IDM+0x0000, clearing the hardware-default low enable
++	 * bits [2:0] (0x7) and stalling IDM TX indefinitely.
++	 */
++	if (eth->is_zx279132)
++		value |= 0x00000007;
+ 	value |= 0x000f0000;
+ 	value = (value & 0xf00fffff) | 0x00f00000;
+ 	value |= 0x00003000;

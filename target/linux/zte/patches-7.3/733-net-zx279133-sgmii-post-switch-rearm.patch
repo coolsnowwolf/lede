@@ -1,0 +1,170 @@
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1233,6 +1233,7 @@
+ 	bool epon_usch_quiesced;
+ 	bool epon_1g_cap_applied;
+ 	bool serdes_powered;
++	bool serdes_rearm_needed;
+ 	bool np_reset_prepared;
+ 	bool greg_prepared;
+ 	bool dma_prepared;
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -256,6 +256,7 @@
+ 		goto err_route_off;
+ 	eth->serdes_powered = true;
+ 	eth->serdes_interface = eth->host_interface;
++	eth->serdes_rearm_needed = false;
+ 	usleep_range(2000, 2500);
+ 	eth->hardware_prepared = true;
+ 	zx279133_wifi_hw_reprogram_locked(eth);
+@@ -327,6 +328,7 @@
+ 	} else {
+ 		eth->serdes_powered = false;
+ 		eth->serdes_interface = PHY_INTERFACE_MODE_NA;
++		eth->serdes_rearm_needed = false;
+ 	}
+ 	zx279133_wifi_hw_quiesce_locked(eth);
+ 	zx279133_route_set(eth, false);
+--- a/drivers/net/ethernet/zte/zx279133-mac.c
++++ b/drivers/net/ethernet/zte/zx279133-mac.c
+@@ -250,9 +250,25 @@
+ 				   ZX279133_XPCS_DUPLEX, ZX279133_XPCS_DUPLEX);
+ 	if (ret)
+ 		return ret;
++	/*
++	 * After a 2500BASE-X -> SGMII switch, phylink's xpcs_pre_config()
++	 * issues xpcs_soft_reset(VEND2 BMCR_RESET). Wait briefly for PSEQ
++	 * to settle at Power_Good (4) before pulsing PCS LOW_POWER so the
++	 * PSEQ != 4 poll cannot exit on iteration 0 with a 0 us pulse, and
++	 * wait for Power_Good (4) again after deasserting LOW_POWER.
++	 */
++	read_poll_timeout(zx279133_xpcs_read, val,
++			  val < 0 ||
++			  FIELD_GET(ZX279133_XPCS_PSEQ_MASK, val) ==
++			  ZX279133_XPCS_PSEQ_IDLE,
++			  859, 20000, false, eth, MDIO_MMD_PCS,
++			  ZX279133_XPCS_VR_XS_PCS_DIG_STS);
++	if (val < 0)
++		return val;
++
+ 	ret = zx279133_xpcs_modify(eth, MDIO_MMD_PCS, MII_BMCR,
+ 				   ZX279133_XPCS_LOW_POWER,
+-				  ZX279133_XPCS_LOW_POWER);
++				   ZX279133_XPCS_LOW_POWER);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -260,7 +276,7 @@
+ 				val < 0 ||
+ 				FIELD_GET(ZX279133_XPCS_PSEQ_MASK, val) !=
+ 				ZX279133_XPCS_PSEQ_IDLE,
+-				859, 859 * 400, false, eth, MDIO_MMD_PCS,
++				859, 859 * 400, true, eth, MDIO_MMD_PCS,
+ 				ZX279133_XPCS_VR_XS_PCS_DIG_STS);
+ 	if (ret)
+ 		return ret;
+@@ -271,6 +287,15 @@
+ 				   ZX279133_XPCS_LOW_POWER, 0);
+ 	if (ret)
+ 		return ret;
++
++	read_poll_timeout(zx279133_xpcs_read, val,
++			  val < 0 ||
++			  FIELD_GET(ZX279133_XPCS_PSEQ_MASK, val) ==
++			  ZX279133_XPCS_PSEQ_IDLE,
++			  859, 50000, false, eth, MDIO_MMD_PCS,
++			  ZX279133_XPCS_VR_XS_PCS_DIG_STS);
++	if (val < 0)
++		return val;
+ 	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2,
+ 				   ZX279133_XPCS_VR_MII_AN_CTRL,
+ 				  ZX279133_XPCS_PCS_MODE_MASK,
+@@ -404,6 +429,7 @@
+ 		eth->serdes_powered = true;
+ 		eth->serdes_interface = interface;
+ 		eth->host_interface = interface;
++		eth->serdes_rearm_needed = true;
+ 		usleep_range(2000, 2500);
+ 		return 0;
+ 	}
+@@ -555,15 +581,38 @@
+ 				   control & ~MDIO_CTRL1_LPOWER);
+ }
+ 
+-static int zx279132_xmac_post_uni_rearm(struct zx279133_eth *eth,
++static int zx279133_xmac_post_uni_rearm(struct zx279133_eth *eth,
+ 					const char *mode)
+ {
++	unsigned long link_timeout_us;
+ 	u32 xmac_link = 0;
+ 	int ret;
+ 
+-	if (!eth->is_zx279132 || !eth->serdes)
++	if (!eth->serdes)
+ 		return 0;
+ 
++	if (eth->is_zx279132) {
++		link_timeout_us = 1000000;
++	} else {
++		/*
++		 * OEM sg351/np_133.ko:xmac_{sgmii,2pt5gbase_x}_conf() always
++		 * runs uni_serdes_init() after xpcs_*_mode_conf(), XMAC
++		 * programming, and byPassEnableSet(1) + 2 ms delay. Under
++		 * phylink, mac_prepare() powers on Uni SerDes BEFORE
++		 * xpcs_pre_config() (xpcs_soft_reset) and mac_link_up()
++		 * (xpcs_*_quirk), leaving XPCS0/Uni-SerDes RX out of sync on
++		 * the first link-up after a SerDes interface switch (e.g.
++		 * 2500BASE-X -> SGMII). Re-arm Uni SerDes here once after a
++		 * mode switch to match the OEM silicon ordering.
++		 */
++		if (!eth->serdes_rearm_needed || eth->primary_xmac_index != 0 ||
++		    eth->zx201_tagging)
++			return 0;
++
++		usleep_range(2000, 2500);
++		link_timeout_us = 50000;
++	}
++
+ 	if (eth->serdes_powered) {
+ 		ret = phy_power_off(eth->serdes);
+ 		if (ret)
+@@ -574,10 +623,16 @@
+ 	if (ret)
+ 		return ret;
+ 	eth->serdes_powered = true;
++	eth->serdes_rearm_needed = false;
++
++	if (!eth->is_zx279132)
++		usleep_range(2000, 2500);
++
+ 	readl_poll_timeout(eth->base + 0x84, xmac_link,
+ 			   xmac_link & BIT(eth->primary_xmac_index),
+-			   1000, 1000000);
+-	dev_dbg(eth->dev, "ZX279132 XMAC%u %s post-uni link=%#x\n",
++			   1000, link_timeout_us);
++	dev_dbg(eth->dev, "%s XMAC%u %s post-uni link=%#x\n",
++		eth->is_zx279132 ? "ZX279132" : "ZX279133",
+ 		eth->primary_xmac_index, mode, xmac_link);
+ 	return 0;
+ }
+@@ -628,7 +683,7 @@
+ 
+ 	zx279133_xmac_program(eth,
+ 		interface == PHY_INTERFACE_MODE_10GBASER ? 0 : 6, DUPLEX_FULL);
+-	ret = zx279132_xmac_post_uni_rearm(eth, "baser");
++	ret = zx279133_xmac_post_uni_rearm(eth, "baser");
+ 	if (ret)
+ 		goto out_restore_gate;
+ 	value = readl(eth->base + 0x343f0);
+@@ -682,7 +737,7 @@
+ 
+ 	zx279133_xmac_program(eth, speed_code, duplex);
+ 
+-	ret = zx279132_xmac_post_uni_rearm(eth, "sgmii");
++	ret = zx279133_xmac_post_uni_rearm(eth, "sgmii");
+ 	if (ret)
+ 		goto out_restore_gate;
+ 	value = readl(eth->base + 0x343f0);

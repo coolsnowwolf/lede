@@ -1,0 +1,241 @@
+Subject: [PATCH] mtd: add Device Tree mtd-concat driver (CONFIG_MTD_OF_CONCAT)
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/mtd/Kconfig
++++ b/drivers/mtd/Kconfig
+@@ -234,6 +234,15 @@
+ 	  entity. This allows for the creation of partitions larger than
+ 	  the individual physical chips, extending across chip boundaries.
+ 
++config MTD_OF_CONCAT
++	tristate "Device Tree virtual concatenated MTD device"
++	depends on OF
++	help
++	  This driver allows creation of a virtual MTD concat device from
++	  Device Tree nodes with compatible = "mtd-concat", concatenating
++	  multiple underlying MTD devices or partitions into a single master
++	  MTD device without requiring MTD_PARTITIONED_MASTER.
++
+ source "drivers/mtd/chips/Kconfig"
+ 
+ source "drivers/mtd/maps/Kconfig"
+--- a/drivers/mtd/Makefile
++++ b/drivers/mtd/Makefile
+@@ -37,3 +37,6 @@
+ 
+ # Composite drivers must be loaded last
+ obj-y				+= composite/
++
++# Composite DT concat driver must initialize after underlying MTD drivers.
++obj-$(CONFIG_MTD_OF_CONCAT)	+= mtd_of_concat.o
+--- a/drivers/mtd/mtd_of_concat.c
++++ b/drivers/mtd/mtd_of_concat.c
+@@ -0,0 +1,207 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Device Tree virtual concatenated MTD device driver ("mtd-concat")
++ *
++ * Concatenates multiple underlying MTD devices (e.g. non-contiguous NAND
++ * partitions separated by immutable vendor partitions) into a single virtual
++ * MTD master whose child `partitions` node exposes unified partitions such as
++ * "ubi". Unlike mainline CONFIG_MTD_VIRT_CONCAT, this driver does not require
++ * CONFIG_MTD_PARTITIONED_MASTER and preserves existing MTD numbering on boards
++ * that do not declare an "mtd-concat" node.
++ */
++
++#include <linux/device.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/mtd/mtd.h>
++#include <linux/mtd/concat.h>
++#include <linux/mtd/partitions.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/slab.h>
++
++struct mtd_of_concat {
++	struct mtd_info *cmtd;
++	bool registered;
++	int num_devices;
++	struct mtd_info **devices;
++};
++
++static void mtd_of_concat_cleanup(struct mtd_of_concat *info)
++{
++	int i;
++
++	if (info->cmtd) {
++		if (info->registered) {
++			mtd_device_unregister(info->cmtd);
++			info->registered = false;
++		}
++		mtd_concat_destroy(info->cmtd);
++		info->cmtd = NULL;
++	}
++
++	if (info->devices) {
++		for (i = 0; i < info->num_devices; i++)
++			put_mtd_device(info->devices[i]);
++		info->num_devices = 0;
++	}
++}
++
++static void mtd_of_concat_remove(struct platform_device *pdev)
++{
++	struct mtd_of_concat *info = platform_get_drvdata(pdev);
++
++	if (!info)
++		return;
++
++	platform_set_drvdata(pdev, NULL);
++	mtd_of_concat_cleanup(info);
++}
++
++static int mtd_of_concat_boot_mode_matches(struct device *dev)
++{
++#if IS_ENABLED(CONFIG_MFD_SYSCON)
++	u32 mask, match, val;
++	struct regmap *boot_ctrl;
++	int ret;
++
++	if (of_property_read_u32(dev->of_node, "zte,boot-mode-mask", &mask))
++		return 0;
++
++	ret = of_property_read_u32(dev->of_node, "zte,boot-mode-match",
++				   &match);
++	if (ret)
++		return dev_err_probe(dev, ret, "missing zte,boot-mode-match\n");
++
++	boot_ctrl = syscon_regmap_lookup_by_compatible("zxic,boot-ctrl");
++	if (IS_ERR(boot_ctrl))
++		return dev_err_probe(dev, PTR_ERR(boot_ctrl),
++				     "failed to get boot-ctrl syscon\n");
++
++	ret = regmap_read(boot_ctrl, 0, &val);
++	if (ret)
++		return ret;
++
++	if ((val & mask) != (match & mask))
++		return -ENODEV;
++#endif
++	return 0;
++}
++
++static int mtd_of_concat_probe(struct platform_device *pdev)
++{
++	struct device_node *node = pdev->dev.of_node;
++	struct of_phandle_iterator it;
++	struct mtd_of_concat *info;
++	struct mtd_info *mtd;
++	int err = 0, count, i;
++
++	err = mtd_of_concat_boot_mode_matches(&pdev->dev);
++	if (err)
++		return err;
++
++	count = of_count_phandle_with_args(node, "devices", NULL);
++	if (count <= 0)
++		return -EINVAL;
++
++	info = devm_kzalloc(&pdev->dev, sizeof(*info), GFP_KERNEL);
++	if (!info)
++		return -ENOMEM;
++
++	info->devices = devm_kcalloc(&pdev->dev, count,
++				     sizeof(*info->devices), GFP_KERNEL);
++	if (!info->devices)
++		return -ENOMEM;
++
++	of_for_each_phandle(&it, err, node, "devices", NULL, 0) {
++		mtd = of_get_mtd_device_by_node(it.node);
++		if (IS_ERR(mtd)) {
++			of_node_put(it.node);
++			err = PTR_ERR(mtd);
++			goto err_cleanup;
++		}
++
++		info->devices[info->num_devices++] = mtd;
++	}
++	if (err && err != -ENOENT)
++		goto err_cleanup;
++
++	if (info->num_devices != count) {
++		err = -ENODEV;
++		goto err_cleanup;
++	}
++
++	info->cmtd = mtd_concat_create(info->devices, info->num_devices,
++				       dev_name(&pdev->dev));
++	if (!info->cmtd) {
++		err = -ENXIO;
++		goto err_cleanup;
++	}
++
++	/*
++	 * Propagate uniform ECC metadata from identical sub-devices (e.g.
++	 * multiple partitions on the same NAND chip) so mtdinfo/ubiformat see
++	 * the true ECC strength. Guard bitflip_threshold > 0 so mtd_read_oob()
++	 * never treats 0 bitflips as -EUCLEAN.
++	 */
++	if (info->devices[0]->ecc_strength &&
++	    info->devices[0]->bitflip_threshold) {
++		bool ecc_match = true;
++
++		for (i = 1; i < info->num_devices; i++) {
++			if (info->devices[i]->ecc_strength !=
++			    info->devices[0]->ecc_strength ||
++			    info->devices[i]->ecc_step_size !=
++			    info->devices[0]->ecc_step_size ||
++			    info->devices[i]->bitflip_threshold !=
++			    info->devices[0]->bitflip_threshold) {
++				ecc_match = false;
++				break;
++			}
++		}
++		if (ecc_match) {
++			info->cmtd->ecc_strength =
++				info->devices[0]->ecc_strength;
++			info->cmtd->ecc_step_size =
++				info->devices[0]->ecc_step_size;
++			info->cmtd->bitflip_threshold =
++				info->devices[0]->bitflip_threshold;
++		}
++	}
++
++	info->cmtd->dev.parent = &pdev->dev;
++	mtd_set_of_node(info->cmtd, node);
++
++	err = mtd_device_register(info->cmtd, NULL, 0);
++	if (err)
++		goto err_cleanup;
++
++	info->registered = true;
++	platform_set_drvdata(pdev, info);
++	return 0;
++
++err_cleanup:
++	mtd_of_concat_cleanup(info);
++	return err;
++}
++
++static const struct of_device_id mtd_of_concat_of_match[] = {
++	{ .compatible = "mtd-concat", },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, mtd_of_concat_of_match);
++
++static struct platform_driver mtd_of_concat_driver = {
++	.probe = mtd_of_concat_probe,
++	.remove = mtd_of_concat_remove,
++	.driver = {
++		.name = "mtd-of-concat",
++		.of_match_table = mtd_of_concat_of_match,
++	},
++};
++
++module_platform_driver(mtd_of_concat_driver);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("Device Tree virtual concatenated MTD device driver");

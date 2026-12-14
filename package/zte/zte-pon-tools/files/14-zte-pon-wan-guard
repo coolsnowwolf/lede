@@ -1,0 +1,170 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Run BEFORE 15-zx279133-wan-ports and 20-firewall on PON ONU boards:
+# - Clean stale L2-bridge ipv6='0' VLAN device sections when reused as L3 WAN.
+# - Auto-attach unzoned manual L3 PON WAN interfaces to the WAN firewall zone.
+
+[ "${ACTION:-}" = "ifup" ] || exit 0
+[ -n "${INTERFACE:-}" ] || exit 0
+
+case "$INTERFACE" in
+	*[!A-Za-z0-9_]*) exit 0 ;;
+esac
+
+# BusyBox 1.37 tr requires explicit ASCII ranges instead of POSIX character classes
+# shellcheck disable=SC2018,SC2019
+iface_lc=$(printf '%s' "$INTERFACE" | tr 'A-Z' 'a-z')
+case "$iface_lc" in
+	loopback|lan|lan_*|zte_iptv*|*iptv*|*tr069*|*voip*|*mgmt*|*_6)
+		exit 0
+		;;
+esac
+
+proto=$(uci -q get "network.${INTERFACE}.proto" 2>/dev/null)
+case "$proto" in
+	pppoe|dhcp|static) ;;
+	*) exit 0 ;;
+esac
+
+defaultroute=$(uci -q get "network.${INTERFACE}.defaultroute" 2>/dev/null)
+case "$defaultroute" in
+	0|false|no|off|disabled) exit 0 ;;
+esac
+
+dev=$(uci -q get "network.${INTERFACE}.device" 2>/dev/null)
+[ -n "$dev" ] || dev=$(uci -q get "network.${INTERFACE}.ifname" 2>/dev/null)
+
+vid=""
+case "$dev" in
+	pon)
+		;;
+	pon.*)
+		vid="${dev#pon.}"
+		case "$vid" in
+			""|0*|*[!0-9]*) exit 0 ;;
+		esac
+		[ "$vid" -ge 1 ] && [ "$vid" -le 4094 ] || exit 0
+		case "$vid" in
+			59|60|61|62) exit 0 ;;
+		esac
+		;;
+	*)
+		exit 0
+		;;
+esac
+
+if [ -e "/sys/class/net/${dev}/brport" ]; then
+	logger -t zte-pon-wan-guard -p daemon.warn \
+		"Skip '$INTERFACE' ($dev): $dev is currently a bridge port"
+	exit 0
+fi
+
+if [ -n "$vid" ]; then
+	if [ -n "$(uci -q get "network.zte_pon_br_${vid}" 2>/dev/null)" ]; then
+		logger -t zte-pon-wan-guard -p daemon.warn \
+			"Skip '$INTERFACE' ($dev): VLAN $vid conflicts with bridge network.zte_pon_br_${vid}"
+		exit 0
+	fi
+
+	iptv_en=$(uci -q get zte_iptv.main.enabled 2>/dev/null)
+	case "$iptv_en" in
+		1|true|yes|on|enabled)
+			iptv_vid=$(uci -q get zte_iptv.main.vlan_id 2>/dev/null)
+			iptv_mvid=$(uci -q get zte_iptv.main.mcast_vlan 2>/dev/null)
+			if [ "$vid" = "$iptv_vid" ] || { [ -n "$iptv_mvid" ] && [ "$vid" = "$iptv_mvid" ]; }; then
+				logger -t zte-pon-wan-guard -p daemon.warn \
+					"Skip '$INTERFACE' ($dev): VLAN $vid is managed by zte_iptv"
+				exit 0
+			fi
+			;;
+	esac
+
+	stale_sec=$(uci -q get "network.zte_pon_v${vid}" 2>/dev/null)
+	stale_ipv6=$(uci -q get "network.zte_pon_v${vid}.ipv6" 2>/dev/null)
+	if [ -n "$stale_sec" ] && [ "$stale_ipv6" = "0" ]; then
+		if uci -q delete "network.zte_pon_v${vid}"; then
+			uci -q commit network
+			logger -t zte-pon-wan-guard \
+				"Removed stale bridge device network.zte_pon_v${vid} (ipv6=0) for L3 WAN '$INTERFACE' ($dev)"
+		fi
+	fi
+fi
+
+[ -r /etc/config/firewall ] || exit 0
+if ! command -v config_load >/dev/null 2>&1; then
+	# shellcheck disable=SC1091
+	[ -r /lib/functions.sh ] && . /lib/functions.sh
+fi
+command -v config_load >/dev/null 2>&1 || exit 0
+
+iface_in_zone=0
+wan6_in_zone=0
+wan_zone=""
+wan_zone_name=""
+masq_zone=""
+masq_zone_name=""
+
+scan_fw_zone() {
+	local sec="$1"
+	local zname nets net masq
+
+	config_get zname "$sec" name
+	config_get nets "$sec" network
+	for net in $nets; do
+		if [ "$net" = "$INTERFACE" ]; then
+			iface_in_zone=1
+		fi
+		if [ "$net" = "wan6" ]; then
+			wan6_in_zone=1
+		fi
+	done
+
+	if [ -z "$wan_zone" ] && [ "$zname" = "wan" ]; then
+		wan_zone="$sec"
+		wan_zone_name="$zname"
+	fi
+
+	config_get_bool masq "$sec" masq 0
+	if [ -z "$masq_zone" ] && [ "$masq" = "1" ]; then
+		masq_zone="$sec"
+		masq_zone_name="${zname:-$sec}"
+	fi
+}
+
+config_load firewall
+config_foreach scan_fw_zone zone
+
+[ "$iface_in_zone" = "1" ] && exit 0
+
+if [ -z "$wan_zone" ]; then
+	wan_zone="$masq_zone"
+	wan_zone_name="$masq_zone_name"
+fi
+[ -n "$wan_zone" ] || exit 0
+
+if uci -q add_list "firewall.${wan_zone}.network=${INTERFACE}"; then
+	if [ "$INTERFACE" = "wan" ] && [ "$wan6_in_zone" = "0" ]; then
+		wan6_proto=$(uci -q get network.wan6.proto 2>/dev/null)
+		wan6_auto=$(uci -q get network.wan6.auto 2>/dev/null)
+		wan6_dis=$(uci -q get network.wan6.disabled 2>/dev/null)
+		wan6_dev=$(uci -q get network.wan6.device 2>/dev/null)
+		[ -n "$wan6_dev" ] || wan6_dev=$(uci -q get network.wan6.ifname 2>/dev/null)
+		case "$wan6_auto" in
+			0|false|no|off|disabled) wan6_enabled=0 ;;
+			*) wan6_enabled=1 ;;
+		esac
+		case "$wan6_dis" in
+			1|true|yes|on|enabled) wan6_enabled=0 ;;
+		esac
+		if [ "$wan6_enabled" = "1" ] && [ -n "$wan6_proto" ] && [ "$wan6_proto" != "none" ] && [ "$wan6_dev" = "@wan" ]; then
+			uci -q add_list "firewall.${wan_zone}.network=wan6"
+		fi
+	fi
+
+	uci -q commit firewall
+	logger -t zte-pon-wan-guard \
+		"Auto-attached manual PON WAN '$INTERFACE' ($dev, $proto) to firewall zone '$wan_zone_name'"
+	if [ -x /etc/init.d/firewall ]; then
+		( /etc/init.d/firewall reload ) </dev/null >/dev/null 2>&1 &
+	fi
+fi

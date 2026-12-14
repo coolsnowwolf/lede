@@ -1,0 +1,104 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# rpcd plugin for the firmware slot page: shows the two firmware slots of the
+# ZXSLC SR1010 and starts the other one.
+#
+#   ubus call luci.zte-fwslot info
+#   ubus call luci.zte-fwslot switch '{"reboot":true}'
+
+FWSLOT=${ZTE_FWSLOT:-/usr/sbin/zte-fwslot}
+UNSUPPORTED_MSG="Firmware slot switching is only supported on ZTE ZXSLC SR1010 (dual-slot)."
+
+# Text for use inside a JSON string.
+esc() {
+	printf '%s' "$1" | tr '\n\t' '  ' | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+board_id() {
+	local name=""
+
+	[ -r /tmp/sysinfo/board_name ] && name="$(cat /tmp/sysinfo/board_name 2>/dev/null)"
+	if [ -z "$name" ] && [ -r /proc/device-tree/compatible ]; then
+		name="$(tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null | sed -n '1p')"
+	fi
+	printf '%s' "$name"
+}
+
+is_supported_sr1010() {
+	[ "$(board_id)" = "zte,zx279133-sr1010" ] || return 1
+	[ -r /proc/mtd ] || return 1
+	grep -q '"firmware-slot1"' /proc/mtd || return 1
+	grep -q '"firmware-slot2"' /proc/mtd || return 1
+	return 0
+}
+
+case "$1" in
+list)
+	if is_supported_sr1010; then
+		printf '{ "info": {}, "switch": { "reboot": true, "slot": 0, "serial": 0 } }\n'
+	else
+		printf '{}\n'
+	fi
+	;;
+call)
+	case "$2" in
+	info)
+		if ! is_supported_sr1010; then
+			printf '{ "error": "%s" }\n' "$(esc "$UNSUPPORTED_MSG")"
+			exit 0
+		fi
+		if out=$("$FWSLOT" info -j 2>&1); then
+			printf '%s\n' "$out"
+		else
+			printf '{ "error": "%s" }\n' "$(esc "$out")"
+		fi
+		;;
+	switch)
+		read -r input
+		if ! is_supported_sr1010; then
+			printf '{ "result": 1, "message": "%s" }\n' "$(esc "$UNSUPPORTED_MSG")"
+			exit 0
+		fi
+		slot=""
+		serial=""
+		want_reboot=""
+		if command -v jsonfilter >/dev/null 2>&1; then
+			slot=$(printf '%s' "$input" | jsonfilter -e '@.slot' 2>/dev/null)
+			serial=$(printf '%s' "$input" | jsonfilter -e '@.serial' 2>/dev/null)
+			want_reboot=$(printf '%s' "$input" | jsonfilter -e '@.reboot' 2>/dev/null)
+		else
+			printf '%s' "$input" | grep -Eq '"reboot"[[:space:]]*:[[:space:]]*true' && want_reboot="true"
+		fi
+		set -- switch
+		if [ -n "$slot" ]; then
+			case "$slot" in
+			0|1) set -- "$@" --slot "$slot" ;;
+			*)
+				printf '{ "result": 1, "message": "invalid slot parameter" }\n'
+				exit 0
+				;;
+			esac
+		fi
+		if [ -n "$serial" ]; then
+			case "$serial" in
+			*[!0-9]*)
+				printf '{ "result": 1, "message": "invalid serial parameter" }\n'
+				exit 0
+				;;
+			*) set -- "$@" --serial "$serial" ;;
+			esac
+		fi
+		msg=$("$FWSLOT" "$@" 2>&1)
+		rc=$?
+		printf '{ "result": %d, "message": "%s" }\n' "$rc" "$(esc "$msg")"
+
+		# Give rpcd time to hand the answer to the browser first. The
+		# subshell must not keep rpcd's pipes open.
+		if [ "$rc" -eq 0 ] && [ "$want_reboot" = "true" ]; then
+			( sleep 3; sync; reboot ) >/dev/null 2>&1 </dev/null &
+		fi
+		;;
+	esac
+	;;
+esac

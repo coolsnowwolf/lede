@@ -199,6 +199,26 @@ OVCONFIGS=""
 	"
 done
 
+# Some bootloaders select a FIT configuration by hardware ID. Emit each
+# name once, sharing the images and using the first name as the default.
+CONFIG_NODES=""
+SEEN_CONFIGS=" "
+for conf in $CONFIG; do
+	case "$SEEN_CONFIGS" in
+	*" $conf "*) continue ;;
+	esac
+	SEEN_CONFIGS="$SEEN_CONFIGS$conf "
+	CONFIG_NODES="${CONFIG_NODES}
+		${conf} {
+			description = \"OpenWrt ${DEVICE}\";
+			kernel = \"kernel${REFERENCE_CHAR}1\";
+			${FDT_PROP}
+			${LOADABLES:+loadables = ${LOADABLES};}
+			${COMPATIBLE_PROP}
+			${INITRD_PROP}
+		};"
+done
+
 # Create a default, fully populated DTS file
 DATA="/dts-v1/;
 
@@ -230,15 +250,7 @@ ${ROOTFS_NODE}
 	};
 
 	configurations {
-		default = \"${CONFIG}\";
-		${CONFIG} {
-			description = \"OpenWrt ${DEVICE}\";
-			kernel = \"kernel${REFERENCE_CHAR}1\";
-			${FDT_PROP}
-			${LOADABLES:+loadables = ${LOADABLES};}
-			${COMPATIBLE_PROP}
-			${INITRD_PROP}
-		};
+		default = \"${CONFIG%% *}\";${CONFIG_NODES}
 		${OVCONFIGS}
 	};
 };"

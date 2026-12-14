@@ -1,0 +1,578 @@
+From: Antigravity <dev@zte-openwrt.local>
+Subject: [PATCH] net: zx279133: arm RTL8221B SerDes on ZX279133 and fix XMAC SOPC gate/stats
+
+Fix three defects uncovered on ZTE ZXHN G7615V2 (ZX279133 + RTL8221B on XMAC0,
+no dedicated PHY reset GPIO, Issue #105):
+
+1. realtek_main.c: generalize rtl822xb_zx279132_arm_serdes() to
+   rtl822xb_zte_arm_serdes() covering both zte,zx279132 and zte,zx279133
+   (matching OEM G7615V2/F7005MV3 rlt8226b.ko:Rtl8226b_phy_init and
+   plat_132.ko:phy_rlt8226_init_check). Preserve the SerDes option mode
+   selected by rtl822x_set_serdes_option_mode() (so 2500BASE-X rate-adapter
+   boards such as G7615AV5 behind ZX279201A keep mode 2), trigger the
+   PHY_HOLD (31.0xa400 BIT(14)) + 30.0x75b5[3:0]=8 handshake whenever the
+   option changed, 30.0x75b5[3:0] != 8, or 30.0x7580 is not in a valid active
+   mode (e.g. HiSGMII 0x12 / off), and re-apply Gen2 tuning afterward.
+2. zx279133-mac.c: clear SOPC auto clock-gating (0x00b8 BIT(4)) BEFORE
+   writing 0 to SOPC_SEND_EN_CFG_SMAC in both zx279133_xmac_baser_init() and
+   zx279133_xmac_sgmii_init(), keep it un-gated across error unwind, restore
+   BIT(4) via RMW, and warn on SOPC clear-ready timeout.
+3. zx279133.h & zx279133-netdev.c: index ethtool -S SSCH/SOPC stats by
+   sopc_mac = 4 + primary_xmac_index (4=XMAC0, 5=XMAC1) instead of hardcoded
+   MAC 5, and expose xmac_rx_frames (XMAC MMC RX_FRAMES).
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -264,6 +264,7 @@
+ #define RTL_GENERIC_PHYID			0x001cc800
+ #define RTL_8211FVD_PHYID			0x001cc878
+ #define RTL_8221B				0x001cc840
++#define RTL_8221B_CG				0x001cc848
+ #define RTL_8221B_VB_CG				0x001cc849
+ #define RTL_8221B_VM_CG				0x001cc84a
+ #define RTL_8251B				0x001cc862
+@@ -2338,22 +2339,39 @@
+ 	return rtl822x_set_serdes_option_mode(phydev, true);
+ }
+ 
+-static int rtl822xb_zx279132_arm_serdes(struct phy_device *phydev)
++static int rtl822xb_zte_arm_serdes(struct phy_device *phydev, u16 serdes_mode,
++				   bool force)
+ {
+-	int dly, val, ret, hold_ret;
++	int dly, ctrl3, val, ret, hold_ret;
++	u16 ctrl3_mode;
++	bool ctrl3_ok;
+ 
+ 	dly = phy_read_mmd(phydev, MDIO_MMD_VEND1, 0x75b5);
+ 	if (dly < 0)
+ 		return dly;
+-	if ((dly & 0x000f) == 0x0008)
++	ctrl3 = phy_read_mmd(phydev, MDIO_MMD_VEND1, RTL822X_VND1_SERDES_CTRL3);
++	if (ctrl3 < 0)
++		return ctrl3;
++
++	ctrl3_mode = ctrl3 & RTL822X_VND1_SERDES_CTRL3_MODE_MASK;
++	ctrl3_ok = ctrl3_mode == RTL822X_VND1_SERDES_CTRL3_MODE_2500BASEX ||
++		   (serdes_mode == RTL822X_VND1_SERDES_OPTION_MODE_2500BASEX_SGMII &&
++		    ctrl3_mode == RTL822X_VND1_SERDES_CTRL3_MODE_SGMII);
++
++	/*
++	 * Skip the loopback-latch handshake only when the SerDes option did not
++	 * change, 30.0x75b5[3:0] is already armed (8), and 30.0x7580 is already
++	 * in an active mode valid for serdes_mode (catching HiSGMII 0x12 and
++	 * uninitialized/off states per OEM phy_rlt8226_init_check).
++	 */
++	if (!force && (dly & 0x000f) == 0x0008 && ctrl3_ok)
+ 		return 0;
+ 
+ 	ret = phy_modify_mmd(phydev, MDIO_MMD_VEND1, 0x75f3, BIT(0), 0);
+ 	if (ret < 0)
+ 		return ret;
+ 	ret = phy_modify_mmd(phydev, MDIO_MMD_VEND1, RTL822X_VND1_SERDES_OPTION,
+-			     RTL822X_VND1_SERDES_OPTION_MODE_MASK,
+-			     RTL822X_VND1_SERDES_OPTION_MODE_2500BASEX_SGMII);
++			     RTL822X_VND1_SERDES_OPTION_MODE_MASK, serdes_mode);
+ 	if (ret < 0)
+ 		return ret;
+ 	ret = phy_modify_mmd(phydev, MDIO_MMD_VEND2, 0xa400, 0, BIT(14));
+@@ -2370,29 +2388,69 @@
+ 	if (ret < 0 && ret != -ETIMEDOUT)
+ 		return ret;
+ 
++	phydev_info(phydev,
++		    "ZTE RTL822x SerDes armed: mode=%u force=%u 75b5=0x%04x 7580=0x%04x hold=%d\n",
++		    serdes_mode, force, dly, ctrl3, ret);
++
+ 	ret = phy_modify_mmd(phydev, MDIO_MMD_AN, MDIO_CTRL1, 0,
+ 			     MDIO_AN_CTRL1_RESTART);
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	return phy_modify_mmd(phydev, MDIO_MMD_VEND1, 0x75b5, 0x000f, BIT(3));
++	ret = phy_modify_mmd(phydev, MDIO_MMD_VEND1, 0x75b5, 0x000f, BIT(3));
++	if (ret < 0)
++		return ret;
++
++	/* Re-apply Gen2 SerDes tuning after the loopback latch handshake. */
++	ret = phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x6a04, 0x0503);
++	if (ret < 0)
++		return ret;
++	ret = phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x6f10, 0xd455);
++	if (ret < 0)
++		return ret;
++
++	return phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x6f11, 0x8020);
+ }
+ 
+ static int rtl822xb_config_init(struct phy_device *phydev)
+ {
++	int old_opt = -EINVAL;
+ 	int ret;
+ 
++	if (of_machine_is_compatible("zte,zx279132") ||
++	    of_machine_is_compatible("zte,zx279133"))
++		old_opt = phy_read_mmd(phydev, MDIO_MMD_VEND1,
++				       RTL822X_VND1_SERDES_OPTION);
++
+ 	ret = rtl822x_set_serdes_option_mode(phydev, false);
+ 	if (ret < 0)
+ 		return ret;
+ 
+ 	/*
+-	 * On ZTE ZX279132 (G7615 V1) cold boot, RTL8221B's host-side SerDes
+-	 * stays silent until 30.0x75b5[3:0] == 8 is latched via a PHY_HOLD
+-	 * handshake on 31.0xa400. Skip if already armed by U-Boot.
++	 * On ZTE ZX279132/ZX279133 cold boot (and boards without a dedicated
++	 * PHY reset GPIO such as G7615/G7615V2), RTL8221B/RTL8226B host-side
++	 * SerDes stays silent or stuck in HiSGMII until 30.0x75b5[3:0] == 8
++	 * is latched via the OEM PHY_HOLD (31.0xa400 BIT(14)) handshake.
++	 * Preserve the SerDes option mode chosen above so 2500BASE-X-only
++	 * rate-adapter boards (e.g. G7615AV5 behind ZX279201A) stay intact.
+ 	 */
+-	if (of_machine_is_compatible("zte,zx279132")) {
+-		ret = rtl822xb_zx279132_arm_serdes(phydev);
++	if ((of_machine_is_compatible("zte,zx279132") ||
++	     of_machine_is_compatible("zte,zx279133")) &&
++	    (test_bit(PHY_INTERFACE_MODE_2500BASEX, phydev->possible_interfaces) ||
++	     test_bit(PHY_INTERFACE_MODE_SGMII, phydev->possible_interfaces))) {
++		int new_opt = phy_read_mmd(phydev, MDIO_MMD_VEND1,
++					   RTL822X_VND1_SERDES_OPTION);
++		u16 mode;
++		bool opt_changed;
++
++		if (new_opt < 0)
++			return new_opt;
++
++		mode = new_opt & RTL822X_VND1_SERDES_OPTION_MODE_MASK;
++		opt_changed = old_opt < 0 ||
++			      (old_opt & RTL822X_VND1_SERDES_OPTION_MODE_MASK) != mode;
++
++		ret = rtl822xb_zte_arm_serdes(phydev, mode, opt_changed);
+ 		if (ret < 0)
+ 			return ret;
+ 	}
+@@ -3328,6 +3386,18 @@
+ 	return phydev->phy_id == RTL_8221B && rtlgen_supports_mmd(phydev);
+ }
+ 
++static int rtl8221b_cg_c22_match_phy_device(struct phy_device *phydev,
++					    const struct phy_driver *phydrv)
++{
++	return rtlgen_is_c45_match(phydev, RTL_8221B_CG, false);
++}
++
++static int rtl8221b_cg_c45_match_phy_device(struct phy_device *phydev,
++					    const struct phy_driver *phydrv)
++{
++	return rtlgen_is_c45_match(phydev, RTL_8221B_CG, true);
++}
++
+ static int rtl8221b_vb_cg_match_phy_device(struct phy_device *phydev,
+ 					   const struct phy_driver *phydrv)
+ {
+@@ -4422,8 +4492,8 @@
+ 		.read_mmd	= rtl822xb_read_mmd,
+ 		.write_mmd	= rtl822xb_write_mmd,
+ 	}, {
+-		PHY_ID_MATCH_EXACT(0x001cc848),
+-		.name		= "RTL8226B-CG_RTL8221B-CG 2.5Gbps PHY",
++		.match_phy_device = rtl8221b_cg_c22_match_phy_device,
++		.name		= "RTL8226B-CG_RTL8221B-CG 2.5Gbps PHY (C22)",
+ 		.soft_reset	= genphy_soft_reset,
+ 		.get_features	= rtl822x_get_features,
+ 		.config_aneg	= rtl822x_config_aneg,
+@@ -4437,6 +4507,22 @@
+ 		.read_page	= rtl821x_read_page,
+ 		.write_page	= rtl821x_write_page,
+ 		.read_mmd	= rtl822xb_read_mmd,
++		.write_mmd	= rtl822xb_write_mmd,
++	}, {
++		.match_phy_device = rtl8221b_cg_c45_match_phy_device,
++		.name		= "RTL8226B-CG_RTL8221B-CG 2.5Gbps PHY (C45)",
++		.config_init	= rtl822xb_config_init,
++		.inband_caps	= rtl822x_inband_caps,
++		.config_inband	= rtl822x_config_inband,
++		.get_rate_matching = rtl822xb_get_rate_matching,
++		.get_features	= rtl822x_c45_get_features,
++		.config_aneg	= rtl822x_c45_config_aneg,
++		.read_status	= rtl822xb_c45_read_status,
++		.suspend	= genphy_c45_pma_suspend,
++		.resume		= rtlgen_c45_resume,
++		.read_page	= rtl821x_read_page,
++		.write_page	= rtl821x_write_page,
++		.read_mmd	= rtl822xb_read_mmd,
+ 		.write_mmd	= rtl822xb_write_mmd,
+ 	}, {
+ 		.match_phy_device = rtl8221b_vb_cg_match_phy_device,
+--- a/drivers/net/ethernet/zte/zx279133-mac.c
++++ b/drivers/net/ethernet/zte/zx279133-mac.c
+@@ -588,26 +588,31 @@
+ 	bool restart_uni = !eth->is_zx279132 && eth->zx201_tagging &&
+ 			   interface == PHY_INTERFACE_MODE_10GBASER;
+ 	u32 gate, value;
+-	int ret;
++	int poll_ret, ret;
+ 
+-	/* xmac_init_by_work_mode(1/4): reset/configure, then publish SOPC. */
++	/*
++	 * xmac_init_by_work_mode(1/4): disable SOPC auto clock-gating
++	 * (0x00b8 BIT(4)) before touching any SOPC register, reset/configure
++	 * XMAC, then publish SOPC enable and restore auto-gating.
++	 */
+ 	zx279133_xmac_set_enabled(eth, false);
++	gate = zx279133_nppt_gate_get(eth, BIT(4));
+ 	writel(0, eth->base + zx279133_xmac_sopc_send_reg(eth));
+ 
+ 	ret = zx279133_xpcs_init(eth);
+ 	if (ret)
+-		return ret;
++		goto out_restore_gate;
+ 	if (restart_uni) {
+ 		ret = phy_power_off(eth->serdes);
+ 		if (ret)
+-			return ret;
++			goto out_restore_gate;
+ 		eth->serdes_powered = false;
+ 	}
+ 	zx279133_xmac_reset(eth);
+ 	if (restart_uni) {
+ 		ret = phy_power_on(eth->serdes);
+ 		if (ret)
+-			return ret;
++			goto out_restore_gate;
+ 		eth->serdes_powered = true;
+ 		usleep_range(2000, 2500);
+ 	}
+@@ -616,31 +621,34 @@
+ 	else
+ 		ret = zx279133_xpcs_2500basex_quirk(eth);
+ 	if (ret)
+-		return ret;
++		goto out_restore_gate;
+ 	ret = zx279133_xpcs_set_bypass(eth, true);
+ 	if (ret)
+-		return ret;
++		goto out_restore_gate;
+ 
+ 	zx279133_xmac_program(eth,
+ 		interface == PHY_INTERFACE_MODE_10GBASER ? 0 : 6, DUPLEX_FULL);
+ 	ret = zx279132_xmac_post_uni_rearm(eth, "baser");
+ 	if (ret)
+-		return ret;
+-	gate = readl(eth->base + 0x00b8);
+-	if (gate & BIT(4))
+-		writel(gate & ~BIT(4), eth->base + 0x00b8);
++		goto out_restore_gate;
+ 	value = readl(eth->base + 0x343f0);
+ 	writel(value & ~zx279133_xmac_sopc_duplex_mask(eth),
+ 	       eth->base + 0x343f0);
+-	readl_poll_timeout(eth->base + zx279133_xmac_sopc_ready_reg(eth),
+-			   value, value & BIT(0), 100, 10000);
++	poll_ret = readl_poll_timeout(eth->base + zx279133_xmac_sopc_ready_reg(eth),
++				      value, value & BIT(0), 100, 10000);
++	if (poll_ret)
++		dev_warn(eth->dev,
++			 "%s: XMAC%u SOPC clear-ready timeout (0x%x=0x%08x)\n",
++			 phy_modes(interface), eth->primary_xmac_index,
++			 zx279133_xmac_sopc_ready_reg(eth), value);
+ 	usleep_range(4295, 4395);
+ 	writel(1, eth->base + zx279133_xmac_sopc_send_reg(eth));
+-	if (gate & BIT(4))
+-		writel(gate, eth->base + 0x00b8);
+ 	zx279133_xmac_set_enabled(eth, true);
++	ret = 0;
+ 
+-	return 0;
++out_restore_gate:
++	zx279133_nppt_gate_put(eth, gate);
++	return ret;
+ }
+ 
+ static int zx279133_xmac_sgmii_init(struct zx279133_eth *eth, int speed,
+@@ -648,33 +656,35 @@
+ {
+ 	u32 gate, value;
+ 	u32 speed_code;
+-	int ret;
++	int poll_ret, ret;
+ 
+ 	speed_code = zx279133_xmac_speed_code(speed);
+ 	if (speed_code == U32_MAX)
+ 		return -EOPNOTSUPP;
+ 
+-	/* xmac_init_by_work_mode(3): reset/configure, then publish SOPC enable. */
++	/*
++	 * xmac_init_by_work_mode(3): disable SOPC auto clock-gating
++	 * (0x00b8 BIT(4)) before touching any SOPC register, reset/configure
++	 * XMAC, then publish SOPC enable and restore auto-gating.
++	 */
+ 	zx279133_xmac_set_enabled(eth, false);
++	gate = zx279133_nppt_gate_get(eth, BIT(4));
+ 	writel(0, eth->base + zx279133_xmac_sopc_send_reg(eth));
+ 	zx279133_xmac_reset(eth);
+ 
+ 	ret = zx279133_xpcs_sgmii_quirk(eth);
+ 	if (ret)
+-		return ret;
++		goto out_restore_gate;
+ 
+ 	ret = zx279133_xpcs_set_bypass(eth, true);
+ 	if (ret)
+-		return ret;
++		goto out_restore_gate;
+ 
+ 	zx279133_xmac_program(eth, speed_code, duplex);
+ 
+ 	ret = zx279132_xmac_post_uni_rearm(eth, "sgmii");
+ 	if (ret)
+-		return ret;
+-	gate = readl(eth->base + 0x00b8);
+-	if (gate & BIT(4))
+-		writel(gate & ~BIT(4), eth->base + 0x00b8);
++		goto out_restore_gate;
+ 	value = readl(eth->base + 0x343f0);
+ 	if (duplex == DUPLEX_HALF)
+ 		writel(value | zx279133_xmac_sopc_duplex_mask(eth),
+@@ -682,23 +692,30 @@
+ 	else
+ 		writel(value & ~zx279133_xmac_sopc_duplex_mask(eth),
+ 		       eth->base + 0x343f0);
+-	readl_poll_timeout(eth->base + zx279133_xmac_sopc_ready_reg(eth),
+-			   value, value & BIT(0), 100, 10000);
++	poll_ret = readl_poll_timeout(eth->base + zx279133_xmac_sopc_ready_reg(eth),
++				      value, value & BIT(0), 100, 10000);
++	if (poll_ret)
++		dev_warn(eth->dev,
++			 "sgmii: XMAC%u SOPC clear-ready timeout (0x%x=0x%08x)\n",
++			 eth->primary_xmac_index,
++			 zx279133_xmac_sopc_ready_reg(eth), value);
+ 	/* Vendor xmac_init_by_work_mode(): __const_udelay(4295000). */
+ 	usleep_range(4295, 4395);
+ 	writel(1, eth->base + zx279133_xmac_sopc_send_reg(eth));
+-	if (gate & BIT(4))
+-		writel(gate, eth->base + 0x00b8);
+ 	zx279133_xmac_set_enabled(eth, true);
+ 	/* Re-apply after XMAC/SOPC; C45 AN bits are otherwise lost. */
+ 	ret = zx279133_xpcs_apply_sgmii_vend2(eth, speed, duplex, sgmii_an);
+ 	if (ret) {
+ 		zx279133_xmac_set_enabled(eth, false);
+ 		writel(0, eth->base + zx279133_xmac_sopc_send_reg(eth));
+-		return ret;
++		goto out_restore_gate;
+ 	}
+ 
+-	return 0;
++	ret = 0;
++
++out_restore_gate:
++	zx279133_nppt_gate_put(eth, gate);
++	return ret;
+ }
+ 
+ static int zx279133_mac_finish(struct phylink_config *config,
+@@ -840,33 +857,33 @@
+ 	writel(val & ~BIT(18), runt_reg);
+ 
+ 	/* Disable SOPC auto gate (0x00b8 BIT(4) = 0) */
+-	val = readl(eth->base + 0x00b8);
+-	writel(val & ~BIT(4), eth->base + 0x00b8);
++	{
++		u32 gate = zx279133_nppt_gate_get(eth, BIT(4));
+ 
+-	/* Disable SOPC send and SMAC TX/RX (BIT(0) | BIT(1)) */
+-	writel(0, eth->base + ZX279133_SMAC_SOPC_SEND_ENABLE(smac_idx));
+-	writel(0x00ba2200, smac + 0x0000);
+-
+-	/* Pulse SMAC reset bit BIT(smac_idx) in 0x2c0004 */
+-	zx279133_smac_stats_pre_reset(eth, smac_idx);
+-	val = readl(reset);
+-	writel(val & ~ZX279133_SMAC_RESET_BIT(smac_idx), reset);
+-	usleep_range(1718, 1818);
+-	writel(val | ZX279133_SMAC_RESET_BIT(smac_idx), reset);
+-	zx279133_smac_stats_post_reset(eth, smac_idx);
+-
+-	/* Vendor sub-register initialization from nppt_smac_init(0xda1c) */
+-	writel(0x00003fff, smac + 0x0004);
+-	writel(0x80000001, smac + 0x0008);
+-	writel(0xffff0006, smac + 0x0018);
+-	writel(0x00011200, smac + 0x00e0);
+-	writel(readl(smac + 0x0b00) | BIT(9), smac + 0x0b00);
+-	writel(readl(smac + 0x0d00) | BIT(1), smac + 0x0d00);
+-	writel(readl(smac + 0x0d30) | BIT(5), smac + 0x0d30);
++		/* Disable SOPC send and SMAC TX/RX (BIT(0) | BIT(1)) */
++		writel(0, eth->base + ZX279133_SMAC_SOPC_SEND_ENABLE(smac_idx));
++		writel(0x00ba2200, smac + 0x0000);
++
++		/* Pulse SMAC reset bit BIT(smac_idx) in 0x2c0004 */
++		zx279133_smac_stats_pre_reset(eth, smac_idx);
++		val = readl(reset);
++		writel(val & ~ZX279133_SMAC_RESET_BIT(smac_idx), reset);
++		usleep_range(1718, 1818);
++		writel(val | ZX279133_SMAC_RESET_BIT(smac_idx), reset);
++		zx279133_smac_stats_post_reset(eth, smac_idx);
++
++		/* Vendor sub-register initialization from nppt_smac_init(0xda1c) */
++		writel(0x00003fff, smac + 0x0004);
++		writel(0x80000001, smac + 0x0008);
++		writel(0xffff0006, smac + 0x0018);
++		writel(0x00011200, smac + 0x00e0);
++		writel(readl(smac + 0x0b00) | BIT(9), smac + 0x0b00);
++		writel(readl(smac + 0x0d00) | BIT(1), smac + 0x0d00);
++		writel(readl(smac + 0x0d30) | BIT(5), smac + 0x0d30);
+ 
+-	/* Re-enable SOPC auto gate */
+-	val = readl(eth->base + 0x00b8);
+-	writel(val | BIT(4), eth->base + 0x00b8);
++		/* Re-enable SOPC auto gate */
++		zx279133_nppt_gate_put(eth, gate);
++	}
+ }
+ 
+ void zx279133_smac_link_up(struct zx279133_eth *eth, unsigned int smac_idx,
+@@ -874,13 +891,12 @@
+ {
+ 	void __iomem *smac = eth->base + ZX279133_SMAC_BASE(smac_idx);
+ 	u32 conf = 0x00fa2203; /* Includes RX_EN (BIT 0) | TX_EN (BIT 1) */
+-	u32 val;
++	u32 gate, val;
+ 
+ 	zx279133_smac_init(eth, smac_idx);
+ 
+ 	/* Disable SOPC auto gate while updating speed/duplex & SOPC state */
+-	val = readl(eth->base + 0x00b8);
+-	writel(val & ~BIT(4), eth->base + 0x00b8);
++	gate = zx279133_nppt_gate_get(eth, BIT(4));
+ 
+ 	/*
+ 	 * Vendor nppt_smac_config_speed_duplex(0xd330):
+@@ -923,8 +939,7 @@
+ 	writel(1, eth->base + ZX279133_SMAC_SOPC_SEND_ENABLE(smac_idx));
+ 
+ 	/* Re-enable SOPC auto gate */
+-	val = readl(eth->base + 0x00b8);
+-	writel(val | BIT(4), eth->base + 0x00b8);
++	zx279133_nppt_gate_put(eth, gate);
+ }
+ 
+ void zx279133_smac_link_down(struct zx279133_eth *eth, unsigned int smac_idx)
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -706,10 +706,14 @@
+ #define ZX279133_PTP_NOMINAL_COMPARE	(NSEC_PER_SEC - 8)
+ #define ZX279133_NPPT_XMAC_ERR		0x00fc
+ #define ZX279133_SMCT_DONE		0xc0f0
+-#define ZX279133_SSCH5			0x2c054
+-#define ZX279133_SOPC_RR5		0x340bc
+-#define ZX279133_SOPC_TO_SMAC5		0x34108
+-#define ZX279133_SOPC_REQ_SMAC5		0x34134
++#define ZX279133_SSCH_PORT_CNT(mac)	(0x2c040 + 4 * (mac))
++#define ZX279133_SOPC_RR(mac)		(0x340a8 + 4 * (mac))
++#define ZX279133_SOPC_TO_SMAC(mac)	(0x340f4 + 4 * (mac))
++#define ZX279133_SOPC_REQ_SMAC(mac)	(0x34120 + 4 * (mac))
++#define ZX279133_SSCH5			ZX279133_SSCH_PORT_CNT(5)
++#define ZX279133_SOPC_RR5		ZX279133_SOPC_RR(5)
++#define ZX279133_SOPC_TO_SMAC5		ZX279133_SOPC_TO_SMAC(5)
++#define ZX279133_SOPC_REQ_SMAC5		ZX279133_SOPC_REQ_SMAC(5)
+ #define ZX279133_XMAC1_SOPC_READY	0x342a8
+ #define ZX279133_XMAC1_SOPC_SEND_ENABLE	0x342c4
+ #define ZX279133_XMAC1_SOPC_DUPLEX_MASK	BIT(5)
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -1521,16 +1521,17 @@
+ 	ZX279133_STAT_RX_DROPPED,
+ 	ZX279133_STAT_TX_DROPPED,
+ 	ZX279133_STAT_RX_LENGTH,
++	ZX279133_STAT_XMAC_RX_FRAMES,
+ 	ZX279133_STAT_XMAC_TX_FRAMES,
+ 	ZX279133_STAT_XMAC_TX_GOOD,
+ 	ZX279133_STAT_SOPC_READY,
+ 	ZX279133_STAT_SOPC_SEND,
+ 	ZX279133_STAT_NPPT_XMAC_ERR,
+ 	ZX279133_STAT_SMCT_DONE,
+-	ZX279133_STAT_SSCH5,
+-	ZX279133_STAT_SOPC_RR5,
+-	ZX279133_STAT_SOPC_TO_SMAC5,
+-	ZX279133_STAT_SOPC_REQ_SMAC5,
++	ZX279133_STAT_SSCH_XMAC,
++	ZX279133_STAT_SOPC_RR_XMAC,
++	ZX279133_STAT_SOPC_TO_XMAC,
++	ZX279133_STAT_SOPC_REQ_XMAC,
+ 	ZX279133_STAT_IDM_TX_DONE,
+ 	ZX279133_STAT_TX_PENDING,
+ 	ZX279133_STAT_TX_DOORBELL_WRITES,
+@@ -1596,16 +1597,17 @@
+ 	"rx_dropped",
+ 	"tx_dropped",
+ 	"rx_length_errors",
++	"xmac_rx_frames",
+ 	"xmac_tx_frames",
+ 	"xmac_tx_good_frames",
+ 	"sopc_ready",
+ 	"sopc_send",
+ 	"nppt_xmac_err",
+ 	"smct_done",
+-	"ssch5",
+-	"sopc_rr5",
+-	"sopc_to_smac5",
+-	"sopc_req_smac5",
++	"ssch_xmac",
++	"sopc_rr_xmac",
++	"sopc_to_xmac",
++	"sopc_req_xmac",
+ 	"idm_tx_done",
+ 	"tx_pending",
+ 	"tx_doorbell_writes",
+@@ -1720,7 +1722,11 @@
+ 	{
+ 		u32 xmac_base = eth->primary_xmac_index == 0 ?
+ 				ZX279133_XMAC0_BASE : ZX279133_XMAC1_BASE;
++		u32 sopc_mac = 4U + eth->primary_xmac_index;
+ 
++		data[ZX279133_STAT_XMAC_RX_FRAMES] =
++			zx279133_hw_stat(eth, xmac_base +
++					 ZX279133_XMAC_STAT_RX_FRAMES);
+ 		data[ZX279133_STAT_XMAC_TX_FRAMES] =
+ 			zx279133_hw_stat(eth, xmac_base +
+ 					 ZX279133_XMAC_STAT_TX_FRAMES);
+@@ -1728,22 +1734,24 @@
+ 			zx279133_hw_stat(eth, xmac_base +
+ 					 ZX279133_XMAC_STAT_TX_GOOD);
+ 		data[ZX279133_STAT_SOPC_READY] =
+-			zx279133_hw_stat(eth, eth->primary_xmac_index == 0 ?
+-					 0x342a4 : ZX279133_XMAC1_SOPC_READY);
++			zx279133_hw_stat(eth,
++					 ZX279133_SMAC_SOPC_READY(sopc_mac));
+ 		data[ZX279133_STAT_SOPC_SEND] =
+-			zx279133_hw_stat(eth, eth->primary_xmac_index == 0 ?
+-					 0x342c0 : ZX279133_XMAC1_SOPC_SEND_ENABLE);
++			zx279133_hw_stat(eth,
++					 ZX279133_SMAC_SOPC_SEND_ENABLE(sopc_mac));
++		data[ZX279133_STAT_NPPT_XMAC_ERR] =
++			zx279133_hw_stat(eth, ZX279133_NPPT_XMAC_ERR);
++		data[ZX279133_STAT_SMCT_DONE] =
++			zx279133_hw_stat(eth, ZX279133_SMCT_DONE);
++		data[ZX279133_STAT_SSCH_XMAC] =
++			zx279133_hw_stat(eth, ZX279133_SSCH_PORT_CNT(sopc_mac));
++		data[ZX279133_STAT_SOPC_RR_XMAC] =
++			zx279133_hw_stat(eth, ZX279133_SOPC_RR(sopc_mac));
++		data[ZX279133_STAT_SOPC_TO_XMAC] =
++			zx279133_hw_stat(eth, ZX279133_SOPC_TO_SMAC(sopc_mac));
++		data[ZX279133_STAT_SOPC_REQ_XMAC] =
++			zx279133_hw_stat(eth, ZX279133_SOPC_REQ_SMAC(sopc_mac));
+ 	}
+-	data[ZX279133_STAT_NPPT_XMAC_ERR] =
+-		zx279133_hw_stat(eth, ZX279133_NPPT_XMAC_ERR);
+-	data[ZX279133_STAT_SMCT_DONE] =
+-		zx279133_hw_stat(eth, ZX279133_SMCT_DONE);
+-	data[ZX279133_STAT_SSCH5] = zx279133_hw_stat(eth, ZX279133_SSCH5);
+-	data[ZX279133_STAT_SOPC_RR5] = zx279133_hw_stat(eth, ZX279133_SOPC_RR5);
+-	data[ZX279133_STAT_SOPC_TO_SMAC5] =
+-		zx279133_hw_stat(eth, ZX279133_SOPC_TO_SMAC5);
+-	data[ZX279133_STAT_SOPC_REQ_SMAC5] =
+-		zx279133_hw_stat(eth, ZX279133_SOPC_REQ_SMAC5);
+ 	spin_lock_bh(&eth->tx_lock);
+ 	data[ZX279133_STAT_IDM_TX_DONE] =
+ 		eth->tx_prepared && READ_ONCE(eth->hardware_prepared) ?
