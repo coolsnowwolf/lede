@@ -347,6 +347,7 @@ static void poll_timer_cb(struct uloop_timeout *t)
 
 	if (!g_ctx.cfg.enabled || !g_ctx.laser_on) {
 		ux3326_poll_ddm_and_lut(&g_ctx);
+		zx201_led_update(&g_ctx);
 		uloop_timeout_set(t, 10000);
 		return;
 	}
@@ -362,6 +363,7 @@ static void poll_timer_cb(struct uloop_timeout *t)
 		next_ms = (g_ctx.idle_ticks < 5U) ? 2000 :
 			  (g_ctx.idle_ticks < 15U) ? 5000 : 10000;
 	}
+	zx201_led_update(&g_ctx);
 	fttr_sync_datapath_sysfs(&g_ctx, false);
 	uloop_timeout_set(t, next_ms);
 }

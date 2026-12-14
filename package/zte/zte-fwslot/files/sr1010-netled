@@ -5,6 +5,8 @@
 LEDS=${SR1010_LED_ROOT:-/sys/class/leds}
 WHITE=$LEDS/sr1010:white
 RED=$LEDS/sr1010:red
+MUTE_FLAG=${SR1010_LED_MUTE_FLAG:-/var/run/zte-leds-muted}
+PID_FILE=${SR1010_LED_PID_FILE:-/var/run/sr1010-netled.pid}
 [ -d "$WHITE" ] && [ -d "$RED" ] || exit 0
 
 get() { uci -q get "sr1010-netled.main.$1" || echo "$2"; }
@@ -20,6 +22,13 @@ bounded() {
 }
 
 show() {
+	if [ -e "$MUTE_FLAG" ]; then
+		echo 0 > "$WHITE/brightness"
+		echo 0 > "$RED/brightness"
+		muted=1
+		return
+	fi
+	muted=0
 	if [ "$1" = online ]; then
 		echo 1 > "$WHITE/brightness"
 		echo 0 > "$RED/brightness"
@@ -51,33 +60,63 @@ IFACES=$(get iface wan)
 HOSTS=$(get host "223.5.5.5 119.29.29.29 1.1.1.1")
 LOOPS=$(bounded "${SR1010_NETLED_LOOPS:-0}" 0 0 10000)
 
+sleep_pid=""
+wake=0
+cleanup() {
+	[ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null
+	rm -f "$PID_FILE" 2>/dev/null
+}
+trap 'cleanup; exit 0' INT TERM
+trap 'wake=1; [ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null' USR1
+echo $$ > "$PID_FILE" 2>/dev/null || true
+
 for led in "$WHITE" "$RED"; do
 	echo none > "$led/trigger" 2>/dev/null
 done
 state=offline
+muted=0
 ok=0
 bad=0
 n=0
 show offline
 while :; do
-	if online_now; then
-		ok=$((ok + 1))
-		bad=0
+	if [ -e "$MUTE_FLAG" ]; then
+		if [ "$muted" != 1 ]; then
+			echo 0 > "$WHITE/brightness"
+			echo 0 > "$RED/brightness"
+			muted=1
+		fi
+	elif [ "$muted" = 1 ]; then
+		show "$state"
+	fi
+	if [ "$wake" = 1 ]; then
+		wake=0
 	else
-		bad=$((bad + 1))
-		ok=0
+		if online_now; then
+			ok=$((ok + 1))
+			bad=0
+		else
+			bad=$((bad + 1))
+			ok=0
+		fi
+		if [ "$state" = offline ] && [ "$ok" -ge "$UP_COUNT" ]; then
+			state=online
+			show online
+			logger -t sr1010-netled "WAN is online"
+		elif [ "$state" = online ] && [ "$bad" -ge "$DOWN_COUNT" ]; then
+			state=offline
+			show offline
+			logger -t sr1010-netled "WAN is offline"
+		fi
+		[ -n "$SR1010_NETLED_TRACE" ] && echo "state=$state ok=$ok bad=$bad" >&2
+		n=$((n + 1))
+		[ "$LOOPS" -gt 0 ] && [ "$n" -ge "$LOOPS" ] && break
 	fi
-	if [ "$state" = offline ] && [ "$ok" -ge "$UP_COUNT" ]; then
-		state=online
-		show online
-		logger -t sr1010-netled "WAN is online"
-	elif [ "$state" = online ] && [ "$bad" -ge "$DOWN_COUNT" ]; then
-		state=offline
-		show offline
-		logger -t sr1010-netled "WAN is offline"
-	fi
-	[ -n "$SR1010_NETLED_TRACE" ] && echo "state=$state ok=$ok bad=$bad" >&2
-	n=$((n + 1))
-	[ "$LOOPS" -gt 0 ] && [ "$n" -ge "$LOOPS" ] && break
-	sleep "$INTERVAL"
+	[ "$wake" = 1 ] && continue
+	sleep "$INTERVAL" &
+	sleep_pid=$!
+	[ "$wake" = 1 ] && kill "$sleep_pid" 2>/dev/null
+	wait "$sleep_pid" 2>/dev/null
+	sleep_pid=""
 done
+cleanup

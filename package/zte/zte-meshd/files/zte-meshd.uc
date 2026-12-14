@@ -22,6 +22,9 @@ const NET_BAK_DIR = '/etc/zte-mesh-net.bak';
 const NET_PENDING_SENTINEL = '/etc/zte-mesh-net-pending';
 const DNSMASQ_HOLD_CONF = '/tmp/dnsmasq.d/zmesh-hold.conf';
 const LED_TRIG_CACHE = '/tmp/zte-mesh-led-triggers.json';
+const LED_SNAP_CACHE = '/tmp/zte-mesh-led-snapshot.json';
+const LED_MUTE_FLAG = '/var/run/zte-leds-muted';
+const SR1010_NETLED_PID = '/var/run/sr1010-netled.pid';
 const SURVEY_JSON_PATH = '/tmp/zte-mesh-survey.json';
 
 /* Monotonic seconds via /proc/uptime (immune to RTC-less NTP steps) */
@@ -225,11 +228,14 @@ const state = {
 	wps_led_path: '',
 	wps_led_timer: null,
 	wps_led_on: false,
+	wps_led_saved: null,
 	locate_timer: null,
 	has_local_leds: false,
 	panel_led_enabled: true,
 	panel_led_initialized: false,
-	saved_led_triggers: {},
+	panel_led_muted: access(LED_MUTE_FLAG) ? true : false,
+	remote_led_muted: false,
+	saved_led_snapshot: {},
 	onboard_inflight: false,
 	net_rollback_timer: null,
 	controller_id: '',
@@ -334,6 +340,16 @@ function has_local_triband_5gh() {
 
 /* ---------------- WPS LED & Trigger-Safe Panel Indicator Control (R2-078, R2-079) ---------------- */
 
+const LED_NETDEV_MODES = [
+	'link', 'link_10', 'link_100', 'link_1000', 'link_2500', 'link_5000', 'link_10000',
+	'tx', 'rx', 'half_duplex', 'full_duplex'
+];
+
+function is_led_exempt(lc_name) {
+	/* Never mute optical LOS fault alarm LEDs */
+	return index(lc_name, 'los') >= 0;
+}
+
 function resolve_wps_led() {
 	for (let pat in [ '/sys/class/leds/*wps*', '/sys/class/leds/*mesh*' ]) {
 		const m = glob(pat);
@@ -351,6 +367,159 @@ function read_active_led_trigger(trig_path) {
 	return m ? m[1] : '';
 }
 
+function read_sysfs_trim(path) {
+	const raw = readfile(path);
+	return (raw != null) ? trim('' + raw) : '';
+}
+
+function capture_led_entry(lp) {
+	const trig = access(`${lp}/trigger`) ? (read_active_led_trigger(`${lp}/trigger`) || 'none') : 'none';
+	const snap = {
+		trigger: trig,
+		brightness: access(`${lp}/brightness`) ? (read_sysfs_trim(`${lp}/brightness`) || '0') : '0',
+		max_brightness: access(`${lp}/max_brightness`) ? (read_sysfs_trim(`${lp}/max_brightness`) || '1') : '1'
+	};
+	if (access(`${lp}/multi_intensity`)) {
+		const mi = read_sysfs_trim(`${lp}/multi_intensity`);
+		if (length(mi) > 0)
+			snap.multi_intensity = mi;
+	}
+	if (trig == 'netdev') {
+		snap.device_name = read_sysfs_trim(`${lp}/device_name`);
+		snap.interval = read_sysfs_trim(`${lp}/interval`);
+		const modes = {};
+		for (let m in LED_NETDEV_MODES) {
+			if (access(`${lp}/${m}`) && read_sysfs_trim(`${lp}/${m}`) == '1')
+				modes[m] = '1';
+		}
+		snap.modes = modes;
+	} else if (trig == 'timer' || trig == 'oneshot') {
+		snap.delay_on = read_sysfs_trim(`${lp}/delay_on`);
+		snap.delay_off = read_sysfs_trim(`${lp}/delay_off`);
+	} else if (trig == 'heartbeat') {
+		snap.invert = read_sysfs_trim(`${lp}/invert`);
+	} else if (trig == 'usbport') {
+		const ports = {};
+		for (let pp in (glob(`${lp}/ports/*`) || [])) {
+			if (read_sysfs_trim(pp) == '1')
+				ports[basename(pp)] = '1';
+		}
+		snap.ports = ports;
+	} else if (trig == 'gpio') {
+		snap.gpio = read_sysfs_trim(`${lp}/gpio`);
+		snap.inverted = read_sysfs_trim(`${lp}/inverted`);
+	} else if (trig == 'port_state') {
+		snap.port_state = read_sysfs_trim(`${lp}/port_state`);
+	}
+	return snap;
+}
+
+function load_uci_led_sysfs_set() {
+	const set = {};
+	const uci = cursor();
+	if (uci.load('system')) {
+		uci.foreach('system', 'led', (s) => {
+			if (length('' + (s.sysfs || '')) > 0)
+				set['' + s.sysfs] = true;
+		});
+	}
+	return set;
+}
+
+function load_led_snapshot_cache() {
+	if (length(keys(state.saved_led_snapshot)) == 0 && access(LED_SNAP_CACHE)) {
+		try {
+			const cached = json(readfile(LED_SNAP_CACHE) || '{}');
+			if (type(cached) == 'object')
+				state.saved_led_snapshot = cached;
+		} catch (e) {}
+	}
+}
+
+function save_led_snapshot_cache() {
+	const tmp = `${LED_SNAP_CACHE}.tmp`;
+	if (writefile(tmp, sprintf('%J', state.saved_led_snapshot)))
+		rename(tmp, LED_SNAP_CACHE);
+}
+
+function restore_led_entry(lp, snap) {
+	if (type(snap) != 'object')
+		return;
+	if (snap.multi_intensity && access(`${lp}/multi_intensity`))
+		writefile(`${lp}/multi_intensity`, `${snap.multi_intensity}\n`);
+
+	const trig = '' + (snap.trigger || 'none');
+	if (trig != 'none' && access(`${lp}/trigger`)) {
+		writefile(`${lp}/trigger`, `${trig}\n`);
+		if (trig == 'netdev') {
+			if (length(snap.device_name || '') > 0 && access(`${lp}/device_name`))
+				writefile(`${lp}/device_name`, `${snap.device_name}\n`);
+			if (type(snap.modes) == 'object') {
+				for (let m, v in snap.modes) {
+					if (v == '1' && access(`${lp}/${m}`))
+						writefile(`${lp}/${m}`, '1\n');
+				}
+			}
+			if (length(snap.interval || '') > 0 && access(`${lp}/interval`))
+				writefile(`${lp}/interval`, `${snap.interval}\n`);
+		} else if (trig == 'timer' || trig == 'oneshot') {
+			if (length(snap.delay_on || '') > 0 && access(`${lp}/delay_on`))
+				writefile(`${lp}/delay_on`, `${snap.delay_on}\n`);
+			if (length(snap.delay_off || '') > 0 && access(`${lp}/delay_off`))
+				writefile(`${lp}/delay_off`, `${snap.delay_off}\n`);
+		} else if (trig == 'heartbeat') {
+			if (length(snap.invert || '') > 0 && access(`${lp}/invert`))
+				writefile(`${lp}/invert`, `${snap.invert}\n`);
+		} else if (trig == 'usbport') {
+			if (type(snap.ports) == 'object') {
+				for (let p, v in snap.ports) {
+					if (v == '1' && access(`${lp}/ports/${p}`))
+						writefile(`${lp}/ports/${p}`, '1\n');
+				}
+			}
+		} else if (trig == 'gpio') {
+			if (length(snap.gpio || '') > 0 && access(`${lp}/gpio`))
+				writefile(`${lp}/gpio`, `${snap.gpio}\n`);
+			if (length(snap.inverted || '') > 0 && access(`${lp}/inverted`))
+				writefile(`${lp}/inverted`, `${snap.inverted}\n`);
+		} else if (trig == 'port_state') {
+			if (length(snap.port_state || '') > 0 && access(`${lp}/port_state`))
+				writefile(`${lp}/port_state`, `${snap.port_state}\n`);
+		}
+		/* Never force brightness=1 after restoring a kernel trigger (usbport/phy0tpt/netdev/timer) */
+		return;
+	}
+
+	if (access(`${lp}/trigger`))
+		writefile(`${lp}/trigger`, 'none\n');
+	if (access(`${lp}/brightness`) && snap.brightness != null)
+		writefile(`${lp}/brightness`, `${snap.brightness}\n`);
+}
+
+function signal_sr1010_netled() {
+	const pid_s = read_sysfs_trim(SR1010_NETLED_PID);
+	if (match(pid_s, /^[0-9]+$/))
+		system(`kill -USR1 ${pid_s} >/dev/null 2>&1`);
+}
+
+function restore_wps_led_state(p) {
+	if (!p || !access(`${p}/brightness`))
+		return;
+	if (state.panel_led_muted || access(LED_MUTE_FLAG)) {
+		if (access(`${p}/trigger`))
+			writefile(`${p}/trigger`, 'none\n');
+		writefile(`${p}/brightness`, '0\n');
+		state.wps_led_saved = null;
+		return;
+	}
+	if (type(state.wps_led_saved) == 'object') {
+		restore_led_entry(p, state.wps_led_saved);
+		state.wps_led_saved = null;
+	} else {
+		writefile(`${p}/brightness`, '0\n');
+	}
+}
+
 function set_wps_led(mode) {
 	if (!state.wps_led_path)
 		state.wps_led_path = resolve_wps_led();
@@ -362,89 +531,152 @@ function set_wps_led(mode) {
 	if (!p || !access(`${p}/brightness`))
 		return;
 
-	writefile(`${p}/trigger`, 'none\n');
+	if (mode == 'blink' || mode == 'solid5s') {
+		if (!state.wps_led_saved && !state.panel_led_muted)
+			state.wps_led_saved = capture_led_entry(p);
+		if (access(`${p}/trigger`))
+			writefile(`${p}/trigger`, 'none\n');
+	}
+
 	if (mode == 'blink') {
+		const max_b = state.wps_led_saved?.max_brightness || '1';
 		state.wps_led_on = true;
-		writefile(`${p}/brightness`, '1\n');
+		writefile(`${p}/brightness`, `${max_b}\n`);
 		let tick;
 		tick = () => {
 			if (mono_time() >= state.pair_until && !state.onboard_inflight) {
-				writefile(`${p}/brightness`, '0\n');
+				state.wps_led_timer = null;
+				restore_wps_led_state(p);
 				return;
 			}
 			state.wps_led_on = !state.wps_led_on;
-			writefile(`${p}/brightness`, state.wps_led_on ? '1\n' : '0\n');
+			writefile(`${p}/brightness`, state.wps_led_on ? `${max_b}\n` : '0\n');
 			state.wps_led_timer = uloop.timer(220, tick);
 		};
 		state.wps_led_timer = uloop.timer(220, tick);
 	} else if (mode == 'solid5s') {
-		writefile(`${p}/brightness`, '1\n');
+		const max_b = state.wps_led_saved?.max_brightness || '1';
+		writefile(`${p}/brightness`, `${max_b}\n`);
 		state.wps_led_timer = uloop.timer(5000, () => {
-			writefile(`${p}/brightness`, '0\n');
+			state.wps_led_timer = null;
+			restore_wps_led_state(p);
 		});
 	} else {
-		writefile(`${p}/brightness`, '0\n');
+		restore_wps_led_state(p);
 	}
 }
 
 function has_panel_leds() {
 	for (let lp in (glob('/sys/class/leds/*') || [])) {
 		const nm = lc(basename(lp));
-		if (index(nm, 'los') < 0 && access(`${lp}/brightness`))
+		if (!is_led_exempt(nm) && access(`${lp}/brightness`))
 			return true;
 	}
 	return false;
 }
 
 function set_panel_leds(enable, persist_uci) {
-	state.panel_led_enabled = !!enable;
+	const want_on = !!enable;
+	state.panel_led_enabled = want_on;
 	state.panel_led_initialized = true;
-	if (access(LED_TRIG_CACHE) && length(keys(state.saved_led_triggers)) == 0) {
-		try {
-			const cached = json(readfile(LED_TRIG_CACHE) || '{}');
-			if (type(cached) == 'object')
-				state.saved_led_triggers = cached;
-		} catch (e) {}
-	}
-
-	for (let lp in (glob('/sys/class/leds/*') || [])) {
-		const nm = lc(basename(lp));
-		if (index(nm, 'los') >= 0)
-			continue;
-		if (!enable) {
-			if (access(`${lp}/trigger`)) {
-				const cur_t = read_active_led_trigger(`${lp}/trigger`);
-				if (cur_t && cur_t != 'none')
-					state.saved_led_triggers[nm] = cur_t;
-				writefile(`${lp}/trigger`, 'none\n');
-			}
-			if (access(`${lp}/brightness`))
-				writefile(`${lp}/brightness`, '0\n');
-		} else {
-			const orig_t = state.saved_led_triggers[nm];
-			if (orig_t && access(`${lp}/trigger`)) {
-				writefile(`${lp}/trigger`, `${orig_t}\n`);
-			} else if (access(`${lp}/brightness`) && index(nm, 'wps') < 0) {
-				writefile(`${lp}/brightness`, '1\n');
-			}
-		}
-	}
-
-	if (!enable)
-		writefile(LED_TRIG_CACHE, sprintf('%J', state.saved_led_triggers));
-	else if (access(LED_TRIG_CACHE))
-		unlink(LED_TRIG_CACHE);
 
 	if (persist_uci) {
 		const uci = cursor();
 		if (uci.load('zte_mesh')) {
-			uci.set('zte_mesh', 'global', 'led_enabled', enable ? '1' : '0');
+			uci.set('zte_mesh', 'global', 'led_enabled', want_on ? '1' : '0');
 			uci.commit('zte_mesh');
 		}
-		state.cfg.led_enabled = !!enable;
+		state.cfg.led_enabled = want_on;
 	}
+
+	if (!state.has_local_leds) {
+		if (state.net_configured)
+			bus_call('zte.mesh.net', 'configure', { local_led_on: want_on });
+		return;
+	}
+
+	if (state.locate_timer) {
+		state.locate_timer.cancel();
+		state.locate_timer = null;
+	}
+
+	if (!want_on) {
+		/* Stop any active WPS blink timer so it cannot re-light LEDs while muted */
+		if (state.wps_led_timer) {
+			state.wps_led_timer.cancel();
+			state.wps_led_timer = null;
+		}
+		/* Load any persisted pre-mute snapshot first so repeated led_off never overwrites originals with 0 */
+		load_led_snapshot_cache();
+		if (type(state.wps_led_saved) == 'object' && length(state.wps_led_path || '') > 0) {
+			const wps_nm = basename(state.wps_led_path);
+			if (!state.saved_led_snapshot[wps_nm])
+				state.saved_led_snapshot[wps_nm] = state.wps_led_saved;
+		}
+		state.wps_led_saved = null;
+		writefile(LED_MUTE_FLAG, '1\n');
+
+		let snap_dirty = false;
+		for (let lp in (glob('/sys/class/leds/*') || [])) {
+			const raw_nm = basename(lp);
+			const lc_nm = lc(raw_nm);
+			if (is_led_exempt(lc_nm))
+				continue;
+			if (!state.saved_led_snapshot[raw_nm]) {
+				state.saved_led_snapshot[raw_nm] = capture_led_entry(lp);
+				snap_dirty = true;
+			}
+			if (access(`${lp}/trigger`))
+				writefile(`${lp}/trigger`, 'none\n');
+			if (access(`${lp}/brightness`))
+				writefile(`${lp}/brightness`, '0\n');
+		}
+		state.panel_led_muted = true;
+		if (snap_dirty || !access(LED_SNAP_CACHE))
+			save_led_snapshot_cache();
+		signal_sr1010_netled();
+	} else {
+		/*
+		 * Zero-touch native LED invariant:
+		 * Never write /sys/class/leds/* unless we previously muted/overrode them.
+		 */
+		const had_mute = state.panel_led_muted || access(LED_MUTE_FLAG) ||
+				 access(LED_SNAP_CACHE) || length(keys(state.saved_led_snapshot)) > 0;
+		if (had_mute) {
+			load_led_snapshot_cache();
+			if (access(LED_MUTE_FLAG))
+				unlink(LED_MUTE_FLAG);
+
+			const uci_leds = load_uci_led_sysfs_set();
+			let need_init_led = false;
+			for (let lp in (glob('/sys/class/leds/*') || [])) {
+				const raw_nm = basename(lp);
+				const lc_nm = lc(raw_nm);
+				if (is_led_exempt(lc_nm))
+					continue;
+				if (uci_leds[raw_nm]) {
+					need_init_led = true;
+					continue;
+				}
+				const snap = state.saved_led_snapshot[raw_nm];
+				if (snap)
+					restore_led_entry(lp, snap);
+			}
+			if (need_init_led && access('/etc/init.d/led'))
+				system('/etc/init.d/led start >/dev/null 2>&1');
+			signal_sr1010_netled();
+
+			state.saved_led_snapshot = {};
+			state.panel_led_muted = false;
+			if (access(LED_SNAP_CACHE))
+				unlink(LED_SNAP_CACHE);
+		}
+		if (access(LED_TRIG_CACHE))
+			unlink(LED_TRIG_CACHE);
+	}
+
 	if (state.net_configured)
-		bus_call('zte.mesh.net', 'configure', { local_led_on: !!enable });
+		bus_call('zte.mesh.net', 'configure', { local_led_on: want_on });
 }
 
 function locate_panel_leds(cycles) {
@@ -455,30 +687,48 @@ function locate_panel_leds(cycles) {
 	let step = 0;
 	const total = (cycles || 5) * 2;
 	const leds = [];
-	for (let lp in glob('/sys/class/leds/*')) {
-		const nm = lc(basename(lp));
-		if (index(nm, 'los') < 0 && access(`${lp}/brightness`))
-			push(leds, lp);
+	for (let lp in (glob('/sys/class/leds/*') || [])) {
+		const raw_nm = basename(lp);
+		const lc_nm = lc(raw_nm);
+		if (!is_led_exempt(lc_nm) && index(lc_nm, 'wps') < 0 && access(`${lp}/brightness`))
+			push(leds, { path: lp, name: raw_nm });
 	}
 	if (!length(leds))
 		return;
 
+	/* Capture native state before hijacking triggers for blink; preserve pre-mute snapshot if already muted */
+	load_led_snapshot_cache();
+	let snap_dirty = false;
+	if (!state.panel_led_muted) {
+		for (let item in leds) {
+			if (!state.saved_led_snapshot[item.name]) {
+				state.saved_led_snapshot[item.name] = capture_led_entry(item.path);
+				snap_dirty = true;
+			}
+		}
+		writefile(LED_MUTE_FLAG, 'locate\n');
+		state.panel_led_muted = true;
+		snap_dirty = true;
+	}
+	if (snap_dirty)
+		save_led_snapshot_cache();
+
+	for (let item in leds) {
+		if (access(`${item.path}/trigger`))
+			writefile(`${item.path}/trigger`, 'none\n');
+	}
+
 	let blink_step;
 	blink_step = () => {
 		if (step >= total) {
-			set_panel_leds(state.panel_led_enabled);
+			state.locate_timer = null;
+			set_panel_leds(state.panel_led_enabled, false);
 			return;
 		}
 		const on = ((step % 2) == 0);
-		for (let lp in leds) {
-			if (step == 0 && access(`${lp}/trigger`)) {
-				const nm = lc(basename(lp));
-				const ct = read_active_led_trigger(`${lp}/trigger`);
-				if (ct && ct != 'none' && !state.saved_led_triggers[nm])
-					state.saved_led_triggers[nm] = ct;
-				writefile(`${lp}/trigger`, 'none\n');
-			}
-			writefile(`${lp}/brightness`, on ? '1\n' : '0\n');
+		for (let item in leds) {
+			const max_b = state.saved_led_snapshot[item.name]?.max_brightness || '1';
+			writefile(`${item.path}/brightness`, on ? `${max_b}\n` : '0\n');
 		}
 		step++;
 		state.locate_timer = uloop.timer(400, blink_step);
@@ -768,19 +1018,20 @@ function detect_identity() {
 	state.ip = lan_st?.['ipv4-address']?.[0]?.address || '0.0.0.0';
 }
 
-function broadcast_cluster_led_state(enable) {
-	if (state.has_local_leds)
+function broadcast_cluster_led_state(enable, persist_peers, skip_local) {
+	if (!skip_local)
 		set_panel_leds(enable, false);
 	if (state.role != 'controller' && state.role != 'master')
 		return;
 	const cmd = enable ? 'led_on' : 'led_off';
+	const do_persist = !!persist_peers;
 	for (let pid, peer in state.peers) {
 		peer.light_state = enable ? 1 : 0;
 		peer.led_state = enable ? 'on' : 'off';
 		bus_call('zte.mesh.net', 'send', {
 			dst_ip: (peer.ip && peer.ip != '0.0.0.0') ? peer.ip : '239.255.76.15',
 			also_l2: true,
-			payload: sprintf('%J', { type: 'node_cmd', target: pid, cmd: cmd, persist: false })
+			payload: sprintf('%J', { type: 'node_cmd', target: pid, cmd: cmd, persist: do_persist })
 		});
 	}
 	const p1905 = bus_call('zte.mesh.net', 'peers_1905');
@@ -886,12 +1137,15 @@ function evaluate_schedules() {
 		}
 	}
 
+	if (!state.cfg.enabled)
+		mute_led = false;
+
 	if (mute_led != state.sched_mute_led) {
 		state.sched_mute_led = mute_led;
 		if (mute_led)
-			broadcast_cluster_led_state(false);
-		else if (state.cfg.led_enabled !== false)
-			broadcast_cluster_led_state(true);
+			broadcast_cluster_led_state(false, false, false);
+		else if (state.cfg.led_enabled !== false && !state.remote_led_muted)
+			broadcast_cluster_led_state(true, false, false);
 	}
 
 	const changed = guest_expired_now ||
@@ -1413,9 +1667,20 @@ function load_config() {
 		overrides: {}
 	};
 
-	if (state.has_local_leds && !state.sched_mute_led &&
-	    (!state.panel_led_initialized || state.panel_led_enabled != state.cfg.led_enabled)) {
-		set_panel_leds(state.cfg.led_enabled, false);
+	const effective_led_on = state.cfg.led_enabled && !state.sched_mute_led && !state.remote_led_muted;
+	if (!effective_led_on) {
+		if (!state.panel_led_initialized || state.panel_led_enabled ||
+		    (state.has_local_leds && !state.panel_led_muted))
+			set_panel_leds(false, false);
+	} else {
+		/* Default/ON state: zero-touch native router LEDs unless recovering from active mute */
+		state.panel_led_enabled = true;
+		state.panel_led_initialized = true;
+		if (state.has_local_leds &&
+		    (state.panel_led_muted || access(LED_MUTE_FLAG) || access(LED_SNAP_CACHE)))
+			set_panel_leds(true, false);
+		else if (access(LED_TRIG_CACHE))
+			unlink(LED_TRIG_CACHE);
 	}
 
 	uci.foreach('zte_mesh', 'node', (n) => {
@@ -1944,7 +2209,7 @@ function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload
 function persist_agent_profile_uci(uci, prof) {
 	for (let k in [ 'arch_mode', 'ssid', 'key', 'encryption', 'ssid_5g', 'key_5g', 'encryption_5g',
 			'ssid_5gh', 'key_5gh', 'encryption_5gh',
-			'hidden', 'smart_connect', 'essid_suffix', 'mlo_enable', 'wifi5_compat', 'led_enabled',
+			'hidden', 'smart_connect', 'essid_suffix', 'mlo_enable', 'wifi5_compat',
 			'iot_enabled', 'iot_ssid', 'iot_key', 'beacon_interval',
 			'guest_enabled', 'guest_ssid', 'guest_key', 'guest_duration_hours', 'ieee80211r',
 			'mobility_domain', 'ft_over_ds', 'ieee80211k', 'ieee80211v',
@@ -5082,10 +5347,13 @@ const ubus_methods = {
 			} else if (ev == 'slave_cmd' && state.role == 'agent') {
 				if (pkt.cmd == 'reboot')
 					system('/sbin/reboot >/dev/null 2>&1 &');
-				else if (pkt.cmd == 'led_on')
-					set_panel_leds(true, true);
-				else if (pkt.cmd == 'led_off')
-					set_panel_leds(false, true);
+				else if (pkt.cmd == 'led_on') {
+					state.remote_led_muted = false;
+					set_panel_leds(true, false);
+				} else if (pkt.cmd == 'led_off') {
+					state.remote_led_muted = true;
+					set_panel_leds(false, false);
+				}
 			} else if (ev == 'port_link_change') {
 				check_backhaul_loop_guard();
 				if (state.role == 'agent' && state.cfg.enabled) {
@@ -5225,11 +5493,15 @@ const ubus_methods = {
 				const do_persist = (pkt.persist !== false);
 				if (pkt.cmd == 'reboot')
 					system('/sbin/reboot >/dev/null 2>&1 &');
-				else if (pkt.cmd == 'led_on')
-					set_panel_leds(true, do_persist);
-				else if (pkt.cmd == 'led_off')
+				else if (pkt.cmd == 'led_on') {
+					state.remote_led_muted = false;
+					if (do_persist || state.cfg.led_enabled)
+						set_panel_leds(true, do_persist);
+				} else if (pkt.cmd == 'led_off') {
+					if (!do_persist)
+						state.remote_led_muted = true;
 					set_panel_leds(false, do_persist);
-				else if (pkt.cmd == 'locate')
+				} else if (pkt.cmd == 'locate')
 					locate_panel_leds(5);
 			} else if (pkt.type == 'client_cmd' && (!pkt.target || pkt.target == state.node_id)) {
 				const cm = lc('' + (pkt.mac || ''));
@@ -5413,26 +5685,20 @@ const ubus_methods = {
 
 			if (cmd == 'all_leds_on' || cmd == 'all_leds_off') {
 				const en = (cmd == 'all_leds_on');
-				if (state.has_local_leds)
-					set_panel_leds(en, true);
-				else {
-					const uci = cursor();
-					if (uci.load('zte_mesh')) {
-						uci.set('zte_mesh', 'global', 'led_enabled', en ? '1' : '0');
-						uci.commit('zte_mesh');
-					}
-					state.cfg.led_enabled = en;
-				}
-				broadcast_cluster_led_state(en);
+				if (en)
+					state.remote_led_muted = false;
+				set_panel_leds(en, true);
+				broadcast_cluster_led_state(en, true, true);
 				return { ok: true };
 			}
 
 			if (t == state.node_id) {
 				if (cmd == 'locate')
 					locate_panel_leds(5);
-				else if (cmd == 'led_on')
+				else if (cmd == 'led_on') {
+					state.remote_led_muted = false;
 					set_panel_leds(true, true);
-				else if (cmd == 'led_off')
+				} else if (cmd == 'led_off')
 					set_panel_leds(false, true);
 				else if (cmd == 'reboot')
 					system('/sbin/reboot >/dev/null 2>&1 &');

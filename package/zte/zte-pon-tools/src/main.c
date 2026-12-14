@@ -608,7 +608,7 @@ static void pon_leds_refresh_ownership(struct zte_pond_ctx *ctx,
 
 static void pon_led_apply_one(struct zte_pond_ctx *ctx, const char *dir,
 			      int8_t want_mode, int8_t *cur_mode,
-			      bool uci_owned)
+			      bool uci_owned, bool allow_mute)
 {
 	if (!dir || !*dir)
 		return;
@@ -618,6 +618,14 @@ static void pon_led_apply_one(struct zte_pond_ctx *ctx, const char *dir,
 					   "%s is UCI-configured, yielded",
 					   led_classdev_name(dir));
 			*cur_mode = -2;
+		}
+		return;
+	}
+	if (allow_mute && access("/var/run/zte-leds-muted", F_OK) == 0) {
+		if (*cur_mode != -3) {
+			(void)write_sysfs_str(dir, "trigger", "none");
+			(void)write_sysfs_str(dir, "brightness", "0");
+			*cur_mode = -3;
 		}
 		return;
 	}
@@ -654,11 +662,11 @@ static void pon_leds_apply(struct zte_pond_ctx *ctx, int8_t pon_mode,
 	pon_leds_refresh_ownership(ctx, zte_mono_ms(), want_change);
 
 	pon_led_apply_one(ctx, ctx->led_pon_dir, pon_mode, &ctx->led_pon_mode,
-			  ctx->led_pon_uci_owned);
+			  ctx->led_pon_uci_owned, true);
 	pon_led_apply_one(ctx, ctx->led_los_dir, los_mode, &ctx->led_los_mode,
-			  ctx->led_los_uci_owned);
+			  ctx->led_los_uci_owned, false);
 	pon_led_apply_one(ctx, ctx->led_net_dir, net_mode, &ctx->led_net_mode,
-			  ctx->led_net_uci_owned);
+			  ctx->led_net_uci_owned, true);
 }
 
 static void pon_leds_update_net(struct zte_pond_ctx *ctx)
@@ -671,7 +679,7 @@ static void pon_leds_update_net(struct zte_pond_ctx *ctx)
 	pon_leds_refresh_ownership(ctx, zte_mono_ms(),
 				   net_mode != ctx->led_net_mode);
 	pon_led_apply_one(ctx, ctx->led_net_dir, net_mode, &ctx->led_net_mode,
-			  ctx->led_net_uci_owned);
+			  ctx->led_net_uci_owned, true);
 }
 
 static void try_open_oam_socket(struct zte_pond_ctx *ctx, uint64_t now_ms)

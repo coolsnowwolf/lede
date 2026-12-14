@@ -470,17 +470,24 @@ int zx201_olt_reboot_onu(struct fttr_ctx *ctx, uint8_t onu_id)
 
 void zx201_led_update(struct fttr_ctx *ctx)
 {
-	int fd = open("/sys/class/leds/green:fttr/brightness", O_WRONLY | O_CLOEXEC);
-	if (fd < 0)
-		return;
+	static int last_val = -1;
+	bool muted = (access("/var/run/zte-leds-muted", F_OK) == 0);
 	bool any_online = false;
+
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
 		if (ctx->onus[i].present && ctx->onus[i].online) {
 			any_online = true;
 			break;
 		}
 	}
-	const char *val = (ctx->laser_on && any_online) ? "1" : "0";
-	(void)write(fd, val, 1);
+	int want = (!muted && ctx->laser_on && any_online) ? 1 : 0;
+	if (want == last_val)
+		return;
+	int fd = open("/sys/class/leds/green:fttr/brightness", O_WRONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	const char *val = want ? "1" : "0";
+	if (write(fd, val, 1) == 1)
+		last_val = want;
 	close(fd);
 }
