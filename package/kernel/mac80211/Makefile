@@ -13,6 +13,7 @@ PKG_NAME:=mac80211
 ifeq ($(CONFIG_TARGET_qualcommbe),y)
 # Target-specific IPQ5332 AHB, multi-radio and PPE Direct Switch support.
 PKG_VERSION:=7.2
+PKG_RELEASE:=28
 PKG_HASH:=6ec76a4cb0988b5382b2fc5053610a56ada90b8ef6a5a4f2807cd433badb9454
 PKG_SOURCE_URL:=https://github.com/openwrt/backports/releases/download/backports-v$(PKG_VERSION)
 PKG_SOURCE:=backports-$(PKG_VERSION).tar.zst
@@ -20,12 +21,14 @@ PATCH_DIR:=./patches-qualcommbe
 else
 ifneq ($(filter y,$(CONFIG_LINUX_6_12) $(CONFIG_LINUX_6_18) $(CONFIG_LINUX_7_3)),)
 PKG_VERSION:=6.18.39
+PKG_RELEASE:=9
 PKG_HASH:=8951c1e270d7c311432377bd50951cd1d5dee2b5fedf33d30db41aa8e428aeb0
 PKG_SOURCE_URL:=https://github.com/openwrt/backports/releases/download/backports-v$(PKG_VERSION)
 PKG_SOURCE:=backports-$(PKG_VERSION).tar.zst
 PATCH_DIR:=./patches
 else
 PKG_VERSION:=6.6.15
+PKG_RELEASE:=8
 PKG_HASH:=3bbc461121134fda9089c084a5eed577d05e7837a157edf9a3797937172a3ece
 PKG_SOURCE_URL:=http://mirror2.openwrt.org/sources/
 PKG_SOURCE:=backports-$(PKG_VERSION).tar.xz
@@ -33,7 +36,6 @@ PATCH_DIR:=./patchs
 endif
 endif
 
-PKG_RELEASE:=$(if $(CONFIG_TARGET_qualcommbe),28,8)
 PKG_LICENSE:=GPL-2.0-only
 PKG_LICENSE_FILES:=COPYING
 
