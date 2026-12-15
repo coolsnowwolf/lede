@@ -24,6 +24,8 @@ Signed-off-by: Eric Woudstra <ericwouds@gmail.com>
 Signed-off-by: Bohdan Chubuk <chbgdn@gmail.com>
 Signed-off-by: lean <chenlin@fnnas.com>
 
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
 ---
  include/linux/netfilter_bridge.h           |   6 +
  net/bridge/netfilter/nf_conntrack_bridge.c | 203 ++++++++++++++++++---
@@ -117,7 +119,7 @@ Signed-off-by: lean <chenlin@fnnas.com>
  #else
  	return NF_ACCEPT;
  #endif
-@@ -241,59 +257,140 @@
+@@ -241,63 +257,144 @@
  	return 0;
  }
  
@@ -202,33 +204,30 @@ Signed-off-by: lean <chenlin@fnnas.com>
  		return NF_ACCEPT;
  
 -	switch (skb->protocol) {
--	case htons(ETH_P_IP):
--		if (!pskb_may_pull(skb, sizeof(struct iphdr)))
 +	proto = skb->protocol;
 +
 +	if (ct && nf_ct_zone_id(nf_ct_zone(ct), CTINFO2DIR(ctinfo)) !=
 +			NF_CT_DEFAULT_ZONE_ID) {
 +		offset = nf_ct_bridge_inner(skb, &proto, &pppoe_len, NULL);
 +		if (offset < 0)
- 			return NF_ACCEPT;
++			goto invalid;
 +	}
 +
 +	switch (proto) {
-+	case htons(ETH_P_IP):
+ 	case htons(ETH_P_IP):
+-		if (!pskb_may_pull(skb, sizeof(struct iphdr)))
 +		if (!pskb_may_pull(skb, offset + sizeof(struct iphdr)))
-+			goto do_not_track;
+ 			goto invalid;
  
  		len = skb_ip_totlen(skb);
 -		if (pskb_trim_rcsum(skb, len))
--			return NF_ACCEPT;
 +		if (pppoe_len && pppoe_len != len)
-+			goto do_not_track;
++			goto invalid;
 +		if (pskb_trim_rcsum(skb, offset + len))
-+			goto do_not_track;
+ 			return NF_DROP;
  
  		if (nf_ct_br_ip_check(skb))
--			return NF_ACCEPT;
-+			goto do_not_track;
+ 			goto invalid;
  
  		bridge_state.pf = NFPROTO_IPV4;
 -		ret = nf_ct_br_defrag4(skb, &bridge_state);
@@ -236,21 +235,18 @@ Signed-off-by: lean <chenlin@fnnas.com>
  		break;
  	case htons(ETH_P_IPV6):
 -		if (!pskb_may_pull(skb, sizeof(struct ipv6hdr)))
--			return NF_ACCEPT;
 +		if (!pskb_may_pull(skb, offset + sizeof(struct ipv6hdr)))
-+			goto do_not_track;
+ 			goto invalid;
  
  		len = sizeof(struct ipv6hdr) + skb_ipv6_payload_len(skb);
 -		if (pskb_trim_rcsum(skb, len))
--			return NF_ACCEPT;
 +		if (pppoe_len && pppoe_len != len)
-+			goto do_not_track;
++			goto invalid;
 +		if (pskb_trim_rcsum(skb, offset + len))
-+			goto do_not_track;
+ 			return NF_DROP;
  
  		if (nf_ct_br_ipv6_check(skb))
--			return NF_ACCEPT;
-+			goto do_not_track;
+ 			goto invalid;
  
  		bridge_state.pf = NFPROTO_IPV6;
 -		ret = nf_ct_br_defrag6(skb, &bridge_state);
@@ -267,17 +263,22 @@ Signed-off-by: lean <chenlin@fnnas.com>
 -		return ret;
 +	if (ret == NF_ACCEPT)
 +		ret = nf_conntrack_in(skb, &bridge_state);
-+
+ 
+-	return nf_conntrack_in(skb, &bridge_state);
 +do_not_track:
 +	if (offset && ret == NF_ACCEPT)
 +		skb_reset_network_header(skb);
- 
--	return nf_conntrack_in(skb, &bridge_state);
++
 +	return ret;
+ 
+ invalid:
+ 	nf_reset_ct(skb);
+-	return NF_ACCEPT;
++	goto do_not_track;
  }
  
  static unsigned int nf_ct_bridge_in(void *priv, struct sk_buff *skb,
-@@ -346,12 +443,22 @@
+@@ -350,12 +447,22 @@
  				  struct sk_buff *))
  {
  	struct nf_bridge_frag_data data;
@@ -301,7 +302,7 @@ Signed-off-by: lean <chenlin@fnnas.com>
  	case htons(ETH_P_IP):
  		nf_br_ip_fragment(state->net, state->sk, skb, &data, output);
  		break;
-@@ -372,11 +479,49 @@
+@@ -376,11 +483,49 @@
  {
  	int err;
  
@@ -355,7 +356,7 @@ Signed-off-by: lean <chenlin@fnnas.com>
  	if (data->vlan_present)
  		__vlan_hwaccel_put_tag(skb, data->vlan_proto, data->vlan_tci);
  	else if (skb_vlan_tag_present(skb))
-@@ -386,6 +531,10 @@
+@@ -390,6 +535,10 @@
  	skb_reset_mac_header(skb);
  
  	return 0;
