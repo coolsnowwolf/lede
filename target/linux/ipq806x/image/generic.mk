@@ -613,9 +613,10 @@ define Device/tplink_vr2600v
 	SUPPORTED_DEVICES += vr2600v
 	DEVICE_PACKAGES := ath10k-firmware-qca99x0-ct
 	IMAGE/sysupgrade.bin := pad-extra 512 | append-kernel | \
-		append-rootfs | pad-rootfs | append-metadata
+		append-rootfs | pad-rootfs | check-size | append-metadata
 endef
-TARGET_DEVICES += tplink_vr2600v
+# The firmware exceeds the 12672 KiB partition.
+# TARGET_DEVICES += tplink_vr2600v
 
 define Device/ubnt_unifi-ac-hd
 	$(call Device/FitImageLzma)
