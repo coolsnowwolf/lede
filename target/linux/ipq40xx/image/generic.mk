@@ -347,7 +347,8 @@ define Device/cellc_rtl30vw
 	PAGESIZE := 2048
 	DEVICE_PACKAGES := kmod-gpio-nxp-74hc164 kmod-spi-gpio kmod-usb-net-qmi-wwan kmod-usb-serial-option uqmi
 endef
-TARGET_DEVICES += cellc_rtl30vw
+# Linux 6.18 exceeds the kernel partition.
+# TARGET_DEVICES += cellc_rtl30vw
 
 define Device/cilab_meshpoint-one
 	$(call Device/8dev_jalapeno-common)
@@ -388,7 +389,8 @@ define Device/compex_wpj428
 	DEFAULT := n
 	DEVICE_PACKAGES := kmod-gpio-beeper
 endef
-TARGET_DEVICES += compex_wpj428
+# Linux 6.18 exceeds the kernel partition.
+# TARGET_DEVICES += compex_wpj428
 
 define Device/devolo_magic-2-wifi-next
 	$(call Device/FitzImage)
@@ -407,7 +409,8 @@ define Device/devolo_magic-2-wifi-next
 	IMAGE/sysupgrade.bin := append-kernel | append-rootfs | pad-rootfs | append-metadata
 
 endef
-TARGET_DEVICES += devolo_magic-2-wifi-next
+# Linux 6.18 exceeds the kernel partition.
+# TARGET_DEVICES += devolo_magic-2-wifi-next
 
 define Device/dlink_dap-2610
 	$(call Device/FitImageLzma)
@@ -574,7 +577,8 @@ define Device/extreme-networks_ws-ap391x
 	IMAGE/sysupgrade.bin := append-kernel | append-rootfs | pad-rootfs | check-size | append-metadata
 
 endef
-TARGET_DEVICES += extreme-networks_ws-ap391x
+# The sysupgrade image exceeds the 15040 KiB firmware partition.
+# TARGET_DEVICES += extreme-networks_ws-ap391x
 
 define Device/ezviz_cs-w3-wd1200g-eup
 	$(call Device/FitImage)
@@ -591,7 +595,8 @@ define Device/ezviz_cs-w3-wd1200g-eup
 		Upgrade via sysupgrade mechanism is not possible.
 	DEVICE_PACKAGES := -kmod-ath10k-pci kmod-ath10k-smallbuffers
 endef
-TARGET_DEVICES += ezviz_cs-w3-wd1200g-eup
+# Linux 6.18 exceeds the kernel partition.
+# TARGET_DEVICES += ezviz_cs-w3-wd1200g-eup
 
 define Device/glinet_gl-a1300
 	$(call Device/FitImage)
@@ -633,7 +638,8 @@ define Device/glinet_gl-b1300
 	IMAGE/sysupgrade.bin := append-kernel |append-rootfs | pad-rootfs | append-metadata
 
 endef
-TARGET_DEVICES += glinet_gl-b1300
+# Linux 6.18 exceeds the kernel partition.
+# TARGET_DEVICES += glinet_gl-b1300
 
 define Device/glinet_gl-b2200
 	$(call Device/FitzImage)
@@ -664,7 +670,8 @@ define Device/glinet_gl-s1300
 	IMAGE/sysupgrade.bin := append-kernel | append-rootfs | pad-rootfs | append-metadata
 	DEVICE_PACKAGES := kmod-fs-ext4 kmod-mmc kmod-spi-dev
 endef
-TARGET_DEVICES += glinet_gl-s1300
+# Linux 6.18 exceeds the kernel partition.
+# TARGET_DEVICES += glinet_gl-s1300
 
 define Device/huawei_ap4050dn
 	$(call Device/FitImageLzma)
@@ -1063,7 +1070,8 @@ define Device/netgear_rbr40
 	NETGEAR_BOARD_ID := RBR40
 
 endef
-TARGET_DEVICES += netgear_rbr40
+# Linux 6.18 exceeds the kernel partition.
+# TARGET_DEVICES += netgear_rbr40
 
 define Device/netgear_rbs40
 	$(call Device/netgear_rbx40)
@@ -1072,7 +1080,8 @@ define Device/netgear_rbs40
 	NETGEAR_BOARD_ID := RBS40
 
 endef
-TARGET_DEVICES += netgear_rbs40
+# Linux 6.18 exceeds the kernel partition.
+# TARGET_DEVICES += netgear_rbs40
 
 define Device/netgear_rbx50
 	$(call Device/netgear_orbi)
@@ -1090,7 +1099,8 @@ define Device/netgear_rbr50
 	NETGEAR_BOARD_ID := RBR50
 
 endef
-TARGET_DEVICES += netgear_rbr50
+# Linux 6.18 exceeds the kernel partition.
+# TARGET_DEVICES += netgear_rbr50
 
 define Device/netgear_rbs50
 	$(call Device/netgear_rbx50)
@@ -1099,7 +1109,8 @@ define Device/netgear_rbs50
 	NETGEAR_BOARD_ID := RBS50
 
 endef
-TARGET_DEVICES += netgear_rbs50
+# Linux 6.18 exceeds the kernel partition.
+# TARGET_DEVICES += netgear_rbs50
 
 define Device/netgear_srx60
 	$(call Device/netgear_orbi)
@@ -1116,7 +1127,8 @@ define Device/netgear_srr60
 	NETGEAR_BOARD_ID := SRR60
 
 endef
-TARGET_DEVICES += netgear_srr60
+# Linux 6.18 exceeds the kernel partition.
+# TARGET_DEVICES += netgear_srr60
 
 define Device/netgear_srs60
 	$(call Device/netgear_srx60)
@@ -1124,7 +1136,8 @@ define Device/netgear_srs60
 	NETGEAR_BOARD_ID := SRS60
 
 endef
-TARGET_DEVICES += netgear_srs60
+# Linux 6.18 exceeds the kernel partition.
+# TARGET_DEVICES += netgear_srs60
 
 define Device/netgear_wac510
 	$(call Device/FitImage)
@@ -1419,7 +1432,8 @@ define Device/yyets_le1
 	IMAGE/sysupgrade.bin := append-kernel | append-rootfs | pad-rootfs | append-metadata
 	DEVICE_PACKAGES := ipq-wifi-yyets_le1 kmod-usb-ledtrig-usbport
 endef
-TARGET_DEVICES += yyets_le1
+# Linux 6.18 exceeds the kernel partition.
+# TARGET_DEVICES += yyets_le1
 
 define Device/zte_mf18a
 	$(call Device/FitImage)
@@ -1530,7 +1544,8 @@ define Device/zyxel_nbg6617
 	IMAGE/sysupgrade.bin/squashfs := append-rootfs | pad-rootfs | check-size $$$$(ROOTFS_SIZE) | sysupgrade-tar rootfs=$$$$@ | append-metadata
 	DEVICE_PACKAGES := kmod-usb-ledtrig-usbport
 endef
-TARGET_DEVICES += zyxel_nbg6617
+# Linux 6.18 exceeds the kernel partition.
+# TARGET_DEVICES += zyxel_nbg6617
 
 define Device/zyxel_wre6606
 	$(call Device/FitImage)

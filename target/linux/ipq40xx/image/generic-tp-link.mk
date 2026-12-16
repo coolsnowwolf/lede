@@ -19,7 +19,8 @@ define Device/tplink_deco-m5-v1
 	IMAGE_SIZE := 16640k
 
 endef
-TARGET_DEVICES += tplink_deco-m5-v1
+# Linux 6.18 exceeds the kernel partition.
+# TARGET_DEVICES += tplink_deco-m5-v1
 
 define Device/tplink_deco-m5-v2
 	$(call Device/tplink-deco-m5-common)
@@ -30,7 +31,8 @@ define Device/tplink_deco-m5-v2
 	IMAGE_SIZE := 16640k
 
 endef
-TARGET_DEVICES += tplink_deco-m5-v2
+# Linux 6.18 exceeds the kernel partition.
+# TARGET_DEVICES += tplink_deco-m5-v2
 
 define Device/tplink_deco-m5-v3
 	$(call Device/tplink-deco-m5-common)
@@ -41,4 +43,5 @@ define Device/tplink_deco-m5-v3
 	IMAGE_SIZE := 16640k
 
 endef
-TARGET_DEVICES += tplink_deco-m5-v3
+# Linux 6.18 exceeds the kernel partition.
+# TARGET_DEVICES += tplink_deco-m5-v3
