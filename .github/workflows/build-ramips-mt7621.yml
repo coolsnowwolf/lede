@@ -61,6 +61,9 @@ jobs:
             CONFIG_TARGET_ROOTFS_SQUASHFS=y
             CONFIG_TARGET_ROOTFS_INITRAMFS=y
             CONFIG_JSON_OVERVIEW_IMAGE_INFO=y
+            # Keep the optional proxy stack out of small flash images.
+            CONFIG_PACKAGE_luci-app-ssr-plus=m
+            CONFIG_KERNEL_CC_OPTIMIZE_FOR_SIZE=y
             CONFIG_USE_APK=y
             CONFIG_LUCI_LANG_zh_Hans=y
             CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
@@ -128,7 +131,6 @@ jobs:
           jq -r '.profiles[].images[] | "\(.sha256)  \(.name)"' "$images/profiles.json" |
             (cd firmware && sha256sum -c -)
 
-          echo "# Devices without sysupgrade images" > firmware/no-sysupgrade.txt
           while read -r device; do
             echo "Checking $device"
             prefix=$(jq -er --arg d "$device" '.profiles[$d].image_prefix' "$images/profiles.json")
@@ -141,16 +143,15 @@ jobs:
               sort | sed 's/ / - /' > "manifests/$prefix.manifest"
             grep -q '^luci-i18n-base-zh-cn - ' "manifests/$prefix.manifest"
             test -s "$kernel/root.squashfs+pkg=$id"
-            if ! jq -e --arg d "$device" '
-              .profiles[$d].images | any(.type == "sysupgrade" and .filesystem == "squashfs")
-            ' "$images/profiles.json" >/dev/null; then
-              # Small flash layouts can exceed the image size limit.
-              jq -e --arg d "$device" '.profiles[$d].images | any(.filesystem == "initramfs")' "$images/profiles.json" >/dev/null
-              echo "::warning::$device has no sysupgrade image"
-              echo "$device" >> firmware/no-sysupgrade.txt
+            upgrade=$(jq -er --arg d "$device" '
+              .profiles[$d].images[] | select(.type == "sysupgrade" and .filesystem == "squashfs") | .name
+            ' "$images/profiles.json")
+            # Failed packers can leave a file containing only metadata.
+            if [ "$(stat -c %s "$images/$upgrade")" -le "$(stat -c %s "$kernel/root.squashfs+pkg=$id")" ]; then
+              echo "::error::$device sysupgrade image is too small to contain the root filesystem"
+              exit 1
             fi
           done < ramips-mt7621-devices.txt
-          jq -e '[.profiles[].images[] | select(.type == "sysupgrade")] | length > 0' firmware/profiles.json >/dev/null
           tar -czf firmware/manifests.tar.gz -C manifests .
 
           cd firmware
@@ -208,8 +209,8 @@ jobs:
           - $(jq '[.profiles[].images[]] | length' profiles.json) firmware images
 
           Choose the sysupgrade image for your exact device and flash layout.
-          See manifests.tar.gz for per-device package lists and no-sysupgrade.txt
-          for devices without an upgrade image. Initramfs images are for RAM boot only.
+          See manifests.tar.gz for per-device package lists.
+          Initramfs images are for RAM boot only.
           EOF
           gh release create "ramips-mt7621-$version" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \

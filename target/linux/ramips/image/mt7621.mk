@@ -648,7 +648,8 @@ define Device/buffalo_wsr-2533dhpl
   IMAGE/sysupgrade.bin := trx | pad-rootfs | append-metadata
   DEVICE_PACKAGES := kmod-mt7615e kmod-mt7615-firmware -uboot-envtools
 endef
-TARGET_DEVICES += buffalo_wsr-2533dhpl
+# The firmware exceeds the 7936 KiB image limit.
+# TARGET_DEVICES += buffalo_wsr-2533dhpl
 
 define Device/buffalo_wsr-2533dhplx
   $(Device/dsa-migration)
@@ -1389,7 +1390,8 @@ define Device/elecom_wrc-1167gs2-b
   DEVICE_MODEL := WRC-1167GS2-B
   ELECOM_HWNAME := WRC-1167GS2
 endef
-TARGET_DEVICES += elecom_wrc-1167gs2-b
+# The firmware exceeds the 11264 KiB image limit.
+# TARGET_DEVICES += elecom_wrc-1167gs2-b
 
 define Device/elecom_wrc-1167gst2
   $(Device/elecom_wrc-gs)
@@ -1405,7 +1407,8 @@ define Device/elecom_wrc-1750gs
   DEVICE_MODEL := WRC-1750GS
   ELECOM_HWNAME := WRC-1750GS
 endef
-TARGET_DEVICES += elecom_wrc-1750gs
+# The firmware exceeds the 11264 KiB image limit.
+# TARGET_DEVICES += elecom_wrc-1750gs
 
 define Device/elecom_wrc-1750gst2
   $(Device/elecom_wrc-gs)
@@ -1421,7 +1424,8 @@ define Device/elecom_wrc-1750gsv
   DEVICE_MODEL := WRC-1750GSV
   ELECOM_HWNAME := WRC-1750GSV
 endef
-TARGET_DEVICES += elecom_wrc-1750gsv
+# The firmware exceeds the 11264 KiB image limit.
+# TARGET_DEVICES += elecom_wrc-1750gsv
 
 define Device/elecom_wrc-1900gst
   $(Device/elecom_wrc-gs)
@@ -1429,7 +1433,8 @@ define Device/elecom_wrc-1900gst
   DEVICE_MODEL := WRC-1900GST
   ELECOM_HWNAME := WRC-1900GST
 endef
-TARGET_DEVICES += elecom_wrc-1900gst
+# The firmware exceeds the 11264 KiB image limit.
+# TARGET_DEVICES += elecom_wrc-1900gst
 
 define Device/elecom_wrc-2533ghbk2-t
   $(Device/dsa-migration)
@@ -1443,7 +1448,8 @@ define Device/elecom_wrc-2533ghbk2-t
 	elecom-product-header WRC-2533GHBK2-T
   DEVICE_PACKAGES := kmod-mt7615e kmod-mt7615-firmware -uboot-envtools
 endef
-TARGET_DEVICES += elecom_wrc-2533ghbk2-t
+# The firmware exceeds the 7808 KiB image limit.
+# TARGET_DEVICES += elecom_wrc-2533ghbk2-t
 
 define Device/elecom_wrc-2533ghbk-i
   $(Device/dsa-migration)
@@ -1457,7 +1463,8 @@ define Device/elecom_wrc-2533ghbk-i
 	elecom-product-header WRC-2533GHBK-I
   DEVICE_PACKAGES := kmod-mt7615e kmod-mt7615-firmware -uboot-envtools
 endef
-TARGET_DEVICES += elecom_wrc-2533ghbk-i
+# The firmware exceeds the 9856 KiB image limit.
+# TARGET_DEVICES += elecom_wrc-2533ghbk-i
 
 define Device/elecom_wrc-2533gs2
   $(Device/elecom_wrc-gs)
@@ -1465,7 +1472,8 @@ define Device/elecom_wrc-2533gs2
   DEVICE_MODEL := WRC-2533GS2
   ELECOM_HWNAME := WRC-2533GS2
 endef
-TARGET_DEVICES += elecom_wrc-2533gs2
+# The firmware exceeds the 11264 KiB image limit.
+# TARGET_DEVICES += elecom_wrc-2533gs2
 
 define Device/elecom_wrc-2533gst
   $(Device/elecom_wrc-gs)
@@ -1473,7 +1481,8 @@ define Device/elecom_wrc-2533gst
   DEVICE_MODEL := WRC-2533GST
   ELECOM_HWNAME := WRC-2533GST
 endef
-TARGET_DEVICES += elecom_wrc-2533gst
+# The firmware exceeds the 11264 KiB image limit.
+# TARGET_DEVICES += elecom_wrc-2533gst
 
 define Device/elecom_wrc-2533gst2
   $(Device/elecom_wrc-gs)
@@ -1800,7 +1809,8 @@ define Device/iodata_wn-ax1167gr
   DEVICE_VENDOR := I-O DATA
   DEVICE_MODEL := WN-AX1167GR
 ifeq ($(IB),)
-  ARTIFACTS := initramfs-factory.bin
+  # Only the factory initramfs exceeds the 7680 KiB limit.
+  # ARTIFACTS := initramfs-factory.bin
   ARTIFACT/initramfs-factory.bin := append-image-stage initramfs-kernel.bin | \
 	check-size 7680k | senao-header -r 0x30a -p 0x1055 -t 4
 endif
@@ -1908,7 +1918,8 @@ define Device/iodata_wn-gx300gr
   DEVICE_MODEL := WN-GX300GR
   DEVICE_PACKAGES := kmod-mt7603 -uboot-envtools
 endef
-TARGET_DEVICES += iodata_wn-gx300gr
+# The firmware exceeds the 7616 KiB image limit.
+# TARGET_DEVICES += iodata_wn-gx300gr
 
 define Device/iodata_wnpr2600g
   $(Device/dsa-migration)
@@ -2245,7 +2256,8 @@ define Device/linksys_re6500
   DEVICE_PACKAGES := kmod-mt76x2 -uboot-envtools
   SUPPORTED_DEVICES += re6500
 endef
-TARGET_DEVICES += linksys_re6500
+# The firmware exceeds the 7872 KiB image limit.
+# TARGET_DEVICES += linksys_re6500
 
 define Device/linksys_re7000
   $(Device/uimage-lzma-loader)
@@ -2278,7 +2290,8 @@ define Device/mediatek_ap-mt7621a-v60
   DEVICE_PACKAGES := kmod-usb3 kmod-mmc-mtk kmod-sound-mt7620 \
 	 -wpad-openssl -uboot-envtools
 endef
-TARGET_DEVICES += mediatek_ap-mt7621a-v60
+# The firmware exceeds the 7872 KiB image limit.
+# TARGET_DEVICES += mediatek_ap-mt7621a-v60
 
 define Device/mediatek_mt7621-eval-board
   $(Device/dsa-migration)
@@ -2930,7 +2943,8 @@ define Device/storylink_sap-g3200u3
 	-uboot-envtools
   SUPPORTED_DEVICES += sap-g3200u3
 endef
-TARGET_DEVICES += storylink_sap-g3200u3
+# The firmware exceeds the 7872 KiB image limit.
+# TARGET_DEVICES += storylink_sap-g3200u3
 
 define Device/telco-electronics_x1
   $(Device/dsa-migration)
@@ -3275,7 +3289,8 @@ define Device/tplink_re350-v1
   IMAGE_SIZE := 6016k
   SUPPORTED_DEVICES += re350-v1
 endef
-TARGET_DEVICES += tplink_re350-v1
+# The firmware exceeds the 6016 KiB image limit.
+# TARGET_DEVICES += tplink_re350-v1
 
 define Device/tplink_re500-v1
   $(Device/dsa-migration)
@@ -3308,7 +3323,8 @@ define Device/tplink_re650-v2
   TPLINK_BOARD_ID := RE650-V2
   IMAGE_SIZE := 7994k
 endef
-TARGET_DEVICES += tplink_re650-v2
+# The firmware exceeds the 7994 KiB image limit.
+# TARGET_DEVICES += tplink_re650-v2
 
 define Device/tplink_tl-wpa8631p-v3
   $(Device/dsa-migration)
@@ -3320,7 +3336,8 @@ define Device/tplink_tl-wpa8631p-v3
   TPLINK_BOARD_ID := TL-WPA8631P-V3
   IMAGE_SIZE := 7232k
 endef
-TARGET_DEVICES += tplink_tl-wpa8631p-v3
+# The firmware exceeds the 7232 KiB image limit.
+# TARGET_DEVICES += tplink_tl-wpa8631p-v3
 
 define Device/ubnt_edgerouter_common
   $(Device/dsa-migration)
@@ -3587,7 +3604,8 @@ define Device/winstars_ws-wn583a6
   KERNEL_INITRAMFS_SUFFIX := -WN583A6$$(KERNEL_SUFFIX)
   DEVICE_PACKAGES := kmod-mt7603 kmod-mt7615e kmod-mt7615-firmware -uboot-envtools
 endef
-TARGET_DEVICES += winstars_ws-wn583a6
+# The firmware exceeds the 7872 KiB image limit.
+# TARGET_DEVICES += winstars_ws-wn583a6
 
 define Device/wodesys_wd-r1802u
   $(Device/dsa-migration)
