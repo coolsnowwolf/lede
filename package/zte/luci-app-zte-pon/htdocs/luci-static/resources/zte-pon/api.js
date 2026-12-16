@@ -292,6 +292,8 @@ function modeLabel(mode) {
 function stateTone(drv) {
 	if (!drv || !drv.present)
 		return 'err';
+	if (drv.init_stage === 'disabled' || (!flagOn(drv.initialized) && !flagOn(drv.tx_enabled)))
+		return 'muted';
 	var s = String(drv.onu_state || '');
 	if (flagOn(drv.rx_los))
 		return 'err';

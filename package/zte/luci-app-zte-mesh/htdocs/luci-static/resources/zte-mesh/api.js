@@ -246,13 +246,26 @@ var callClientAction = rpc.declare({
 	expect: { '': {} }
 });
 
+var callNodeUpgrade = rpc.declare({
+	object: 'luci.zte_mesh',
+	method: 'node_upgrade',
+	params: [ 'payload' ],
+	expect: { '': {} }
+});
+
+var callUpgradeStatus = rpc.declare({
+	object: 'luci.zte_mesh',
+	method: 'upgrade_status',
+	expect: { '': {} }
+});
+
 function ensureCss() {
 	if (typeof document === 'undefined' || document.getElementById(CSS_ID))
 		return;
 	var link = document.createElement('link');
 	link.id = CSS_ID;
 	link.rel = 'stylesheet';
-	link.href = L.resource('zte-mesh/zte-mesh.css') + '?v=3.0.0-r4';
+	link.href = L.resource('zte-mesh/zte-mesh.css') + '?v=3.0.0-r5';
 	document.head.appendChild(link);
 }
 
@@ -1185,7 +1198,7 @@ function confirmModal(title, message, confirmLabel, onConfirm, onCancel) {
 				okBtn
 			])
 		])
-	], 'cbi-modal');
+	], 'cbi-modal', 'zmesh-modal-sm');
 }
 
 return baseclass.extend({
@@ -1202,6 +1215,8 @@ return baseclass.extend({
 	saveAdvanced: callSaveAdvanced,
 	meshAction: callMeshAction,
 	clientAction: callClientAction,
+	nodeUpgrade: callNodeUpgrade,
+	upgradeStatus: callUpgradeStatus,
 	pill: pill,
 	roleLabel: roleLabel,
 	archLabel: archLabel,

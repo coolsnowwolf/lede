@@ -478,6 +478,20 @@ static bool is_pon_port_name(const char *ifname)
 		path_exists_rel("/proc/device-tree/soc/pon"));
 }
 
+static void wait_transient_brport_clear(const char *dev,
+					const struct str_set *uci_br_ports)
+{
+	char brport_p[256];
+
+	if (!dev || !*dev || zc_root_prefix()[0] || is_pon_port_name(dev))
+		return;
+	if (!uci_br_ports || set_contains(uci_br_ports, dev))
+		return;
+	snprintf(brport_p, sizeof(brport_p), "/sys/class/net/%s/brport", dev);
+	for (int attempt = 0; attempt < 25 && path_exists_rel(brport_p); attempt++)
+		usleep(20000);
+}
+
 static bool is_dev_bridge_member(const char *dev,
 				 const struct str_set *uci_br_ports)
 {
@@ -485,10 +499,15 @@ static bool is_dev_bridge_member(const char *dev,
 
 	if (!dev || !*dev)
 		return false;
-	snprintf(brport_p, sizeof(brport_p), "/sys/class/net/%s/brport", dev);
-	if (path_exists_rel(brport_p))
+	if (uci_br_ports && set_contains(uci_br_ports, dev))
 		return true;
-	return uci_br_ports && set_contains(uci_br_ports, dev);
+	snprintf(brport_p, sizeof(brport_p), "/sys/class/net/%s/brport", dev);
+	if (path_exists_rel(brport_p)) {
+		wait_transient_brport_clear(dev, uci_br_ports);
+		if (path_exists_rel(brport_p))
+			return true;
+	}
+	return false;
 }
 
 static void add_bridge_port_words(const char *val, struct str_set *br_ports)
@@ -792,10 +811,62 @@ static bool has_active_l3_pon_wan(const struct zc_uci_doc *net_doc)
 	return false;
 }
 
+static bool is_reserved_non_wan_net_name(const char *name)
+{
+	static const char * const prefixes[] = {
+		"lan", "iptv", "zte_iptv", "tr069", "voip",
+		"guest", "iot", "dmz", "docker", "wg", "ts", "zt",
+		"tun", "tap",
+	};
+
+	if (!name || !*name || strcasecmp(name, "loopback") == 0)
+		return true;
+	for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+		if (strncasecmp(name, prefixes[i], strlen(prefixes[i])) == 0)
+			return true;
+	}
+	return false;
+}
+
+static void collect_unzoned_l3_wan_nets(const struct zc_uci_doc *net_doc,
+					const struct str_set *zoned_non_wan_nets,
+					struct str_set *wan_nets)
+{
+	if (!net_doc)
+		return;
+	for (const struct zc_uci_sec *s = net_doc->secs; s; s = s->next) {
+		const char *proto;
+
+		if (!s->type || strcmp(s->type, "interface") != 0)
+			continue;
+		if (!s->name || !*s->name ||
+		    is_reserved_non_wan_net_name(s->name) ||
+		    set_contains(wan_nets, s->name) ||
+		    (zoned_non_wan_nets &&
+		     set_contains(zoned_non_wan_nets, s->name)))
+			continue;
+		if (strcmp(zc_uci_get(s, "type", ""), "bridge") == 0)
+			continue;
+		if (zc_uci_get_bool(s, "disabled", false) ||
+		    !zc_uci_get_bool(s, "auto", true) ||
+		    !zc_uci_get_bool(s, "defaultroute", true))
+			continue;
+		proto = zc_uci_get(s, "proto", "");
+		if (strcmp(proto, "dhcp") != 0 &&
+		    strcmp(proto, "dhcpv6") != 0 &&
+		    strcmp(proto, "pppoe") != 0 &&
+		    !(strcmp(proto, "static") == 0 &&
+		      *zc_uci_get(s, "gateway", "") != '\0'))
+			continue;
+		set_add(wan_nets, s->name);
+	}
+}
+
 void zc_collect_wan_phys_ports(struct zte_npu_wan_ports_req *req_out)
 {
 	struct zc_uci_doc fw_doc, net_doc = { .secs = NULL };
 	struct str_set wan_nets = { .count = 0 };
+	struct str_set zoned_non_wan_nets = { .count = 0 };
 	struct str_set cand_devs = { .count = 0 };
 	struct str_set uci_br_ports = { .count = 0 };
 	struct str_set phys_ports = { .count = 0 };
@@ -812,8 +883,13 @@ void zc_collect_wan_phys_ports(struct zte_npu_wan_ports_req *req_out)
 				continue;
 			const char *zname = zc_uci_get(s, "name", "");
 			bool masq = zc_uci_get_bool(s, "masq", false);
-			if (strcmp(zname, "wan") != 0 && !masq)
+			if (strcmp(zname, "wan") != 0 && !masq) {
+				for (const struct zc_uci_opt *o = s->opts; o; o = o->next) {
+					if (!strcmp(o->key, "network"))
+						set_add_words(&zoned_non_wan_nets, o->val);
+				}
 				continue;
+			}
 			for (const struct zc_uci_opt *o = s->opts; o; o = o->next) {
 				if (!strcmp(o->key, "network"))
 					set_add_words(&wan_nets, o->val);
@@ -832,6 +908,8 @@ void zc_collect_wan_phys_ports(struct zte_npu_wan_ports_req *req_out)
 	if (zc_uci_load("/etc/config/network", &net_doc) == 0) {
 		have_net_doc = true;
 		collect_uci_bridge_ports(&net_doc, &uci_br_ports);
+		collect_unzoned_l3_wan_nets(&net_doc, &zoned_non_wan_nets,
+					    &wan_nets);
 		for (size_t i = 0; i < wan_nets.count; i++)
 			collect_uci_network_devs(&net_doc, wan_nets.items[i], &cand_devs);
 	}
@@ -955,6 +1033,25 @@ int zx279133_wan_ports_main(int argc, char **argv)
 			return 1;
 		}
 		rc = zc_npu_ctl_ioctl(fd, ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS, &req);
+		if (rc == -EBUSY && req.count > 0 && !zc_root_prefix()[0]) {
+			for (int wait_i = 0; wait_i < 10; wait_i++) {
+				bool any_busy = false;
+
+				for (uint32_t i = 0;
+				     i < req.count && i < ZTE_NPU_WAN_MAX_PORTS;
+				     i++) {
+					if (!is_pon_port_name(req.ifnames[i]) &&
+					    is_dev_bridge_member(req.ifnames[i], NULL)) {
+						any_busy = true;
+						break;
+					}
+				}
+				if (!any_busy)
+					break;
+				usleep(20000);
+			}
+			rc = zc_npu_ctl_ioctl(fd, ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS, &req);
+		}
 		if (rc == -EBUSY && req.count > 0) {
 			struct zte_npu_wan_ports_req retry_req;
 			uint32_t kept = 0;

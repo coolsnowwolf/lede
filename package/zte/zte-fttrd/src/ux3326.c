@@ -401,18 +401,89 @@ static int ux3326_load_cal_file(struct ux3326_ctx *b)
 	return -ENOENT;
 }
 
-/*
- * Issue #130 lesson: verify ONLY static configuration registers (0x01..0x07,
- * 0x0b..0x1f) on UX3326 I2C 0x60 (valid range 0x00..0x37 per UX3326.ko
- * func_read_reg), excluding 0x00 status and dynamic LUT registers (0x08..0x0a).
- */
-static bool ux3326_static_slice_matches(int fd, const uint8_t cal[UX3326_CAL_SIZE])
+static double ux3326_read_le_double(const uint8_t *p)
 {
-	for (uint8_t r = 0x01U; r < 0x20U; r++) {
+	double v = 0.0;
+
+	memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+static int ux3326_read_be16(int fd, uint8_t reg_hi, uint16_t *out)
+{
+	uint8_t hi = 0, lo = 0;
+	int rc = ux3326_i2c_read_reg(fd, reg_hi, &hi);
+
+	if (rc != 0)
+		return rc;
+	rc = ux3326_i2c_read_reg(fd, (uint8_t)(reg_hi + 1U), &lo);
+	if (rc != 0)
+		return rc;
+	*out = ((uint16_t)hi << 8) | (uint16_t)lo;
+	return 0;
+}
+
+/*
+ * Decode UX3326 live DDM ADC registers (0x2e..0x35, big-endian uint16) using
+ * the 12 IEEE-754 LE calibration doubles at bob_ux3326.bin +0x4d8..0x537
+ * (verified against OEM bobolt_test & opticaltst):
+ *   0x2e..0x2f temp : (raw * temp_slope + temp_off) / 256.0     (C)
+ *   0x30..0x31 vcc  : (raw * volt_slope + volt_off) / 10000.0   (V)
+ *   0x32..0x33 bias : (raw * bias_slope + bias_off) / 500.0     (mA)
+ *   0x34..0x35 txp  : (raw * txp_slope  + txp_off)  [0.1 uW] -> dBm
+ */
+static void ux3326_sample_ddm(struct ux3326_ctx *b)
+{
+	double bias_slope = 1.278, bias_off = 0.0;
+	double temp_slope = 1.906392536, temp_off = -28981.266;
+	double volt_slope = 0.917, volt_off = 168.0;
+	double txp_slope = 5.591, txp_off = 0.0;
+	uint16_t raw_t = 0, raw_v = 0, raw_b = 0, raw_p = 0;
+
+	if (b->i2c_fd < 0)
+		return;
+
+	if (b->cal_loaded) {
+		bias_slope = ux3326_read_le_double(&b->cal_buf[0x4d8]);
+		bias_off   = ux3326_read_le_double(&b->cal_buf[0x4e0]);
+		temp_slope = ux3326_read_le_double(&b->cal_buf[0x4e8]);
+		temp_off   = ux3326_read_le_double(&b->cal_buf[0x4f0]);
+		volt_slope = ux3326_read_le_double(&b->cal_buf[0x4f8]);
+		volt_off   = ux3326_read_le_double(&b->cal_buf[0x500]);
+		txp_slope  = ux3326_read_le_double(&b->cal_buf[0x508]);
+		txp_off    = ux3326_read_le_double(&b->cal_buf[0x510]);
+	}
+
+	if (ux3326_read_be16(b->i2c_fd, 0x2eU, &raw_t) == 0)
+		b->temp_c = ((double)raw_t * temp_slope + temp_off) / 256.0;
+	if (ux3326_read_be16(b->i2c_fd, 0x30U, &raw_v) == 0) {
+		double v = ((double)raw_v * volt_slope + volt_off) / 10000.0;
+		b->vcc_v = v > 0.0 ? v : 0.0;
+	}
+	if (ux3326_read_be16(b->i2c_fd, 0x32U, &raw_b) == 0) {
+		double ma = ((double)raw_b * bias_slope + bias_off) / 500.0;
+		b->bias_ma = ma > 0.0 ? ma : 0.0;
+	}
+	if (ux3326_read_be16(b->i2c_fd, 0x34U, &raw_p) == 0) {
+		double p01uw = (double)raw_p * txp_slope + txp_off;
+		if (p01uw <= 0.5)
+			b->tx_power_dbm = -40.0;
+		else if (p01uw >= 65535.0)
+			b->tx_power_dbm = ux3326_raw01uw_to_dbm(65535U);
+		else
+			b->tx_power_dbm = ux3326_raw01uw_to_dbm((uint16_t)(p01uw + 0.5));
+	}
+}
+
+/*
+ * Verify the complete 40-byte UX3326 init block (0x00..0x27, including
+ * reg 0x08 laser/APC control written by UX3326.ko:init_UX3326).
+ */
+static bool ux3326_init_block_matches(int fd, const uint8_t cal[UX3326_CAL_SIZE])
+{
+	for (uint8_t r = 0x00U; r < 0x28U; r++) {
 		uint8_t cur = 0;
 
-		if (r >= 0x08U && r <= 0x0aU)
-			continue; /* dynamic temperature LUT registers */
 		if (ux3326_i2c_read_reg(fd, r, &cur) != 0 || cur != cal[r])
 			return false;
 	}
@@ -440,6 +511,7 @@ int ux3326_diag(void)
 	memset(&b, 0, sizeof(b));
 	b.i2c_fd = -1;
 	b.last_lut_idx = -1;
+	b.tx_power_dbm = -40.0;
 	b.i2c_bus = ux3326_find_i2c_bus();
 	printf("=== UX3326 Read-Only Diagnostic ===\n");
 	printf("  i2c_bus     = %d\n", b.i2c_bus);
@@ -464,6 +536,9 @@ int ux3326_diag(void)
 				}
 				printf("\n");
 			}
+			ux3326_sample_ddm(&b);
+			printf("  ddm         = temp=%.2f C vcc=%.3f V bias=%.2f mA tx=%.2f dBm\n",
+			       b.temp_c, b.vcc_v, b.bias_ma, b.tx_power_dbm);
 			close(b.i2c_fd);
 		} else {
 			printf("  open %s failed: %s\n", devpath, strerror(errno));
@@ -480,6 +555,7 @@ int ux3326_init(struct fttr_ctx *ctx)
 
 	ux3326_close(ctx);
 	b->last_lut_idx = -1;
+	b->tx_power_dbm = -40.0;
 	b->i2c_bus = ux3326_find_i2c_bus();
 	if (b->i2c_bus < 0) {
 		fprintf(stderr, "zte-fttrd: ux3326_find_i2c_bus failed (%d)\n", b->i2c_bus);
@@ -488,17 +564,39 @@ int ux3326_init(struct fttr_ctx *ctx)
 
 	(void)ux3326_load_cal_file(b);
 
+	/*
+	 * Ensure ZX279201 GPIO6 (active-low UX3326 RST_N) is released HIGH
+	 * before the first I2C access: the MFD driver clears BIT(6) on cold
+	 * boot and miniolt_power=0, and does not re-raise it on power-on.
+	 * Avoid pulsing reset if BIT(6) is already HIGH (live restart, #130).
+	 */
+	if (ctx->periph_fd >= 0) {
+		uint32_t gpio_cur = 0;
+		if (zx201_reg_read(ctx, ZX201_REG_GPIO_OUT, &gpio_cur) == 0 &&
+		    !(gpio_cur & ZX201_UX3326_RST_N_BIT)) {
+			(void)zx201_reg_write(ctx, ZX201_REG_GPIO_OUT,
+					      ZX201_UX3326_RST_N_BIT);
+			msleep(5);
+		}
+	}
+
 	snprintf(devpath, sizeof(devpath), "/dev/i2c-%d", b->i2c_bus);
 	b->i2c_fd = open(devpath, O_RDWR | O_CLOEXEC);
 	if (b->i2c_fd >= 0 && b->cal_loaded &&
-	    ux3326_i2c_read_reg(b->i2c_fd, 0x00, &id0) == 0 && id0 != 0xff &&
-	    ux3326_static_slice_matches(b->i2c_fd, b->cal_buf)) {
-		/* Already calibrated & live: skip destructive GPIO6 reset (#130) */
-		b->calibrated = true;
-		ux3326_poll_ddm_and_lut(ctx);
-		fprintf(stderr, "zte-fttrd: ux3326 already calibrated on %s (crc32=0x%08x)\n",
-			devpath, b->cal_crc32);
-		return 0;
+	    ux3326_i2c_read_reg(b->i2c_fd, 0x00, &id0) == 0 && id0 != 0xff) {
+		if (ux3326_init_block_matches(b->i2c_fd, b->cal_buf)) {
+			b->calibrated = true;
+			ux3326_poll_ddm_and_lut(ctx);
+			fprintf(stderr, "zte-fttrd: ux3326 already calibrated on %s (crc32=0x%08x)\n",
+				devpath, b->cal_crc32);
+			return 0;
+		}
+		if (ux3326_program_static_init(b) == 0) {
+			ux3326_poll_ddm_and_lut(ctx);
+			fprintf(stderr, "zte-fttrd: ux3326 programmed 0x00..0x27 on %s (crc32=0x%08x)\n",
+				devpath, b->cal_crc32);
+			return 0;
+		}
 	}
 	ux3326_close(ctx);
 
@@ -538,25 +636,17 @@ void ux3326_poll_ddm_and_lut(struct fttr_ctx *ctx)
 	if (b->i2c_fd < 0)
 		return;
 
-	/*
-	 * UX3326 @ 0x60 only implements registers 0x00..0x37 (verified via
-	 * UX3326.ko func_read_reg); reading 0x60..0x69 returns 0xff.
-	 * Keep DDM fields cleanly zeroed / -40 dBm until live 0x28..0x37 ADC
-	 * mapping is verified against hardware readout.
-	 */
-	b->temp_c = 0.0;
-	b->vcc_v = 0.0;
-	b->bias_ma = 0.0;
-	b->tx_power_dbm = -40.0;
+	ux3326_sample_ddm(b);
 
 	/* Periodic lightweight static sentinel check to self-heal brown-out POR */
 	if (b->calibrated && b->cal_loaded && ((++b->poll_seq & 0x0fU) == 0U)) {
-		uint8_t s2 = 0;
-		if (ux3326_i2c_read_reg(b->i2c_fd, 0x02, &s2) == 0 &&
-		    s2 != b->cal_buf[0x02] && s2 != 0xffU)
+		uint8_t s2 = 0, s8 = 0;
+		if ((ux3326_i2c_read_reg(b->i2c_fd, 0x02, &s2) == 0 &&
+		     s2 != b->cal_buf[0x02] && s2 != 0xffU) ||
+		    (ux3326_i2c_read_reg(b->i2c_fd, 0x08, &s8) == 0 &&
+		     s8 != b->cal_buf[0x08] && s8 != 0xffU))
 			(void)ux3326_program_static_init(b);
 	}
-	(void)ux3326_raw01uw_to_dbm;
 }
 
 double ux3326_sample_burst_rssi_dbm(struct fttr_ctx *ctx)

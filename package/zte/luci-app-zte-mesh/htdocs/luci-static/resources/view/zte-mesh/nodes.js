@@ -2,6 +2,8 @@
 'require view';
 'require dom';
 'require ui';
+'require rpc';
+'require request';
 'require zte-mesh.api as api';
 
 return view.extend({
@@ -118,12 +120,12 @@ return view.extend({
 				E('div', { 'class': 'zmesh-sub', 'style': 'margin-bottom:6px;' },
 					'单独调整该节点各频段的信号强度。当跨品牌节点无法统一协同漫游时，可适当调低重叠区域的发射功率以改善终端切换体验。'),
 				E('div', {}, radioBlocks),
-				E('div', { 'class': 'button-row', 'style': 'display:flex;gap:8px;justify-content:flex-end;margin-top:16px;' }, [
+				E('div', { 'class': 'button-row' }, [
 					cancelBtn,
 					saveBtn
 				])
 			])
-		], 'cbi-modal');
+		], 'cbi-modal', 'zmesh-modal-sm');
 	},
 
 	openNodeEditor: function(node, ov, container) {
@@ -172,7 +174,8 @@ return view.extend({
 			(r.supported_htmodes || [ r.htmode ]).forEach(function(ht) {
 				if (!ht)
 					return;
-				htOpts.push(E('option', { 'value': ht, 'selected': curHtOv === ht ? 'selected' : null }, ht));
+				htOpts.push(E('option', { 'value': ht, 'selected': curHtOv === ht ? 'selected' : null },
+					ht === 'auto' ? '自动频宽 (Auto)' : ht));
 			});
 			var htSel = E('select', { 'class': 'zmesh-select' }, htOpts);
 
@@ -192,7 +195,7 @@ return view.extend({
 				E('strong', {}, bandLabel + ' 频段'),
 				!is1905 ? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, '关闭该频段'), disChk ]) : '',
 				E('div', { 'class': 'zmesh-row' }, [ E('label', {}, '信道设置'), chSel ]),
-				!is1905 ? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, '频宽模式'), htSel ]) : '',
+				(!is1905 || isTp) ? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, '频宽模式'), htSel ]) : '',
 				isTp
 					? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, '信号强度'), pwrLvSel ])
 					: E('div', { 'class': 'zmesh-row' }, [ E('label', {}, '发射功率 (1~30 dBm)'), pwrIn ]),
@@ -264,12 +267,230 @@ return view.extend({
 				isExtAp ? E('div', { 'class': 'zmesh-sub', 'style': 'margin-top:8px;' },
 					'提示：该节点以第三方有线 AP 方式接入，请在设备原厂管理页面设置与主路由相同的 Wi-Fi 名称和密码以实现漫游切换。') : '',
 				E('div', {}, radioBlocks),
-				E('div', { 'class': 'button-row', 'style': 'display:flex;gap:8px;justify-content:flex-end;margin-top:16px;' }, [
+				E('div', { 'class': 'button-row' }, [
 					E('button', { 'type': 'button', 'class': 'btn cbi-button-neutral zmesh-btn', 'click': ui.hideModal }, '取消'),
 					saveModalBtn
 				])
 			])
-		], 'cbi-modal');
+		], 'cbi-modal', 'zmesh-modal-md');
+	},
+
+	openUpgradeModal: function(node, container) {
+		var self = this;
+		var isTp = (node.proto === 'tplink-easymesh' || node.vendor === 'TP-Link');
+		var isLocal = (node.role === 'master' || node.role === 'controller');
+		var dispName = node.alias || node.hostname || node.node_id;
+		var pollTimer = null;
+		var busy = false;
+
+		var stopPoll = function() {
+			if (pollTimer) {
+				window.clearInterval(pollTimer);
+				pollTimer = null;
+			}
+		};
+
+		var fileIn = E('input', {
+			'type': 'file',
+			'accept': '.bin,.itb,.img,.trx,.gz',
+			'style': 'width:100%;'
+		});
+		var fileMetaEl = E('div', { 'class': 'zmesh-sub', 'style': 'margin-top:4px;' },
+			isTp ? '请选择对应型号的 TP-Link 原厂升级固件 (.bin)' : '请选择适用于该设备的 ZWRT / OpenWrt sysupgrade 固件包 (.bin / .itb)');
+
+		fileIn.addEventListener('change', function() {
+			var f = fileIn.files && fileIn.files[0];
+			if (!f) {
+				fileMetaEl.textContent = '未选择固件文件';
+				return;
+			}
+			var mb = (f.size / (1024 * 1024)).toFixed(2);
+			fileMetaEl.textContent = '已选择：' + f.name + ' (' + mb + ' MB)';
+		});
+
+		var pwdIn = isTp ? E('input', {
+			'class': 'zmesh-input',
+			'type': 'password',
+			'autocomplete': 'off',
+			'placeholder': '留空自动认证（若节点曾独立设置过管理密码请在此填写）'
+		}) : null;
+
+		var keepChk = !isTp ? E('input', { 'type': 'checkbox', 'checked': 'checked' }) : null;
+
+		var progWrap = E('div', { 'style': 'display:none;margin-top:10px;' });
+		var progText = E('div', { 'class': 'zmesh-sub', 'style': 'margin-bottom:5px;' }, '准备中...');
+		var progFill = E('div', {
+			'style': 'height:8px;width:0%;border-radius:999px;background:var(--primary-color-high,#2563eb);transition:width .25s ease;'
+		});
+		var progBar = E('div', {
+			'style': 'height:8px;width:100%;border-radius:999px;background:rgba(148,163,184,0.28);overflow:hidden;'
+		}, [ progFill ]);
+		progWrap.appendChild(progText);
+		progWrap.appendChild(progBar);
+
+		var errEl = E('div', { 'class': 'alert-message danger', 'style': 'display:none;margin-top:10px;' });
+		var okEl = E('div', { 'class': 'alert-message notice', 'style': 'display:none;margin-top:10px;' });
+
+		var closeBtn = E('button', {
+			'type': 'button',
+			'class': 'btn zmesh-btn',
+			'click': function() {
+				stopPoll();
+				ui.hideModal();
+			}
+		}, '关闭');
+
+		var startBtn = E('button', {
+			'type': 'button',
+			'class': 'btn zmesh-btn zmesh-btn-primary'
+		}, '上传并升级');
+
+		var setBusy = function(flag) {
+			busy = flag;
+			fileIn.disabled = flag;
+			if (pwdIn) pwdIn.disabled = flag;
+			if (keepChk) keepChk.disabled = flag;
+			startBtn.disabled = flag;
+			startBtn.classList.toggle('spinning', flag);
+		};
+
+		var showErr = function(msg) {
+			okEl.style.display = 'none';
+			errEl.textContent = msg || '固件升级失败';
+			errEl.style.display = '';
+		};
+
+		var beginPollStatus = function() {
+			stopPoll();
+			pollTimer = window.setInterval(function() {
+				api.upgradeStatus().then(function(st) {
+					if (!st)
+						return;
+					if (st.node_id && String(st.node_id).toLowerCase() !== String(node.node_id).toLowerCase())
+						return;
+					var p = Math.max(0, Math.min(100, Number(st.progress || 0)));
+					var uiPct = 50 + Math.round(p * 0.5);
+					progFill.style.width = uiPct + '%';
+					if (st.message)
+						progText.textContent = st.message + ' (' + uiPct + '%)';
+					if (!st.active) {
+						stopPoll();
+						setBusy(false);
+						if (st.ok) {
+							progFill.style.width = '100%';
+							okEl.textContent = st.message || '固件已写入，节点正在重启，请勿断电。';
+							okEl.style.display = '';
+							errEl.style.display = 'none';
+							self.reloadView(container);
+						} else {
+							showErr(st.error || '节点固件升级失败');
+						}
+					}
+				}).catch(function() {});
+			}, 1200);
+		};
+
+		startBtn.addEventListener('click', function() {
+			if (busy)
+				return;
+			errEl.style.display = 'none';
+			okEl.style.display = 'none';
+			var file = fileIn.files && fileIn.files[0];
+			if (!file) {
+				showErr('请先选择要上传的固件文件');
+				return;
+			}
+			if (file.size < 65536 || file.size > 100663296) {
+				showErr('固件文件大小异常（需在 64 KB ~ 96 MB 之间）');
+				return;
+			}
+
+			setBusy(true);
+			progWrap.style.display = '';
+			progFill.style.width = '2%';
+			progText.textContent = '正在上传固件到主路由... (0%)';
+
+			var fd = new FormData();
+			fd.append('sessionid', rpc.getSessionID());
+			fd.append('filename', '/tmp/zte_mesh_fw_upload.bin');
+			fd.append('filedata', file);
+
+			request.post(L.env.cgi_base + '/cgi-upload', fd, {
+				timeout: 0,
+				progress: function(pev) {
+					if (pev && pev.total > 0) {
+						var upPct = Math.min(50, Math.round((pev.loaded / pev.total) * 50));
+						progFill.style.width = upPct + '%';
+						progText.textContent = '正在上传固件到主路由... (' + upPct + '%)';
+					}
+				}
+			}).then(function(res) {
+				var reply = null;
+				try { reply = res.json(); } catch (e) { reply = null; }
+				if (!res || !res.ok || (reply && reply.failure)) {
+					throw new Error((reply && reply.message) ? ('上传失败: ' + reply.message) : '固件上传请求失败');
+				}
+				progFill.style.width = '52%';
+				progText.textContent = '上传完成，正在触发节点固件校验与升级...';
+				return api.nodeUpgrade({
+					node_id: node.node_id,
+					keep_cfg: keepChk ? !!keepChk.checked : true,
+					password: pwdIn ? pwdIn.value : ''
+				});
+			}).then(function(r) {
+				if (!r || r.ok === false) {
+					setBusy(false);
+					showErr((r && r.error) || '节点拒绝执行固件升级');
+					return;
+				}
+				if (r.active) {
+					beginPollStatus();
+				} else {
+					setBusy(false);
+					progFill.style.width = '100%';
+					progText.textContent = r.message || '升级指令已下发 (100%)';
+					okEl.textContent = r.message || '固件校验通过，节点正在写入并重启，请勿断电。';
+					okEl.style.display = '';
+					self.reloadView(container);
+				}
+			}).catch(function(e) {
+				stopPoll();
+				setBusy(false);
+				showErr((e && e.message) ? e.message : '固件上传或升级通信失败');
+			});
+		});
+
+		ui.showModal('节点固件升级 — ' + dispName, [
+			E('div', { 'class': 'zmesh-modal' }, [
+				E('div', { 'class': 'zmesh-node-card', 'style': 'margin-bottom:10px;' }, [
+					E('div', { 'class': 'zmesh-sub' }, '目标节点：' + dispName + ' (' + (node.oem_name || node.model || '-') + ')'),
+					E('div', { 'class': 'zmesh-sub' }, '当前固件：' + (node.fw_ver || '-') + '  ·  IP：' + (node.ip || '-')),
+					E('div', { 'class': 'zmesh-sub' }, '升级方式：' + (isTp ? 'TP-Link EasyMesh 本地 HTTP 刷机通道' : (isLocal ? '本机 ZWRT Sysupgrade' : 'ZWRT 子节点远程 Sysupgrade')))
+				]),
+				E('div', { 'class': 'zmesh-form' }, [
+					E('div', { 'class': 'zmesh-row' }, [
+						E('label', {}, '选择固件文件'),
+						fileIn
+					]),
+					fileMetaEl,
+					isTp ? E('div', { 'class': 'zmesh-row' }, [
+						E('label', {}, '节点管理密码'),
+						pwdIn
+					]) : E('div', { 'class': 'zmesh-row' }, [
+						E('label', {}, '保留当前配置'),
+						keepChk
+					])
+				]),
+				progWrap,
+				errEl,
+				okEl,
+				E('div', { 'class': 'zmesh-sub', 'style': 'margin-top:8px;' }, '警告：刷写期间严禁切断节点或主路由电源，节点重启上线约需 1~3 分钟。'),
+				E('div', { 'class': 'button-row' }, [
+					closeBtn,
+					startBtn
+				])
+			])
+		], 'cbi-modal', 'zmesh-modal-sm');
 	},
 
 	sendNodeCmd: function(node, cmd, label, container) {
@@ -430,6 +651,13 @@ return view.extend({
 					actions.push(E('span', { 'class': 'zmesh-pill muted', 'title': '该型号入网后原厂固件默认关闭独立 Web 管理页面，参数由主路由统一下发' }, '独立后台不可访问'));
 				else if (nodeAdminUrl)
 					actions.push(E('a', { 'class': 'zmesh-btn zmesh-btn-sm', 'href': nodeAdminUrl, 'target': '_blank', 'rel': 'noopener' }, '打开后台'));
+				if (caps.firmware_upgrade && n.online !== false) {
+					actions.push(E('button', {
+						'type': 'button',
+						'class': 'zmesh-btn zmesh-btn-sm',
+						'click': function() { self.openUpgradeModal(n, container); }
+					}, '固件升级'));
+				}
 				if (!isLocal && canReboot) {
 					actions.push(E('button', {
 						'type': 'button',

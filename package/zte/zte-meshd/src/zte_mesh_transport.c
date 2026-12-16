@@ -264,7 +264,7 @@ static uint32_t read_if_speed_mbps(const char *ifn)
 
 	if (!ifn || !ifn[0])
 		return 0U;
-	snprintf(path, sizeof(path), "/sys/class/net/%s/carrier", ifn);
+	snprintf(path, sizeof(path), "/sys/class/net/%.64s/carrier", ifn);
 	fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd >= 0) {
 		n = read(fd, buf, sizeof(buf) - 1);
@@ -272,7 +272,7 @@ static uint32_t read_if_speed_mbps(const char *ifn)
 		if (n > 0 && buf[0] == '0')
 			return 0U;
 	}
-	snprintf(path, sizeof(path), "/sys/class/net/%s/speed", ifn);
+	snprintf(path, sizeof(path), "/sys/class/net/%.64s/speed", ifn);
 	fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return 0U;
@@ -1001,7 +1001,8 @@ static void l2_periodic_cb(struct uloop_timeout *t)
 	lldp_prune_stale(&g_lldp, now);
 	lldp_periodic_tx(now);
 	i1905_periodic_tick(&g_i1905, now);
-	uloop_timeout_set(t, (now < g_i1905.pair_until_mono) ? 1500 : 2500);
+	uloop_timeout_set(t, i1905_has_pending_acks(&g_i1905) ? 500 :
+			  ((now < g_i1905.pair_until_mono) ? 1500 : 2500));
 }
 
 /* ---------------- IPv4 Authenticated Control Channel ---------------- */
@@ -1282,10 +1283,83 @@ enum {
 	CFG_WIFI5_COMPAT,
 	CFG_LOCAL_LED_ON,
 	CFG_ACL_POLICY,
+	CFG_BSTA_MAC,
+	CFG_BSTA_BAND,
+	CFG_UPLINK_MBPS,
+	CFG_PRIMARY_VID,
+	CFG_GUEST_VID,
+	CFG_LOCAL_RADIOS,
+	CFG_LOCAL_BSSS,
+	CFG_LOCAL_STAS,
 	CFG_ONBOARD_BUNDLE,
 	CFG_BSS_SLOTS,
 	CFG_REBIND,
 	__CFG_MAX
+};
+
+enum {
+	LRAD_RUID,
+	LRAD_BAND,
+	LRAD_CH,
+	LRAD_OPCLS,
+	LRAD_TXP,
+	LRAD_GEN,
+	LRAD_UTIL,
+	LRAD_BW,
+	__LRAD_MAX,
+};
+
+static const struct blobmsg_policy lrad_pol[__LRAD_MAX] = {
+	[LRAD_RUID]  = { .name = "ruid",          .type = BLOBMSG_TYPE_STRING },
+	[LRAD_BAND]  = { .name = "band",          .type = BLOBMSG_TYPE_INT32 },
+	[LRAD_CH]    = { .name = "channel",       .type = BLOBMSG_TYPE_INT32 },
+	[LRAD_OPCLS] = { .name = "opclass",       .type = BLOBMSG_TYPE_INT32 },
+	[LRAD_TXP]   = { .name = "txpower",       .type = BLOBMSG_TYPE_INT32 },
+	[LRAD_GEN]   = { .name = "wifi_gen",      .type = BLOBMSG_TYPE_INT32 },
+	[LRAD_UTIL]  = { .name = "chan_util_pct", .type = BLOBMSG_TYPE_INT32 },
+	[LRAD_BW]    = { .name = "bw_mhz",        .type = BLOBMSG_TYPE_INT32 },
+};
+
+enum {
+	LBSS_BSSID,
+	LBSS_RUID,
+	LBSS_BAND,
+	LBSS_BACKHAUL,
+	LBSS_UTIL,
+	LBSS_SSID,
+	__LBSS_MAX,
+};
+
+static const struct blobmsg_policy lbss_pol[__LBSS_MAX] = {
+	[LBSS_BSSID]    = { .name = "bssid",         .type = BLOBMSG_TYPE_STRING },
+	[LBSS_RUID]     = { .name = "ruid",          .type = BLOBMSG_TYPE_STRING },
+	[LBSS_BAND]     = { .name = "band",          .type = BLOBMSG_TYPE_INT32 },
+	[LBSS_BACKHAUL] = { .name = "is_backhaul",   .type = BLOBMSG_TYPE_BOOL },
+	[LBSS_UTIL]     = { .name = "chan_util_pct", .type = BLOBMSG_TYPE_INT32 },
+	[LBSS_SSID]     = { .name = "ssid",          .type = BLOBMSG_TYPE_STRING },
+};
+
+enum {
+	LSTA_MAC,
+	LSTA_BSSID,
+	LSTA_AGE,
+	LSTA_RSSI,
+	LSTA_TX,
+	LSTA_RX,
+	LSTA_GEN,
+	LSTA_KV,
+	__LSTA_MAX,
+};
+
+static const struct blobmsg_policy lsta_pol[__LSTA_MAX] = {
+	[LSTA_MAC]   = { .name = "mac",      .type = BLOBMSG_TYPE_STRING },
+	[LSTA_BSSID] = { .name = "bssid",    .type = BLOBMSG_TYPE_STRING },
+	[LSTA_AGE]   = { .name = "age_sec",  .type = BLOBMSG_TYPE_INT32 },
+	[LSTA_RSSI]  = { .name = "rssi",     .type = BLOBMSG_TYPE_INT32 },
+	[LSTA_TX]    = { .name = "tx_mbps",  .type = BLOBMSG_TYPE_INT32 },
+	[LSTA_RX]    = { .name = "rx_mbps",  .type = BLOBMSG_TYPE_INT32 },
+	[LSTA_GEN]   = { .name = "wifi_gen", .type = BLOBMSG_TYPE_INT32 },
+	[LSTA_KV]    = { .name = "kv_flags", .type = BLOBMSG_TYPE_INT32 },
 };
 
 static const struct blobmsg_policy cfg_pol[__CFG_MAX] = {
@@ -1319,13 +1393,21 @@ static const struct blobmsg_policy cfg_pol[__CFG_MAX] = {
 	[CFG_TP_TOKEN_SSID]    = { .name = "tp_token_ssid",         .type = BLOBMSG_TYPE_STRING },
 	[CFG_TP_TOKEN_SSIDS]   = { .name = "tp_token_ssids",        .type = BLOBMSG_TYPE_ARRAY },
 	[CFG_BAND_STEER]       = { .name = "band_steer",            .type = BLOBMSG_TYPE_BOOL },
-	[CFG_ROAM_FORCE]     = { .name = "roam_force",            .type = BLOBMSG_TYPE_BOOL },
-	[CFG_WIFI5_COMPAT]   = { .name = "wifi5_compat",          .type = BLOBMSG_TYPE_BOOL },
-	[CFG_LOCAL_LED_ON]   = { .name = "local_led_on",          .type = BLOBMSG_TYPE_BOOL },
-	[CFG_ACL_POLICY]     = { .name = "acl_policy",            .type = BLOBMSG_TYPE_INT32 },
-	[CFG_ONBOARD_BUNDLE] = { .name = "onboard_bundle",        .type = BLOBMSG_TYPE_STRING },
-	[CFG_BSS_SLOTS]      = { .name = "bss_slots",             .type = BLOBMSG_TYPE_ARRAY },
-	[CFG_REBIND]         = { .name = "rebind",                .type = BLOBMSG_TYPE_BOOL },
+	[CFG_ROAM_FORCE]       = { .name = "roam_force",            .type = BLOBMSG_TYPE_BOOL },
+	[CFG_WIFI5_COMPAT]     = { .name = "wifi5_compat",          .type = BLOBMSG_TYPE_BOOL },
+	[CFG_LOCAL_LED_ON]     = { .name = "local_led_on",          .type = BLOBMSG_TYPE_BOOL },
+	[CFG_ACL_POLICY]       = { .name = "acl_policy",            .type = BLOBMSG_TYPE_INT32 },
+	[CFG_BSTA_MAC]         = { .name = "bsta_mac",              .type = BLOBMSG_TYPE_STRING },
+	[CFG_BSTA_BAND]        = { .name = "bsta_band",             .type = BLOBMSG_TYPE_INT32 },
+	[CFG_UPLINK_MBPS]      = { .name = "uplink_speed_mbps",     .type = BLOBMSG_TYPE_INT32 },
+	[CFG_PRIMARY_VID]      = { .name = "primary_vid",           .type = BLOBMSG_TYPE_INT32 },
+	[CFG_GUEST_VID]        = { .name = "guest_vid",             .type = BLOBMSG_TYPE_INT32 },
+	[CFG_LOCAL_RADIOS]     = { .name = "local_radios",          .type = BLOBMSG_TYPE_ARRAY },
+	[CFG_LOCAL_BSSS]       = { .name = "local_bsss",            .type = BLOBMSG_TYPE_ARRAY },
+	[CFG_LOCAL_STAS]       = { .name = "local_stas",            .type = BLOBMSG_TYPE_ARRAY },
+	[CFG_ONBOARD_BUNDLE]   = { .name = "onboard_bundle",        .type = BLOBMSG_TYPE_STRING },
+	[CFG_BSS_SLOTS]        = { .name = "bss_slots",             .type = BLOBMSG_TYPE_ARRAY },
+	[CFG_REBIND]           = { .name = "rebind",                .type = BLOBMSG_TYPE_BOOL },
 };
 
 static int net_configure(struct ubus_context *ctx, struct ubus_object *obj,
@@ -1500,6 +1582,109 @@ static int net_configure(struct ubus_context *ctx, struct ubus_object *obj,
 		uint32_t ap = blobmsg_get_u32(tb[CFG_ACL_POLICY]);
 		g_i1905.acl_policy = (uint8_t)(ap <= 2U ? ap : 0U);
 	}
+	if (tb[CFG_BSTA_MAC]) {
+		uint8_t bm[6];
+		const char *bs = blobmsg_get_string(tb[CFG_BSTA_MAC]);
+		if (bs && bs[0] && parse_unicast_mac(bs, bm))
+			memcpy(g_i1905.bsta_mac, bm, 6U);
+		else
+			memset(g_i1905.bsta_mac, 0, 6U);
+	}
+	if (tb[CFG_BSTA_BAND]) {
+		uint32_t bb = blobmsg_get_u32(tb[CFG_BSTA_BAND]);
+		g_i1905.bsta_band = (uint8_t)(bb <= 2U ? bb : 1U);
+	}
+	if (tb[CFG_UPLINK_MBPS]) {
+		uint32_t sp = blobmsg_get_u32(tb[CFG_UPLINK_MBPS]);
+		if (sp >= 10U && sp <= 10000U)
+			g_i1905.uplink_speed_mbps = (uint16_t)sp;
+	}
+	if (tb[CFG_PRIMARY_VID]) {
+		uint32_t pv = blobmsg_get_u32(tb[CFG_PRIMARY_VID]);
+		g_i1905.primary_vid = (uint16_t)(pv <= 4094U ? pv : 0U);
+	}
+	if (tb[CFG_GUEST_VID]) {
+		uint32_t gv = blobmsg_get_u32(tb[CFG_GUEST_VID]);
+		g_i1905.guest_vid = (uint16_t)(gv <= 4094U ? gv : 0U);
+	}
+	if (tb[CFG_LOCAL_RADIOS] || tb[CFG_LOCAL_BSSS] || tb[CFG_LOCAL_STAS]) {
+		struct i1905_local_radio lrs[I1905_MAX_RADIOS];
+		struct i1905_local_bss lbs[I1905_MAX_PEER_BSSIDS];
+		struct i1905_local_sta lss[I1905_MAX_STAS_PER_PEER];
+		uint8_t n_lr = g_i1905.local_radio_count;
+		uint8_t n_lb = g_i1905.local_bss_count;
+		uint8_t n_ls = g_i1905.local_sta_count;
+		struct blob_attr *cur;
+		size_t rem;
+
+		memcpy(lrs, g_i1905.local_radios, sizeof(lrs));
+		memcpy(lbs, g_i1905.local_bsss, sizeof(lbs));
+		memcpy(lss, g_i1905.local_stas, sizeof(lss));
+
+		if (tb[CFG_LOCAL_RADIOS]) {
+			n_lr = 0U;
+			memset(lrs, 0, sizeof(lrs));
+			blobmsg_for_each_attr(cur, tb[CFG_LOCAL_RADIOS], rem) {
+				struct blob_attr *rb[__LRAD_MAX];
+				if (n_lr >= I1905_MAX_RADIOS)
+					break;
+				blobmsg_parse(lrad_pol, __LRAD_MAX, rb, blobmsg_data(cur), blobmsg_data_len(cur));
+				if (!rb[LRAD_RUID] || !parse_unicast_mac(blobmsg_get_string(rb[LRAD_RUID]), lrs[n_lr].ruid))
+					continue;
+				lrs[n_lr].band = rb[LRAD_BAND] ? (uint8_t)blobmsg_get_u32(rb[LRAD_BAND]) : 0U;
+				lrs[n_lr].channel = rb[LRAD_CH] ? (uint8_t)blobmsg_get_u32(rb[LRAD_CH]) : 0U;
+				lrs[n_lr].opclass = rb[LRAD_OPCLS] ? (uint8_t)blobmsg_get_u32(rb[LRAD_OPCLS]) : 0U;
+				lrs[n_lr].txpower = rb[LRAD_TXP] ? (uint8_t)blobmsg_get_u32(rb[LRAD_TXP]) : 20U;
+				lrs[n_lr].wifi_gen = rb[LRAD_GEN] ? (uint8_t)blobmsg_get_u32(rb[LRAD_GEN]) : 6U;
+				lrs[n_lr].chan_util_pct = rb[LRAD_UTIL] ? (uint8_t)blobmsg_get_u32(rb[LRAD_UTIL]) : 0U;
+				lrs[n_lr].bw_mhz = rb[LRAD_BW] ? (uint16_t)blobmsg_get_u32(rb[LRAD_BW]) : 80U;
+				n_lr++;
+			}
+		}
+		if (tb[CFG_LOCAL_BSSS]) {
+			n_lb = 0U;
+			memset(lbs, 0, sizeof(lbs));
+			blobmsg_for_each_attr(cur, tb[CFG_LOCAL_BSSS], rem) {
+				struct blob_attr *bb[__LBSS_MAX];
+				if (n_lb >= I1905_MAX_PEER_BSSIDS)
+					break;
+				blobmsg_parse(lbss_pol, __LBSS_MAX, bb, blobmsg_data(cur), blobmsg_data_len(cur));
+				if (!bb[LBSS_BSSID] || !parse_unicast_mac(blobmsg_get_string(bb[LBSS_BSSID]), lbs[n_lb].bssid))
+					continue;
+				if (!bb[LBSS_RUID] || !parse_unicast_mac(blobmsg_get_string(bb[LBSS_RUID]), lbs[n_lb].ruid))
+					memcpy(lbs[n_lb].ruid, lbs[n_lb].bssid, 6U);
+				lbs[n_lb].band = bb[LBSS_BAND] ? (uint8_t)blobmsg_get_u32(bb[LBSS_BAND]) : 0U;
+				lbs[n_lb].is_backhaul = bb[LBSS_BACKHAUL] && blobmsg_get_bool(bb[LBSS_BACKHAUL]);
+				lbs[n_lb].chan_util_pct = bb[LBSS_UTIL] ? (uint8_t)blobmsg_get_u32(bb[LBSS_UTIL]) : 0U;
+				if (bb[LBSS_SSID])
+					snprintf(lbs[n_lb].ssid, sizeof(lbs[n_lb].ssid), "%.*s",
+						 (int)(sizeof(lbs[n_lb].ssid) - 1U), blobmsg_get_string(bb[LBSS_SSID]));
+				n_lb++;
+			}
+		}
+		if (tb[CFG_LOCAL_STAS]) {
+			n_ls = 0U;
+			memset(lss, 0, sizeof(lss));
+			blobmsg_for_each_attr(cur, tb[CFG_LOCAL_STAS], rem) {
+				struct blob_attr *sb[__LSTA_MAX];
+				if (n_ls >= I1905_MAX_STAS_PER_PEER)
+					break;
+				blobmsg_parse(lsta_pol, __LSTA_MAX, sb, blobmsg_data(cur), blobmsg_data_len(cur));
+				if (!sb[LSTA_MAC] || !parse_unicast_mac(blobmsg_get_string(sb[LSTA_MAC]), lss[n_ls].mac))
+					continue;
+				if (sb[LSTA_BSSID])
+					(void)parse_unicast_mac(blobmsg_get_string(sb[LSTA_BSSID]), lss[n_ls].bssid);
+				lss[n_ls].age_sec = sb[LSTA_AGE] ? (uint16_t)blobmsg_get_u32(sb[LSTA_AGE]) : 0U;
+				lss[n_ls].rssi = sb[LSTA_RSSI] ? (int8_t)(int)blobmsg_get_u32(sb[LSTA_RSSI]) : -65;
+				lss[n_ls].tx_mbps = sb[LSTA_TX] ? (uint16_t)blobmsg_get_u32(sb[LSTA_TX]) : 0U;
+				lss[n_ls].rx_mbps = sb[LSTA_RX] ? (uint16_t)blobmsg_get_u32(sb[LSTA_RX]) : 0U;
+				lss[n_ls].wifi_gen = sb[LSTA_GEN] ? (uint8_t)blobmsg_get_u32(sb[LSTA_GEN]) : 6U;
+				lss[n_ls].kv_flags = sb[LSTA_KV] ? (uint8_t)blobmsg_get_u32(sb[LSTA_KV]) : 0U;
+				n_ls++;
+			}
+		}
+		i1905_sync_local_state(&g_i1905, lrs, n_lr, lbs, n_lb, lss, n_ls, now_mono);
+	}
 	if (tb[CFG_ONBOARD_BUNDLE]) {
 		const char *ob = blobmsg_get_string(tb[CFG_ONBOARD_BUNDLE]);
 		if (ob && strlen(ob) < sizeof(g_i1905.onboard_bundle_json))
@@ -1597,8 +1782,11 @@ enum {
 	IACT_OPCLASS,
 	IACT_BAND,
 	IACT_CH,
+	IACT_BW,
 	IACT_TXP,
 	IACT_MLO,
+	IACT_JOINED,
+	IACT_STATUS,
 	IACT_VALIDITY,
 	IACT_PAYLOAD,
 	__IACT_MAX,
@@ -1613,8 +1801,11 @@ static const struct blobmsg_policy iact_pol[__IACT_MAX] = {
 	[IACT_OPCLASS]      = { .name = "opclass",      .type = BLOBMSG_TYPE_INT32 },
 	[IACT_BAND]         = { .name = "band",         .type = BLOBMSG_TYPE_INT32 },
 	[IACT_CH]           = { .name = "channel",      .type = BLOBMSG_TYPE_INT32 },
+	[IACT_BW]           = { .name = "bandwidth",    .type = BLOBMSG_TYPE_INT32 },
 	[IACT_TXP]          = { .name = "txpower",      .type = BLOBMSG_TYPE_INT32 },
 	[IACT_MLO]          = { .name = "mlo",          .type = BLOBMSG_TYPE_BOOL },
+	[IACT_JOINED]       = { .name = "joined",       .type = BLOBMSG_TYPE_BOOL },
+	[IACT_STATUS]       = { .name = "status",       .type = BLOBMSG_TYPE_INT32 },
 	[IACT_VALIDITY]     = { .name = "validity",     .type = BLOBMSG_TYPE_INT32 },
 	[IACT_PAYLOAD]      = { .name = "payload",      .type = BLOBMSG_TYPE_STRING },
 };
@@ -1639,6 +1830,25 @@ static int net_i1905_action(struct ubus_context *ctx, struct ubus_object *obj,
 		uint8_t band = tb[IACT_BAND] ? (uint8_t)blobmsg_get_u32(tb[IACT_BAND]) : 0U;
 		g_i1905.slave_done_bands = 0;
 		rc = i1905_slave_send_autoconfig_search(&g_i1905, band, mono_sec());
+	} else if (strcmp(cmd, "oper_chan_report") == 0) {
+		rc = i1905_agent_send_oper_chan_report(&g_i1905, mono_sec());
+	} else if (strcmp(cmd, "btm_report") == 0 && tb[IACT_CUR_BSSID] && tb[IACT_STA_MAC] &&
+		   parse_unicast_mac(blobmsg_get_string(tb[IACT_CUR_BSSID]), cbssid) &&
+		   parse_unicast_mac(blobmsg_get_string(tb[IACT_STA_MAC]), smac)) {
+		const uint8_t *tgt_p = NULL;
+		if (tb[IACT_TARGET_BSSID] &&
+		    parse_unicast_mac(blobmsg_get_string(tb[IACT_TARGET_BSSID]), tbssid))
+			tgt_p = tbssid;
+		uint8_t st = tb[IACT_STATUS] ? (uint8_t)blobmsg_get_u32(tb[IACT_STATUS]) : 0U;
+		rc = i1905_agent_send_btm_report(&g_i1905, cbssid, smac, st, tgt_p, mono_sec());
+	} else if (strcmp(cmd, "topo_notify") == 0) {
+		const uint8_t *sta_p = NULL, *bss_p = NULL;
+		if (tb[IACT_STA_MAC] && parse_unicast_mac(blobmsg_get_string(tb[IACT_STA_MAC]), smac))
+			sta_p = smac;
+		if (tb[IACT_CUR_BSSID] && parse_unicast_mac(blobmsg_get_string(tb[IACT_CUR_BSSID]), cbssid))
+			bss_p = cbssid;
+		bool joined = !tb[IACT_JOINED] || blobmsg_get_bool(tb[IACT_JOINED]);
+		rc = i1905_send_topology_notification(&g_i1905, sta_p, bss_p, joined);
 	} else if (strcmp(cmd, "l2_announce") == 0) {
 		rc = i1905_send_zwrt_ctrl_announce(&g_i1905);
 	} else if (strcmp(cmd, "l2_onboard_req") == 0) {
@@ -1706,6 +1916,11 @@ static int net_i1905_action(struct ubus_context *ctx, struct ubus_object *obj,
 			uint8_t band = tb[IACT_BAND] ? (uint8_t)blobmsg_get_u32(tb[IACT_BAND]) : 0U;
 			uint8_t lv = tb[IACT_TXP] ? (uint8_t)blobmsg_get_u32(tb[IACT_TXP]) : 0U;
 			rc = i1905_send_tplink_txpower(&g_i1905, dmac, band, lv);
+		} else if (strcmp(cmd, "tp_radio_cfg") == 0) {
+			uint8_t band = tb[IACT_BAND] ? (uint8_t)blobmsg_get_u32(tb[IACT_BAND]) : 0U;
+			int ch = tb[IACT_CH] ? (int)(int32_t)blobmsg_get_u32(tb[IACT_CH]) : -1;
+			int bw = tb[IACT_BW] ? (int)(int32_t)blobmsg_get_u32(tb[IACT_BW]) : -1;
+			rc = i1905_send_tplink_radio_cfg(&g_i1905, dmac, band, ch, bw);
 		} else if (strcmp(cmd, "tp_wifi_sync") == 0) {
 			rc = i1905_send_tplink_wireless_config(&g_i1905, dmac);
 		} else if (strcmp(cmd, "tp_reboot") == 0) {
@@ -1763,6 +1978,15 @@ static int net_peers_1905(struct ubus_context *ctx, struct ubus_object *obj,
 		blobmsg_add_u8(&b, "is_enrolled", p->is_enrolled);
 		blobmsg_add_u8(&b, "wsc_provisioned", p->wsc_provisioned);
 		blobmsg_add_u8(&b, "cap_reported", p->cap_reported);
+		blobmsg_add_u32(&b, "map_profile", p->map_profile);
+		if ((p->bsta_mac[0] | p->bsta_mac[1] | p->bsta_mac[2] |
+		     p->bsta_mac[3] | p->bsta_mac[4] | p->bsta_mac[5]) != 0U) {
+			char bsta_s[18];
+			snprintf(bsta_s, sizeof(bsta_s), "%02x:%02x:%02x:%02x:%02x:%02x",
+				 p->bsta_mac[0], p->bsta_mac[1], p->bsta_mac[2],
+				 p->bsta_mac[3], p->bsta_mac[4], p->bsta_mac[5]);
+			blobmsg_add_string(&b, "bsta_mac", bsta_s);
+		}
 		blobmsg_add_u8(&b, "tp_pw_ready", p->tp_pw_ready);
 		blobmsg_add_u8(&b, "tp_topo_synced", p->tp_topo_synced);
 		blobmsg_add_u32(&b, "tp_led_caps", p->tp_led_caps);
@@ -2003,6 +2227,15 @@ static int net_diag_dump(struct ubus_context *ctx, struct ubus_object *obj,
 	blobmsg_add_u32(&b, "policy_ack", g_i1905.policy_ack_cnt);
 	blobmsg_add_u32(&b, "steer_tx", g_i1905.steer_tx_cnt);
 	blobmsg_add_u32(&b, "steer_ack", g_i1905.steer_ack_cnt);
+	blobmsg_add_u32(&b, "cap_rpt_rx", g_i1905.cap_rpt_rx);
+	blobmsg_add_u32(&b, "cap_rpt_tx", g_i1905.cap_rpt_tx);
+	blobmsg_add_u32(&b, "chan_pref_tx", g_i1905.chan_pref_tx);
+	blobmsg_add_u32(&b, "chan_sel_rx", g_i1905.chan_sel_rx);
+	blobmsg_add_u32(&b, "oper_chan_tx", g_i1905.oper_chan_tx);
+	blobmsg_add_u32(&b, "metrics_tx", g_i1905.metrics_tx);
+	blobmsg_add_u32(&b, "assoc_evt_rx", g_i1905.assoc_evt_rx);
+	blobmsg_add_u32(&b, "assoc_evt_tx", g_i1905.assoc_evt_tx);
+	blobmsg_add_u32(&b, "ack_retx", g_i1905.ack_retx_cnt);
 	void *arr = blobmsg_open_array(&b, "entries");
 	for (unsigned int k = 0; k < DIAG_RING_SIZE; k++) {
 		unsigned int idx = (g_diag_idx + k) % DIAG_RING_SIZE;

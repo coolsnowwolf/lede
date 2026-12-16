@@ -1470,12 +1470,17 @@ return view.extend({
 								? res.restored_ports.join(', ') : _('无需迁移（端口已在 br-lan）');
 							ui.addTimeLimitedNotification(null, E('p', _('已停用专网桥连，端口归还结果：%s。').format(restored)), 3500, 'notice');
 							uci.unload('zte_iptv');
-							return Promise.all([ uci.load('zte_iptv'), syncUiChangesIndicator() ]).then(function() {
+							return Promise.all([
+								uci.load('zte_iptv'),
+								syncUiChangesIndicator(),
+								self.fetchStatus()
+							]).then(function(r) {
+								var st = r[2];
 								var reloadMap = self.bridgeMap
 									? self.bridgeMap.load().then(function() { return self.bridgeMap.renderContents(); }).catch(function() {})
 									: Promise.resolve();
 								return reloadMap.then(function() {
-									return self.refreshStatus(false);
+									self.applyStatusSnapshot(st);
 								});
 							});
 						}).catch(function(err) {

@@ -333,10 +333,11 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  obj-y					+= actions/
 --- a/drivers/clk/clk-zx279133.c
 +++ b/drivers/clk/clk-zx279133.c
-@@ -0,0 +1,1656 @@
+@@ -0,0 +1,1749 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
++#include <linux/clk/zx279133-pll.h>
 +#include <linux/clk-provider.h>
 +#include <linux/delay.h>
 +#include <linux/io.h>
@@ -470,13 +471,51 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	u8 parent;
 +};
 +
++/*
++ * Single SoC-wide TOPCRM locks shared between CCF and PON SerDes drivers:
++ *   Lock hierarchy: CCF prepare_lock -> zx279133_cpu_pll_lock -> zx279133_topcrm_lock
++ *                   pon->config_lock -> eth->datapath_lock -> zx279133_cpu_pll_lock -> zx279133_topcrm_lock
++ */
++static DEFINE_SPINLOCK(zx279133_topcrm_lock);
++static DEFINE_MUTEX(zx279133_cpu_pll_lock);
++
++void zx279133_cpu_pll_transition_lock(void)
++{
++	mutex_lock(&zx279133_cpu_pll_lock);
++}
++EXPORT_SYMBOL_GPL(zx279133_cpu_pll_transition_lock);
++
++void zx279133_cpu_pll_transition_unlock(void)
++{
++	mutex_unlock(&zx279133_cpu_pll_lock);
++}
++EXPORT_SYMBOL_GPL(zx279133_cpu_pll_transition_unlock);
++
++bool zx279133_topcrm_update_bits(void __iomem *reg, u32 mask, u32 value,
++				 bool force)
++{
++	unsigned long flags;
++	u32 old, new;
++
++	spin_lock_irqsave(&zx279133_topcrm_lock, flags);
++	old = readl(reg);
++	new = (old & ~mask) | (value & mask);
++	if (force || new != old) {
++		writel(new, reg);
++		(void)readl(reg);
++	}
++	spin_unlock_irqrestore(&zx279133_topcrm_lock, flags);
++
++	return new != old;
++}
++EXPORT_SYMBOL_GPL(zx279133_topcrm_update_bits);
++
 +struct zx279133_topcrm_clk {
-+	spinlock_t lock; /* Protects the shared TOPCRM gate register. */
-+	struct mutex cpu_pll_lock;
 +	void __iomem *base;
 +	void __iomem *cpu_pll_base;
 +	struct clk_hw cpu_pll_hw;
 +	struct clk_init_data cpu_pll_init;
++	struct clk_mux a53_mux;
 +	struct clk_hw *parents[ZX279133_PARENT_COUNT];
 +	struct clk_hw_onecell_data data;
 +};
@@ -893,8 +932,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	if (!entry)
 +		return -EINVAL;
 +
-+	mutex_lock(&priv->cpu_pll_lock);
-+	spin_lock_irqsave(&priv->lock, flags);
++	mutex_lock(&zx279133_cpu_pll_lock);
++	spin_lock_irqsave(&zx279133_topcrm_lock, flags);
 +	mux = readl(mux_reg);
 +	if (FIELD_GET(ZX279133_CPU_MUX_MASK, mux) ==
 +	    ZX279133_CPU_PLL_PARENT) {
@@ -926,7 +965,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	value = readl(enable_reg) & ~ZX279133_CPU_PLL_POWERDOWN;
 +	writel(value, enable_reg);
 +	readl(enable_reg);
-+	spin_unlock_irqrestore(&priv->lock, flags);
++	spin_unlock_irqrestore(&zx279133_topcrm_lock, flags);
 +
 +	timeout = jiffies + ZX279133_CPU_PLL_LOCK_TIMEOUT;
 +	do {
@@ -939,16 +978,16 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	} while (time_before(jiffies, timeout));
 +
 +	if (!ret && restore_pll_parent) {
-+		spin_lock_irqsave(&priv->lock, flags);
++		spin_lock_irqsave(&zx279133_topcrm_lock, flags);
 +		mux = readl(mux_reg);
 +		mux &= ~ZX279133_CPU_MUX_MASK;
 +		mux |= FIELD_PREP(ZX279133_CPU_MUX_MASK,
 +				  ZX279133_CPU_PLL_PARENT);
 +		writel(mux, mux_reg);
-+		spin_unlock_irqrestore(&priv->lock, flags);
++		spin_unlock_irqrestore(&zx279133_topcrm_lock, flags);
 +	}
 +
-+	mutex_unlock(&priv->cpu_pll_lock);
++	mutex_unlock(&zx279133_cpu_pll_lock);
 +	return ret;
 +}
 +
@@ -957,6 +996,68 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	.determine_rate = zx279133_cpu_pll_determine_rate,
 +	.set_rate = zx279133_cpu_pll_set_rate,
 +};
++
++static int zx279133_a53_mux_set_parent(struct clk_hw *hw, u8 index)
++{
++	int ret;
++
++	zx279133_cpu_pll_transition_lock();
++	ret = clk_mux_ops.set_parent(hw, index);
++	zx279133_cpu_pll_transition_unlock();
++
++	return ret;
++}
++
++static u8 zx279133_a53_mux_get_parent(struct clk_hw *hw)
++{
++	return clk_mux_ops.get_parent(hw);
++}
++
++static int zx279133_a53_mux_determine_rate(struct clk_hw *hw,
++					   struct clk_rate_request *req)
++{
++	return clk_mux_ops.determine_rate(hw, req);
++}
++
++static const struct clk_ops zx279133_a53_mux_ops = {
++	.get_parent = zx279133_a53_mux_get_parent,
++	.determine_rate = zx279133_a53_mux_determine_rate,
++	.set_parent = zx279133_a53_mux_set_parent,
++};
++
++static struct clk_hw *
++zx279133_register_a53_mux(struct device *dev, struct zx279133_topcrm_clk *priv,
++			  const struct clk_parent_data *parents, u8 num_parents,
++			  bool is_zx279132)
++{
++	struct clk_init_data init = {
++		.name = "a53_mclk",
++		.parent_data = parents,
++		.num_parents = num_parents,
++		.flags = CLK_GET_RATE_NOCACHE,
++	};
++	struct clk_mux *mux = &priv->a53_mux;
++	int ret;
++
++	if (!is_zx279132 && IS_ENABLED(CONFIG_ZTE_ZX279133_CPUFREQ_PROBE))
++		init.flags |= CLK_SET_RATE_PARENT;
++
++	if (is_zx279132 || IS_ENABLED(CONFIG_ZTE_ZX279133_CPUFREQ_PROBE)) {
++		init.ops = &zx279133_a53_mux_ops;
++	} else {
++		init.ops = &clk_mux_ro_ops;
++		mux->flags = CLK_MUX_READ_ONLY;
++	}
++
++	mux->reg = priv->base + ZX279133_TOPCRM_CPU_CCI_MUX_CTRL;
++	mux->shift = 0;
++	mux->mask = GENMASK(2, 0);
++	mux->lock = &zx279133_topcrm_lock;
++	mux->hw.init = &init;
++	ret = devm_clk_hw_register(dev, &mux->hw);
++
++	return ret ? ERR_PTR(ret) : &mux->hw;
++}
 +
 +/*
 + * ZX279132 28nm CPU PLL (pll_2200m_clk @ 0x10e10080, zx-pll,factor = <0x2>):
@@ -1026,8 +1127,6 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		return dev_err_probe(dev, PTR_ERR(cpu_pll_base),
 +				     "failed to map CPU PLL registers\n");
 +
-+	spin_lock_init(&priv->lock);
-+	mutex_init(&priv->cpu_pll_lock);
 +	priv->base = base;
 +	priv->cpu_pll_base = cpu_pll_base;
 +	priv->cpu_pll_init.name = "pll-cpu";
@@ -1080,7 +1179,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	hw = zx279133_register_mux(dev, "sys_aclk", sys_aclk_parents,
 +				   ARRAY_SIZE(sys_aclk_parents),
 +				   base + ZX279133_TOPCRM_SYS_MUX_CTRL,
-+				   0, 2, CLK_MUX_READ_ONLY, &priv->lock);
++				   0, 2, CLK_MUX_READ_ONLY,
++				   &zx279133_topcrm_lock);
 +	if (IS_ERR(hw))
 +		return dev_err_probe(dev, PTR_ERR(hw),
 +				     "failed to register sys_aclk mux\n");
@@ -1089,7 +1189,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +	hw = zx279133_register_even_div(dev, "sys_hclk", "sys_aclk",
 +					base + ZX279133_TOPCRM_BUS_DIV_CTRL,
-+					0, &priv->lock);
++					0, &zx279133_topcrm_lock);
 +	if (IS_ERR(hw))
 +		return dev_err_probe(dev, PTR_ERR(hw),
 +				     "failed to register sys_hclk divider\n");
@@ -1098,7 +1198,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +	hw = zx279133_register_even_div(dev, "sys_pclk", "sys_aclk",
 +					base + ZX279133_TOPCRM_BUS_DIV_CTRL,
-+					4, &priv->lock);
++					4, &zx279133_topcrm_lock);
 +	if (IS_ERR(hw))
 +		return dev_err_probe(dev, PTR_ERR(hw),
 +				     "failed to register sys_pclk divider\n");
@@ -1113,7 +1213,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		hw = zx279133_register_mux(dev, "cci_aclk", cci_aclk_parents,
 +					   4,
 +					   base + ZX279133_TOPCRM_CPU_CCI_MUX_CTRL,
-+					   4, 2, CLK_MUX_READ_ONLY, &priv->lock);
++					   4, 2, CLK_MUX_READ_ONLY,
++					   &zx279133_topcrm_lock);
 +	} else {
 +		cci_aclk_parents[0].hw = priv->parents[ZX279133_PARENT_CLK25M];
 +		cci_aclk_parents[1].hw = priv->parents[ZX279133_PARENT_CLK100M];
@@ -1126,7 +1227,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		hw = zx279133_register_mux(dev, "cci_aclk", cci_aclk_parents,
 +					   ARRAY_SIZE(cci_aclk_parents),
 +					   base + ZX279133_TOPCRM_CPU_CCI_MUX_CTRL,
-+					   4, 3, CLK_MUX_READ_ONLY, &priv->lock);
++					   4, 3, CLK_MUX_READ_ONLY,
++					   &zx279133_topcrm_lock);
 +	}
 +	if (IS_ERR(hw))
 +		return dev_err_probe(dev, PTR_ERR(hw),
@@ -1147,19 +1249,9 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		a53_mclk_parents[6].hw = priv->parents[ZX279133_PARENT_CLK416M];
 +	}
 +	a53_mclk_parents[7].hw = priv->parents[ZX279133_PARENT_CLK1000M_CPU];
-+	hw = devm_clk_hw_register_mux_parent_data_table(dev, "a53_mclk",
-+						 a53_mclk_parents,
-+						 ARRAY_SIZE(a53_mclk_parents),
-+						 CLK_GET_RATE_NOCACHE |
-+						 ((!is_zx279132 &&
-+						   IS_ENABLED(CONFIG_ZTE_ZX279133_CPUFREQ_PROBE)) ?
-+						  CLK_SET_RATE_PARENT : 0),
-+						 base + ZX279133_TOPCRM_CPU_CCI_MUX_CTRL,
-+						 0, 3,
-+						 (is_zx279132 ||
-+						  IS_ENABLED(CONFIG_ZTE_ZX279133_CPUFREQ_PROBE)) ?
-+						  0 : CLK_MUX_READ_ONLY,
-+						 NULL, &priv->lock);
++	hw = zx279133_register_a53_mux(dev, priv, a53_mclk_parents,
++				       ARRAY_SIZE(a53_mclk_parents),
++				       is_zx279132);
 +	if (IS_ERR(hw))
 +		return dev_err_probe(dev, PTR_ERR(hw),
 +				     "failed to register a53_mclk mux\n");
@@ -1173,7 +1265,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +							     0, 5,
 +							     CLK_DIVIDER_READ_ONLY,
 +							     zx279132_clk5m_even_div_table,
-+							     &priv->lock);
++							     &zx279133_topcrm_lock);
 +	} else {
 +		hw = priv->parents[ZX279133_PARENT_CLK50M];
 +		pvt_div = devm_clk_hw_register_divider_parent_hw(dev, "clk1m22",
@@ -1181,7 +1273,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +								 base + ZX279133_TOPCRM_MISC_DIV_CTRL,
 +								 0, 6,
 +								 CLK_DIVIDER_READ_ONLY,
-+								 &priv->lock);
++								 &zx279133_topcrm_lock);
 +	}
 +	if (IS_ERR(pvt_div))
 +		return dev_err_probe(dev, PTR_ERR(pvt_div),
@@ -1190,7 +1282,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	pcie_div = devm_clk_hw_register_divider_parent_hw(dev, "pcie_40m",
 +							  priv->parents[ZX279133_PARENT_CLK400M],
 +							  0, base + ZX279133_TOPCRM_MISC_DIV_CTRL,
-+							  8, 5, 0, &priv->lock);
++							  8, 5, 0, &zx279133_topcrm_lock);
 +	if (IS_ERR(pcie_div))
 +		return dev_err_probe(dev, PTR_ERR(pcie_div),
 +				     "failed to register PCIe 40 MHz divider\n");
@@ -1201,7 +1293,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	hw = zx279133_register_mux(dev, "pcie_25m_mux", pcie_ref_parents,
 +				   ARRAY_SIZE(pcie_ref_parents),
 +				   base + ZX279133_TOPCRM_PCIE_REF_MUX_CTRL,
-+				   0, 1, 0, &priv->lock);
++				   0, 1, 0, &zx279133_topcrm_lock);
 +	if (IS_ERR(hw))
 +		return dev_err_probe(dev, PTR_ERR(hw),
 +				     "failed to register PCIe reference mux\n");
@@ -1219,7 +1311,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	hw = zx279133_register_mux(dev, "sec_wclk_mux", sec_wclk_parents,
 +				   ARRAY_SIZE(sec_wclk_parents),
 +				   base + ZX279133_TOPCRM_SEC_WCLK_MUX_CTRL,
-+				   12, 2, CLK_MUX_READ_ONLY, &priv->lock);
++				   12, 2, CLK_MUX_READ_ONLY,
++				   &zx279133_topcrm_lock);
 +	if (IS_ERR(hw))
 +		return dev_err_probe(dev, PTR_ERR(hw),
 +				     "failed to register sec_wclk mux\n");
@@ -1255,7 +1348,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +				   base + ZX279133_TOPCRM_PON_NPPT_WCLK_MUX_CTRL,
 +				   24, 3,
 +				   is_zx279132 ? CLK_MUX_READ_ONLY : 0,
-+				   &priv->lock);
++				   &zx279133_topcrm_lock);
 +	if (IS_ERR(hw))
 +		return dev_err_probe(dev, PTR_ERR(hw),
 +				     "failed to register pon_nppt_wclk mux\n");
@@ -1264,9 +1357,9 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +	hw = devm_clk_hw_register_gate_parent_hw(dev, "uni_serdes_pclk",
 +						 priv->parents[ZX279133_PARENT_SYS_PCLK],
-+						 0,
++						 is_zx279132 ? CLK_IGNORE_UNUSED : 0,
 +						 base + ZX279133_TOPCRM_UNI_SERDES_GATE_CTRL,
-+						 8, 0, &priv->lock);
++						 8, 0, &zx279133_topcrm_lock);
 +	if (IS_ERR(hw))
 +		return dev_err_probe(dev, PTR_ERR(hw),
 +				     "failed to register uni_serdes_pclk gate\n");
@@ -1274,9 +1367,9 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +	hw = devm_clk_hw_register_gate_parent_hw(dev, "uni_serdes_50m",
 +						 priv->parents[ZX279133_PARENT_CLK50M],
-+						 0,
++						 is_zx279132 ? CLK_IGNORE_UNUSED : 0,
 +						 base + ZX279133_TOPCRM_UNI_SERDES_GATE_CTRL,
-+						 9, 0, &priv->lock);
++						 9, 0, &zx279133_topcrm_lock);
 +	if (IS_ERR(hw))
 +		return dev_err_probe(dev, PTR_ERR(hw),
 +				     "failed to register uni_serdes_50m gate\n");
@@ -1286,7 +1379,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +						 priv->parents[ZX279133_PARENT_SYS_PCLK],
 +						 0,
 +						 base + ZX279133_TOPCRM_UNI_SERDES_GATE_CTRL,
-+						 0, 0, &priv->lock);
++						 0, 0, &zx279133_topcrm_lock);
 +	if (IS_ERR(hw))
 +		return dev_err_probe(dev, PTR_ERR(hw),
 +				     "failed to register pon_serdes_pclk gate\n");
@@ -1295,9 +1388,9 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	/* NPPT uses the vendor-named PON WOE1 working-clock path. */
 +	hw = devm_clk_hw_register_gate_parent_hw(dev, "pon_woe1_wclk",
 +						 priv->parents[ZX279133_PARENT_PON_NPPT_WCLK_MUX],
-+						 0,
++						 is_zx279132 ? CLK_IGNORE_UNUSED : 0,
 +						 base + ZX279133_TOPCRM_PON_GATE_CTRL,
-+						 10, 0, &priv->lock);
++						 10, 0, &zx279133_topcrm_lock);
 +	if (IS_ERR(hw))
 +		return dev_err_probe(dev, PTR_ERR(hw),
 +				     "failed to register pon_woe1_wclk gate\n");
@@ -1315,14 +1408,14 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +			hw = devm_clk_hw_register_gate_parent_hw(dev, desc->name,
 +								 pvt_div, desc->flags,
 +								 reg, desc->bit_idx, 0,
-+								 &priv->lock);
++								 &zx279133_topcrm_lock);
 +		} else {
 +			struct clk_hw *parent = priv->parents[desc->parent];
 +
 +			hw = devm_clk_hw_register_gate_parent_hw(dev, desc->name,
 +								 parent, desc->flags,
 +								 reg, desc->bit_idx, 0,
-+								 &priv->lock);
++								 &zx279133_topcrm_lock);
 +		}
 +		if (IS_ERR(hw))
 +			return dev_err_probe(dev, PTR_ERR(hw),
@@ -1336,7 +1429,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +						 priv->parents[ZX279133_PARENT_CLK100M],
 +						 ZX279133_TOPCRM_GATE_FLAGS,
 +						 base + ZX279133_TOPCRM_GATE_CTRL,
-+						 20, 0, &priv->lock);
++						 20, 0, &zx279133_topcrm_lock);
 +	if (IS_ERR(hw))
 +		return dev_err_probe(dev, PTR_ERR(hw),
 +				     "failed to register lsp1_100m gate\n");
@@ -1351,7 +1444,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		 * (0x48 BIT(4)), and pon_woe0_wclk (0x48 BIT(9)) ignore-unused so
 +		 * internal GE PHYs (0xb..0xd) and NPPT/PON blocks stay clocked.
 +		 */
-+		spin_lock_irqsave(&priv->lock, flags);
++		spin_lock_irqsave(&zx279133_topcrm_lock, flags);
 +		val = readl(base + ZX279133_TOPCRM_UNI_SERDES_GATE_CTRL);
 +		writel(val | ZX279132_TOPCRM_GEPHY_PCLK_BIT,
 +		       base + ZX279133_TOPCRM_UNI_SERDES_GATE_CTRL);
@@ -1359,7 +1452,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		writel(val | ZX279132_TOPCRM_PON_CORE_WCLK_BIT |
 +		       ZX279132_TOPCRM_PON_WOE0_WCLK_BIT,
 +		       base + ZX279133_TOPCRM_PON_GATE_CTRL);
-+		spin_unlock_irqrestore(&priv->lock, flags);
++		spin_unlock_irqrestore(&zx279133_topcrm_lock, flags);
 +	}
 +
 +	priv->data.num = ZX279133_TOPCRM_NUM_CLKS;
@@ -2101,3 +2194,42 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +#define ZX279133_TOP_RESET_IPSEC		13
 +
 +#endif
+--- a/include/linux/clk/zx279133-pll.h
++++ b/include/linux/clk/zx279133-pll.h
+@@ -0,0 +1,36 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_CLK_ZX279133_PLL_H
++#define _LINUX_CLK_ZX279133_PLL_H
++
++#include <linux/io.h>
++#include <linux/types.h>
++
++#if IS_ENABLED(CONFIG_COMMON_CLK_ZX279133)
++void zx279133_cpu_pll_transition_lock(void);
++void zx279133_cpu_pll_transition_unlock(void);
++bool zx279133_topcrm_update_bits(void __iomem *reg, u32 mask, u32 value,
++				 bool force);
++#else
++static inline void zx279133_cpu_pll_transition_lock(void)
++{
++}
++
++static inline void zx279133_cpu_pll_transition_unlock(void)
++{
++}
++
++static inline bool zx279133_topcrm_update_bits(void __iomem *reg, u32 mask,
++					       u32 value, bool force)
++{
++	u32 old = readl(reg);
++	u32 new = (old & ~mask) | (value & mask);
++
++	if (force || new != old) {
++		writel(new, reg);
++		(void)readl(reg);
++	}
++	return new != old;
++}
++#endif
++
++#endif /* _LINUX_CLK_ZX279133_PLL_H */

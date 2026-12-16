@@ -1932,6 +1932,53 @@ int zte_find_active_pon_i2c_bus(int mode_hint)
 	return zte_find_pon_i2c_bus();
 }
 
+bool zte_bosa_calib_status_ok(const char *status)
+{
+	return status &&
+	       (!strcmp(status, "applied") ||
+		!strcmp(status, "already_calibrated"));
+}
+
+bool zte_bosa_is_calibrated(int bus)
+{
+	FILE *fp;
+	char line[256];
+	char status[32] = "";
+	int calib_bus = -1;
+
+	fp = fopen(ZTE_PON_CALIB_STATE, "r");
+	if (!fp)
+		return false;
+
+	while (fgets(line, sizeof(line), fp)) {
+		char *eq = strchr(line, '=');
+		size_t vlen;
+
+		if (!eq)
+			continue;
+		*eq++ = '\0';
+		vlen = strlen(eq);
+		while (vlen > 0 && (eq[vlen - 1] == '\n' || eq[vlen - 1] == '\r'))
+			eq[--vlen] = '\0';
+		if (!strcmp(line, "calib_status") && *eq) {
+			snprintf(status, sizeof(status), "%s", eq);
+		} else if (!strcmp(line, "calib_bus") && *eq) {
+			char *end;
+			long value = strtol(eq, &end, 10);
+
+			if (end != eq && !*end && value >= 0 && value < INT_MAX)
+				calib_bus = (int)value;
+		}
+	}
+	fclose(fp);
+
+	if (!zte_bosa_calib_status_ok(status))
+		return false;
+	if (bus >= 0 && calib_bus >= 0 && calib_bus != bus)
+		return false;
+	return true;
+}
+
 bool zte_read_bosa_ddm_raw(int bus_override, uint8_t a2_60[10], int *bus_out)
 {
 	int bus = -1;
@@ -1957,6 +2004,8 @@ bool zte_read_bosa_ddm_raw(int bus_override, uint8_t a2_60[10], int *bus_out)
 	if (bus_out)
 		*bus_out = bus;
 	if (zte_is_calib_lock_active())
+		return false;
+	if (!zte_bosa_is_calibrated(bus))
 		return false;
 
 #ifdef __linux__
@@ -2241,6 +2290,13 @@ static void apply_common_pon_opt(struct zte_uci_cfg *cfg, const char *key,
 
 		if (gp >= 1UL && gp <= 8UL)
 			cfg->ge_ports = (uint8_t)gp;
+	} else if (!strcmp(key, "mcast_gem") && *val && !only_if_empty) {
+		if (!strcasecmp(val, "on"))
+			cfg->mcast_gem = ZTE_MCAST_GEM_ON;
+		else if (!strcasecmp(val, "off"))
+			cfg->mcast_gem = ZTE_MCAST_GEM_OFF;
+		else if (!strcasecmp(val, "auto"))
+			cfg->mcast_gem = ZTE_MCAST_GEM_AUTO;
 	}
 }
 
@@ -2559,6 +2615,7 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 	out->ctc_oui[1] = 0x11;
 	out->ctc_oui[2] = 0x11;
 	out->ge_ports = 4;
+	out->mcast_gem = ZTE_MCAST_GEM_AUTO;
 	if (detect_pon_netdev(detected_dev, sizeof(detected_dev)))
 		snprintf(out->netdev, sizeof(out->netdev), "%s", detected_dev);
 	else

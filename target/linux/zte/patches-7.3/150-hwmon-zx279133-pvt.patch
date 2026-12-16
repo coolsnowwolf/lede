@@ -4,7 +4,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 
 --- a/Documentation/devicetree/bindings/hwmon/zte,zx279133-pvt.yaml
 +++ b/Documentation/devicetree/bindings/hwmon/zte,zx279133-pvt.yaml
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,98 @@
 +# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +%YAML 1.2
 +---
@@ -17,12 +17,13 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +  - cnjn <1779895255@qq.com>
 +
 +description: |
-+  The ZX279133 and ZX279132 PVT blocks contain one-shot die-temperature and
-+  supply-voltage converters.  The driver starts a conversion for each read
-+  and exposes standard read-only hwmon temperature and voltage inputs.  On
-+  ZX279133 the required ttrim NVMEM cell is a five-bit temperature calibration
-+  value from the efuse controller; on ZX279132 ttrim is optional and defaults
-+  to the factory midpoint trim (0x0f).
++  The ZX279133 PVT block contains one-shot die-temperature and supply-voltage
++  converters.  The driver starts a conversion for each read and exposes
++  standard read-only hwmon temperature and voltage inputs.  The required ttrim
++  NVMEM cell is a five-bit temperature calibration value from the efuse
++  controller.
++  The ZX279132 PVT block at 0x00600100 uses four CTRL/DATA pairs and exposes
++  channel 1 as a 12-bit one-shot temperature converter using T25 calibration.
 +
 +properties:
 +  compatible:
@@ -135,14 +136,18 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +obj-$(CONFIG_SENSORS_ZX279133_PVT)	+= zx279133-pvt.o
 --- a/drivers/hwmon/zx279133-pvt.c
 +++ b/drivers/hwmon/zx279133-pvt.c
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,422 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 / ZX279132 process/voltage/temperature sensor.
 + *
-+ * The hardware exposes temperature and supply-voltage conversion channels.
-+ * The vendor implementation starts a conversion for each read. This driver
-+ * keeps the same one-shot behavior and exposes no writable hwmon files.
++ * ZX279133 exposes a temperature channel and a supply-voltage channel.  It
++ * starts a one-shot conversion for each read.
++ *
++ * ZX279132 places its PVT block at 0x00600100 and uses four CTRL/DATA pairs.
++ * Channel 1 has CTRL at +0x00 and DATA at +0x04: writing 0x307 starts a
++ * conversion, BIT(12) reports completion, and bits 11:0 hold the raw sample.
++ * Only the validated temperature channel is exposed on this variant.
 + */
 +
 +#include <linux/clk.h>
@@ -150,6 +155,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +#include <linux/hwmon.h>
 +#include <linux/io.h>
 +#include <linux/iopoll.h>
++#include <linux/limits.h>
 +#include <linux/math64.h>
 +#include <linux/module.h>
 +#include <linux/mutex.h>
@@ -168,21 +174,29 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +#define ZX279133_PVT_DATA_MASK		GENMASK(9, 0)
 +#define ZX279133_PVT_CONFIG_MASK	GENMASK(7, 4)
 +#define ZX279133_PVT_TRIM_MASK		GENMASK(4, 0)
-+#define ZX279132_PVT_TRIM_MASK		GENMASK(5, 0)
-+#define ZX279132_PVT_DEFAULT_TRIM	0x0f
 +#define ZX279133_PVT_TEMP_CTRL		0x13
 +#define ZX279133_PVT_VOLT_CTRL		0x33
 +
 +#define ZX279133_PVT_POLL_US		5
 +#define ZX279133_PVT_TIMEOUT_US		500000
 +
++/* ZX279132 PVT channel 1 (0x00600100). */
++#define ZX279132_PVT_CTRL		0x00
++#define ZX279132_PVT_TEMP_DATA		0x04
++#define ZX279132_PVT_TEMP_CTRL		0x307
++#define ZX279132_PVT_READY		BIT(12)
++#define ZX279132_PVT_DATA_MASK		GENMASK(11, 0)
++#define ZX279132_PVT_POLL_US		1000
++#define ZX279132_PVT_IDLE_TIMEOUT_US	50000
++#define ZX279132_PVT_TIMEOUT_US		200000
++
++/* T25 is the raw code measured at 25 C on the G7615 PVT channel 1. */
++#define ZX279132_PVT_T25_RAW		0xadb
++#define ZX279132_PVT_T25_MC		25000
++#define ZX279132_PVT_MC_PER_LSB		429
++
 +/* The vendor DTS coefficients, with the vendor's 1e6 coefficient multiple. */
 +#define ZX279133_PVT_MC_DIV		1000000000000LL
-+
-+/* ZX279132 28nm linear PTAT constants (7615v1/zx279132.dts pvt@600100). */
-+#define ZX279132_PVT_TEMP_SCALE		10000000LL
-+#define ZX279132_PVT_TEMP_DIV		24330LL
-+#define ZX279132_PVT_TEMP_OFFSET_MC	273300LL
 +
 +/* The vendor voltage conversion reports millivolts. */
 +#define ZX279133_PVT_VOLT_SLOPE		79397LL
@@ -199,7 +213,6 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +struct zx279133_pvt_soc_data {
 +	bool is_zx279132;
-+	u8 trim_mask;
 +};
 +
 +enum zx279133_pvt_clk {
@@ -233,9 +246,9 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	s64 value;
 +
 +	if (pvt->soc->is_zx279132)
-+		return (long)(div64_s64((s64)raw * ZX279132_PVT_TEMP_SCALE,
-+					ZX279132_PVT_TEMP_DIV) -
-+			      ZX279132_PVT_TEMP_OFFSET_MC);
++		return (long)(ZX279132_PVT_T25_MC +
++			      ((s64)raw - ZX279132_PVT_T25_RAW) *
++			      ZX279132_PVT_MC_PER_LSB);
 +
 +	/* Horner form matches the vendor a4..a0 polynomial and avoids overflow. */
 +	value = pvt->coeff.a4;
@@ -254,6 +267,52 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +			 ZX279133_PVT_VOLT_OFFSET, ZX279133_PVT_VOLT_DIV);
 +}
 +
++static int zx279132_pvt_sample(struct zx279133_pvt *pvt, u32 *raw)
++{
++	u32 value;
++	int ret;
++
++	mutex_lock(&pvt->lock);
++
++	/*
++	 * The idle block parks DATA at 0x1000: the done bit is set while the
++	 * raw value is zero.  Clear CTRL and wait for that stale result before
++	 * starting a conversion so it is not mistaken for a real sample.
++	 */
++	writel(0, pvt->base + ZX279132_PVT_CTRL);
++	readl_poll_timeout(pvt->base + ZX279132_PVT_TEMP_DATA, value,
++			   !(value & ZX279132_PVT_READY) ||
++			   !(value & ZX279132_PVT_DATA_MASK),
++			   ZX279132_PVT_POLL_US,
++			   ZX279132_PVT_IDLE_TIMEOUT_US);
++	fsleep(10000);
++
++	writel(ZX279132_PVT_TEMP_CTRL, pvt->base + ZX279132_PVT_CTRL);
++	ret = readl_poll_timeout(pvt->base + ZX279132_PVT_TEMP_DATA, value,
++				 value != U32_MAX &&
++				 (value & ZX279132_PVT_READY) &&
++				 (value & ZX279132_PVT_DATA_MASK),
++				 ZX279132_PVT_POLL_US,
++				 ZX279132_PVT_TIMEOUT_US);
++	if (!ret) {
++		*raw = value & ZX279132_PVT_DATA_MASK;
++		goto out_unlock;
++	}
++
++	/* Accept a real result that landed just after the poll timeout. */
++	value = readl(pvt->base + ZX279132_PVT_TEMP_DATA);
++	if (value != U32_MAX && (value & ZX279132_PVT_DATA_MASK)) {
++		*raw = value & ZX279132_PVT_DATA_MASK;
++		ret = 0;
++	} else {
++		ret = -ETIMEDOUT;
++	}
++
++out_unlock:
++	mutex_unlock(&pvt->lock);
++	return ret;
++}
++
 +static int zx279133_pvt_sample(struct zx279133_pvt *pvt, u32 control,
 +			       u32 data_offset, bool apply_trim, u32 *raw)
 +{
@@ -266,7 +325,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	writel(0, pvt->base + ZX279133_PVT_CTRL);
 +	fsleep(10);
 +	if (apply_trim)
-+		writel(pvt->trim & pvt->soc->trim_mask,
++		writel(pvt->trim & ZX279133_PVT_TRIM_MASK,
 +		       pvt->base + ZX279133_PVT_TRIM);
 +	writel(control, pvt->base + ZX279133_PVT_CTRL);
 +	fsleep(10);
@@ -295,6 +354,16 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	if (channel != 0)
 +		return -EOPNOTSUPP;
 +
++	if (pvt->soc->is_zx279132) {
++		if (type != hwmon_temp || attr != hwmon_temp_input)
++			return -EOPNOTSUPP;
++		ret = zx279132_pvt_sample(pvt, &raw);
++		if (ret)
++			return ret;
++		*val = zx279133_pvt_calc_temp(pvt, raw);
++		return 0;
++	}
++
 +	if (type == hwmon_temp && attr == hwmon_temp_input)
 +		ret = zx279133_pvt_sample(pvt, ZX279133_PVT_TEMP_CTRL,
 +					  ZX279133_PVT_TEMP_DATA, true, &raw);
@@ -317,9 +386,12 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +				       enum hwmon_sensor_types type,
 +				       u32 attr, int channel)
 +{
-+	if (channel == 0 &&
-+	    ((type == hwmon_temp && attr == hwmon_temp_input) ||
-+	     (type == hwmon_in && attr == hwmon_in_input)))
++	const struct zx279133_pvt *pvt = data;
++
++	if (channel == 0 && type == hwmon_temp && attr == hwmon_temp_input)
++		return 0444;
++	if (!pvt->soc->is_zx279132 && channel == 0 &&
++	    type == hwmon_in && attr == hwmon_in_input)
 +		return 0444;
 +
 +	return 0;
@@ -349,20 +421,13 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	int ret;
 +
 +	ret = nvmem_cell_read_variable_le_u32(dev, "ttrim", &trim);
-+	if (ret) {
-+		if (pvt->soc->is_zx279132 &&
-+		    (ret == -ENOENT || ret == -ENOSYS || ret == -EOPNOTSUPP)) {
-+			pvt->trim = ZX279132_PVT_DEFAULT_TRIM;
-+			pvt->trim_from_nvmem = false;
-+			return 0;
-+		}
++	if (ret)
 +		return dev_err_probe(dev, ret, "failed to read ttrim NVMEM cell\n");
-+	}
 +
-+	if (trim > pvt->soc->trim_mask)
++	if (trim > ZX279133_PVT_TRIM_MASK)
 +		return dev_err_probe(dev, -ERANGE,
-+				     "ttrim value %u exceeds mask %#x\n",
-+				     trim, pvt->soc->trim_mask);
++				     "ttrim value %u exceeds mask %#lx\n",
++				     trim, ZX279133_PVT_TRIM_MASK);
 +
 +	pvt->trim = trim;
 +	pvt->trim_from_nvmem = true;
@@ -425,20 +490,23 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	if (!rate)
 +		return dev_err_probe(dev, -EINVAL, "working clock has zero rate\n");
 +
-+	pvt->coeff = zx279133_pvt_cln22ulp_coeff;
-+	ret = zx279133_pvt_get_trim(dev, pvt);
-+	if (ret)
-+		return ret;
++	if (pvt->soc->is_zx279132) {
++		/* Fail probe if the sensor cannot complete a first conversion. */
++		ret = zx279132_pvt_sample(pvt, &raw);
++	} else {
++		pvt->coeff = zx279133_pvt_cln22ulp_coeff;
++		ret = zx279133_pvt_get_trim(dev, pvt);
++		if (ret)
++			return ret;
 +
-+	if (!pvt->soc->is_zx279132) {
 +		config = readl(pvt->base + ZX279133_PVT_CONFIG);
 +		writel(config | ZX279133_PVT_CONFIG_MASK,
 +		       pvt->base + ZX279133_PVT_CONFIG);
-+	}
 +
-+	/* Fail probe if the sensor cannot complete a first conversion. */
-+	ret = zx279133_pvt_sample(pvt, ZX279133_PVT_TEMP_CTRL,
-+				  ZX279133_PVT_TEMP_DATA, true, &raw);
++		/* Fail probe if the sensor cannot complete a first conversion. */
++		ret = zx279133_pvt_sample(pvt, ZX279133_PVT_TEMP_CTRL,
++					  ZX279133_PVT_TEMP_DATA, true, &raw);
++	}
 +	if (ret)
 +		return dev_err_probe(dev, ret, "initial conversion timed out\n");
 +
@@ -454,21 +522,23 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		return dev_err_probe(dev, PTR_ERR(hwmon),
 +				     "failed to register hwmon device\n");
 +
-+	dev_info(dev,
-+		 "ready: ttrim=%u source=%s raw=%u temp=%ld mC clock=%lu Hz\n",
-+		 pvt->trim, pvt->trim_from_nvmem ? "nvmem" : "default",
-+		 raw, zx279133_pvt_calc_temp(pvt, raw), rate);
++	if (pvt->soc->is_zx279132)
++		dev_info(dev, "ready: raw=%u temp=%ld mC clock=%lu Hz\n",
++			 raw, zx279133_pvt_calc_temp(pvt, raw), rate);
++	else
++		dev_info(dev,
++			 "ready: ttrim=%u source=%s raw=%u temp=%ld mC clock=%lu Hz\n",
++			 pvt->trim, pvt->trim_from_nvmem ? "nvmem" : "default",
++			 raw, zx279133_pvt_calc_temp(pvt, raw), rate);
 +	return 0;
 +}
 +
 +static const struct zx279133_pvt_soc_data zx279133_pvt_data = {
 +	.is_zx279132 = false,
-+	.trim_mask = ZX279133_PVT_TRIM_MASK,
 +};
 +
 +static const struct zx279133_pvt_soc_data zx279132_pvt_data = {
 +	.is_zx279132 = true,
-+	.trim_mask = ZX279132_PVT_TRIM_MASK,
 +};
 +
 +static const struct of_device_id zx279133_pvt_of_match[] = {

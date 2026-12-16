@@ -2,9 +2,12 @@
 #include "zte_pond.h"
 
 #include <dirent.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 
 static inline uint16_t flow_be16(const uint8_t *p)
@@ -46,7 +49,53 @@ bool zte_pon_vlan_subif_exists(const char *netdev, uint16_t vid)
 	return stat(path, &st) == 0;
 }
 
-uint32_t zte_pon_scan_subif_hash(const char *netdev)
+/* An address that makes the port an L3 interface.  fe80::/10 is link-local:
+ * every port has one as soon as it is up, so it does not count. */
+static bool pon_addr_is_l3(const struct sockaddr *sa)
+{
+	if (sa->sa_family == AF_INET)
+		return true;
+	if (sa->sa_family == AF_INET6) {
+		const uint8_t *a6 = ((const struct sockaddr_in6 *)sa)->
+			sin6_addr.s6_addr;
+
+		return a6[0] != 0xfeU || (a6[1] & 0xc0U) != 0x80U;
+	}
+	return false;
+}
+
+/*
+ * True when the bare PON port has a consumer of its own: it is a bridge
+ * member or carries an L3 address.
+ */
+static bool pon_bare_port_in_use(const char *netdev)
+{
+	const char *root = getenv("ZTE_PON_SYS_NET_DIR");
+	char path[256];
+	struct stat st;
+	struct ifaddrs *ifa, *cur;
+	bool in_use = false;
+
+	if (!netdev || !*netdev)
+		return false;
+	if (!root || !*root)
+		root = "/sys/class/net";
+	snprintf(path, sizeof(path), "%s/%s/brport", root, netdev);
+	if (stat(path, &st) == 0)
+		return true;
+
+	if (getifaddrs(&ifa) != 0)
+		return false;
+	for (cur = ifa; cur && !in_use; cur = cur->ifa_next) {
+		if (cur->ifa_addr && cur->ifa_name &&
+		    !strcmp(cur->ifa_name, netdev))
+			in_use = pon_addr_is_l3(cur->ifa_addr);
+	}
+	freeifaddrs(ifa);
+	return in_use;
+}
+
+static uint32_t subif_hash(const char *netdev)
 {
 	const char *root = getenv("ZTE_PON_SYS_NET_DIR");
 	char prefix[32];
@@ -77,6 +126,132 @@ uint32_t zte_pon_scan_subif_hash(const char *netdev)
 	}
 	closedir(dir);
 	return h;
+}
+
+uint32_t zte_pon_scan_subif_hash(const char *netdev)
+{
+	uint32_t h = subif_hash(netdev);
+
+	/*
+	 * The bare port gates multicast flows the same way sub-interfaces do
+	 * (zte_pon_mc_flow_in_use()), so it has to retrigger the datapath
+	 * push too.  The salt stays outside the 1..4094 VID range.
+	 */
+	if (pon_bare_port_in_use(netdev)) {
+		h ^= 0x5a5aU;
+		h *= 16777619U;
+	}
+	return h;
+}
+
+/*
+ * True when @netdev has a VLAN sub-interface whose VID is missing from @vids.
+ */
+static bool subif_vid_unlisted(const char *netdev, const uint16_t *vids,
+			       uint8_t nvids)
+{
+	const char *root = getenv("ZTE_PON_SYS_NET_DIR");
+	char prefix[32];
+	size_t plen;
+	DIR *dir;
+	struct dirent *de;
+	bool found = false;
+
+	if (!netdev || !*netdev)
+		return false;
+	if (!root || !*root)
+		root = "/sys/class/net";
+	snprintf(prefix, sizeof(prefix), "%s.", netdev);
+	plen = strlen(prefix);
+
+	dir = opendir(root);
+	if (!dir)
+		return false;
+	while (!found && (de = readdir(dir)) != NULL) {
+		char *tail;
+		unsigned long v;
+		uint8_t i;
+
+		if (strncmp(de->d_name, prefix, plen) != 0)
+			continue;
+		v = strtoul(de->d_name + plen, &tail, 10);
+		if (tail == de->d_name + plen || *tail != '\0' ||
+		    v < 1UL || v > 4094UL)
+			continue;
+		for (i = 0; i < nvids; i++) {
+			if (vids[i] == (uint16_t)v)
+				break;
+		}
+		found = i >= nvids;
+	}
+	closedir(dir);
+	return found;
+}
+
+/*
+ * Whether the host has an interface that receives downstream multicast of @f.
+ */
+bool zte_pon_mc_flow_in_use(const struct zte_pond_ctx *ctx,
+			    const struct zte_pon_flow *f)
+{
+	const char *netdev = ctx->cfg.netdev;
+
+	/* EPON takes no XGMAC GEM CAM from this flow list. */
+	if (!f->multicast || zte_mode_is_epon(ctx->cfg.pon_mode))
+		return true;
+
+	/* pon.main.mcast_gem = on / off overrides the consumer rule below. */
+	if (ctx->cfg.mcast_gem == ZTE_MCAST_GEM_ON)
+		return true;
+	if (ctx->cfg.mcast_gem == ZTE_MCAST_GEM_OFF)
+		return false;
+
+	/*
+	 * The kernel programs the XGMAC GEM CAM per GEM port: one applied flow
+	 * of a GEM admits every frame of that GEM, and frames no VLAN
+	 * sub-interface claims are punted to the CPU one interrupt at a time.
+	 * An OLT that broadcasts IPTV on a multicast GEM port to every ONU of a
+	 * model profile therefore loads the CPU of ONTs without IPTV.  A
+	 * multicast flow is applied only when the host has an interface to
+	 * receive it.
+	 *
+	 * The kernel hands a frame to pon.<uni_vid> after its VLAN action, or
+	 * untouched to pon.<ani_vid> when that sub-interface exists.
+	 */
+	if (zte_pon_vlan_subif_exists(netdev, f->uni_vid) ||
+	    zte_pon_vlan_subif_exists(netdev, f->ani_vid))
+		return true;
+
+	/*
+	 * Tagged frames of an idle VLAN still reach the bare port's stack (the
+	 * kernel strips the tag), so a bare port in use consumes anything.  So
+	 * does ZTE_PON_VLAN_UNTAGGED, which lands on the bare port only.
+	 */
+	if (pon_bare_port_in_use(netdev))
+		return true;
+
+	/*
+	 * An unspecified MVLAN keeps the wire VID: any VLAN sub-interface that
+	 * no unicast flow feeds belongs to this GEM.  IPTV carried on a VID
+	 * that a unicast flow feeds as well looks the same as unsolicited
+	 * multicast from here; such setups need mcast_gem=on.
+	 */
+	if (f->uni_vid == ZTE_PON_VLAN_UNSPEC)
+		return subif_vid_unlisted(netdev, ctx->unicast_vids,
+					  ctx->unicast_vid_cnt);
+	return false;
+}
+
+static const char *mcast_gem_to_str(uint8_t val)
+{
+	switch (val) {
+	case ZTE_MCAST_GEM_ON:
+		return "on";
+	case ZTE_MCAST_GEM_OFF:
+		return "off";
+	default:
+		return "auto";
+	}
 }
 
 struct ext_vlan_map {
@@ -1797,6 +1972,8 @@ void zte_pond_format_status_json(const struct zte_pond_ctx *ctx,
 	sb_puts(sb, ",\"backend_state\":");
 	sb_put_json_str(sb, ctx->backend_state[0] ? ctx->backend_state : "idle");
 	sb_appendf(sb, ",\"channel_available\":%s", ctx->channel_available ? "true" : "false");
+	sb_puts(sb, ",\"mcast_gem\":");
+	sb_put_json_str(sb, mcast_gem_to_str(ctx->cfg.mcast_gem));
 	sb_appendf(sb, ",\"omcc_version\":%u", (unsigned int)ctx->cfg.omcc_ver);
 	sb_puts(sb, ",\"oam_profile\":");
 	sb_put_json_str(sb, ctx->cfg.oam_profile);
@@ -1920,10 +2097,12 @@ void zte_pond_format_datapath_json(const struct zte_pond_ctx *ctx,
 			   (unsigned int)f->ani_vid,
 			   (unsigned int)f->vlan_act);
 		sb_put_json_str(sb, vlan_act_label(f->vlan_act));
-		sb_appendf(sb, ",\"pbit_mask\":%u,\"multicast\":%s,\"aes_enable\":%s}",
+		/* "held": a multicast flow push_datapath_to_kernel() keeps back */
+		sb_appendf(sb, ",\"pbit_mask\":%u,\"multicast\":%s,\"aes_enable\":%s,\"held\":%s}",
 			   (unsigned int)f->pbit_mask,
 			   f->multicast ? "true" : "false",
-			   f->aes_enable ? "true" : "false");
+			   f->aes_enable ? "true" : "false",
+			   zte_pon_mc_flow_in_use(ctx, f) ? "false" : "true");
 	}
 	sb_puts(sb, "]}");
 }

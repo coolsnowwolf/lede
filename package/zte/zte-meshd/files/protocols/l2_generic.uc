@@ -76,12 +76,31 @@ function classify_oui(bssid) {
 			     '9c:9d:7e', 'a4:39:b3', 'c4:0b:cb', 'd4:61:9d', 'd4:97:0b',
 			     'ec:41:18', 'f0:b4:29', 'f4:8b:32' ])
 			return 'Xiaomi';
-		if (oui in [ '00:25:9e', '00:e0:fc', '24:09:95', '48:46:fb', '70:72:3c',
-			     '88:cf:98', 'c8:d1:5e', 'e0:24:7f' ])
+		if (oui in [ '00:25:9e', '00:e0:fc', '24:09:95', '48:46:fb', '48:8e:ef',
+			     '70:72:3c', '70:7b:e8', '88:cf:98', '88:f8:72', 'c8:d1:5e',
+			     'e0:24:7f' ])
 			return 'Huawei';
 		if (oui in [ '04:92:26', '04:d4:c4', '1c:87:2c', '2c:fd:a1', '50:46:5d',
 			     'b0:6e:bf', 'f0:2f:74' ])
 			return 'ASUS';
+		if (oui in [ '38:91:d5', '70:f9:6d' ])
+			return 'H3C';
+		if (oui in [ '00:0c:43', '00:0c:e7' ])
+			return 'MediaTek';
+		if (oui in [ '00:03:7f', '8c:85:80' ])
+			return 'Qualcomm';
+		if (oui in [ '00:10:18', '00:90:4c' ])
+			return 'Broadcom';
+		if (oui in [ '00:e0:4c' ])
+			return 'Realtek';
+		if (oui in [ '00:14:6c', '28:c6:8e', 'a0:40:a0' ])
+			return 'Netgear';
+		if (oui in [ '00:14:bf', 'c0:56:27' ])
+			return 'Linksys';
+		if (oui in [ '00:05:5d', '28:10:7b', 'a0:ab:1b' ])
+			return 'D-Link';
+		if (oui in [ '00:19:3a', '68:54:fd' ])
+			return 'Nokia';
 		return '';
 	};
 

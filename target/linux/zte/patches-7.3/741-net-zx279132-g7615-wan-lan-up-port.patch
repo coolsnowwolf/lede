@@ -1,0 +1,315 @@
+From: ZWRT Engineering <dev@zwrt.local>
+Subject: [PATCH] net: ethernet: zte: fix ZX279132 WAN egress mux, port sync and PPU slot translation
+
+Fix four ZX279132 / direct multi-port issues uncovered during G7615 V1 WAN
+DHCP and PPU microcode translation auditing:
+
+1. NPPT_GLB 0x10 WAN egress mux: ZX279132 OEM np.ko (0x313d0 / 0xae744) uses
+   1-based MAC indices (SMAC1..3 = 2..4 -> 0x10a..0x10c, XMAC1 = 6 -> 0x00e
+   with BIT(8) cleared), whereas ZX279133 np_133.ko (0x57b20 / 0x121fec) uses
+   0-based indices for ports 1..5 (0x108..0x10c). Auto-select by chip family.
+2. ZX279132 PPU instruction-slot translation hardening:
+   - Route all 57 0x533 SE indirect lookups through Zone E1 trampolines
+     (PC 8956..9211) instead of overwriting the mandatory pc - 1 delay-slot
+     NOP, eliminating 54 1-cycle SPR->KEY RAW pipeline hazards.
+   - Decouple PC 2835 (SDT 26, off4=12 -> r40..r43 on ZX279132) from ZCAM
+     PC 2814 (native r56..r57, where ZCAM MISS leaves r56[31]=1) via a 20-word
+     Zone E1 hit tail (PC 9212..9231, 0 Zone G golden slots consumed).
+3. Restore ZX279132 PON hw_port 0 mode symmetrically on multi_wan_ports BIT(0)
+   transitions and align direct_port_bringup / zx279133_open port role sync.
+4. Trigger asynchronous wan_port_work on owned Ethernet port bridge-detach
+   (NETDEV_CHANGEUPPER) and carrier transitions so dual-WAN failover and
+   bridge unenslavement self-heal immediately in kernel space.
+
+---
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -35,7 +35,8 @@
+  *      zfp-tnl-rss @ 5724..5747) + 2,444-slot Golden Reserve (PC 5748..8191)
+  *   - Zone E1 (PC  8192..10799, 2,608 slots): Common >= 8192 extension pool
+  *     (zfp-rss @ 8192..8907, zfp-onu/pppoe @ 8908..8943, zfp-omci @ 8944..8955,
+- *      ZX279132 SE tramp @ 8956..8971 & cold-boot SPR prologue @ 8972..9063)
++ *      ZX279132 SE tramp @ 8956..9211, SDT26 hit tail @ 9212..9231 &
++ *      cold-boot SPR prologue @ 9232..9323)
+  *   - Zone E2 (PC 10800..12207, 1,408 slots): Accel >= 8192 extension pool
+  *     (zfp-sqm/acl/wifi/wmm/woe-punt @ 10800..10895, zfp-woe-mtk/qca high
+  *      overlay @ 10896..11099, zfp-l2b-wifi/epon-eg/x2g5-in/usb/x2g5-stub/
+@@ -750,10 +751,12 @@
+ #define ZX279133_MCODE_INST_NUM	12288
+ #define ZX279132_PPU_OEM_TAIL_START	16304U
+ #define ZX279132_PPU_SE_TRAMP_PC	8956U
+-#define ZX279132_PPU_SE_TRAMP_MAX	4U
+-#define ZX279132_PPU_PROLOG_SUB_PC	8972U
++#define ZX279132_PPU_SE_TRAMP_MAX	64U
++#define ZX279132_PPU_SDT26_HIT_PC	9212U
++#define ZX279132_PPU_SDT26_HIT_WORDS	20U
++#define ZX279132_PPU_PROLOG_SUB_PC	9232U
+ #define ZX279132_PPU_PROLOG_SUB_WORDS	16U
+-#define ZX279132_PPU_PROLOG_STUB_PC	8988U
++#define ZX279132_PPU_PROLOG_STUB_PC	9248U
+ #define ZX279132_PPU_PROLOG_ENTRIES	19U
+ #define ZX279133_MCODE_TAG_PKT_TYPE	0xbdbdbdbd
+ #define ZX279133_MCODE_TAG_DUP		0xcccccccc
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -356,6 +356,8 @@
+ 			if (!zx279133_flow_offload_reset(eth) &&
+ 			    !zx279133_multi_sync_port_modes(eth, target))
+ 				zx279133_np_set_global_wan_port(eth, target);
++		} else {
++			(void)zx279133_multi_sync_port_modes(eth, target);
+ 		}
+ 		zx279133_program_spa_uc_macs(eth);
+ 		zx279133_tun_schedule_refresh(eth);
+@@ -1100,10 +1102,11 @@
+ 	     event == NETDEV_GOING_DOWN || event == NETDEV_UNREGISTER))
+ 		zx279133_program_spa_uc_macs(eth);
+ 
+-	if (eth->multi_port_mode && eth->has_pon_port &&
+-	    dev == READ_ONCE(eth->pon_ndev) &&
++	if (eth->multi_port_mode &&
++	    (owned_topo || dev == READ_ONCE(eth->pon_ndev)) &&
+ 	    (event == NETDEV_UP || event == NETDEV_DOWN ||
+-	     event == NETDEV_GOING_DOWN || event == NETDEV_CHANGE))
++	     event == NETDEV_GOING_DOWN || event == NETDEV_CHANGE ||
++	     event == NETDEV_CHANGEUPPER))
+ 		zx279133_wan_port_schedule_sync(eth);
+ 
+ 	cur = rcu_dereference_protected(eth->tun_ctx,
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -286,6 +286,12 @@
+ 		ret = zx279133_program_wanid_cpu_mac(eth, ndev->dev_addr);
+ 		if (ret)
+ 			goto out_unlock;
++		if (eth->multi_port_mode) {
++			ret = zx279133_multi_sync_port_modes(
++				eth, zx279133_multi_active_wan_port(eth));
++			if (ret)
++				goto out_unlock;
++		}
+ 		zx279133_program_spa_uc_macs(eth);
+ 	}
+ 
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -56,10 +56,10 @@
+ MODULE_PARM_DESC(pon_sdt_wan_port,
+ 		 "SE ERAM SDT1 port_wan value when PON (hw_port 6) is WAN (default 0 per OEM glb_cfg_table_port_wan_set)");
+ 
+-static bool lan_up_port_zero_based = true;
+-module_param(lan_up_port_zero_based, bool, 0644);
++static int lan_up_port_zero_based = -1;
++module_param(lan_up_port_zero_based, int, 0644);
+ MODULE_PARM_DESC(lan_up_port_zero_based,
+-		 "Use 0-based MAC index (hw_port - 1 = 0..4) in NPPT_GLB 0x10 per SG351 np_133.ko zte_api_sw_lan_up_set");
++		 "NPPT_GLB 0x10 MAC index mode (-1=auto: 0-based on ZX279133, 1-based on ZX279132; 0=1-based; 1=0-based)");
+ 
+ /* np.ko 0x7b5b8: PPS word 0x248b8 + 0x10 * field + 2 * ME.
+  * fpga_read_reg(..., 1) selects PPS and scales word addresses by four.
+@@ -2891,10 +2891,13 @@
+ 	if (!no_wan && !is_pon_wan &&
+ 	    ((hw_port >= 1 && hw_port <= 5) ||
+ 	     (hw_port == 6 && eth->primary_hw_port == 6))) {
+-		u8 up_idx = READ_ONCE(lan_up_port_zero_based) ?
+-			    (hw_port - 1U) : hw_port;
++		int zb_cfg = READ_ONCE(lan_up_port_zero_based);
++		bool zero_based = (zb_cfg < 0) ? !eth->is_zx279132 : !!zb_cfg;
++		u8 up_idx = (hw_port == 6) ? 6U :
++			    (zero_based ? (hw_port - 1U) : hw_port);
+ 
+-		reg |= 0x100U | (up_idx & 0x7U) | BIT(3);
++		reg |= ((up_idx < 6U) ? 0x100U : 0U) |
++		       (up_idx & 0x7U) | BIT(3);
+ 	}
+ 	writel(reg, eth->base + 0x10);
+ 
+@@ -3251,6 +3254,8 @@
+ 			if (!ret)
+ 				ret = zx279133_direct_port_mode_write(eth, 6,
+ 								      true);
++		} else if ((changed & BIT(0)) && eth->primary_hw_port == 6) {
++			ret = zx279133_direct_port_mode_write(eth, 0, true);
+ 		}
+ 		if (!ret)
+ 			ret = zx279133_multi_sync_port_modes(eth, target);
+@@ -3424,12 +3429,11 @@
+ 
+ int zx279133_direct_port_bringup(struct zx279133_eth *eth, u32 hw_port)
+ {
+-	u8 active_wan = zx279133_multi_active_wan_port(eth);
+ 	bool is_pon = (hw_port == 0) ||
+ 		      (hw_port == 6 && eth->primary_hw_port != 6);
+ 	bool wan = is_pon ?
+ 		   true : (test_bit(hw_port, &eth->multi_wan_ports) &&
+-			   hw_port == active_wan);
++			   !zx279133_multi_eth_port_bridged(eth, hw_port));
+ 	u32 reg;
+ 	int ret;
+ 
+@@ -4769,6 +4773,10 @@
+ 	      ZFP_RSS2_PC + ZFP_RSS2_WORDS == ZFP_ONU_V4_PREP_PC);
+ static_assert(ZFP_ONU_EXT_END_PC == ZX279132_PPU_SE_TRAMP_PC &&
+ 	      ZX279132_PPU_SE_TRAMP_PC + 4U * ZX279132_PPU_SE_TRAMP_MAX ==
++	      ZX279132_PPU_SDT26_HIT_PC &&
++	      (ZX279132_PPU_SDT26_HIT_PC % 4U) == 0U &&
++	      (ZX279132_PPU_SDT26_HIT_WORDS % 4U) == 0U &&
++	      ZX279132_PPU_SDT26_HIT_PC + ZX279132_PPU_SDT26_HIT_WORDS ==
+ 	      ZX279132_PPU_PROLOG_SUB_PC &&
+ 	      ZX279132_PPU_PROLOG_SUB_PC + ZX279132_PPU_PROLOG_SUB_WORDS ==
+ 	      ZX279132_PPU_PROLOG_STUB_PC &&
+@@ -8646,7 +8654,7 @@
+ static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
+ 					u64 *img, u32 first)
+ {
+-	u32 pc, inplace = 0, tramps = 0, bank_remap = 0;
++	u32 pc, tramps = 0, bank_remap = 0, sdt26_tails = 0;
+ 	int ret;
+ 
+ 	for (pc = 0; pc < first; pc++) {
+@@ -8657,37 +8665,94 @@
+ 			u64 mid = (w >> 16) & 0xffffULL;
+ 			u64 sdt = (mid >> 5) & 0x7fULL;
+ 			u64 b29 = (mid >> 4) & 1ULL;
+-			u64 off = mid & 7ULL;
++			u64 off4 = mid & 0xfULL;
++			u64 off = off4 & 7ULL;
+ 			u64 key_load = 0x0540000000000523ULL | (src << 35);
+ 			u64 se_dir = 0x0018000000000002ULL |
+ 				     (sdt << 30) | (b29 << 29) | (off << 22);
++			u32 tpc;
++			u64 blk[4];
+ 
+-			if (pc > 0 && img[pc - 1] == 0) {
+-				img[pc - 1] = key_load;
+-				img[pc] = se_dir;
+-				inplace++;
+-			} else {
+-				u32 tpc;
+-				u64 blk[4];
++			/*
++			 * Preserve the OEM pc - 1 delay-slot NOP before every
++			 * 0x533 lookup: ZX279132 PPU requires >= 2 cycles
++			 * between writing SPR[src] at pc - 2 and latching SE
++			 * KEY via 0x0540 (0/285 1-cycle RAW in 132_mtk.bin).
++			 * Routing all 57 sites through Zone E1 trampolines
++			 * keeps the NOP + JMP separation intact.
++			 */
++			if (tramps >= ZX279132_PPU_SE_TRAMP_MAX)
++				return dev_err_probe(eth->dev, -ENOSPC,
++						     "ZX279132 PPU SE trampoline pool exhausted at PC %u\n",
++						     pc);
++			tpc = ZX279132_PPU_SE_TRAMP_PC + 4U * tramps;
++			blk[0] = key_load;
++			blk[1] = se_dir;
++			blk[2] = ZX279133_PPU_JMP_INSN(pc + 1U, tpc + 2U);
++			blk[3] = 0ULL;
++			ret = zx279133_ppu_hash_write(eth, tpc, blk);
++			if (ret)
++				return ret;
++			img[pc] = ZX279133_PPU_JMP_INSN(tpc, pc);
++			tramps++;
+ 
+-				if (tramps >= ZX279132_PPU_SE_TRAMP_MAX)
+-					return dev_err_probe(eth->dev, -ENOSPC,
+-							     "ZX279132 PPU SE trampoline pool exhausted at PC %u\n",
+-							     pc);
+-				tpc = ZX279132_PPU_SE_TRAMP_PC + 4 * tramps;
+-				blk[0] = key_load;
+-				blk[1] = se_dir;
+-				blk[2] = 0x0108000000000520ULL |
+-					 ((u64)(tpc + 3) << 31) |
+-					 ((u64)(pc + 1) << 15);
+-				blk[3] = 0;
+-				ret = zx279133_ppu_hash_write(eth, tpc, blk);
+-				if (ret)
+-					return ret;
+-				img[pc] = 0x0108000000000520ULL |
+-					  ((u64)(pc + 1) << 31) |
+-					  ((u64)tpc << 15);
+-				tramps++;
++			if (off4 > 8ULL) {
++				u64 hit_prog[ZX279132_PPU_SDT26_HIT_WORDS];
++				u32 k;
++
++				if (off4 != 12ULL || pc != 2835U ||
++				    sdt26_tails > 0U || pc + 2U >= first ||
++				    img[2836] != 0x029059c7c0000020ULL ||
++				    img[2837] != 0x0108058b08590520ULL ||
++				    img[2823] != 0x040001c000000189ULL ||
++				    img[2824] != 0x040001cc000001c9ULL ||
++				    img[2825] != 0x0503c1c400000525ULL ||
++				    img[2826] != 0x050421c580000522ULL ||
++				    img[2831] != 0x0108058804965ac0ULL ||
++				    img[2348] != 0x029059c001c2044fULL ||
++				    img[2349] != 0x050680a00000852dULL ||
++				    img[2350] != 0x050641ca00008527ULL)
++					return dev_err_probe(eth->dev, -EOPNOTSUPP,
++							     "unsupported ZX279132 SE off4=%llu at PC %u\n",
++							     off4, pc);
++				/*
++				 * PC 2835 (SDT 26, off4=12 -> r40..r43 on 132)
++				 * shares PC 2816..2832 -> 2348..2350 with ZCAM
++				 * PC 2814 (native r56..r57 on 132, where ZCAM
++				 * MISS leaves r56[31]=1). Decouple SDT 26 HIT
++				 * into Zone E1 PC 9212..9231 reading r40..r41.
++				 */
++				for (k = 0; k < 7U; k++)
++					hit_prog[k] = img[2816U + k];
++				hit_prog[7] = img[2823] - (0x80ULL << 32);
++				hit_prog[8] = img[2824] - (0x80ULL << 32);
++				hit_prog[9] = img[2825] - (0x10ULL << 35);
++				hit_prog[10] = img[2826] - (0x10ULL << 35);
++				for (k = 0; k < 4U; k++)
++					hit_prog[11U + k] = img[2827U + k];
++				hit_prog[15] = ZX279133_PPU_BR_INSN(
++					ZX279132_PPU_SDT26_HIT_PC + 16U,
++					2832U, 0x5ac0U);
++				hit_prog[16] = img[2348] - (0x10ULL << 35);
++				hit_prog[17] = img[2349];
++				hit_prog[18] = img[2350] - (0x10ULL << 35);
++				hit_prog[19] = ZX279133_PPU_JMP_INSN(
++					2351U, ZX279132_PPU_SDT26_HIT_PC + 19U);
++				for (k = 0; k < ZX279132_PPU_SDT26_HIT_WORDS;
++				     k += 4U) {
++					ret = zx279133_ppu_hash_write(
++						eth,
++						ZX279132_PPU_SDT26_HIT_PC + k,
++						&hit_prog[k]);
++					if (ret)
++						return ret;
++				}
++				img[2836] = ZFP_CBR_INSN(4274U, 40U, 31U, 1U,
++							 0U, 0U);
++				img[2837] = ZX279133_PPU_JMP_INSN(
++					ZX279132_PPU_SDT26_HIT_PC, 2837U);
++				sdt26_tails++;
++				bank_remap += 7U;
+ 			}
+ 		} else if ((w >> 48) == 0x0018 && (w & 0xfffULL) == 0x002ULL &&
+ 			   (w & BIT_ULL(25))) {
+@@ -8717,8 +8782,8 @@
+ 	}
+ 
+ 	dev_info(eth->dev,
+-		 "ZX279132 PPU microcode translated: %u in-place, %u trampoline, %u bank-remap\n",
+-		 inplace, tramps, bank_remap);
++		 "ZX279132 PPU microcode translated: %u SE-trampoline, %u SDT26-tail, %u bank-remap\n",
++		 tramps, sdt26_tails, bank_remap);
+ 	return 0;
+ }
+ 
+@@ -8726,8 +8791,8 @@
+  * ZX279132 PPU hardware does not auto-zero microthread SPRs on cold boot or
+  * between packets. Because SPA PORT_FLOW/PKT_TYPE (14-bit), PPU DUP[21:6]
+  * (16-bit), CALL (16-bit) and BR (16-bit) all address >= 8192 natively, place
+- * the shared clr.hi r3..r31 subroutine (PC 8972..8987) and 19x 4-word entry
+- * stubs (PC 8988..9063) in Zone E1 (0 golden slots on both 133 and 132), and
++ * the shared clr.hi r3..r31 subroutine (PC 9232..9247) and 19x 4-word entry
++ * stubs (PC 9248..9323) in Zone E1 (0 golden slots on both 133 and 132), and
+  * keep stubs for unloaded optional features IDLE.
+  */
+ static int zx279132_ppu_prolog_prepare(struct zx279133_eth *eth,

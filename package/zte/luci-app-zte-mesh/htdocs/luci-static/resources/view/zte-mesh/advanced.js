@@ -49,8 +49,11 @@ return view.extend({
 			E('option', { 'value': 'wireless', 'selected': cfg.backhaul_mode === 'wireless' ? 'selected' : null }, '仅使用无线回程 (802.11s / WDS)')
 		]);
 		var bhChSel = E('select', { 'class': 'zmesh-select', 'disabled': disAttr },
-			[ '36', '40', '44', '48', '149', '153', '157', '161' ].map(function(c) {
-				return E('option', { 'value': c, 'selected': String(cfg.backhaul_channel || '36') === c ? 'selected' : null }, '5G 信道 ' + c);
+			[ '36', '40', '44', '48', '52', '56', '60', '64', '100', '104', '108', '112', '116', '120', '124', '128', '132', '136', '140', '144', '149', '153', '157', '161', '165' ].map(function(c) {
+				var n = Number(c);
+				var isDfs = (n >= 52 && n <= 144);
+				return E('option', { 'value': c, 'selected': String(cfg.backhaul_channel || '36') === c ? 'selected' : null },
+					'5G 信道 ' + c + (isDfs ? ' (DFS)' : ''));
 			}));
 		var meshIdIn = E('input', { 'class': 'zmesh-input', 'value': cfg.mesh_id || 'ZWRT-11S-BACKHAUL', 'disabled': disAttr });
 		var meshKeyIn = E('input', { 'class': 'zmesh-input', 'type': 'password', 'value': cfg.mesh_key || '', 'placeholder': '8~63 位密钥，留空保持当前配置', 'disabled': disAttr });

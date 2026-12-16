@@ -4,7 +4,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 
 --- a/drivers/net/ethernet/zte/zx279133-idm.c
 +++ b/drivers/net/ethernet/zte/zx279133-idm.c
-@@ -0,0 +1,1778 @@
+@@ -0,0 +1,1815 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/dma-mapping.h>
@@ -97,7 +97,21 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +static void zx279133_rx_recycle_page(struct page *page)
 +{
-+	page_pool_put_full_page(zx279133_rx_page_pool(page), page, false);
++	struct page_pool *pp;
++	netmem_ref netmem;
++	dma_addr_t dma;
++
++	if (unlikely(!page || !page_pool_page_is_pp(page)))
++		return;
++	netmem = page_to_netmem(page);
++	pp = netmem_get_pp(netmem);
++	if (unlikely(!pp ||
++		     atomic_long_read(netmem_get_pp_ref_count_ref(netmem)) < 1))
++		return;
++	dma = page_pool_get_dma_addr(page);
++	if (unlikely(!dma || !PAGE_ALIGNED(dma)))
++		return;
++	page_pool_put_full_page(pp, page, false);
 +}
 +
 +static int zx279133_idm_rx_track_page(struct zx279133_eth *eth,
@@ -196,9 +210,31 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +static int __zx279133_idm_rx_post_page(struct zx279133_eth *eth,
 +				       struct page *page)
 +{
-+	dma_addr_t dma = page_pool_get_dma_addr(page) +
-+			 ZX279133_IDM_RX_PAYLOAD_OFFSET;
++	dma_addr_t page_dma;
++	dma_addr_t dma;
 +	int ret;
++
++	if (unlikely(!zx279133_rx_page_is_ours(eth, page))) {
++		netdev_err_once(eth->ndev,
++				"refused to post stale RX page %p (is_pp=%d ref=%d tracked=%u)\n",
++				page,
++				page ? page_pool_page_is_pp(page) : 0,
++				page ? page_ref_count(page) : -1,
++				eth->rx_page_map_count);
++		WARN_ON_ONCE(1);
++		return -EINVAL;
++	}
++	page_dma = page_pool_get_dma_addr(page);
++	if (unlikely(!page_dma || !PAGE_ALIGNED(page_dma) ||
++		     upper_32_bits(page_dma + ZX279133_IDM_RX_PAYLOAD_OFFSET))) {
++		netdev_err_once(eth->ndev,
++				"refused to post invalid RX page DMA %pad (page=%p ref=%d tracked=%u)\n",
++				&page_dma, page, page_ref_count(page),
++				eth->rx_page_map_count);
++		WARN_ON_ONCE(1);
++		return -EINVAL;
++	}
++	dma = page_dma + ZX279133_IDM_RX_PAYLOAD_OFFSET;
 +
 +	ret = zx279133_idm_rx_track_page(eth, page);
 +	if (ret)
@@ -309,10 +345,11 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +				bool ours = zx279133_rx_page_is_ours(eth, p);
 +
 +				netdev_err_once(eth->ndev,
-+						"quarantined stale RX page map entry (dma=%pad key=%#x is_pp=%d ours=%d)\n",
++						"quarantined stale RX page map entry (dma=%pad key=%#x is_pp=%d ours=%d ref=%d)\n",
 +						&dma, key,
 +						p ? page_pool_page_is_pp(p) : 0,
-+						ours);
++						ours,
++						p ? page_ref_count(p) : -1);
 +				if (ours &&
 +				    (page_pool_get_dma_addr(p) & PAGE_MASK) ==
 +				    (dma & PAGE_MASK))
@@ -567,7 +604,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +					      (ZX279133_IDM_RX_RING_SIZE - 1);
 +		dma_rmb();
 +		valid_dma = eth->xsk_pool ||
-+			    (dma >= ZX279133_IDM_RX_PAYLOAD_OFFSET &&
++			    (dma >= PAGE_SIZE + ZX279133_IDM_RX_PAYLOAD_OFFSET &&
 +			     IS_ALIGNED(dma - ZX279133_IDM_RX_PAYLOAD_OFFSET,
 +					PAGE_SIZE));
 +		if (likely(valid_dma)) {

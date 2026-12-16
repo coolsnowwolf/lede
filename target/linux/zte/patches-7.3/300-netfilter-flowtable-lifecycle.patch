@@ -335,8 +335,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +/*
 + * A flow that leaves through an encapsulating device such as pppoe-wan is
 + * sent on the lower device directly (xmit_type DIRECT, out.encap_ifidx is the upper
-+ * device, out.ifidx the lower one), so in hardware, and on the way in also
-+ * in software, the upper device never sees its packets. Count them there when
++ * device, out.ifidx the lower one), so in both hardware and software offload
++ * the upper device never sees its RX or TX packets. Count them there when
 + * the device keeps the generic per-cpu software counters, as ppp does.
 + */
 +static struct net_device *
@@ -347,7 +347,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	struct net_device *dev;
 +
 +	if (tuple->xmit_type != FLOW_OFFLOAD_XMIT_DIRECT ||
-+	    tuple->out.encap_ifidx == tuple->out.ifidx)
++	    !tuple->out.encap_ifidx || tuple->out.encap_ifidx == tuple->out.ifidx)
 +		return NULL;
 +
 +	dev = dev_get_by_index_rcu(nf_ct_net(flow->ct), tuple->out.encap_ifidx);
@@ -667,25 +667,53 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
 --- a/net/netfilter/nf_flow_table_ip.c
 +++ b/net/netfilter/nf_flow_table_ip.c
-@@ -512,6 +512,10 @@
+@@ -465,6 +465,31 @@
+ 	return flow_offload_lookup(flow_table, &tuple);
+ }
+ 
++static void nf_flow_encap_sw_acct(const struct flow_offload *flow,
++				  enum flow_offload_tuple_dir dir,
++				  const struct sk_buff *skb)
++{
++	const struct flow_offload_tuple *tuple = &flow->tuplehash[dir].tuple;
++	const struct flow_offload_tuple *other = &flow->tuplehash[!dir].tuple;
++	u32 pkts = skb_shinfo(skb)->gso_segs ?: 1;
++
++	/*
++	 * Software FLOW_OFFLOAD_XMIT_DIRECT bypasses upper devices (PPPoE,
++	 * bridge, L3 tunnels) in both directions: ingress intercepts on the
++	 * lower device before the upper device sees RX, and egress transmits
++	 * directly on out.ifidx without invoking the upper device's xmit.
++	 */
++	if (other->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT &&
++	    other->out.encap_ifidx &&
++	    other->out.encap_ifidx != other->out.ifidx &&
++	    other->out.encap_ifidx != (u32)tuple->iifidx)
++		nf_flow_encap_rx_acct(flow, dir, pkts, skb->len);
++	if (tuple->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT &&
++	    tuple->out.encap_ifidx &&
++	    tuple->out.encap_ifidx != tuple->out.ifidx)
++		nf_flow_encap_tx_acct(flow, dir, pkts, skb->len);
++}
++
+ static int nf_flow_offload_forward(struct nf_flowtable_ctx *ctx,
+ 				   struct nf_flowtable *flow_table,
+ 				   struct flow_offload_tuple_rhash *tuplehash,
+@@ -512,6 +537,8 @@
  
  	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
  		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
 +	nf_flow_clients_account(flow, dir, skb->len, false);
-+	/* Sending through the upper device counts there, receiving does not. */
-+	if (tuplehash->tuple.encap_num)
-+		nf_flow_encap_rx_acct(flow, dir, 1, skb->len);
++	nf_flow_encap_sw_acct(flow, dir, skb);
  
  	return 1;
  }
-@@ -1108,6 +1112,10 @@
+@@ -1108,6 +1135,8 @@
  
  	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
  		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
 +	nf_flow_clients_account(flow, dir, skb->len, false);
-+	/* Sending through the upper device counts there, receiving does not. */
-+	if (tuplehash->tuple.encap_num)
-+		nf_flow_encap_rx_acct(flow, dir, 1, skb->len);
++	nf_flow_encap_sw_acct(flow, dir, skb);
  
  	return 1;
  }

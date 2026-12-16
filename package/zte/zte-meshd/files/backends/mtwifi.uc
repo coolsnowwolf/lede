@@ -57,8 +57,8 @@ function annotate_triband_5g(radios) {
 		const is_high = (ch_num >= 100) || (ch_num == 0 && k > 0);
 		r.subband = is_high ? '5gh' : '5gl';
 		r.supported_channels = is_high ?
-			[ 'auto', '149', '153', '157', '161', '165' ] :
-			[ 'auto', '36', '40', '44', '48', '52', '60', '64' ];
+			[ 'auto', '100', '104', '108', '112', '116', '120', '124', '128', '132', '136', '140', '144', '149', '153', '157', '161', '165' ] :
+			[ 'auto', '36', '40', '44', '48', '52', '56', '60', '64' ];
 	}
 	return radios;
 }
@@ -210,8 +210,8 @@ export default {
 					[ 'HE20', 'HE40', 'HE80', 'HE160', 'VHT80' ] :
 					[ 'HE20', 'HE40', 'HT20', 'HT40' ];
 				const chans = (band == '5g') ?
-					[ 'auto', '36', '40', '44', '48', '149', '153', '157', '161' ] :
-					[ 'auto', '1', '6', '11', '3', '9' ];
+					[ 'auto', '36', '40', '44', '48', '52', '56', '60', '64', '100', '104', '108', '112', '116', '120', '124', '128', '132', '136', '140', '144', '149', '153', '157', '161', '165' ] :
+					[ 'auto', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13' ];
 				push(radios, {
 					section: sec,
 					driver: 'mtwifi',
@@ -242,7 +242,7 @@ export default {
 				txpower: 20,
 				disabled: false,
 				supported_htmodes: [ 'HE20', 'HE40', 'HT40' ],
-				supported_channels: [ 'auto', '1', '6', '11' ],
+				supported_channels: [ 'auto', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13' ],
 				supports_80211s: false,
 				supports_wds: true,
 				prefer_wds_backhaul: true,
@@ -258,7 +258,7 @@ export default {
 				txpower: 20,
 				disabled: false,
 				supported_htmodes: [ 'HE40', 'HE80', 'HE160' ],
-				supported_channels: [ 'auto', '36', '44', '149', '157' ],
+				supported_channels: [ 'auto', '36', '40', '44', '48', '52', '56', '60', '64', '100', '104', '108', '112', '116', '120', '124', '128', '132', '136', '140', '144', '149', '153', '157', '161', '165' ],
 				supports_80211s: false,
 				supports_wds: true,
 				prefer_wds_backhaul: true,
@@ -392,6 +392,10 @@ export default {
 				}
 				const enc = map_mtwifi_uci_enc(vap_enc_raw, vap_key);
 
+				const has_split_bh = ((ctx.role == 'controller' && profile.oem_direct_pair != false) ||
+						      (ctx.role == 'agent' && length(profile.bh_ssid || '') > 0 && length(profile.bh_key || '') >= 8)) &&
+						     profile.backhaul_mode != 'wired' &&
+						     length(ctx.bh_ap_ssid || '') > 0 && length(ctx.bh_ap_key || '') >= 9;
 				uci.set('wireless', ap_sec, 'wifi-iface');
 				uci.set('wireless', ap_sec, 'zmesh_managed', '1');
 				uci.set('wireless', ap_sec, 'device', d.section);
@@ -400,6 +404,16 @@ export default {
 				uci.set('wireless', ap_sec, 'mode', 'ap');
 				uci.set('wireless', ap_sec, 'mwds', '1');
 				uci.set('wireless', ap_sec, 'wds', '1');
+				if (profile.backhaul_mode != 'wired') {
+					uci.set('wireless', ap_sec, 'multi_ap', has_split_bh ? '2' : '3');
+					uci.set('wireless', ap_sec, 'multi_ap_profile', '2');
+					if (has_split_bh) {
+						uci.set('wireless', ap_sec, 'multi_ap_backhaul_ssid', ctx.bh_ap_ssid);
+						uci.set('wireless', ap_sec, 'multi_ap_backhaul_key', ctx.bh_ap_key);
+					}
+				}
+				if (!profile.hidden && enc != 'none')
+					uci.set('wireless', ap_sec, 'wps_pushbutton', '1');
 				uci.set('wireless', ap_sec, 'ssid', vap_ssid);
 				uci.set('wireless', ap_sec, 'hidden', profile.hidden ? '1' : '0');
 				uci.set('wireless', ap_sec, 'encryption', enc);
@@ -484,8 +498,10 @@ export default {
 				}
 			}
 
-			/* 4a. Controller hidden 4-addr backhaul AP for stock OEM WPS/EasyMesh child nodes */
-			if (!bh_ap_created && ctx.role == 'controller' && profile.oem_direct_pair != false &&
+			/* 4a. Hidden 4-addr backhaul AP for EasyMesh bSTA onboarding & Agent daisy-chaining */
+			const want_mt_bh_ap = ((ctx.role == 'controller' && profile.oem_direct_pair != false) ||
+					       (ctx.role == 'agent' && length(profile.bh_ssid || '') > 0 && length(profile.bh_key || '') >= 8));
+			if (!bh_ap_created && want_mt_bh_ap &&
 			    band == profile.backhaul_band && profile.backhaul_mode != 'wired' &&
 			    length(ctx.bh_ap_ssid || '') > 0 && length(ctx.bh_ap_key || '') >= 8) {
 				bh_ap_created = true;
@@ -499,7 +515,7 @@ export default {
 				uci.set('wireless', bap, 'mwds', '1');
 				uci.set('wireless', bap, 'wds', '1');
 				uci.set('wireless', bap, 'multi_ap', '1');
-				uci.set('wireless', bap, 'wps_pushbutton', '1');
+				uci.set('wireless', bap, 'multi_ap_profile', '2');
 				uci.set('wireless', bap, 'hidden', '1');
 				uci.set('wireless', bap, 'ssid', ctx.bh_ap_ssid);
 				uci.set('wireless', bap, 'encryption', 'psk2+ccmp');
@@ -507,20 +523,24 @@ export default {
 			}
 
 			/*
-			 * 4b. Agent 4-address MWDS ApCli Wireless Backhaul (`apclii0` / `apcli0`)
+			 * 4b. Agent 4-address MWDS / Multi-AP ApCli Wireless Backhaul (`apclii0` / `apcli0`)
 			 */
 			if (!bh_created && ctx.role == 'agent' && band == profile.backhaul_band &&
 			    profile.backhaul_mode != 'wired' &&
-			    profile.arch_mode != 'zte_oem_1905') {
+			    (profile.arch_mode != 'zte_oem_1905' || length(profile.bsta_ssid || '') > 0)) {
 				bh_created = true;
+				const use_bsta = length(profile.bsta_ssid || '') > 0;
 				const bh_5g = (!profile.smart_connect && band == '5g');
-				const bh_ssid = bh_5g ?
-						(length(profile.ssid_5g || '') ?
-						 utf8_truncate(profile.ssid_5g, 32) :
-						 (utf8_truncate(profile.ssid, 32 - length(sfx)) + sfx)) :
-						utf8_truncate(profile.ssid, 32);
-				const bh_key = bh_5g ? ((profile.key_5g != null) ? profile.key_5g : (profile.key || '')) : (profile.key || '');
-				const bh_enc_raw = bh_5g ? (profile.encryption_5g || profile.encryption || 'sae-mixed') : (profile.encryption || 'sae-mixed');
+				const bh_ssid = use_bsta ? utf8_truncate(profile.bsta_ssid, 32) :
+						(bh_5g ?
+						 (length(profile.ssid_5g || '') ?
+						  utf8_truncate(profile.ssid_5g, 32) :
+						  (utf8_truncate(profile.ssid, 32 - length(sfx)) + sfx)) :
+						 utf8_truncate(profile.ssid, 32));
+				const bh_key = use_bsta ? (profile.bsta_key || '') :
+					       (bh_5g ? ((profile.key_5g != null) ? profile.key_5g : (profile.key || '')) : (profile.key || ''));
+				const bh_enc_raw = use_bsta ? (profile.bsta_enc || 'psk2') :
+						   (bh_5g ? (profile.encryption_5g || profile.encryption || 'sae-mixed') : (profile.encryption || 'sae-mixed'));
 				const bh_enc = map_mtwifi_uci_enc(bh_enc_raw, bh_key);
 				const m_sec = 'zmesh_bh';
 				uci.set('wireless', m_sec, 'wifi-iface');
@@ -532,6 +552,8 @@ export default {
 				uci.set('wireless', m_sec, 'mode', 'sta');
 				uci.set('wireless', m_sec, 'mwds', '1');
 				uci.set('wireless', m_sec, 'wds', '1');
+				uci.set('wireless', m_sec, 'multi_ap', '1');
+				uci.set('wireless', m_sec, 'multi_ap_profile', '2');
 				uci.set('wireless', m_sec, 'ssid', bh_ssid);
 				uci.set('wireless', m_sec, 'encryption', bh_enc);
 				if (bh_enc != 'none')

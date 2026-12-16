@@ -49,15 +49,34 @@
 #define CMDU_AP_METRICS_RESPONSE	0x800CU
 #define CMDU_ASSOC_STA_LINK_METRICS_QRY	0x800DU
 #define CMDU_ASSOC_STA_LINK_METRICS_RSP	0x800EU
+#define CMDU_UNASSOC_STA_LINK_METRICS_QRY 0x800FU
+#define CMDU_UNASSOC_STA_LINK_METRICS_RSP 0x8010U
+#define CMDU_BEACON_METRICS_QUERY	0x8011U
+#define CMDU_BEACON_METRICS_RESPONSE	0x8012U
+#define CMDU_COMBINED_INFRA_METRICS	0x8013U
 #define CMDU_CLIENT_STEERING_REQ	0x8014U
 #define CMDU_CLIENT_STEERING_BTM_REPORT	0x8015U
 #define CMDU_CLIENT_ASSOC_CTRL_REQ	0x8016U
 #define CMDU_STEERING_COMPLETED		0x8017U
 #define CMDU_HIGHER_LAYER_DATA		0x8018U
+#define CMDU_BACKHAUL_STEERING_REQ	0x8019U
+#define CMDU_BACKHAUL_STEERING_RESP	0x801AU
+#define CMDU_CHANNEL_SCAN_REQ		0x801BU
+#define CMDU_CHANNEL_SCAN_REPORT	0x801CU
+#define CMDU_CAC_REQUEST		0x8020U
+#define CMDU_CAC_TERMINATION		0x8021U
+#define CMDU_CLIENT_DISASSOC_STATS	0x8022U
+#define CMDU_SERVICE_PRIORITIZATION_REQ	0x8023U
+#define CMDU_ERROR_RESPONSE		0x8024U
+#define CMDU_ASSOC_STATUS_NOTIFY	0x8025U
+#define CMDU_TUNNELED			0x8026U
+#define CMDU_BH_STA_CAP_QUERY		0x8027U
+#define CMDU_BH_STA_CAP_REPORT		0x8028U
+#define CMDU_QOS_MGMT_NOTIFY		0x8033U
 
 /*
- * Standard IEEE 1905.1-2013 & WFA EasyMesh Multi-AP TLV Types
- * (100% cross-verified against IEEE 1905.1 Table 6-4 & OEM multiapd / mapd)
+ * Standard IEEE 1905.1-2013 & WFA EasyMesh Multi-AP R1-R6 TLV Types
+ * (100% cross-verified against IEEE 1905.1 Table 6-4 & WFA Multi-AP v1.0-v6.0)
  */
 #define TLV_END_OF_MESSAGE		0x00U
 #define TLV_AL_MAC_ADDRESS		0x01U
@@ -87,7 +106,6 @@
 #define TLV_MAP_AP_HT_CAP		0x86U
 #define TLV_MAP_AP_VHT_CAP		0x87U
 #define TLV_MAP_AP_HE_CAP		0x88U
-#define TLV_MAP_CLIENT_ASSOC_EVENT	0x86U
 #define TLV_MAP_AP_WIFI7_EHT_CAP	0xE7U
 #define TLV_MAP_STEERING_POLICY		0x89U
 #define TLV_MAP_METRIC_REPORTING_POLICY	0x8AU
@@ -98,16 +116,41 @@
 #define TLV_MAP_OPERATING_CHANNEL_RPT	0x8FU
 #define TLV_MAP_CLIENT_INFO		0x90U
 #define TLV_MAP_CLIENT_CAP_REPORT	0x91U
-#define TLV_MAP_CLIENT_CAP_RESULT	0x92U
+#define TLV_MAP_CLIENT_ASSOC_EVENT	0x92U
 #define TLV_MAP_AP_METRIC_QUERY		0x93U
 #define TLV_MAP_AP_METRICS		0x94U
+#define TLV_MAP_ASSOC_STA_LINK_METRICS_QRY 0x95U
 #define TLV_MAP_ASSOC_STA_LINK_METRICS	0x96U
+#define TLV_MAP_UNASSOC_STA_LINK_METRICS_QRY 0x97U
+#define TLV_MAP_UNASSOC_STA_LINK_METRICS_RSP 0x98U
+#define TLV_MAP_BEACON_METRICS_QUERY	0x99U
+#define TLV_MAP_BEACON_METRICS_RESPONSE	0x9AU
 #define TLV_MAP_STEERING_REQUEST	0x9BU
 #define TLV_MAP_STEERING_BTM_REPORT	0x9CU
 #define TLV_MAP_CLIENT_ASSOC_CTRL_REQ	0x9DU
+#define TLV_MAP_BACKHAUL_STEERING_REQ	0x9EU
+#define TLV_MAP_BACKHAUL_STEERING_RESP	0x9FU
 #define TLV_MAP_AP_CAPABILITY		0xA1U
 #define TLV_MAP_ASSOC_STA_TRAFFIC	0xA2U
+#define TLV_MAP_ERROR_CODE		0xA3U
+#define TLV_MAP_CHANNEL_SCAN_REPORT_POLICY 0xA4U
+#define TLV_MAP_CHANNEL_SCAN_CAP	0xA5U
+#define TLV_MAP_CHANNEL_SCAN_REQ	0xA6U
+#define TLV_MAP_CHANNEL_SCAN_RESULT	0xA7U
+#define TLV_MAP_TIMESTAMP		0xA8U
+#define TLV_MAP_CAC_COMPLETION_RPT	0xAFU
+#define TLV_MAP_CAC_STATUS_RPT		0xB1U
 #define TLV_MAP_PROFILE			0xB3U
+#define TLV_MAP_PROFILE2_AP_CAP		0xB4U
+#define TLV_MAP_DEFAULT_8021Q_SETTINGS	0xB5U
+#define TLV_MAP_TRAFFIC_SEP_POLICY	0xB6U
+#define TLV_MAP_BSS_CFG_REPORT		0xB7U
+#define TLV_MAP_TUNNELED_SRC_INFO	0xC0U
+#define TLV_MAP_TUNNELED_MSG_TYPE	0xC1U
+#define TLV_MAP_TUNNELED_PAYLOAD	0xC2U
+#define TLV_MAP_AP_EXT_METRICS		0xC7U
+#define TLV_MAP_ASSOC_STA_EXT_LINK_METRICS 0xC8U
+#define TLV_MAP_BH_STA_RADIO_CAP	0xCEU
 #define TLV_MAP_DEVICE_INVENTORY	0xD4U
 
 /* WSC 2.0 Message Types (0x1022) */
@@ -141,13 +184,59 @@ enum i1905_proto_mode {
 
 struct i1905_bss_cfg {
 	bool enabled;
-	uint8_t band_mask;	/* bit0 = 2.4G, bit1 = 5G */
+	uint8_t band_mask;	/* bit0 = 2.4G, bit1 = 5G, bit2 = 6G */
 	bool is_backhaul;
 	bool hidden;
 	char ssid[33];
 	char key[65];
 	uint16_t wsc_auth;	/* 0x0001 Open, 0x0020 WPA2-PSK, 0x0040 SAE, 0x0060 SAE-Mixed */
 	uint16_t wsc_encr;	/* 0x0001 None, 0x0008 AES */
+};
+
+struct i1905_local_radio {
+	uint8_t ruid[6];
+	uint8_t band;		/* 0 = 2.4G, 1 = 5G, 2 = 6G */
+	uint8_t channel;
+	uint8_t opclass;
+	uint8_t txpower;
+	uint8_t wifi_gen;	/* 4..7 = Wi-Fi 4..7 */
+	uint8_t chan_util_pct;
+	uint16_t bw_mhz;
+};
+
+struct i1905_local_bss {
+	uint8_t bssid[6];
+	uint8_t ruid[6];
+	uint8_t band;
+	bool is_backhaul;
+	uint8_t chan_util_pct;
+	char ssid[33];
+};
+
+struct i1905_local_sta {
+	uint8_t mac[6];
+	uint8_t bssid[6];
+	uint16_t age_sec;
+	int8_t rssi;
+	uint16_t tx_mbps;
+	uint16_t rx_mbps;
+	uint8_t wifi_gen;
+	uint8_t kv_flags;	/* bit0 = 11k, bit1 = 11v */
+};
+
+#define I1905_PEND_ACK_SLOTS	8U
+#define I1905_PEND_ACK_MAX_LEN	512U
+
+struct i1905_pend_ack {
+	bool used;
+	int ifindex;
+	uint8_t retries;
+	uint16_t mtype;
+	uint16_t mid;
+	uint8_t dst_mac[6];
+	int64_t next_tx_mono;
+	size_t len;
+	uint8_t tlvs[I1905_PEND_ACK_MAX_LEN];
 };
 
 struct i1905_peer_radio {
@@ -191,12 +280,17 @@ struct i1905_peer {
 	bool is_enrolled;
 	bool wsc_provisioned;
 	bool cap_reported;
+	bool chan_pref_queried;
+	bool bh_cap_queried;
+	uint8_t map_profile;	/* 0 = unknown, 1 = Profile-1, 2 = Profile-2, 3 = Profile-3 */
 	uint8_t cap_query_retries;
 	uint8_t wsc_last_stage;	/* 0 none, 2 M2, 8 M8, 15 Done */
 	uint8_t hops;		/* 1 = direct, >=2 = relayed */
 	int8_t light_state;	/* -1 unknown, 0 off, 1 on */
 	uint8_t al_mac[6];
 	uint8_t src_mac[6];
+	uint8_t bsta_mac[6];
+	int64_t last_direct_mono;
 	int rx_ifindex;
 	char rx_ifname[16];
 	char ipv4[16];
@@ -231,6 +325,7 @@ struct i1905_peer {
 	int64_t first_seen_mono;
 	int64_t last_seen_mono;
 	int64_t last_m1_mono[3];
+	uint8_t last_m1_ruid[3][6];
 	/* TP-Link EasyMesh (00:0A:EB) pairwise session (sub 0x53..0x56) & TPDS telemetry */
 	bool tp_pw_ready;
 	bool tp_topo_synced;
@@ -324,6 +419,8 @@ struct i1905_dedup_slot {
 
 struct i1905_ctx {
 	uint8_t al_mac[6];
+	uint8_t bsta_mac[6];
+	uint8_t bsta_band;
 	uint8_t ipv4[4];
 	char hostname[48];
 	char model[48];
@@ -346,6 +443,9 @@ struct i1905_ctx {
 	bool local_led_on;
 	uint8_t acl_policy;	/* 0 = disabled, 1 = allow, 2 = deny */
 	uint16_t beacon_int_ms;
+	uint16_t uplink_speed_mbps;
+	uint16_t primary_vid;
+	uint16_t guest_vid;
 	int8_t roam_rssi_2g;
 	int8_t roam_rssi_5g;
 	enum i1905_proto_mode proto_mode;
@@ -361,6 +461,24 @@ struct i1905_ctx {
 	uint16_t next_mid;
 	uint8_t zte_tunnel_seq;
 
+	/* Agent-mode upstream Controller tracking & policy-driven periodic reporting */
+	uint8_t ctrl_al_mac[6];
+	uint8_t ctrl_src_mac[6];
+	int ctrl_ifindex;
+	uint16_t agent_metric_interval_sec;
+	bool agent_metric_sta_traffic;
+	bool agent_metric_sta_link;
+	int64_t last_agent_metric_mono;
+
+	/* Local real Radio / BSS / STA state synced from zte-meshd.uc */
+	bool local_stas_seeded;
+	uint8_t local_radio_count;
+	struct i1905_local_radio local_radios[I1905_MAX_RADIOS];
+	uint8_t local_bss_count;
+	struct i1905_local_bss local_bsss[I1905_MAX_PEER_BSSIDS];
+	uint8_t local_sta_count;
+	struct i1905_local_sta local_stas[I1905_MAX_STAS_PER_PEER];
+
 	/* Telemetry & diagnostic counters */
 	uint32_t tp_dec_ok;
 	uint32_t tp_dec_frag_ok;
@@ -371,6 +489,15 @@ struct i1905_ctx {
 	uint32_t policy_ack_cnt;
 	uint32_t steer_tx_cnt;
 	uint32_t steer_ack_cnt;
+	uint32_t cap_rpt_rx;
+	uint32_t cap_rpt_tx;
+	uint32_t chan_pref_tx;
+	uint32_t chan_sel_rx;
+	uint32_t oper_chan_tx;
+	uint32_t metrics_tx;
+	uint32_t assoc_evt_rx;
+	uint32_t assoc_evt_tx;
+	uint32_t ack_retx_cnt;
 	uint16_t last_policy_mid;
 	uint16_t last_steer_mid;
 
@@ -416,19 +543,22 @@ struct i1905_ctx {
 
 	/* Slave / Enrollee WSC M1 pending session */
 	bool slave_m1_active;
+	int64_t slave_m1_mono;
 	uint8_t slave_m1_band;
-	uint8_t slave_done_bands; /* bit0=2.4G, bit1=5G */
+	uint8_t slave_done_bands; /* bit0=2.4G, bit1=5G, bit2=6G */
 	uint8_t slave_priv[ZM_DH1536_PRIV_LEN];
 	uint8_t slave_pub[ZM_DH1536_PUB_LEN];
 	uint8_t slave_n1[16];
 	size_t slave_m1_raw_len;
 	uint8_t slave_m1_raw[512];
 
-	/* Static zero-stack decryption & fragment reassembly scratchpad (V5-002) */
+	/* Static zero-stack decryption, TX assembly & fragment reassembly scratchpads */
 	uint8_t rx_dec_buf[I1905_MAX_CMDU_LEN];
 	uint8_t rx_reasm_pkt[I1905_MAX_CMDU_LEN + 16U];
 	uint8_t tp_sub6a_buf[I1905_MAX_CMDU_LEN];
+	uint8_t tx_scratch[4096];
 
+	struct i1905_pend_ack pend_acks[I1905_PEND_ACK_SLOTS];
 	struct i1905_peer peers[I1905_MAX_PEERS];
 	struct i1905_frag_slot frags[8];
 	struct i1905_dedup_slot dedup[128];
@@ -448,6 +578,19 @@ void i1905_set_tp_enrolled_macs(struct i1905_ctx *ctx,
 void i1905_set_tp_token_cands(struct i1905_ctx *ctx,
 			      const char (*cands)[33], uint8_t count);
 bool i1905_is_mac_enrolled(const struct i1905_ctx *ctx, const uint8_t mac[6]);
+bool i1905_has_pending_acks(const struct i1905_ctx *ctx);
+void i1905_sync_local_state(struct i1905_ctx *ctx,
+			    const struct i1905_local_radio *radios, uint8_t n_radios,
+			    const struct i1905_local_bss *bsss, uint8_t n_bsss,
+			    const struct i1905_local_sta *stas, uint8_t n_stas,
+			    int64_t now_mono);
+int i1905_send_topology_notification(struct i1905_ctx *ctx,
+				     const uint8_t sta_mac[6],
+				     const uint8_t bssid[6], bool joined);
+int i1905_agent_send_oper_chan_report(struct i1905_ctx *ctx, int64_t now_mono);
+int i1905_agent_send_btm_report(struct i1905_ctx *ctx, const uint8_t bssid[6],
+				const uint8_t sta_mac[6], uint8_t status_code,
+				const uint8_t target_bssid[6], int64_t now_mono);
 
 /* RX entry point for raw Ethernet payload (after 14B Ethernet header, EtherType 0x893A) */
 void i1905_rx_packet(struct i1905_ctx *ctx, int rx_ifindex, const char *rx_ifname,
@@ -477,6 +620,8 @@ int i1905_send_zte_mlo_sync(struct i1905_ctx *ctx, const uint8_t dst_al_mac[6], 
 int i1905_send_tplink_led(struct i1905_ctx *ctx, const uint8_t dst_al_mac[6], bool on);
 int i1905_send_tplink_txpower(struct i1905_ctx *ctx, const uint8_t dst_al_mac[6],
 			      uint8_t band, uint8_t level);
+int i1905_send_tplink_radio_cfg(struct i1905_ctx *ctx, const uint8_t dst_al_mac[6],
+				uint8_t band, int channel, int bw_code);
 int i1905_send_tplink_wireless_config(struct i1905_ctx *ctx, const uint8_t dst_al_mac[6]);
 int i1905_send_tplink_reboot(struct i1905_ctx *ctx, const uint8_t dst_al_mac[6]);
 int i1905_forget_peer(struct i1905_ctx *ctx, const uint8_t al_mac[6]);

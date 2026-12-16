@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+#include <errno.h>
 #include <fcntl.h>
 #include <net/if.h>
 #include <stdio.h>
@@ -74,6 +75,7 @@ static int fttr_stop_hw_only(void)
 	tmp.periph_fd = open("/dev/peripheral", O_RDWR | O_CLOEXEC);
 	if (tmp.periph_fd >= 0) {
 		(void)zx201_olt_set_laser(&tmp, false);
+		(void)zx201_reg_write(&tmp, ZX201_REG_GPIO_OUT, 0U);
 		close(tmp.periph_fd);
 	} else {
 		zx201_led_update(&tmp);
@@ -355,7 +357,15 @@ static void poll_timer_cb(struct uloop_timeout *t)
 	ux3326_poll_ddm_and_lut(&g_ctx);
 	if (zx201_olt_poll_ploam_and_ranging(&g_ctx)) {
 		g_ctx.idle_ticks = 0;
-		next_ms = 2000;
+		bool ranging_pending = false;
+		for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+			if (g_ctx.onus[i].present &&
+			    g_ctx.onus[i].state == ONU_STATE_O4_RANGING) {
+				ranging_pending = true;
+				break;
+			}
+		}
+		next_ms = ranging_pending ? 150 : 2000;
 	} else {
 		/* Issue #136 lesson: smooth Quiet Window backoff with 0 slave ONUs */
 		if (g_ctx.idle_ticks < 32U)
@@ -377,6 +387,27 @@ int main(int argc, char **argv)
 		int r2 = ux3326_diag();
 		return (r1 == 0 && r2 == 0) ? 0 : 1;
 	}
+	if (argc >= 3 && strcmp(argv[1], "--reg") == 0) {
+		struct fttr_ctx tmp;
+		memset(&tmp, 0, sizeof(tmp));
+		tmp.periph_fd = open("/dev/peripheral", O_RDWR | O_CLOEXEC);
+		if (tmp.periph_fd < 0) {
+			fprintf(stderr, "zte-fttrd: open /dev/peripheral failed: %s\n",
+				strerror(errno));
+			return 1;
+		}
+		uint32_t addr = (uint32_t)strtoul(argv[2], NULL, 0);
+		if (argc >= 4) {
+			uint32_t wv = (uint32_t)strtoul(argv[3], NULL, 0);
+			int wrc = zx201_reg_write(&tmp, addr, wv);
+			printf("W 0x%06x = 0x%08x (rc=%d)\n", addr, wv, wrc);
+		}
+		uint32_t rv = 0;
+		int rrc = zx201_reg_read(&tmp, addr, &rv);
+		printf("R 0x%06x = 0x%08x (rc=%d)\n", addr, rv, rrc);
+		close(tmp.periph_fd);
+		return rrc == 0 ? 0 : 1;
+	}
 
 	memset(&g_ctx, 0, sizeof(g_ctx));
 	g_ctx.periph_fd = -1;
@@ -392,11 +423,17 @@ int main(int argc, char **argv)
 	load_uci_config(&g_ctx);
 	fttr_sync_datapath_sysfs(&g_ctx, true);
 
-	(void)omci_olt_open(&g_ctx);
+	int omci_rc = omci_olt_open(&g_ctx);
+	if (omci_rc < 0)
+		fprintf(stderr, "zte-fttrd: omci_olt_open(mini-olt) failed (%d); OMCI disabled\n",
+			omci_rc);
 	int olt_rc = zx201_olt_hw_init(&g_ctx);
 	int bosa_rc = ux3326_init(&g_ctx);
-	if (olt_rc == 0 && bosa_rc == 0 && g_ctx.cfg.enabled && g_ctx.bosa.calibrated)
+	if (olt_rc == 0 && bosa_rc == 0 && g_ctx.cfg.enabled && g_ctx.bosa.calibrated) {
 		(void)zx201_olt_set_laser(&g_ctx, true);
+		usleep(5000);
+		ux3326_poll_ddm_and_lut(&g_ctx);
+	}
 
 	if (g_ctx.omci_sock >= 0) {
 		g_omci_ufd.fd = g_ctx.omci_sock;
@@ -416,6 +453,7 @@ int main(int argc, char **argv)
 
 	/* Guaranteed laser safety shutdown (paired with kernel .release fallback) */
 	(void)zx201_olt_set_laser(&g_ctx, false);
+	(void)zx201_reg_write(&g_ctx, ZX201_REG_GPIO_OUT, 0U);
 	write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", "0x00000000\n");
 	if (g_ubus)
 		ubus_free(g_ubus);

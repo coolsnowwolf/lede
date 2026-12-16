@@ -51,7 +51,7 @@ export default {
 					name: '标准 EasyMesh 模式',
 					support_level: 'native',
 					available: true,
-					summary: '遵循 Wi-Fi Alliance EasyMesh 规范，支持标准 WSC 配网、配置同步及 802.11k/v 漫游引导'
+					summary: '遵循 Wi-Fi Alliance EasyMesh R1–R3+ 规范，支持有线/无线双向配网（含空中 Multi-AP WPS PBC 与 4 地址 bSTA）、Profile-2/WPA3-SAE M1/M2、信道/功控/链路遥测及 802.11k/v 协同漫游'
 				},
 				{
 					id: 'openwrt_batman',
@@ -73,6 +73,7 @@ export default {
 				}
 			],
 			vendor_matrix: [
+				{ vendor: 'Wi-Fi Alliance EasyMesh (R1–R3+)', oui: 'IEEE 1905.1a / 50:6F:9A:1B', status: 'native', note: '支持主从双向标准 EasyMesh（有线与 4 地址无线回程、空中 Multi-AP WPS PBC、WPA3-SAE M1/M2、能力与链路度量、信道调节及 802.11k/v BTM 漫游）' },
 				{ vendor: 'ZTE 中兴', oui: '00:19:C6 / D4:76:EA', status: 'native', note: '支持自动配网、多 SSID 下发、射频参数调整、指示灯与远程重启' },
 				{ vendor: 'TP-Link 易展', oui: '00:0A:EB / 9C:47:82 / A8:57:4E', status: 'native', note: '支持按键配对、配置自动同步、信号强度调节、面板灯控制、远程重启与网口/终端状态查看' },
 				{ vendor: 'OpenWrt / ZWRT 节点', oui: 'mac80211 / mtwifi', status: 'native', note: '支持有线与无线回程、多频段与 Wi-Fi 7 MLO 同步及节点独立参数设置' },

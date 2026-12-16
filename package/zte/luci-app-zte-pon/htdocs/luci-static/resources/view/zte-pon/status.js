@@ -28,6 +28,13 @@ function renderSignalCell(label, ok, okText, badText, warnWhenBad) {
 	]);
 }
 
+function renderMutedSignalCell(label, text) {
+	return E('div', { 'class': 'zpon-signal-cell' }, [
+		E('span', {}, label),
+		api.pill('muted', text)
+	]);
+}
+
 function formatAuthStatus(drv, pond) {
 	var code = (pond && pond.authentication_status !== null && pond.authentication_status !== undefined)
 		? Number(pond.authentication_status)
@@ -424,10 +431,13 @@ return view.extend({
 
 		var ponEnabled = uci.get('pon', 'main', 'enabled') === '1';
 		var txOn = api.flagOn(drv.tx_enabled);
-		var tone = (!ponEnabled && !txOn) ? 'muted' : api.stateTone(drv);
+		var drvInit = api.flagOn(drv.initialized);
+		var serdesInactive = !drv.present || !drvInit || drv.init_stage === 'disabled';
+		var masterOff = !ponEnabled && !txOn;
+		var tone = (masterOff || (drv.present && serdesInactive)) ? 'muted' : api.stateTone(drv);
 		var headline = !drv.present
 			? _('Driver Unavailable')
-			: ((!ponEnabled && !txOn) ? _('PON Disabled') : (drv.onu_state || _('Stopped')));
+			: ((masterOff || drv.init_stage === 'disabled') ? _('PON Disabled') : (drv.onu_state || _('Stopped')));
 		var modeText = api.modeLabel(drv.mode || uci.get('pon', 'main', 'mode') || 'xgpon');
 		var srvReady = api.flagOn(drv.service_ready) || (pond && pond.backend_state === 'ready');
 		var rxLos = !drv.present || api.flagOn(drv.rx_los);
@@ -458,10 +468,12 @@ return view.extend({
 						E('div', { 'class': 'zpon-hero-headline' }, headline),
 						E('div', { 'class': 'zpon-hero-meta' }, [
 							api.pill('info', modeText),
-							(!ponEnabled && !txOn)
+							masterOff
 								? api.pill('muted', _('Master Switch OFF'))
-								: api.pill(srvReady ? 'ok' : 'warn', srvReady ? _('Datapath Ready') : _('Provisioning')),
-							(!ponEnabled && !txOn)
+								: (serdesInactive
+									? api.pill('muted', drv.init_stage === 'disabled' ? _('SerDes Disabled') : _('Initializing'))
+									: api.pill(srvReady ? 'ok' : 'warn', srvReady ? _('Datapath Ready') : _('Provisioning'))),
+							(masterOff || serdesInactive)
 								? ''
 								: api.pill(rxLos ? 'err' : 'ok', rxLos ? _('Optical LOS') : _('Signal Present')),
 							api.pill(txOn ? 'ok' : 'muted', txOn ? _('TX Laser ON') : _('TX Laser OFF')),
@@ -547,16 +559,31 @@ return view.extend({
 	},
 
 	buildOpticalCard: function(st) {
+		var drv = st.driver || {};
 		var opt = st.optical || {};
+		var ponEnabled = uci.get('pon', 'main', 'enabled') === '1';
+		var drvInit = api.flagOn(drv.initialized);
+		var txOn = api.flagOn(drv.tx_enabled);
+		var serdesInactive = !drv.present || !drvInit || drv.init_stage === 'disabled';
+		var ponOff = (!ponEnabled && !txOn) || serdesInactive;
+		var calibOk = (typeof opt.calibrated === 'boolean')
+			? opt.calibrated
+			: (opt.calib_status === 'applied' || opt.calib_status === 'already_calibrated');
+		var ddmValid = !ponOff && calibOk && !opt.calib_busy &&
+			(opt.ddm_valid !== false) && (opt.a2_status === 'raw');
 		var calibStatus = opt.calib_busy ? 'busy' : (opt.calib_status || _('unknown'));
-		var calibTone = (opt.calib_status === 'applied' || opt.calib_status === 'already_calibrated')
+		var calibTone = calibOk
 			? 'ok'
-			: (opt.calib_status === 'partition_present' || opt.calib_busy ? 'warn' : 'err');
+			: (opt.calib_busy
+				? 'warn'
+				: (ponOff && opt.calib_status === 'partition_present'
+					? 'muted'
+					: (opt.calib_status === 'partition_present' ? 'warn' : 'err')));
 		var calibSrc = (opt.calib_source && opt.calib_source !== 'none') ? opt.calib_source : '';
 		var calibFallback = !!opt.calib_mode_fallback;
 
 		var bosaItems = [
-			E('span', {}, [_('Chip: '), E('strong', {}, opt.chip || 'GN28L97')]),
+			E('span', {}, [_('Chip: '), E('strong', {}, opt.chip || _('unknown'))]),
 			E('span', {}, [_('I2C Bus: '), E('strong', {}, opt.i2c_bus !== undefined ? String(opt.i2c_bus) : '-')]),
 			E('span', {}, [_('Partition: '), E('strong', {}, opt.calib_partition || '-')]),
 			E('span', {}, [_('Calib Bytes: '), E('strong', {}, opt.calib_bytes !== undefined ? String(opt.calib_bytes) : '-')]),
@@ -574,7 +601,7 @@ return view.extend({
 		if (Math.abs(rxOff) >= 0.005 || Math.abs(txOff) >= 0.005) {
 			var offStr = 'RX ' + (rxOff >= 0 ? '+' : '') + rxOff.toFixed(2) +
 				' / TX ' + (txOff >= 0 ? '+' : '') + txOff.toFixed(2) + ' dB';
-			if (typeof opt.rx_power_raw_dbm === 'number' && typeof opt.tx_power_raw_dbm === 'number') {
+			if (ddmValid && typeof opt.rx_power_raw_dbm === 'number' && typeof opt.tx_power_raw_dbm === 'number') {
 				offStr += ' (' + _('raw') + ' ' + opt.rx_power_raw_dbm.toFixed(2) +
 					' / ' + opt.tx_power_raw_dbm.toFixed(2) + ' dBm)';
 			}
@@ -584,20 +611,41 @@ return view.extend({
 			]));
 		}
 
+		var cardSub;
+		if (ddmValid)
+			cardSub = _('Real-time BOSA optical power, bias, temperature, and calibration status');
+		else if (opt.calib_busy)
+			cardSub = _('BOSA calibration is in progress; optical DDM telemetry is temporarily unavailable (N/A).');
+		else if (ponOff && !calibOk)
+			cardSub = _('PON is disabled and BOSA is not calibrated; no valid optical power data (N/A).');
+		else if (ponOff)
+			cardSub = _('PON is disabled; optical DDM monitoring is paused (N/A).');
+		else if (!calibOk)
+			cardSub = _('BOSA is not calibrated; raw A2h registers are withheld until calibration succeeds (N/A).');
+		else
+			cardSub = _('Optical DDM telemetry is currently unavailable (N/A).');
+
+		var headerRight = ddmValid
+			? api.pill(calibTone, _('Calibration: %s').format(calibStatus))
+			: E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;align-items:center;' }, [
+				api.pill('muted', _('DDM: N/A')),
+				api.pill(calibTone, _('Calibration: %s').format(calibStatus))
+			]);
+
 		var cardChildren = [
 			E('div', { 'class': 'zpon-card-header' }, [
 				E('div', {}, [
 					E('h3', { 'class': 'zpon-card-title' }, _('Optical Transceiver Telemetry (SFF-8472 DDM)')),
-					E('div', { 'class': 'zpon-card-sub' }, _('Real-time BOSA optical power, bias, temperature, and calibration status'))
+					E('div', { 'class': 'zpon-card-sub' }, cardSub)
 				]),
-				api.pill(calibTone, _('Calibration: %s').format(calibStatus))
+				headerRight
 			]),
 			E('div', { 'class': 'zpon-ddm-grid' }, [
-				api.renderDdmGauge('rx', opt.rx_power_dbm),
-				api.renderDdmGauge('tx', opt.tx_power_dbm),
-				api.renderDdmGauge('bias', opt.tx_bias_ma),
-				api.renderDdmGauge('temp', opt.temp_c),
-				api.renderDdmGauge('vcc', opt.vcc_v)
+				api.renderDdmGauge('rx', ddmValid ? opt.rx_power_dbm : null),
+				api.renderDdmGauge('tx', ddmValid ? opt.tx_power_dbm : null),
+				api.renderDdmGauge('bias', ddmValid ? opt.tx_bias_ma : null),
+				api.renderDdmGauge('temp', ddmValid ? opt.temp_c : null),
+				api.renderDdmGauge('vcc', ddmValid ? opt.vcc_v : null)
 			]),
 			E('div', { 'class': 'zpon-bosa-strip' }, bosaItems)
 		];
@@ -613,6 +661,8 @@ return view.extend({
 		var drv = st.driver || {};
 		var pond = st.pond || null;
 
+		var drvInit = api.flagOn(drv.initialized);
+		var serdesInactive = !drv.present || !drvInit || drv.init_stage === 'disabled';
 		var rxLos = api.flagOn(drv.rx_los);
 		var opsd = api.flagOn(drv.bosa_opsd);
 		var txOn = api.flagOn(drv.tx_enabled);
@@ -629,17 +679,37 @@ return view.extend({
 		var isEpon = !!(drv.epon || (pond && pond.protocol === 'oam'));
 		var epon = drv.epon || {};
 
-		var signalCells = [
-			renderSignalCell('LOS', !rxLos, _('OK'), _('ALARM'), false),
-			renderSignalCell('OPSD', opsd, _('ON'), _('OFF'), true),
-			renderSignalCell('TX', txOn, _('ON'), _('OFF'), true),
-			renderSignalCell('PLL', pll, _('LOCKED'), _('UNLOCKED'), false),
-			renderSignalCell('CDR', cdr, _('LOCKED'), _('UNLOCKED'), true),
-			renderSignalCell('SYNC', dsSync, _('LOCKED'), _('UNLOCKED'), true)
-		];
-		if (!isEpon) {
-			signalCells.push(renderSignalCell('KEYS', keysOk, _('OK'), _('PENDING'), true));
-			signalCells.push(renderSignalCell('MIC', micOk, _('VERIFIED'), _('PENDING'), true));
+		var signalCells;
+		if (serdesInactive) {
+			var inactiveLabel = !drv.present
+				? _('N/A')
+				: (drv.init_stage === 'disabled' ? _('DISABLED') : _('UNKNOWN'));
+			signalCells = [
+				renderMutedSignalCell('LOS', inactiveLabel),
+				renderMutedSignalCell('OPSD', inactiveLabel),
+				txOn ? renderSignalCell('TX', true, _('ON'), _('OFF'), true)
+				     : renderMutedSignalCell('TX', _('OFF')),
+				renderMutedSignalCell('PLL', inactiveLabel),
+				renderMutedSignalCell('CDR', inactiveLabel),
+				renderMutedSignalCell('SYNC', inactiveLabel)
+			];
+			if (!isEpon) {
+				signalCells.push(renderMutedSignalCell('KEYS', inactiveLabel));
+				signalCells.push(renderMutedSignalCell('MIC', inactiveLabel));
+			}
+		} else {
+			signalCells = [
+				renderSignalCell('LOS', !rxLos, _('OK'), _('ALARM'), false),
+				renderSignalCell('OPSD', opsd, _('ON'), _('OFF'), true),
+				renderSignalCell('TX', txOn, _('ON'), _('OFF'), true),
+				renderSignalCell('PLL', pll, _('LOCKED'), _('UNLOCKED'), false),
+				renderSignalCell('CDR', cdr, _('LOCKED'), _('UNLOCKED'), true),
+				renderSignalCell('SYNC', dsSync, _('LOCKED'), _('UNLOCKED'), true)
+			];
+			if (!isEpon) {
+				signalCells.push(renderSignalCell('KEYS', keysOk, _('OK'), _('PENDING'), true));
+				signalCells.push(renderSignalCell('MIC', micOk, _('VERIFIED'), _('PENDING'), true));
+			}
 		}
 
 		var physRows = [
@@ -1049,6 +1119,7 @@ return view.extend({
 				]),
 				E('tbody', {}, flows.map(function(f) {
 					var isMc = api.flagOn(f.multicast);
+					var held = api.flagOn(f.held);
 					var actStr = f.vlan_act_str ? String(f.vlan_act_str).toUpperCase() : 'PASS';
 					var spec = resolveFlowSpec(f, baseDev);
 					var dsaBlocked = isDsaReserved(spec.vid, ctx);
@@ -1148,8 +1219,16 @@ return view.extend({
 						}
 					}
 
+					var typePill = api.pill(isMc ? 'info' : 'ok', isMc ? _('Multicast') : _('Unicast'));
+					var heldTitle = String((pond && pond.mcast_gem) || 'auto') === 'off'
+						? _('Not handed to the kernel: Multicast GEM Ports is set to Off in the PON configuration. Binding an interface here does not admit it; set the option to Auto or On instead.')
+						: _('Not handed to the kernel: no host interface receives this multicast flow. Bind it here, or set Multicast GEM Ports to On in the PON configuration.');
+
 					return E('tr', {}, [
-						E('td', {}, api.pill(isMc ? 'info' : 'ok', isMc ? _('Multicast') : _('Unicast'))),
+						E('td', {}, held ? E('div', { 'class': 'zpon-occ-badges' }, [
+							typePill,
+							pillWithTitle('warn', _('Held'), heldTitle)
+						]) : typePill),
 						E('td', { 'class': 'zpon-mono' }, isMc ? '-' : String(f.alloc_id)),
 						E('td', { 'class': 'zpon-mono' }, String(f.gem_id) + ' (0x' + Number(f.gem_id || 0).toString(16) + ')'),
 						E('td', { 'class': 'zpon-mono' }, formatVid(f.uni_vid !== undefined ? f.uni_vid : f.vlan_id)),

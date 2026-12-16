@@ -349,10 +349,24 @@ static void push_datapath_to_kernel(struct zte_pond_ctx *ctx)
 
 	memset(&dp, 0, sizeof(dp));
 	if (ctx->channel_available) {
-		dp.count = ctx->flow_count;
+		uint32_t i;
+
 		dp.service_ready = ctx->service_ready ? 1U : 0U;
-		if (dp.count > 0U)
-			memcpy(dp.flows, ctx->flows, dp.count * sizeof(dp.flows[0]));
+		for (i = 0; i < ctx->flow_count; i++) {
+			const struct zte_pon_flow *f = &ctx->flows[i];
+
+			if (!zte_pon_mc_flow_in_use(ctx, f)) {
+				zte_pond_log_event(ctx, "datapath",
+						   "Held multicast flow gem=%u uni_vid=%u ani_vid=%u: %s",
+						   (unsigned int)f->gem_id,
+						   (unsigned int)f->uni_vid,
+						   (unsigned int)f->ani_vid,
+						   ctx->cfg.mcast_gem == ZTE_MCAST_GEM_OFF ?
+						   "mcast_gem=off" : "no host consumer");
+				continue;
+			}
+			dp.flows[dp.count++] = *f;
+		}
 	}
 
 	if (ioctl(ctx->pon_fd, ZTE_PON_IOC_SET_DATAPATH, &dp) == 0) {

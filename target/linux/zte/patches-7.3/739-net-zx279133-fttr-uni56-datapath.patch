@@ -14,7 +14,6 @@ Implement the ZWRT Next v3.0 FTTR downlink datapath (fttr0 / UNI 56) on top of
    1:N GPON splitters, and synchronous SDT 0x0c roam eviction via 0x0b ioctl.
 3. Guard zx279133_wifi_bind_dev() against explicit MESH_POINT registration.
 
-Signed-off-by: ZWRT Team <dev@zwrt.org>
 Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 
 --- a/drivers/net/ethernet/zte/Makefile
@@ -59,13 +58,16 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  #define ZX279133_MAX_L2BR_DIAGS		8
  
  enum zx279133_l2br_reject_reason {
-@@ -1235,8 +1240,30 @@
+@@ -1235,8 +1240,38 @@
  	bool woe_ext_desc_32b;
  	bool zx201_tagging;
  	bool companion_miniolt;
 +	bool companion_fttr;
 +	bool fttr_enabled;
 +	bool fttr_hairpin_en;
++	bool fttr_client_isolate;
++	atomic64_t fttr_isolate_tx_drops;
++	atomic64_t fttr_isolate_rx_drops;
 +	bool fttr_stopping;
 +	bool zfp_fttr_active;
 +	u8 miniolt_hash_table_id;
@@ -81,6 +83,11 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	struct net_device __rcu *companion_lan_ndev;
 +	struct net_device __rcu *companion_fttr_ndev;
 +	spinlock_t fttr_fdb_lock;
++	struct mutex fttr_isolate_lock;
++#if IS_ENABLED(CONFIG_NET_SWITCHDEV)
++	struct notifier_block fttr_switchdev_nb;
++	bool fttr_switchdev_registered;
++#endif
 +	struct work_struct fttr_zcam_work;
 +	struct hlist_head fttr_fdb_ht[256];
 +	struct list_head fttr_zcam_gc;
@@ -90,7 +97,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	u8 primary_xmac_index;
  	u8 primary_hw_port;
  	struct zx279133_phys_port phys_ports[ZX279133_MAX_PHYS_PORTS];
-@@ -1436,6 +1463,14 @@
+@@ -1436,6 +1471,14 @@
  		u64 key;
  		unsigned long stamp;
  	} tun_sta_cache[2][16];
@@ -105,7 +112,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	u32 rx_hash_loads;
  	u8 rx_rss_map[2]; /* WAN, LAN: each bit selects one Linux RX queue. */
  	u8 saved_rx_rss_map[2];
-@@ -1594,8 +1629,11 @@
+@@ -1594,8 +1637,11 @@
  	words[1] = 0x0000ffffU;
  	words[2] = 0xffffffffU;
  	words[3] = 0x00003fffU;
@@ -118,7 +125,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static inline bool zx279133_is_pon_hw_port(const struct zx279133_eth *eth,
-@@ -1623,19 +1661,25 @@
+@@ -1623,19 +1669,25 @@
  	}
  
  	primary_first = eth->ndev && !strcmp(eth->ndev->name, "lan1");
@@ -147,7 +154,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			hwp = (step < ARRAY_SIZE(eth->phys_ports)) ?
  			      eth->phys_ports[step].hw_port :
  			      eth->primary_hw_port;
-@@ -1904,6 +1948,20 @@
+@@ -1904,6 +1956,31 @@
  void zx279133_miniolt_update_carrier(struct zx279133_eth *eth);
  int zx279133_miniolt_register(struct zx279133_eth *eth);
  int zx279133_companion_lan_register(struct zx279133_eth *eth);
@@ -158,6 +165,17 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +int zx279133_companion_fttr_register(struct zx279133_eth *eth);
 +void zx279133_fttr_learn_rx(struct zx279133_eth *eth, const u8 *sa,
 +			    u16 vid, u16 gemport);
++bool zx279133_fttr_rx_isolate_drop(struct zx279133_eth *eth,
++				   struct net_device *fndev,
++				   const struct sk_buff *skb, u16 vid);
++static inline bool zx279133_fttr_rx_check(struct zx279133_eth *eth,
++					  struct net_device *fndev,
++					  const struct sk_buff *skb, u16 vid)
++{
++	if (likely(!READ_ONCE(eth->fttr_client_isolate)))
++		return false;
++	return zx279133_fttr_rx_isolate_drop(eth, fndev, skb, vid);
++}
 +u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid);
 +void zx279133_fttr_flush_onu(struct zx279133_eth *eth, u8 onu_id);
 +u32 zx279133_fttr_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
@@ -325,7 +343,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  static_assert(ZFP_ZONE_E2A_END == ZFP_ZONE_E2B_START &&
  	      ZFP_TUN_PC == ZFP_ZONE_E2B_START &&
  	      ZFP_TUN_PC + ZFP_TUN_WORDS == ZFP_FRAG_PC &&
-@@ -7487,9 +7522,94 @@
+@@ -7489,9 +7524,94 @@
  	/*  5352 */ 0x02901c78000b8727ULL, 0x011000000a660520ULL, 0x01080a7581ce0520ULL, 0x0000000000000000ULL,
  };
  
@@ -420,7 +438,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	u64 blk[4];
  	unsigned int i;
  	int ret;
-@@ -7501,66 +7621,81 @@
+@@ -7503,66 +7623,81 @@
  	    get_unaligned_be64(fw->data + 16 + 344 * 8) != ZX279133_PPU_PC344_ORIG ||
  	    get_unaligned_be64(fw->data + 16 + 921 * 8) != ZX279133_PPU_PC921_ORIG ||
  	    zx279133_ppu_check_idle_range(fw, ZFP_X2G5_IN_PC,
@@ -528,7 +546,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		 ZX279133_ZX201_UNI_PORT, ZX279133_ZX201_FTTR_UNI_PORT);
  	return 0;
  }
-@@ -7679,7 +7814,7 @@
+@@ -7681,7 +7816,7 @@
  			break;
  		}
  	}
@@ -537,7 +555,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		for (k = 0; k < ZX279133_MAX_L2_PON_BRIDGES; k++) {
  			const struct zx279133_l2br_slot *s = &eth->l2br_slots[k];
  
-@@ -7687,9 +7822,11 @@
+@@ -7689,9 +7824,11 @@
  			    !(s->lan_untag_mask & BIT(p)))
  				continue;
  			if (ut_idx < 6U) {
@@ -552,7 +570,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  				ext_prog[2U + ut_idx] = zx279133_ppu_cbr_raw(
  					ut_hit_pcs[k], 14U, 0U, 6U, lp, false);
-@@ -7822,7 +7959,7 @@
+@@ -7824,7 +7961,7 @@
  			prog[off + 1U] = 0ULL;
  			prog[off + 2U] = 0ULL;
  		}
@@ -561,7 +579,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			u8 tcoff = tg_chk_offs[k];
  			u8 eloff = eg_lan_offs[k];
  			u16 lan_vid = s->lan_vid & 0x0fffU;
-@@ -7831,12 +7968,14 @@
+@@ -7833,12 +7970,14 @@
  
  			ext_prog[tcoff + 0U] = zx279133_ppu_cbr_raw(
  				tg_nxt_pcs[k], 19U, 16U, 12U, lan_vid, true);
@@ -581,7 +599,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  					continue;
  				ext_prog[tcoff + idx] = zx279133_ppu_cbr_raw(
  					tg_hit_pcs[k], 14U, 0U, 6U, lp, false);
-@@ -7852,12 +7991,14 @@
+@@ -7854,12 +7993,14 @@
  			ext_prog[eloff + 0U] = zx279133_ppu_movi_u16(
  				3U, 0U, 16U, lan_tci);
  			idx = 1U;
@@ -601,7 +619,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  					continue;
  				ext_prog[eloff + idx] = zx279133_ppu_cbr_raw(
  					ZX279133_D13_EXT_EG_TAG_PC,
-@@ -8174,7 +8315,10 @@
+@@ -8176,7 +8317,10 @@
  			return 0;
  		eth->saved_rx_rss_map[0] = eth->rx_rss_map[0];
  		eth->saved_rx_rss_map[1] = eth->rx_rss_map[1];
@@ -613,7 +631,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		target_map[0] = 0xffU;
  		target_map[1] = 0xffU;
  	} else {
-@@ -8238,7 +8382,7 @@
+@@ -8240,7 +8384,7 @@
  	int ret = 0;
  
  	lockdep_assert_held(&eth->datapath_lock);
@@ -622,7 +640,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	    !READ_ONCE(eth->rx_hash_ipv6_active)) {
  		WRITE_ONCE(eth->ppu_tun_ext_active, false);
  		memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
-@@ -8349,6 +8493,19 @@
+@@ -8351,6 +8495,19 @@
  		if (ret)
  			goto out_gate;
  	} else {
@@ -642,7 +660,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		ret = zx279133_np_tun_sync_rss_locked(eth, false);
  		if (ret)
  			goto out_gate;
-@@ -8601,6 +8758,7 @@
+@@ -8603,6 +8760,7 @@
  	WRITE_ONCE(eth->zfp_tnl_4in6_active, false);
  	WRITE_ONCE(eth->zfp_tnl_rss_active, false);
  	WRITE_ONCE(eth->zfp_mesh_loaded, false);
@@ -650,7 +668,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	WRITE_ONCE(eth->ppu_tun_ext_active, false);
  	memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
  	WRITE_ONCE(eth->ppu_l2br_ext_active, false);
-@@ -8886,6 +9044,32 @@
+@@ -8888,6 +9046,32 @@
  {
  	if (READ_ONCE(eth->ppu_sqm_ext_active))
  		(void)zx279133_ppu_sqm_hooks_set(eth, false);
@@ -683,7 +701,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	eth->ppu_prolog_active = false;
  	eth->ppu_usb_d22_loaded = false;
  	eth->ppu_mcode_prepared = false;
-@@ -8911,6 +9095,7 @@
+@@ -8913,6 +9097,7 @@
  	WRITE_ONCE(eth->zfp_tnl_4in6_active, false);
  	WRITE_ONCE(eth->zfp_tnl_rss_active, false);
  	WRITE_ONCE(eth->zfp_mesh_loaded, false);
@@ -691,7 +709,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static const u32 zx279133_spa_tpid_values[] = {
-@@ -9355,6 +9540,9 @@
+@@ -9357,6 +9542,9 @@
  		(void)zx279133_ppu_sqm_hooks_set(eth, true);
  	(void)zx279133_np_l2br_runtime_sync(eth);
  	(void)zx279133_np_tun_runtime_sync(eth);
@@ -703,7 +721,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
 --- a/drivers/net/ethernet/zte/zx279133-idm.c
 +++ b/drivers/net/ethernet/zte/zx279133-idm.c
-@@ -370,7 +370,9 @@
+@@ -407,7 +407,9 @@
  
  	if (eth->multi_port_mode)
  		return port == 0 || (port >= 1 && port <= 6) ||
@@ -714,7 +732,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  	if (lan_source)
  		return port == ZX279133_LAN_TX_PORT ||
-@@ -689,14 +691,29 @@
+@@ -726,14 +728,29 @@
  }
  
  static struct net_device *
@@ -745,7 +763,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	memcpy(fl6.saddr.s6_addr, saddr_raw, 16);
  	memcpy(fl6.daddr.s6_addr, daddr_raw, 16);
  	dst = ip6_route_output_flags(&init_net, NULL, &fl6, 0);
-@@ -705,6 +722,12 @@
+@@ -742,6 +759,12 @@
  			out_dev = zx279133_idm_tun_match_dev(ctx, dst->dev);
  		dst_release(dst);
  	}
@@ -758,7 +776,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	return out_dev;
  #else
  	return NULL;
-@@ -798,17 +821,26 @@
+@@ -835,17 +858,26 @@
  		u8 source_port = (word1 >> 16) & 0x3f;
  		u16 eth_proto;
  
@@ -790,7 +808,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		else if (source_port == 4)
  			rx_ndev = eth->phys_ports[0].ndev;
  		else if (source_port == 3)
-@@ -1047,7 +1079,9 @@
+@@ -1084,7 +1116,9 @@
  		    ctx->fakeip6_net_hi_be) {
  			target_dev = ctx->devs[ctx->fakeip_idx];
  		} else if (ctx->route_fib) {
@@ -801,7 +819,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  								l3_tail + 22);
  			if (target_dev)
  				route_hit = true;
-@@ -1738,6 +1772,7 @@
+@@ -1775,6 +1809,7 @@
  			} else if (eth->multi_port_mode) {
  				bool zx201_rx = eth->zx201_tagging &&
  					(source_port == eth->primary_hw_port ||
@@ -809,7 +827,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  					 source_port == ZX279133_ZX201_UNI_PORT ||
  					 source_port == ZX279133_ZX201_RJ45_RX_PORT);
  
-@@ -1762,11 +1797,56 @@
+@@ -1799,11 +1834,61 @@
  					rcu_read_unlock();
  					goto release_desc;
  				}
@@ -857,6 +875,11 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +					    eth_type_vlan(htons(get_unaligned_be16(skb->data + 2 * ETH_ALEN))))
 +						fvid = get_unaligned_be16(skb->data + 2 * ETH_ALEN + 2) &
 +						       VLAN_VID_MASK;
++					if (unlikely(zx279133_fttr_rx_check(eth, fndev, skb, fvid))) {
++						rcu_read_unlock();
++						dev_kfree_skb_any(skb);
++						goto release_desc;
++					}
 +					if (in_gem) {
 +						zx279133_fttr_skb_mark_ingress(skb, in_gem);
 +						zx279133_fttr_learn_rx(eth, skb->data + ETH_ALEN,
@@ -869,7 +892,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				     (eth->zx201_tagging &&
  				      source_port == eth->primary_hw_port &&
  				      skb->len >= VLAN_ETH_HLEN &&
-@@ -1863,10 +1943,11 @@
+@@ -1900,10 +1985,11 @@
  				skb->ip_summed = CHECKSUM_UNNECESSARY;
  				u64_stats_inc(&stats->rx_hw_csum_packets);
  			}
@@ -883,7 +906,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				u32 meta3 = le32_to_cpu(READ_ONCE(desc->metadata[3]));
  				bool l4_valid = zx279133_idm_rx_l4_valid(skb);
  				bool esp_valid = !l4_valid &&
-@@ -2687,6 +2768,16 @@
+@@ -2724,6 +2810,16 @@
  		    netif_running(miniolt) &&
  		    __netif_subqueue_stopped(miniolt, queue))
  			netif_wake_subqueue(miniolt, queue);
@@ -900,7 +923,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		rcu_read_unlock();
  		for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
  			struct net_device *pdev = READ_ONCE(eth->phys_ports[p].ndev);
-@@ -2935,6 +3026,8 @@
+@@ -2972,6 +3068,8 @@
  		{
  			struct net_device *c_lan =
  				rcu_access_pointer(eth->companion_lan_ndev);
@@ -909,7 +932,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			struct net_device *miniolt =
  				rcu_access_pointer(eth->miniolt_ndev);
  			struct net_device *pon = READ_ONCE(eth->pon_ndev);
-@@ -2942,6 +3035,8 @@
+@@ -2979,6 +3077,8 @@
  
  			if (c_lan && i < c_lan->num_tx_queues)
  				netdev_tx_reset_queue(netdev_get_tx_queue(c_lan, i));
@@ -1096,7 +1119,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			*gemport = ZX279133_ZX201_UNI_PORT;
  		/* All direct Ethernet WAN ports egress via SSCH (8 queues) */
  		if (role == ZX279133_FLOW_PORT_WAN && pon_tcont)
-@@ -1946,7 +1964,7 @@
+@@ -1944,7 +1962,7 @@
  							&base_dev) &&
  			    sl == base_dev &&
  			    !zx279133_is_pon_hw_port(eth, hw_port) &&
@@ -1105,7 +1128,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			    !(wan_mask & BIT(hw_port))) {
  				if (cand.lan_port_mask & BIT(hw_port)) {
  					rej = ZX279133_L2BR_REJ_LAN_VLAN_INVALID;
-@@ -1976,7 +1994,7 @@
+@@ -1974,7 +1992,7 @@
  						&base_dev) &&
  		    real_dev == base_dev &&
  		    !zx279133_is_pon_hw_port(eth, hw_port) &&
@@ -1114,7 +1137,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		    !(wan_mask & BIT(hw_port))) {
  			u16 lv = vlan_dev_vlan_id(sl);
  			u8 lpcp = (vlan_dev_get_egress_qos_mask(sl, 0) &
-@@ -2250,7 +2268,7 @@
+@@ -2246,7 +2264,7 @@
  							&base_dev) &&
  			    sl == base_dev &&
  			    !zx279133_is_pon_hw_port(eth, hw_port) &&
@@ -1123,7 +1146,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			    !(wan_mask & BIT(hw_port))) {
  				if (cand.lan_port_mask & BIT(hw_port)) {
  					rej = ZX279133_L2BR_REJ_LAN_VLAN_INVALID;
-@@ -2310,7 +2328,7 @@
+@@ -2306,7 +2324,7 @@
  							&base_dev) &&
  			    real_dev == base_dev &&
  			    !zx279133_is_pon_hw_port(eth, hw_port) &&
@@ -1132,7 +1155,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			    !(wan_mask & BIT(hw_port))) {
  				u16 lv = vlan_dev_vlan_id(sl);
  				u8 lpcp = (vlan_dev_get_egress_qos_mask(sl, 0) &
-@@ -2413,7 +2431,7 @@
+@@ -2409,7 +2427,7 @@
  							&base_dev) &&
  			    sl == base_dev &&
  			    !zx279133_is_pon_hw_port(eth, hw_port) &&
@@ -1141,7 +1164,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			    !(wan_mask & BIT(hw_port))) {
  				if (cand.lan_port_mask & BIT(hw_port))
  					return;
-@@ -2440,7 +2458,7 @@
+@@ -2436,7 +2454,7 @@
  						&base_dev) &&
  		    real_dev == base_dev &&
  		    !zx279133_is_pon_hw_port(eth, hw_port) &&
@@ -1150,7 +1173,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		    !(wan_mask & BIT(hw_port))) {
  			u16 lv = vlan_dev_vlan_id(sl);
  			u8 lpcp = (vlan_dev_get_egress_qos_mask(sl, 0) &
-@@ -2509,7 +2527,7 @@
+@@ -2505,7 +2523,7 @@
  						&base_dev) &&
  		    chk_dev == base_dev &&
  		    !zx279133_is_pon_hw_port(eth, hw_port) &&
@@ -1159,7 +1182,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		    !(wan_mask & BIT(hw_port)))
  			is_lan = true;
  		else if (!is_vlan_dev(sl) &&
-@@ -2576,7 +2594,7 @@
+@@ -2572,7 +2590,7 @@
  							&base_dev) &&
  			    sl == base_dev &&
  			    !zx279133_is_pon_hw_port(eth, hw_port) &&
@@ -1168,7 +1191,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			    !(wan_mask & BIT(hw_port))) {
  				if (cand.lan_port_mask & BIT(hw_port)) {
  					invalid = true;
-@@ -2636,7 +2654,7 @@
+@@ -2632,7 +2650,7 @@
  							&base_dev) &&
  			    real_dev == base_dev &&
  			    !zx279133_is_pon_hw_port(eth, hw_port) &&
@@ -1177,7 +1200,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			    !(wan_mask & BIT(hw_port))) {
  				u16 lv = vlan_dev_vlan_id(sl);
  				u8 lpcp = (vlan_dev_get_egress_qos_mask(sl, 0) &
-@@ -3018,10 +3036,12 @@
+@@ -3015,10 +3033,12 @@
  		   hw_port < ARRAY_SIZE(snap.lan_subif_idx) &&
  		   !snap.lan_subif_idx[hw_port] &&
  		   (snap.lan_port_mask & BIT(hw_port))) {
@@ -1194,7 +1217,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		*br_bit = (u8)BIT(match_k);
  		ok = true;
  	} else if (is_vlan_dev(dev)) {
-@@ -3035,10 +3055,12 @@
+@@ -3032,10 +3052,12 @@
  		    hw_port < ARRAY_SIZE(snap.lan_subif_idx) &&
  		    (snap.lan_tag_mask & BIT(hw_port)) &&
  		    snap.lan_subif_idx[hw_port] == port_ifindex) {
@@ -1211,7 +1234,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			*br_bit = (u8)BIT(match_k);
  			ok = true;
  		}
-@@ -3223,7 +3245,8 @@
+@@ -3220,7 +3242,8 @@
  		dev_is_pon = true;
  	} else if (!zx279133_multi_dev_hw_port(eth, dev, &dev_hw_port,
  					       &dev_base) &&
@@ -1221,7 +1244,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		dev_is_lan = true;
  	} else if (READ_ONCE(eth->wifi_woe_hw_active) && !is_vlan_dev(dev) &&
  		   !zx279133_wifi_dev_vport(eth, dev, &dev_wifi_vp,
-@@ -4736,6 +4759,8 @@
+@@ -4735,6 +4758,8 @@
  		fdb_cnt += zx279133_hosts_flush_roam_mac(
  			np->hosts, req->sta_mac, req->vid, all_bh);
  	fdb_cnt += zx279133_wifi_roam_flush_mac(eth, req->sta_mac, all_bh);
@@ -1256,7 +1279,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		if (eth->wifi_slots[i].used &&
 --- a/drivers/net/ethernet/zte/zx279133-fttr.c
 +++ b/drivers/net/ethernet/zte/zx279133-fttr.c
-@@ -0,0 +1,1122 @@
+@@ -0,0 +1,1520 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 <-> ZX279201 companion FTTR downlink datapath (fttr0 / UNI 56):
@@ -1269,6 +1292,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 + *    and split-horizon per-ONU unicast GEM replication for BC/MC frames
 + */
 +
++#include <linux/atomic.h>
 +#include <linux/bitops.h>
 +#include <linux/capability.h>
 +#include <linux/debugfs.h>
@@ -1281,6 +1305,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +#include <linux/jhash.h>
 +#include <linux/jiffies.h>
 +#include <linux/netdevice.h>
++#include <net/switchdev.h>
 +#include <linux/rcupdate.h>
 +#include <linux/seq_file.h>
 +#include <linux/slab.h>
@@ -1668,6 +1693,46 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	zte_nppt_end(np);
 +}
 +
++static bool zx279133_fttr_upper_matches_mac_rcu(struct net_device *dev,
++						const u8 *mac,
++						unsigned int depth)
++{
++	struct net_device *upper;
++	struct list_head *iter;
++
++	if (!dev || depth > 4U)
++		return false;
++	netdev_for_each_upper_dev_rcu(dev, upper, iter) {
++		if (upper->addr_len == ETH_ALEN && upper->dev_addr &&
++		    ether_addr_equal(mac, upper->dev_addr))
++			return true;
++		if (zx279133_fttr_upper_matches_mac_rcu(upper, mac,
++							depth + 1U))
++			return true;
++	}
++	return false;
++}
++
++static bool zx279133_fttr_is_local_mac_rcu(struct zx279133_eth *eth,
++					   struct net_device *fndev,
++					   const u8 *mac)
++{
++	const struct net_device *c_lan;
++
++	if (fndev) {
++		if (ether_addr_equal(mac, fndev->dev_addr))
++			return true;
++		if (zx279133_fttr_upper_matches_mac_rcu(fndev, mac, 0))
++			return true;
++	}
++	if (eth->ndev && ether_addr_equal(mac, eth->ndev->dev_addr))
++		return true;
++	c_lan = rcu_dereference(eth->companion_lan_ndev);
++	if (c_lan && ether_addr_equal(mac, c_lan->dev_addr))
++		return true;
++	return false;
++}
++
 +static void zx279133_fttr_learn_one(struct zx279133_eth *eth, const u8 *sa,
 +				    u16 vid, u16 gemport)
 +{
@@ -1676,6 +1741,15 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	u32 h = zx279133_fttr_fdb_hash(sa, vid);
 +
 +	rcu_read_lock();
++	if (unlikely(READ_ONCE(eth->fttr_client_isolate))) {
++		struct net_device *fndev =
++			rcu_dereference(eth->companion_fttr_ndev);
++
++		if (unlikely(zx279133_fttr_is_local_mac_rcu(eth, fndev, sa))) {
++			rcu_read_unlock();
++			return;
++		}
++	}
 +	hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[h], hnode) {
 +		if (e->vid == vid && ether_addr_equal(e->addr, sa)) {
 +			if (READ_ONCE(e->gemport) == gemport) {
@@ -1691,6 +1765,17 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	spin_lock_bh(&eth->fttr_fdb_lock);
 +	if (unlikely(eth->fttr_stopping))
 +		goto out_unlock;
++	if (unlikely(READ_ONCE(eth->fttr_client_isolate))) {
++		struct net_device *fndev;
++		bool is_local;
++
++		rcu_read_lock();
++		fndev = rcu_dereference(eth->companion_fttr_ndev);
++		is_local = zx279133_fttr_is_local_mac_rcu(eth, fndev, sa);
++		rcu_read_unlock();
++		if (unlikely(is_local))
++			goto out_unlock;
++	}
 +
 +	hlist_for_each_entry(e, &eth->fttr_fdb_ht[h], hnode) {
 +		if (e->vid == vid && ether_addr_equal(e->addr, sa)) {
@@ -1698,7 +1783,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +			e->gemport = gemport;
 +			e->onu_id = (u8)((gemport - 0x0100U) & 0x1fU);
-+			e->updated = jiffies;
++			WRITE_ONCE(e->updated, jiffies);
 +			e->hw_dirty = true;
 +			if (old_onu != e->onu_id) {
 +				zx279133_fttr_refresh_onu_mask_locked(eth);
@@ -1726,10 +1811,10 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		e->vid = vid;
 +		e->gemport = gemport;
 +		e->onu_id = (u8)((gemport - 0x0100U) & 0x1fU);
-+		e->updated = jiffies;
++		WRITE_ONCE(e->updated, jiffies);
 +		e->hw_dirty = true;
 +		hlist_add_head_rcu(&e->hnode, &eth->fttr_fdb_ht[h]);
-+		eth->fttr_fdb_count++;
++		WRITE_ONCE(eth->fttr_fdb_count, eth->fttr_fdb_count + 1);
 +		WRITE_ONCE(eth->fttr_onu_fdb_mask,
 +			   eth->fttr_onu_fdb_mask | BIT(e->onu_id));
 +		WRITE_ONCE(eth->fttr_onu_gem[e->onu_id], gemport);
@@ -1789,6 +1874,235 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	rcu_read_unlock();
 +	return gem;
 +}
++
++static bool zx279133_fttr_fdb_has_mac_rcu(struct zx279133_eth *eth,
++					  const u8 *mac, u16 vid)
++{
++	struct zx279133_fttr_fdb_entry *e;
++	unsigned long now = jiffies;
++	u32 h;
++
++	if (unlikely(!is_valid_ether_addr(mac)))
++		return false;
++
++	h = zx279133_fttr_fdb_hash(mac, vid);
++	hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[h], hnode) {
++		if (e->vid == vid && ether_addr_equal(e->addr, mac) &&
++		    !time_after(now, READ_ONCE(e->updated) + ZX279133_FTTR_FDB_AGE))
++			return true;
++	}
++	if (vid != 0) {
++		h = zx279133_fttr_fdb_hash(mac, 0);
++		hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[h], hnode) {
++			if (e->vid == 0 && ether_addr_equal(e->addr, mac) &&
++			    !time_after(now, READ_ONCE(e->updated) + ZX279133_FTTR_FDB_AGE))
++				return true;
++		}
++	}
++	return false;
++}
++
++static bool zx279133_fttr_fdb_has_mac(struct zx279133_eth *eth,
++				      const u8 *mac, u16 vid)
++{
++	bool found;
++
++	rcu_read_lock();
++	found = zx279133_fttr_fdb_has_mac_rcu(eth, mac, vid);
++	rcu_read_unlock();
++	return found;
++}
++
++/* Caller holds rcu_read_lock() and has verified READ_ONCE(eth->fttr_client_isolate). */
++bool zx279133_fttr_rx_isolate_drop(struct zx279133_eth *eth,
++				   struct net_device *fndev,
++				   const struct sk_buff *skb, u16 vid)
++{
++	const u8 *da, *sa;
++
++	if (unlikely(skb->len < ETH_HLEN)) {
++		atomic64_inc(&eth->fttr_isolate_rx_drops);
++		dev_core_stats_rx_dropped_inc(fndev);
++		return true;
++	}
++
++	da = skb->data;
++	sa = skb->data + ETH_ALEN;
++
++	/* Reject invalid/multicast SA and spoofed local router/bridge MACs
++	 * (including VLAN/bridge uppers above fttr0) before FDB learning so
++	 * an isolated ONU cannot poison fttr_fdb_ht or SDT 0x0c ZCAM.
++	 */
++	if (unlikely(!is_valid_ether_addr(sa) ||
++		     zx279133_fttr_is_local_mac_rcu(eth, fndev, sa))) {
++		atomic64_inc(&eth->fttr_isolate_rx_drops);
++		dev_core_stats_rx_dropped_inc(fndev);
++		return true;
++	}
++
++	/* Block direct lateral ONU-to-ONU unicast at RX while allowing
++	 * broadcast/multicast (ARP/DHCP/ND) and frames to router/bridge MACs
++	 * upstream; TX isolation drops any lateral reflection back out fttr0.
++	 */
++	if (!is_multicast_ether_addr(da) &&
++	    !zx279133_fttr_is_local_mac_rcu(eth, fndev, da) &&
++	    unlikely(zx279133_fttr_fdb_has_mac_rcu(eth, da, vid))) {
++		atomic64_inc(&eth->fttr_isolate_rx_drops);
++		dev_core_stats_rx_dropped_inc(fndev);
++		return true;
++	}
++	return false;
++}
++
++static int zx279133_fttr_scrub_local_macs(struct zx279133_eth *eth)
++{
++	struct zx279133_fttr_fdb_entry *e;
++	struct hlist_node *tmp;
++	struct net_device *fndev;
++	bool need_gc = false, removed = false;
++	unsigned int bkt;
++	int ret = 0;
++
++	spin_lock_bh(&eth->fttr_fdb_lock);
++	rcu_read_lock();
++	fndev = rcu_dereference(eth->companion_fttr_ndev);
++	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++) {
++		hlist_for_each_entry_safe(e, tmp, &eth->fttr_fdb_ht[bkt], hnode) {
++			if (!zx279133_fttr_is_local_mac_rcu(eth, fndev, e->addr))
++				continue;
++			if (e->zrow.words) {
++				struct zx279133_fttr_zcam_row *old;
++
++				old = kmemdup(&e->zrow, sizeof(*old), GFP_ATOMIC);
++				if (!old) {
++					ret = -ENOMEM;
++					continue;
++				}
++				list_add_tail(&old->gc_node,
++					      &eth->fttr_zcam_gc);
++				need_gc = true;
++				e->zrow.words = 0;
++			}
++			hlist_del_rcu(&e->hnode);
++			if (eth->fttr_fdb_count > 0)
++				WRITE_ONCE(eth->fttr_fdb_count,
++					   eth->fttr_fdb_count - 1);
++			kfree_rcu(e, rcu);
++			removed = true;
++		}
++	}
++	if (removed)
++		zx279133_fttr_refresh_onu_mask_locked(eth);
++	rcu_read_unlock();
++	spin_unlock_bh(&eth->fttr_fdb_lock);
++
++	if (need_gc && !READ_ONCE(eth->fttr_stopping))
++		schedule_work(&eth->fttr_zcam_work);
++	return ret;
++}
++
++#if IS_ENABLED(CONFIG_NET_SWITCHDEV)
++static bool zx279133_fttr_is_fttr_dev(const struct net_device *dev,
++				      const struct net_device *fndev)
++{
++	unsigned int depth;
++
++	if (!dev || !fndev)
++		return false;
++	for (depth = 0; depth < 4U; depth++) {
++		if (dev == fndev)
++			return true;
++		if (!is_vlan_dev(dev))
++			break;
++		dev = vlan_dev_real_dev(dev);
++		if (!dev)
++			break;
++	}
++	return false;
++}
++
++/*
++ * Atomic/BH-safe eviction invoked when the Linux bridge learns a MAC on any
++ * non-fttr0 port (wired LAN, Wi-Fi, USB eth, etc.). Prevents a 300s roaming
++ * blackhole and stops an isolated slave ONU from poisoning fttr_fdb_ht with
++ * a LAN/Wi-Fi peer MAC to DoS traffic under fttr_client_isolate=1.
++ */
++static void zx279133_fttr_evict_mac_async(struct zx279133_eth *eth,
++					  const u8 *mac, u16 vid)
++{
++	struct zx279133_fttr_fdb_entry *e;
++	struct hlist_node *tmp;
++	bool need_gc = false, removed = false;
++	unsigned int bkt;
++
++	if (!READ_ONCE(eth->fttr_fdb_count))
++		return;
++
++	spin_lock_bh(&eth->fttr_fdb_lock);
++	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++) {
++		hlist_for_each_entry_safe(e, tmp, &eth->fttr_fdb_ht[bkt], hnode) {
++			if (!ether_addr_equal(e->addr, mac))
++				continue;
++			if (vid && e->vid && e->vid != vid)
++				continue;
++			if (e->zrow.words) {
++				struct zx279133_fttr_zcam_row *old;
++
++				old = kmemdup(&e->zrow, sizeof(*old),
++					      GFP_ATOMIC);
++				if (!old)
++					continue;
++				list_add_tail(&old->gc_node,
++					      &eth->fttr_zcam_gc);
++				need_gc = true;
++				e->zrow.words = 0;
++			}
++			hlist_del_rcu(&e->hnode);
++			if (eth->fttr_fdb_count > 0)
++				WRITE_ONCE(eth->fttr_fdb_count,
++					   eth->fttr_fdb_count - 1);
++			kfree_rcu(e, rcu);
++			removed = true;
++		}
++	}
++	if (removed)
++		zx279133_fttr_refresh_onu_mask_locked(eth);
++	spin_unlock_bh(&eth->fttr_fdb_lock);
++
++	if (need_gc && !READ_ONCE(eth->fttr_stopping))
++		schedule_work(&eth->fttr_zcam_work);
++}
++
++static int zx279133_fttr_switchdev_event(struct notifier_block *nb,
++					 unsigned long event, void *ptr)
++{
++	struct zx279133_eth *eth = container_of(nb, struct zx279133_eth,
++						fttr_switchdev_nb);
++	struct net_device *dev, *fndev;
++	const struct switchdev_notifier_fdb_info *info;
++
++	if (event != SWITCHDEV_FDB_ADD_TO_DEVICE)
++		return NOTIFY_DONE;
++	if (!READ_ONCE(eth->fttr_enabled) || !READ_ONCE(eth->fttr_fdb_count))
++		return NOTIFY_DONE;
++
++	dev = switchdev_notifier_info_to_dev(ptr);
++	info = ptr;
++	if (!dev || !info || !is_valid_ether_addr(info->addr))
++		return NOTIFY_DONE;
++
++	rcu_read_lock();
++	fndev = rcu_dereference(eth->companion_fttr_ndev);
++	if (!fndev || zx279133_fttr_is_fttr_dev(dev, fndev)) {
++		rcu_read_unlock();
++		return NOTIFY_DONE;
++	}
++	rcu_read_unlock();
++
++	zx279133_fttr_evict_mac_async(eth, info->addr, info->vid);
++	return NOTIFY_DONE;
++}
++#endif
 +
 +/*
 + * Targeted slave-ONU / downlink LOS eviction (#136): removes ONLY the target
@@ -1934,8 +2248,23 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		vid = get_unaligned_be16(skb->data + 2 * ETH_ALEN + 2) &
 +		      VLAN_VID_MASK;
 +
-+	dst_gem = zx279133_fttr_lookup_gem(eth, skb->data, vid);
 +	in_gem = zx279133_fttr_skb_take_ingress(skb, ndev);
++	if (unlikely(READ_ONCE(eth->fttr_client_isolate))) {
++		const u8 *sa = skb->data + ETH_ALEN;
++
++		/* Block any lateral or reflected frame originating from fttr0
++		 * (via ingress tag or learned ONU SA), including unicast,
++		 * same-GEM reflection, broadcast, multicast, and unknown UC.
++		 */
++		if (unlikely(!is_valid_ether_addr(sa) || in_gem ||
++			     zx279133_fttr_fdb_has_mac(eth, sa, vid))) {
++			atomic64_inc(&eth->fttr_isolate_tx_drops);
++			dev_core_stats_tx_dropped_inc(ndev);
++			dev_kfree_skb_any(skb);
++			return NETDEV_TX_OK;
++		}
++	}
++	dst_gem = zx279133_fttr_lookup_gem(eth, skb->data, vid);
 +	if (unlikely(in_gem)) {
 +		if (!READ_ONCE(eth->fttr_hairpin_en) || in_gem == dst_gem) {
 +			dev_kfree_skb_any(skb);
@@ -2145,6 +2474,75 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +}
 +static DEVICE_ATTR_RW(fttr_hairpin);
 +
++static ssize_t fttr_client_isolate_show(struct device *dev,
++					struct device_attribute *attr,
++					char *buf)
++{
++	struct zx279133_eth *eth = zx279133_fttr_eth_from_dev(dev);
++
++	if (!eth)
++		return -ENODEV;
++	return sysfs_emit(buf, "%u\n",
++			  READ_ONCE(eth->fttr_client_isolate) ? 1U : 0U);
++}
++
++static ssize_t fttr_client_isolate_store(struct device *dev,
++					 struct device_attribute *attr,
++					 const char *buf, size_t count)
++{
++	struct zx279133_eth *eth = zx279133_fttr_eth_from_dev(dev);
++	bool en, prev;
++	int ret;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (!eth)
++		return -ENODEV;
++	ret = kstrtobool(buf, &en);
++	if (ret)
++		return ret;
++	mutex_lock(&eth->fttr_isolate_lock);
++	prev = READ_ONCE(eth->fttr_client_isolate);
++	WRITE_ONCE(eth->fttr_client_isolate, en);
++	if (en) {
++		/* Drain in-flight RX readers that saw isolation disabled
++		 * before scrubbing pre-existing local MAC entries.
++		 */
++		synchronize_rcu();
++		ret = zx279133_fttr_scrub_local_macs(eth);
++		if (ret) {
++			if (!prev)
++				WRITE_ONCE(eth->fttr_client_isolate, false);
++			mutex_unlock(&eth->fttr_isolate_lock);
++			return ret;
++		}
++		if (!READ_ONCE(eth->fttr_stopping))
++			flush_work(&eth->fttr_zcam_work);
++	}
++	mutex_unlock(&eth->fttr_isolate_lock);
++	return count;
++}
++static DEVICE_ATTR(fttr_client_isolate, 0644, fttr_client_isolate_show,
++		   fttr_client_isolate_store);
++
++static ssize_t fttr_isolate_stats_show(struct device *dev,
++				       struct device_attribute *attr,
++				       char *buf)
++{
++	struct zx279133_eth *eth = zx279133_fttr_eth_from_dev(dev);
++	u64 tx_drops, rx_drops;
++
++	if (!eth)
++		return -ENODEV;
++	tx_drops = (u64)atomic64_read(&eth->fttr_isolate_tx_drops);
++	rx_drops = (u64)atomic64_read(&eth->fttr_isolate_rx_drops);
++	return sysfs_emit(buf,
++			  "enabled=%u tx_drops=%llu rx_drops=%llu total_drops=%llu\n",
++			  READ_ONCE(eth->fttr_client_isolate) ? 1U : 0U,
++			  tx_drops, rx_drops, tx_drops + rx_drops);
++}
++static DEVICE_ATTR_RO(fttr_isolate_stats);
++
 +static ssize_t fttr_onu_mask_show(struct device *dev,
 +				  struct device_attribute *attr, char *buf)
 +{
@@ -2218,6 +2616,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +static struct attribute *zx279133_fttr_attrs[] = {
 +	&dev_attr_fttr_enable.attr,
 +	&dev_attr_fttr_hairpin.attr,
++	&dev_attr_fttr_client_isolate.attr,
++	&dev_attr_fttr_isolate_stats.attr,
 +	&dev_attr_fttr_onu_mask.attr,
 +	&dev_attr_fttr_flush_onu.attr,
 +	&dev_attr_fttr_fdb_count.attr,
@@ -2246,13 +2646,14 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	rcu_read_unlock();
 +
 +	seq_printf(s,
-+		   "enabled=%u zfp_fttr=%u uni=%u sdt=0x0c(sel=%u) in_pc=%u tx_pc=%u..%u learned=%u zcam=%u hairpin=%u onu_mask=0x%08x\n",
++		   "enabled=%u zfp_fttr=%u uni=%u sdt=0x0c(sel=%u) in_pc=%u tx_pc=%u..%u learned=%u zcam=%u hairpin=%u isolate=%u onu_mask=0x%08x\n",
 +		   READ_ONCE(eth->fttr_enabled) ? 1U : 0U,
 +		   READ_ONCE(eth->zfp_fttr_active) ? 1U : 0U,
 +		   ZX279133_ZX201_FTTR_UNI_PORT, eth->miniolt_hash_table_id,
 +		   ZFP_X2G5_IN_PC + 3U, ZFP_FTTR_TX_PC,
 +		   ZFP_FTTR_TX_PC + ZFP_FTTR_TX_WORDS - 1U,
 +		   sw_cnt, hw_cnt, READ_ONCE(eth->fttr_hairpin_en) ? 1U : 0U,
++		   READ_ONCE(eth->fttr_client_isolate) ? 1U : 0U,
 +		   READ_ONCE(eth->fttr_onu_reg_mask) |
 +		   READ_ONCE(eth->fttr_onu_fdb_mask));
 +	return 0;
@@ -2300,11 +2701,15 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	unsigned int i;
 +
 +	spin_lock_init(&eth->fttr_fdb_lock);
++	mutex_init(&eth->fttr_isolate_lock);
 +	INIT_WORK(&eth->fttr_zcam_work, zx279133_fttr_zcam_work_fn);
 +	INIT_LIST_HEAD(&eth->fttr_zcam_gc);
 +	for (i = 0; i < ARRAY_SIZE(eth->fttr_fdb_ht); i++)
 +		INIT_HLIST_HEAD(&eth->fttr_fdb_ht[i]);
 +	eth->fttr_hairpin_en = true;
++	eth->fttr_client_isolate = false;
++	atomic64_set(&eth->fttr_isolate_tx_drops, 0);
++	atomic64_set(&eth->fttr_isolate_rx_drops, 0);
 +
 +	return devm_add_action_or_reset(eth->dev, zx279133_fttr_cleanup, eth);
 +}
@@ -2316,6 +2721,12 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +	if (!ndev)
 +		return;
++#if IS_ENABLED(CONFIG_NET_SWITCHDEV)
++	if (eth->fttr_switchdev_registered) {
++		unregister_switchdev_notifier(&eth->fttr_switchdev_nb);
++		eth->fttr_switchdev_registered = false;
++	}
++#endif
 +	RCU_INIT_POINTER(eth->companion_fttr_ndev, NULL);
 +	synchronize_net();
 +	unregister_netdev(ndev);
@@ -2362,6 +2773,16 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	if (ret)
 +		return ret;
 +	rcu_assign_pointer(eth->companion_fttr_ndev, ndev);
++#if IS_ENABLED(CONFIG_NET_SWITCHDEV)
++	eth->fttr_switchdev_nb.notifier_call = zx279133_fttr_switchdev_event;
++	ret = register_switchdev_notifier(&eth->fttr_switchdev_nb);
++	if (ret)
++		dev_warn(eth->dev,
++			 "failed to register FTTR switchdev notifier: %d\n",
++			 ret);
++	else
++		eth->fttr_switchdev_registered = true;
++#endif
 +	ret = devm_device_add_group(eth->dev, &zx279133_fttr_attr_group);
 +	if (ret)
 +		dev_warn(eth->dev, "failed to expose FTTR sysfs controls: %d\n",

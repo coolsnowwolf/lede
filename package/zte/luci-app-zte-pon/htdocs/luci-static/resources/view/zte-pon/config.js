@@ -688,6 +688,17 @@ return view.extend({
 		o.default = '1';
 		o.rmempty = true;
 
+		o = s.taboption('advanced', form.ListValue, 'mcast_gem', _('Multicast GEM Ports'),
+			_('How to admit the multicast GEM ports the OLT provisions. Auto admits a port only while a VLAN sub-interface or the bare PON port receives its traffic; switch to On if IPTV stops working.'));
+		o.depends('mode', 'gpon');
+		o.depends('mode', 'xgpon');
+		o.depends('mode', 'xgspon');
+		o.value('auto', _('Auto (Admit While Received)'));
+		o.value('on', _('On (Always Admit)'));
+		o.value('off', _('Off (Never Admit)'));
+		o.default = 'auto';
+		o.rmempty = true;
+
 		var self = this;
 		self.modeWarnBanner = hasUnsupportedSavedMode ? E('div', { 'class': 'zpon-modal-banner is-warn zpon-card-banner' }, [
 			E('strong', {}, _('Unsupported PON Mode in Current Config')),

@@ -1035,11 +1035,7 @@ zte_onu_do_upgrade() {
 	}
 
 	sync
-	if [ "$shared_ubi" -eq 1 ]; then
-		zte_shared_ubi_prepare_overlay "$ubidev"
-	else
-		zte_ubi_reset_overlay
-	fi
+	zte_ubi_reset_overlay
 }
 
 zte_plugin_reset_overlay() {

@@ -31,8 +31,8 @@ function annotate_triband_5g(radios) {
 		const is_high = (ch_num >= 100) || (ch_num == 0 && k > 0);
 		r.subband = is_high ? '5gh' : '5gl';
 		r.supported_channels = is_high ?
-			[ 'auto', '149', '157', '161', '165' ] :
-			[ 'auto', '36', '40', '44', '48' ];
+			[ 'auto', '100', '104', '108', '112', '116', '120', '124', '128', '132', '136', '140', '144', '149', '153', '157', '161', '165' ] :
+			[ 'auto', '36', '40', '44', '48', '52', '56', '60', '64' ];
 	}
 	return radios;
 }
@@ -63,9 +63,11 @@ export default {
 				txpower: +(s.txpower || 20),
 				disabled: s.disabled == '1',
 				supported_htmodes: max_ht,
-				supported_channels: (band == '5g' || band == '6g') ?
-					[ 'auto', '36', '44', '149', '157' ] :
-					[ 'auto', '1', '6', '11' ],
+				supported_channels: (band == '6g') ?
+					[ 'auto', '5', '21', '37', '53', '69', '85', '101', '117', '133', '149', '165', '181', '197', '213' ] :
+					(band == '5g' ?
+						[ 'auto', '36', '40', '44', '48', '52', '56', '60', '64', '100', '104', '108', '112', '116', '120', '124', '128', '132', '136', '140', '144', '149', '153', '157', '161', '165' ] :
+						[ 'auto', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13' ]),
 				supports_80211s: true,
 				supports_wds: true,
 				woe: { supported: false, active: false }

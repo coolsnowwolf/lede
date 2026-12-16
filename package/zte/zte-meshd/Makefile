@@ -4,7 +4,7 @@ include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=zte-meshd
 PKG_VERSION:=3.0.0
-PKG_RELEASE:=6
+PKG_RELEASE:=8
 PKG_FILE_DEPENDS:=$(CURDIR)/src $(CURDIR)/files
 PKG_LICENSE:=GPL-2.0-only
 
@@ -44,6 +44,10 @@ define Build/Compile
 		$(PKG_BUILD_DIR)/zte_mesh_transport.c \
 		$(TARGET_LDFLAGS) -lubox -lubus -lblobmsg_json \
 		-o $(PKG_BUILD_DIR)/zte-mesh-transport
+	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) -Wall -Wextra \
+		$(PKG_BUILD_DIR)/zte_mesh_upgrade.c \
+		$(TARGET_LDFLAGS) \
+		-o $(PKG_BUILD_DIR)/zte-mesh-upgrade
 endef
 
 define Package/zte-meshd/install
@@ -52,6 +56,7 @@ define Package/zte-meshd/install
 		$(1)/etc/config $(1)/etc/init.d \
 		$(1)/etc/hotplug.d/button $(1)/etc/rc.wps
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zte-mesh-transport $(1)/usr/libexec/zte-mesh/zte-mesh-transport
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zte-mesh-upgrade $(1)/usr/libexec/zte-mesh/zte-mesh-upgrade
 	$(INSTALL_BIN) ./files/zte-meshd.uc $(1)/usr/sbin/zte-meshd
 	$(INSTALL_BIN) ./files/zte-mesh-survey.uc $(1)/usr/libexec/zte-mesh/zte-mesh-survey.uc
 	$(INSTALL_DATA) ./files/backends/mt76.uc $(1)/usr/share/zte-mesh/backends/mt76.uc
