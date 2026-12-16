@@ -92,7 +92,7 @@ ifneq ($(CONFIG_USE_APK),)
 endif
 endif
 
-$(curdir)/install: $(TMP_DIR)/.build $(curdir)/merge $(if $(or $(CONFIG_USE_APK),$(CONFIG_TARGET_PER_DEVICE_ROOTFS)),$(curdir)/merge-index)
+$(curdir)/install: $(TMP_DIR)/.build $(curdir)/merge-index
 	- find $(STAGING_DIR_ROOT) -type d | $(XARGS) chmod 0755
 	rm -rf $(TARGET_DIR) $(TARGET_DIR_ORIG)
 	mkdir -p $(TARGET_DIR)/tmp
@@ -108,7 +108,11 @@ else
 	$(file >$(TMP_DIR)/opkg_install_list,\
 	  $(call opkg_package_files,\
 	    $(foreach pkg,$(shell cat $(PACKAGE_INSTALL_FILES) 2>/dev/null),$(pkg)$(call GetABISuffix,$(pkg)))))
-	$(call opkg,$(TARGET_DIR)) install $$(cat $(TMP_DIR)/opkg_install_list)
+	# Resolve dependencies outside the explicit install list from local IPKs only.
+	echo 'src build file://$(PACKAGE_DIR_ALL)' > $(TMP_DIR)/opkg-build.conf
+	$(call opkg,$(TARGET_DIR)) -f $(TMP_DIR)/opkg-build.conf update
+	$(call opkg,$(TARGET_DIR)) -f $(TMP_DIR)/opkg-build.conf install $$(cat $(TMP_DIR)/opkg_install_list)
+	rm -f $(TARGET_DIR)/usr/lib/opkg/lists/build
 	@for file in $(PACKAGE_INSTALL_FILES); do \
 		[ -s $$file.flags ] || continue; \
 		for flag in `cat $$file.flags`; do \
