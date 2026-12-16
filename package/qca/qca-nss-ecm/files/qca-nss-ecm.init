@@ -24,15 +24,19 @@ get_front_end_mode() {
 	config_load "ecm"
 	config_get front_end global acceleration_engine "auto"
 
-	case $front_end in
+	case "$front_end" in
 	auto)
 		echo '0'
 		;;
 	nss)
 		echo '1'
 		;;
+	disabled)
+		echo disabled
+		;;
 	*)
-		echo 'uci_option_acceleration_engine is invalid'
+		logger -t qca-nss-ecm "Invalid acceleration engine"
+		return 1
 	esac
 }
 
@@ -68,13 +72,15 @@ disable_bridge_filtering() {
 
 load_ecm() {
 	[ -d /sys/module/ecm ] || {
-		insmod ecm front_end_selection=$(get_front_end_mode)
+		insmod ecm front_end_selection="$1" || return 1
 	}
 
 	[ -e /sys/kernel/debug/ecm/ecm_classifier_default/accel_delay_pkts ] && \
 		echo 24 > /sys/kernel/debug/ecm/ecm_classifier_default/accel_delay_pkts
 
-	support_bridge && enable_bridge_filtering
+	if support_bridge; then
+		enable_bridge_filtering
+	fi
 }
 
 unload_ecm() {
@@ -99,7 +105,16 @@ unload_ecm() {
 }
 
 start() {
-	load_ecm
+	local mode
+
+	mode="$(get_front_end_mode)" || return 1
+	# Keep the init script enabled so ucitrack can re-enable ECM.
+	if [ "$mode" = disabled ]; then
+		stop
+		return $?
+	fi
+
+	load_ecm "$mode" || return 1
 
 	# If the acceleration engine is NSS, enable wifi redirect
 	[ -d /sys/kernel/debug/ecm/ecm_nss_ipv4 ] && sysctl -w dev.nss.general.redirect=1
