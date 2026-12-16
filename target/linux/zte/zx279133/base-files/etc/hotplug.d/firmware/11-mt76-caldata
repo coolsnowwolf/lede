@@ -1,0 +1,194 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Extract per-unit MT7993 factory RF calibration (/caldata[0:7680]) and
+# factory Wi-Fi MACs (/paramtag tags 0x0101/0x0102) from read-only JFFS2
+# mtd:wlan on ZTE ZXEN G100S-17N3, with safe ROM EEPROM fallback.
+
+[ -e "/lib/firmware/$FIRMWARE" ] && exit 0
+
+case "$FIRMWARE" in
+"mediatek/mt7996/g100s-17n3-eeprom.bin") ;;
+*) exit 0 ;;
+esac
+
+. /lib/functions.sh
+. /lib/functions/system.sh
+. /lib/functions/caldata.sh
+
+case "$(board_name)" in
+zte,g100s-17n3|zte,zxen-g100s-17n3) ;;
+*) exit 0 ;;
+esac
+
+tmp="/tmp/mt76-caldata.$$"
+mnt="$tmp/mnt"
+out="$tmp/eeprom.bin"
+ptag="$tmp/paramtag"
+fallback_fw="/lib/firmware/mediatek/mt7996/mt7990_eeprom_2i5i.bin"
+
+cleanup() {
+	umount "$mnt" 2>/dev/null || true
+	rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+mkdir -p "$mnt" || exit 0
+
+mount_jffs2_ro() {
+	local part_name="$1"
+	local target="$2"
+	local mtd_blk
+
+	mtd_blk="$(find_mtd_part "$part_name")"
+	if [ -n "$mtd_blk" ] && mount -t jffs2 -o ro "$mtd_blk" "$target" 2>/dev/null; then
+		return 0
+	fi
+	mount -t jffs2 -o ro "mtd:$part_name" "$target" 2>/dev/null
+}
+
+sysfs_load_fw() {
+	local src="$1"
+	local dir="/sys/$DEVPATH"
+
+	[ -r "$src" ] || return 1
+	[ -n "$DEVPATH" ] && [ -d "$dir" ] || return 1
+
+	echo 1 > "$dir/loading" 2>/dev/null || return 1
+	if cat "$src" > "$dir/data" 2>/dev/null; then
+		echo 0 > "$dir/loading" 2>/dev/null || return 1
+		return 0
+	fi
+	echo -1 > "$dir/loading" 2>/dev/null || true
+	return 1
+}
+
+is_hex12() {
+	case "$1" in
+	[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+		return 0 ;;
+	esac
+	return 1
+}
+
+parse_paramtag_macs() {
+	hexdump -v -e '16/1 "%u " "\n"' "$1" 2>/dev/null | awk '
+function valid_hdr(p,    t, l, m) {
+	if (p + 5 > n) return 0
+	t = b[p] + b[p + 1] * 256
+	l = b[p + 2] + b[p + 3] * 256
+	m = b[p + 4] + b[p + 5] * 256
+	return (t > 0 && t < 65535 && l > 0 && l <= 256 && l == m && p + 6 + l - 1 <= n)
+}
+function fmt_mac(p,    s) {
+	if ((b[p] % 2) != 0) return ""
+	s = b[p] + b[p + 1] + b[p + 2] + b[p + 3] + b[p + 4] + b[p + 5]
+	if (s == 0 || s == 1530) return ""
+	return sprintf("%02x%02x%02x%02x%02x%02x",
+		b[p], b[p + 1], b[p + 2], b[p + 3], b[p + 4], b[p + 5])
+}
+{
+	for (i = 1; i <= NF; i++)
+		b[++n] = $i + 0
+}
+END {
+	pos = 0
+	for (i = 1; i + 19 <= n; i++) {
+		if (b[i] == 84 && b[i + 1] == 65 && b[i + 2] == 71 && b[i + 3] == 72 &&
+		    b[i + 4] == 48 && b[i + 5] == 50 && b[i + 6] == 48 && b[i + 7] == 49)
+			pos = i + 20
+	}
+	if (!pos) exit
+	p = pos
+	m0 = ""
+	m1 = ""
+	while (p + 5 <= n) {
+		if (!valid_hdr(p)) {
+			if (valid_hdr(p + 1)) p += 1
+			else if (valid_hdr(p + 2)) p += 2
+			else if (valid_hdr(p + 3)) p += 3
+			else break
+		}
+		t = b[p] + b[p + 1] * 256
+		l = b[p + 2] + b[p + 3] * 256
+		if (t == 257 && l >= 6) {
+			v = fmt_mac(p + 6)
+			if (v != "") m0 = v
+		} else if (t == 258 && l >= 6) {
+			v = fmt_mac(p + 6)
+			if (v != "") m1 = v
+		}
+		p += 6 + l
+	}
+	printf "%s:%s\n", m0, m1
+}
+'
+}
+
+extracted=0
+if mount_jffs2_ro "wlan" "$mnt"; then
+	if [ -r "$mnt/caldata" ]; then
+		dd if="$mnt/caldata" of="$out" bs=512 count=15 2>/dev/null || rm -f "$out"
+	fi
+	if [ -r "$mnt/paramtag" ]; then
+		cp "$mnt/paramtag" "$ptag" 2>/dev/null || rm -f "$ptag"
+	fi
+	umount "$mnt" 2>/dev/null || true
+fi
+
+if [ -s "$out" ]; then
+	size="$(wc -c < "$out" 2>/dev/null)"
+	if [ "${size:-0}" -eq 7680 ] && caldata_valid "9379" "$out"; then
+		extracted=1
+	fi
+fi
+
+if [ "$extracted" -eq 1 ]; then
+	ptag_src=""
+	if [ -r "$ptag" ]; then
+		ptag_src="$ptag"
+	elif [ -r "/tagparam/paramtag" ]; then
+		ptag_src="/tagparam/paramtag"
+	elif mount_jffs2_ro "parameter tags" "$mnt"; then
+		if [ -r "$mnt/paramtag" ]; then
+			cp "$mnt/paramtag" "$ptag" 2>/dev/null && ptag_src="$ptag"
+		elif [ -r "$mnt/tagparam/paramtag" ]; then
+			cp "$mnt/tagparam/paramtag" "$ptag" 2>/dev/null && ptag_src="$ptag"
+		fi
+		umount "$mnt" 2>/dev/null || true
+	fi
+
+	if [ -n "$ptag_src" ] && [ -r "$ptag_src" ]; then
+		macs="$(parse_paramtag_macs "$ptag_src" 2>/dev/null || true)"
+		mac0="${macs%%:*}"
+		mac1="${macs#*:}"
+		[ "$macs" = "$mac0" ] && mac1=""
+		if is_hex12 "$mac0"; then
+			( caldata_patch_data "$mac0" 0x04 "" "$out" ) 2>/dev/null || true
+		fi
+		if is_hex12 "$mac1"; then
+			( caldata_patch_data "$mac1" 0x0a "" "$out" ) 2>/dev/null || true
+		fi
+	fi
+
+	fw_dst="/lib/firmware/$FIRMWARE"
+	fw_tmp="${fw_dst}.tmp.$$"
+	if mkdir -p "$(dirname "$fw_dst")" 2>/dev/null && \
+	   cp "$out" "$fw_tmp" 2>/dev/null && \
+	   mv -f "$fw_tmp" "$fw_dst" 2>/dev/null; then
+		logger -t mt76-caldata "loaded MT7993 factory caldata from mtd:wlan"
+		exit 0
+	fi
+	rm -f "$fw_tmp" 2>/dev/null || true
+	if sysfs_load_fw "$out"; then
+		logger -t mt76-caldata "loaded MT7993 factory caldata from mtd:wlan (sysfs)"
+		exit 0
+	fi
+fi
+
+logger -t mt76-caldata -p daemon.warn \
+	"mtd:wlan caldata unavailable or invalid; falling back to ROM mt7990_eeprom_2i5i.bin"
+if [ -r "$fallback_fw" ]; then
+	sysfs_load_fw "$fallback_fw" || true
+fi
+
+exit 0

@@ -1,0 +1,503 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Device Tree for China Telecom ZTE ZXEN G100S-17N3 (HW V3.0, vid=14)
+ *  - SoC:      ZTE ZXIC ZX279133 (133s Secure Boot) + 512 MiB DDR3
+ *  - Flash:    HeYangTek HYF4GQ4UAACBE 512 MiB SPI-NAND (c9:d4) on &spifc
+ *  - Ethernet: 1x 2.5GbE (Realtek RTL8226B/RTL8221B C45 @ MDIO0 PHY 1 -> XMAC0/XPCS0)
+ *              4x 1GbE   (Internal GE PHY 0xa..0xd @ MDIO0 -> SMAC0..3)
+ *  - Optical:  10G XG-PON Asymmetric BOSA (Semtech GN28L95 on hardware &i2c0)
+ *              FTTR Downstream Mini-OLT (ZX279201 HOL V2 + UX3326S on &i2c1 @ 0x60)
+ *  - Wi-Fi 7:  MediaTek MT7993-BE3600-7976C (PCIe 14c3:7993 on &pcie0 x2 Gen2)
+ *  - Expander: 2x NXP PCA9535 @ 0x21 / 0x22 on bitbang I2C (gpio1.9/gpio1.10)
+ *  - USB:      1x USB 3.0 (&usb3 @ 0x15010000) + 1x USB 2.0 (&usb2 @ 0x15008000)
+ */
+/dts-v1/;
+
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+#include "zx279133-xgpon-onu.dtsi"
+
+/ {
+	model = "ZTE ZXEN G100S-17N3";
+	compatible = "zte,g100s-17n3", "zte,zx279133";
+
+	aliases {
+		i2c0 = &i2c0;
+		i2c1 = &i2c1;
+		i2c2 = &i2c_pca9535;
+		led-boot = &led_sys_green;
+		led-failsafe = &led_sys_red;
+		led-running = &led_power;
+		led-upgrade = &led_sys_green;
+	};
+
+	reserved-memory {
+		/* EL3 Secure Monitor / PSCI resident region (OEM patch=9ff70000) */
+		secmon_reserved: buffer@9ff70000 {
+			reg = <0x0 0x9ff70000 0x0 0x00090000>;
+			no-map;
+		};
+	};
+
+	/*
+	 * Bitbang I2C bus 5 from stock bspdriver.ko (SCL=gpio1.9/p5-0,
+	 * SDA=gpio1.10/p5-1) driving two NXP PCA9535 expanders:
+	 *  - 0x21 (8-bit 0x42): status & LAN LEDs
+	 *  - 0x22 (8-bit 0x44): Wi-Fi power rails (3.3V/1.8V/1V) & WLAN_RESET
+	 */
+	i2c_pca9535: i2c-pca9535 {
+		compatible = "i2c-gpio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		scl-gpios = <&gpio1 9 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		sda-gpios = <&gpio1 10 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <5>;
+
+		pca9535_0: gpio@21 {
+			compatible = "nxp,pca9535";
+			reg = <0x21>;
+			gpio-controller;
+			#gpio-cells = <2>;
+		};
+
+		/*
+		 * PCA9535 @ 0x22 holds Wi-Fi power rails (3.3V/1.8V/1V) and
+		 * WLAN_RESET already latched high by U-Boot zte_gpio_init;
+		 * keep disabled so Linux never glitches Wi-Fi power on probe.
+		 */
+		pca9535_1: gpio@22 {
+			compatible = "nxp,pca9535";
+			reg = <0x22>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			status = "disabled";
+		};
+	};
+
+	/*
+	 * vid=14 (g100p17n3_xgs_gpio_map_tbl) defines 2 physical buttons
+	 * (KEY_RESTORE on gpio4.2, WLAN_SW on gpio4.3, both active-low;
+	 * no WPS or LED button).
+	 */
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		button-reset {
+			label = "reset";
+			linux,code = <KEY_RESTART>;
+			gpios = <&gpio4 2 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+
+		button-wlan {
+			label = "wlan";
+			linux,code = <KEY_RFKILL>;
+			gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+	};
+
+	/*
+	 * PCA9535 @ 0x21 (pca9535_0) active-low LED map (pins 0..7, 10..14).
+	 * Pin 8 (LED_SIM) is unpopulated (sim=0), pin 9 is unassigned, and
+	 * pin 15 (GPU_VERNUM) is an input board-revision strap — never drive.
+	 * LED_LAN5 and LED_PHONE1..4 sit on disabled pca9535_1 @ 0x22 alongside
+	 * MT7993 power rails.
+	 */
+	gpio-leds {
+		compatible = "gpio-leds";
+
+		led_power: led-power {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_POWER;
+			gpios = <&pca9535_0 0 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+
+		led_pon: led-pon {
+			label = "green:pon";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WAN;
+			gpios = <&pca9535_0 1 GPIO_ACTIVE_LOW>;
+		};
+
+		led_los: led-los {
+			label = "red:los";
+			color = <LED_COLOR_ID_RED>;
+			function = LED_FUNCTION_FAULT;
+			gpios = <&pca9535_0 2 GPIO_ACTIVE_LOW>;
+		};
+
+		led_olt: led-olt {
+			label = "green:olt";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WAN;
+			gpios = <&pca9535_0 3 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led_vpn: led-vpn {
+			label = "green:vpn";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_STATUS;
+			gpios = <&pca9535_0 4 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led_wlan: led-wlan {
+			label = "green:wlan";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WLAN;
+			gpios = <&pca9535_0 5 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "phy0radio";
+		};
+
+		led_sys_green: led-sys-green {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_STATUS;
+			gpios = <&pca9535_0 6 GPIO_ACTIVE_LOW>;
+		};
+
+		led_sys_red: led-sys-red {
+			color = <LED_COLOR_ID_RED>;
+			function = LED_FUNCTION_ALARM;
+			gpios = <&pca9535_0 7 GPIO_ACTIVE_LOW>;
+		};
+
+		led_lan1: led-lan1 {
+			label = "green:lan1";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_LAN;
+			function-enumerator = <1>;
+			gpios = <&pca9535_0 10 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led_usb: led-usb {
+			label = "green:usb";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_USB;
+			gpios = <&pca9535_0 11 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led_lan5: led-lan5 {
+			label = "green:lan5";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_LAN;
+			function-enumerator = <5>;
+			gpios = <&pca9535_0 12 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led_lan2: led-lan2 {
+			label = "green:lan2";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_LAN;
+			function-enumerator = <2>;
+			gpios = <&pca9535_0 13 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led_lan3: led-lan3 {
+			label = "green:lan3";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_LAN;
+			function-enumerator = <3>;
+			gpios = <&pca9535_0 14 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+	};
+};
+
+/*
+ * Stock G100S-17N3 (vid=14) runs CPUFreq up to 1.0 GHz (500/688/900/1000 MHz);
+ * p0-8/p0-9 are wired to optical I2C1, not PWM1. Cap OPPs at 1.0 GHz and keep
+ * PWM from reclaiming optical I2C1 or GPIO p0-13 pins.
+ */
+&cpu_opp_table {
+	opp-1100000000 {
+		status = "disabled";
+	};
+
+	opp-1200000000 {
+		status = "disabled";
+	};
+
+	opp-1300000000 {
+		status = "disabled";
+	};
+
+	opp-1400000000 {
+		status = "disabled";
+	};
+};
+
+&pwm {
+	/delete-property/ pinctrl-names;
+	/delete-property/ pinctrl-0;
+};
+
+/*
+ * Verified live pad configuration on G100S-17N3 (vid=14):
+ *  - 0x10e20058 = 0x228628a2: optical I2C1 (p0-8/p0-9 = gpio0.9/gpio0.10) drive
+ *  - 0x10e2006c = 0x228a2890: PON TX burst-enable (p2-2) pad drive/bias
+ */
+&pinctrl {
+	zte,pad-cfg = <0x58 0x228628a2>,
+		      <0x6c 0x228a2890>;
+};
+
+/*
+ * G100S-17N3 wires the Semtech GN28L95 optical BOSA management bus to hardware
+ * I2C0 (14f03000.i2c, p0-6/p0-7, stock 0-0050/0-0051 with tx-pwrdown-gpio).
+ * Also enable hardware I2C1 (14f04000.i2c, p0-8/p0-9) while disabling bitbang
+ * &pon_i2c so &i2c0 owns /dev/i2c-0 cleanly.
+ */
+&pon_i2c {
+	status = "disabled";
+};
+
+&i2c0 {
+	status = "okay";
+};
+
+/*
+ * Hardware I2C1 (14f04000.i2c, p0-8/p0-9, 100 kHz) connects exclusively to
+ * the downstream FTTR OLT BOSA (UX3326S at 7-bit 0x60 / 8-bit 0xC0; 0x50 and
+ * 0x51 do not physically exist on i2c-1). Per-unit factory calibration resides
+ * in mtd3 ("parameter tags") /bob_ux3326s.bin (5744 B, IEEE 802.3 CRC32 LE).
+ * Pin muxing currently relies on U-Boot initialization plus &pinctrl pad-cfg
+ * (0x58 = 0x228628a2) until 110-pinctrl-zx279133.patch adds an i2c1 function.
+ */
+&i2c1 {
+	status = "okay";
+};
+
+/* Keep PON_POWER_ON (gpio2.4, raw GPIO 36) asserted high for BOSA supply. */
+&gpio2 {
+	pon-power-hog {
+		gpio-hog;
+		gpios = <4 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "pon-power-on";
+	};
+};
+
+&usb2 {
+	status = "okay";
+};
+
+&pcie0 {
+	num-lanes = <2>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pcie0_pins>;
+	status = "okay";
+
+	pcie@0,0 {
+		device_type = "pci";
+		reg = <0x0000 0 0 0 0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		wifi@0,0 {
+			compatible = "mediatek,mt76";
+			reg = <0x0000 0 0 0 0>;
+			/*
+			 * Extracted at boot by /etc/hotplug.d/firmware/11-mt76-caldata
+			 * from read-only JFFS2 mtd:wlan (/caldata[0:7680] + factory
+			 * Wi-Fi MACs from /paramtag tags 0x0101/0x0102), falling back
+			 * to ROM mt7990_eeprom_2i5i.bin if unreadable.
+			 */
+			mediatek,eeprom-file = "mediatek/mt7996/g100s-17n3-eeprom.bin";
+		};
+	};
+};
+
+&mdio0 {
+	/*
+	 * Realtek RTL8226B/RTL8221B 2.5GbE PHY reset sits on gpio1.0 (p1-1,
+	 * raw GPIO 16 = PHY_RST in vid=14 gpio_table), active-low.
+	 */
+	reset-gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;
+	reset-delay-us = <50000>;
+	reset-post-delay-us = <300000>;
+
+	rtl8221b: ethernet-phy@1 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <0x1>;
+	};
+
+	phy10: ethernet-phy@a {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0xa>;
+	};
+};
+
+&mdio1 {
+	status = "disabled";
+};
+
+&ssp0 {
+	zte,frame-format = <2>;
+	status = "okay";
+
+	zx279201: ethernet-switch@0 {
+		compatible = "zte,zx279201";
+		reg = <0>;
+		spi-max-frequency = <500000>;
+		phy-handle = <&rtl8221b>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* XMAC0: CPU-facing 10GBASE-R conduit to SoC XMAC0 (eth0). */
+			port@0 {
+				reg = <0>;
+				phy-mode = "10gbase-r";
+				fixed-link {
+					speed = <10000>;
+					full-duplex;
+				};
+			};
+
+			/* XMAC2: downstream FTTR mini-OLT internal PON channel. */
+			port@2 {
+				reg = <2>;
+				phy-mode = "10gbase-r";
+				status = "disabled";
+			};
+
+			/* XMAC3: 2.5G RTL8226B/RTL8221B user port (lan1). */
+			zx201_lan: port@3 {
+				reg = <3>;
+				label = "lan1";
+				phy-mode = "2500base-x";
+				phy-handle = <&rtl8221b>;
+			};
+		};
+	};
+};
+
+&nppt {
+	label = "eth0";
+	phy-mode = "10gbase-r";
+	zte,companion-port;
+	zte,companion-lan = <&zx201_lan>;
+};
+
+&direct_ge_ports {
+	port@0 {
+		reg = <0>;
+		phy-handle = <&phy10>;
+		phy-mode = "gmii";
+		label = "lan5";
+	};
+
+	port@1 {
+		label = "lan2";
+	};
+
+	port@2 {
+		label = "lan3";
+	};
+
+	port@3 {
+		label = "lan4";
+	};
+};
+
+/*
+ * G100S-17N3 (vid=14) GN28L95 optical BOSA laser TX power-down sits on gpio2.2
+ * (OP_TXPOWER_ON, raw GPIO 34), active-low (verified live: 0 during O5).
+ */
+&pon_port {
+	txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+};
+
+/*
+ * 512 MiB HeYangTek HYF4GQ4UAACBE SPI-NAND (ID c9:d4, 256 KiB PEB, 4 KiB page).
+ * Do NOT set zte,strict-read-only (HYF4GQ4UAACBE has no check_read_only hook).
+ *
+ * Full-flash single-system layout (0x01c00000..0x1fc00000 = 480 MiB):
+ *  - u-boot, u-boot-env, others, parameter tags, wlan, usercfg, and dbus
+ *    (0x00000000..0x01c00000, first 28 MiB) plus the tail 4 MiB SPI-NAND BBT
+ *    region (0x1fc00000..0x20000000) remain completely untouched.
+ *  - kernel (16 MiB @ 0x01c00000): raw FIT kernel + DTB (keeps U-Boot offset)
+ *  - ubi   (464 MiB @ 0x02c00000..0x1fc00000): merged stock kernel1 remainder
+ *    (48 MiB) + oem_kernel2 (64 MiB) + oem_framework (64 MiB) +
+ *    oem_plugin_data (288 MiB) for dynamic ubi0:rootfs + ubi0:rootfs_data.
+ */
+&spifc {
+	spi-max-frequency = <50000000>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <50000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "u-boot";
+				reg = <0x00000000 0x00300000>;
+				read-only;
+			};
+
+			partition@300000 {
+				label = "u-boot-env";
+				reg = <0x00300000 0x00080000>;
+			};
+
+			partition@380000 {
+				label = "others";
+				reg = <0x00380000 0x00280000>;
+				read-only;
+			};
+
+			partition@600000 {
+				label = "parameter tags";
+				reg = <0x00600000 0x00400000>;
+				read-only;
+			};
+
+			partition@a00000 {
+				label = "wlan";
+				reg = <0x00a00000 0x00400000>;
+				read-only;
+			};
+
+			partition@e00000 {
+				label = "usercfg";
+				reg = <0x00e00000 0x00800000>;
+				read-only;
+			};
+
+			partition@1600000 {
+				label = "dbus";
+				reg = <0x01600000 0x00600000>;
+				read-only;
+			};
+
+			partition@1c00000 {
+				label = "kernel";
+				reg = <0x01c00000 0x01000000>;
+			};
+
+			g100s_ubi_part: partition@2c00000 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x02c00000 0x1d000000>;
+			};
+		};
+	};
+};
