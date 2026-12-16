@@ -15,7 +15,7 @@
 #
 
 usage() {
-	echo "Usage: `basename $0` output img0_name img0_file [[img1_name img1_file] ...]"
+	echo "Usage: `basename $0` output [device.bootscript] img0_name img0_file [[img1_name img1_file] ...]"
 	exit 1
 }
 
@@ -25,6 +25,14 @@ usage() {
 # Target output file
 OUTPUT="$1"; shift
 
+# A factory boot script precedes the firmware name/file pairs.
+bootscript=
+if [[ "$1" == *.bootscript ]]; then
+	[ -f "$1" ] || usage
+	bootscript="$1"; shift
+fi
+(( $# >= 2 && $# % 2 == 0 )) || usage
+
 # Create a default, fully populated DTS file
 echo "\
 /dts-v1/;
@@ -33,27 +41,34 @@ echo "\
 	description = \"OpenWrt factory image\";
 	#address-cells = <1>;
 
-	images {" > ${OUTPUT}
+	images {" > "${OUTPUT}"
 
-while [ -n "$1" -a -n "$2" ]; do
-	[ -f "$2" ] || usage
+emit_image() {
+	local name="$1" file="$2" type="$3"
 
-	name="$1"; shift
-	file="$1"; shift
-
+	[ -f "$file" ] || usage
 	echo \
 "		${name} {
 			description = \"${name}\";
 			data = /incbin/(\"${file}\");
-			type = \"Firmware\";
+			type = \"${type}\";
 			arch = \"ARM\";
 			compression = \"none\";
 			hash@1 {
 				algo = \"crc32\";
 			};
-		};" >> ${OUTPUT}
+		};" >> "${OUTPUT}"
+}
+
+if [ -n "$bootscript" ]; then
+	emit_image script "$bootscript" script
+fi
+
+while [ "$#" -gt 0 ]; do
+	emit_image "$1" "$2" Firmware
+	shift 2
 done
 
 echo \
 "	};
-};" >> ${OUTPUT}
+};" >> "${OUTPUT}"
