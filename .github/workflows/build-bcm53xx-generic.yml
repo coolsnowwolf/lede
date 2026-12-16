@@ -1,0 +1,207 @@
+name: Build Broadcom BCM53xx firmware
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bcm53xx-generic-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build all Broadcom BCM53xx profiles with per-device packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # scripts/getver.sh counts commits from LEDE's base revision.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare the runner
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler \
+            fastjar file flex g++-multilib gawk gcc-multilib gettext genisoimage \
+            git gperf help2man intltool jq libc6-dev-i386 libelf-dev libfuse-dev \
+            libglib2.0-dev libgmp-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses-dev libnsl-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool llvm ninja-build p7zip-full patch pkgconf python3 python3-dev \
+            python3-pyelftools python3-setuptools qemu-utils rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs unzip wget xmlto xxd \
+            xz-utils zlib1g-dev zstd
+          sudo apt-get clean
+          df -h .
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure and check all Broadcom BCM53xx profiles
+        run: |
+          options=(
+            CONFIG_TARGET_bcm53xx=y
+            CONFIG_TARGET_bcm53xx_generic=y
+            CONFIG_TARGET_MULTI_PROFILE=y
+            CONFIG_TARGET_ALL_PROFILES=y
+            CONFIG_TARGET_DEVICE_bcm53xx_generic_DEVICE_netgear_r8500=y
+            CONFIG_TARGET_PER_DEVICE_ROOTFS=y
+            CONFIG_TARGET_ROOTFS_SQUASHFS=y
+            CONFIG_JSON_OVERVIEW_IMAGE_INFO=y
+            CONFIG_USE_APK=y
+            CONFIG_LUCI_LANG_zh_Hans=y
+            CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          )
+          printf '%s\n' "${options[@]}" > .config
+          make defconfig
+          for option in "${options[@]}"; do
+            grep -Fx "$option" .config
+          done
+
+          # Set the factory default while preserving users' saved language on upgrade.
+          sed -i -E 's/^([[:space:]]*option[[:space:]]+lang[[:space:]]+).*/\1zh_cn/' \
+            feeds/luci/modules/luci-base/root/etc/config/luci
+
+          export LC_ALL=C
+          awk '$1 == "TARGET_DEVICES" && $2 == "+=" { print $3 }' target/linux/bcm53xx/image/Makefile |
+            sort > bcm53xx-generic-devices.txt
+          test -s bcm53xx-generic-devices.txt
+          sed -n 's/^CONFIG_TARGET_DEVICE_bcm53xx_generic_DEVICE_\(.*\)=y$/\1/p' .config |
+            sort | diff -u bcm53xx-generic-devices.txt -
+
+      - name: Cache source downloads
+        uses: actions/cache@v6
+        with:
+          path: dl
+          key: lede-bcm53xx-generic-downloads-${{ github.sha }}
+          restore-keys: lede-bcm53xx-generic-downloads-
+
+      - name: Download sources
+        env:
+          CURL_OPTIONS: --speed-limit 1024 --speed-time 60
+        run: |
+          # The top-level download loop only returns the last target's status.
+          for goal in tools/flock/compile tools/download toolchain/download package/download target/download; do
+            make -j24 "$goal" || make -j1 V=s "$goal"
+          done
+
+      - name: Build firmware
+        run: |
+          # Share identical root filesystems and record the package hash for each board.
+          cat >> target/linux/bcm53xx/image/Makefile <<'EOF'
+
+          ifdef TARGET_PER_DEVICE_ROOTFS
+          $(foreach dev,$(TARGET_DEVICES),$(if $(ROOTFS_ID/$(dev)),$(file >$(TMP_DIR)/bcm53xx-$(dev).id,$(ROOTFS_ID/$(dev)))))
+          endif
+          EOF
+          make -j24 -l"$(($(nproc) + 2))" || make -j1 V=s
+
+      - name: Verify images and collect per-device manifests
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          images=bin/targets/bcm53xx/generic
+          kernels=(build_dir/target-*/linux-bcm53xx_generic)
+          test "${#kernels[@]}" -eq 1
+          kernel="${kernels[0]}"
+          (cd "$images" && sha256sum -c sha256sums)
+          jq -r '.profiles | keys[]' "$images/profiles.json" | diff -u bcm53xx-generic-devices.txt -
+
+          mkdir -p firmware
+          cp "$images"/{profiles.json,config.buildinfo,feeds.buildinfo,version.buildinfo} bcm53xx-generic-devices.txt firmware/
+          git rev-parse HEAD > firmware/source-revision.txt
+          jq -r '.profiles[].images[].name' "$images/profiles.json" |
+            while read -r image; do ln "$images/$image" firmware/; done
+          jq -r '.profiles[].images[] | "\(.sha256)  \(.name)"' "$images/profiles.json" |
+            (cd firmware && sha256sum -c -)
+
+          while read -r device; do
+            echo "Checking $device"
+            prefix=$(jq -er --arg d "$device" '.profiles[$d].image_prefix' "$images/profiles.json")
+            id=$(cat "tmp/bcm53xx-$device.id")
+            root="$kernel/target-dir-$id"
+            test -s "$root/lib/apk/db/installed"
+            grep -Eq '^[[:space:]]*option[[:space:]]+lang[[:space:]]+zh_cn$' "$root/etc/config/luci"
+            staging_dir/host/bin/apk --root "$root" --no-logfile list --quiet \
+              --manifest --no-network --repositories-file /dev/null |
+              sort | sed 's/ / - /' > "firmware/$prefix.manifest"
+            grep -q '^luci-i18n-base-zh-cn - ' "firmware/$prefix.manifest"
+            test -s "$kernel/root.squashfs+pkg=$id"
+            jq -e --arg d "$device" '
+              .profiles[$d].images | any(.filesystem == "squashfs")
+            ' "$images/profiles.json" >/dev/null
+          done < bcm53xx-generic-devices.txt
+
+          cd firmware
+          sha256sum ./* > ../sha256sums
+          mv ../sha256sums .
+          echo "Built $(wc -l < bcm53xx-generic-devices.txt) Broadcom BCM53xx profiles and $(jq '[.profiles[].images[]] | length' profiles.json) images." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stage verified release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: lede-bcm53xx-generic
+          path: firmware/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+      - name: Upload build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bcm53xx-generic-diagnostics-${{ github.run_number }}.${{ github.run_attempt }}
+          path: |
+            bcm53xx-generic-devices.txt
+            .config
+            logs/
+          include-hidden-files: true
+          if-no-files-found: warn
+
+  release:
+    name: Publish Broadcom BCM53xx firmware
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: lede-bcm53xx-generic
+          path: firmware
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TZ: Asia/Shanghai
+        run: |
+          cd firmware
+          sha256sum -c sha256sums
+          test "$(cat source-revision.txt)" = "$GITHUB_SHA"
+          version="$(date +%Y.%m.%d)-$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          LEDE firmware for Broadcom BCM53xx devices.
+
+          - Commit ${GITHUB_SHA}
+          - $(wc -l < bcm53xx-generic-devices.txt) device profiles with per-device package manifests
+          - $(jq '[.profiles[].images[]] | length' profiles.json) firmware images
+
+          Choose the image format required by your device and installation method.
+          Each manifest lists the packages installed for that profile.
+          EOF
+          gh release create "bcm53xx-generic-$version" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "LEDE Broadcom BCM53xx $version" \
+            --notes-file "$RUNNER_TEMP/notes.md" ./*
