@@ -28,9 +28,11 @@ VERSION_NUMBER:=$(if $(VERSION_NUMBER),$(VERSION_NUMBER),24.10.5)
 VERSION_CODE:=$(call qstrip,$(CONFIG_VERSION_CODE))
 VERSION_CODE:=$(if $(VERSION_CODE),$(VERSION_CODE),$(REVISION))
 
-APK_DEFAULT_REPO:=https://mirrors.cloud.tencent.com/openwrt/releases/25.12.6
 VERSION_REPO:=$(patsubst %/,%,$(call qstrip,$(CONFIG_VERSION_REPO)))
-VERSION_REPO:=$(if $(VERSION_REPO),$(VERSION_REPO),$(if $(CONFIG_USE_APK),$(APK_DEFAULT_REPO),https://downloads.openwrt.org/releases/24.10.5))
+# Older configurations omit VERSION_REPO when version overrides are disabled.
+ifeq ($(origin CONFIG_VERSION_REPO),undefined)
+  VERSION_REPO:=http://mirrors.pku.edu.cn/immortalwrt/releases/$(if $(CONFIG_USE_APK),25.12.2,24.10.7)
+endif
 
 VERSION_DIST:=$(call qstrip,$(CONFIG_VERSION_DIST))
 VERSION_DIST:=$(if $(VERSION_DIST),$(VERSION_DIST),OpenWrt)
