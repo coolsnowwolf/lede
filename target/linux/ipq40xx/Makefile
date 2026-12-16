@@ -17,7 +17,7 @@ DEFAULT_PACKAGES += \
 	kmod-usb-dwc3-qcom \
 	kmod-leds-gpio kmod-gpio-button-hotplug \
 	kmod-qca-edma kmod-qca-ssdk-10 swconfig \
-	kmod-ath10k kmod-ath10k-pci wpad-basic-mbedtls \
+	kmod-ath10k kmod-ath10k-pci wpad-openssl \
 	kmod-usb3 kmod-usb-dwc3 ath10k-firmware-qca4019 ath10k-board-qca4019 \
 	autocore-arm uboot-envtools
 

@@ -15,7 +15,7 @@ define Device/radxa_rock-pi-s
   UBOOT_DEVICE_NAME := rock-pi-s-rk3308
   BOOT_SCRIPT := rock-pi-s
   IMAGE/sysupgrade.img.gz := boot-common | boot-script | pine64-img | gzip | append-metadata
-  DEVICE_PACKAGES := kmod-rtw88-8723ds kmod-usb-net-cdc-ncm kmod-usb-net-rndis wpad-basic-wolfssl
+  DEVICE_PACKAGES := kmod-rtw88-8723ds kmod-usb-net-cdc-ncm kmod-usb-net-rndis wpad-openssl
 endef
 TARGET_DEVICES += radxa_rock-pi-s
 
@@ -56,7 +56,7 @@ define Device/armsom_sige1
   DEVICE_DTS := rk3528-armsom-sige1
   UBOOT_DEVICE_NAME := generic-rk3528
   IMAGE/sysupgrade.img.gz := boot-common | boot-script | pine64-img | gzip | append-metadata
-  DEVICE_PACKAGES := brcmfmac-firmware-43752-sdio kmod-brcmfmac kmod-r8125 wpad -urngd
+  DEVICE_PACKAGES := brcmfmac-firmware-43752-sdio kmod-brcmfmac kmod-r8125 wpad-openssl -urngd
 endef
 TARGET_DEVICES += armsom_sige1
 
@@ -67,7 +67,7 @@ define Device/armsom_sige3
   DEVICE_DTS := rk3568-armsom-sige3
   UBOOT_DEVICE_NAME := generic-rk3568
   IMAGE/sysupgrade.img.gz := boot-common | boot-script | pine64-img | gzip | append-metadata
-  DEVICE_PACKAGES := brcmfmac-firmware-43752-sdio kmod-brcmfmac kmod-r8125-rss wpad
+  DEVICE_PACKAGES := brcmfmac-firmware-43752-sdio kmod-brcmfmac kmod-r8125-rss wpad-openssl
 endef
 TARGET_DEVICES += armsom_sige3
 
@@ -88,7 +88,7 @@ define Device/armsom_sige7
   DEVICE_DTS := rk3588-armsom-sige7
   UBOOT_DEVICE_NAME := sige7-rk3588
   IMAGE/sysupgrade.img.gz := boot-common | boot-script | pine64-img | gzip | append-metadata
-  DEVICE_PACKAGES := kmod-brcmfmac kmod-r8125-rss wpad
+  DEVICE_PACKAGES := kmod-brcmfmac kmod-r8125-rss wpad-openssl
 endef
 TARGET_DEVICES += armsom_sige7
 
@@ -640,7 +640,7 @@ define Device/radxa_rock-pi-e-v3
   SOC := rk3328
   DEVICE_DTS := rk3328-rock-pi-e
   IMAGE/sysupgrade.img.gz := boot-common | boot-script | pine64-img | gzip | append-metadata
-  DEVICE_PACKAGES := kmod-button-hotplug kmod-input-adc-keys kmod-rtw88-8723du kmod-usb-net-cdc-ncm kmod-usb-net-rndis wpad-basic-mbedtls
+  DEVICE_PACKAGES := kmod-button-hotplug kmod-input-adc-keys kmod-rtw88-8723du kmod-usb-net-cdc-ncm kmod-usb-net-rndis wpad-openssl
 endef
 TARGET_DEVICES += radxa_rock-pi-e-v3
 
@@ -668,7 +668,7 @@ define Device/radxa_rock-5-itx
   DEVICE_MODEL := ROCK 5 ITX/ITX+
   SOC := rk3588
   IMAGE/sysupgrade.img.gz := boot-common | boot-script | pine64-img | gzip | append-metadata
-  DEVICE_PACKAGES := kmod-ata-ahci kmod-button-hotplug kmod-hwmon-pwmfan kmod-input-adc-keys kmod-nvme kmod-r8169 kmod-rtw89-8852be wpad-basic-mbedtls
+  DEVICE_PACKAGES := kmod-ata-ahci kmod-button-hotplug kmod-hwmon-pwmfan kmod-input-adc-keys kmod-nvme kmod-r8169 kmod-rtw89-8852be wpad-openssl
 endef
 TARGET_DEVICES += radxa_rock-5-itx
 
@@ -699,7 +699,7 @@ define Device/radxa_rock-5b-plus
   UBOOT_DEVICE_NAME := generic-rk3588
   DEVICE_DTS := rk3588-rock-5b-plus
   IMAGE/sysupgrade.img.gz := boot-common | boot-script | pine64-img | gzip | append-metadata
-  DEVICE_PACKAGES := kmod-hwmon-pwmfan kmod-nvme kmod-r8169 kmod-rtw89-8852be wpad-basic-mbedtls
+  DEVICE_PACKAGES := kmod-hwmon-pwmfan kmod-nvme kmod-r8169 kmod-rtw89-8852be wpad-openssl
 endef
 TARGET_DEVICES += radxa_rock-5b-plus
 
@@ -719,7 +719,7 @@ define Device/radxa_rock-5t
   UBOOT_DEVICE_NAME := generic-rk3588
   DEVICE_DTS := rk3588-rock-5t
   IMAGE/sysupgrade.img.gz := boot-common | boot-script | pine64-img | gzip | append-metadata
-  DEVICE_PACKAGES := iwlwifi-firmware-ax210 kmod-hwmon-pwmfan kmod-iwlwifi kmod-nvme kmod-r8169 wpad-basic-mbedtls
+  DEVICE_PACKAGES := iwlwifi-firmware-ax210 kmod-hwmon-pwmfan kmod-iwlwifi kmod-nvme kmod-r8169 wpad-openssl
 endef
 TARGET_DEVICES += radxa_rock-5t
 
@@ -767,7 +767,7 @@ define Device/rumu3f_fine-3399
   UBOOT_DEVICE_NAME := fine3399-rk3399
   IMAGE/sysupgrade.img.gz := boot-common | boot-script | pine64-img | gzip | append-metadata
   DEVICE_PACKAGES := brcmfmac-firmware-43430b0-sdio brcmfmac-nvram-43430b0-sdio \
-	kmod-brcmfmac kmod-gpio-button-hotplug kmod-usb-net-rtl8152 wpad
+	kmod-brcmfmac kmod-gpio-button-hotplug kmod-usb-net-rtl8152 wpad-openssl
 endef
 TARGET_DEVICES += rumu3f_fine-3399
 
@@ -778,7 +778,7 @@ define Device/scensmart_sv901-eaio
   UBOOT_DEVICE_NAME := sv901-eaio-rk3399
   IMAGE/sysupgrade.img.gz := boot-common | boot-script | pine64-bin | gzip | append-metadata
   DEVICE_PACKAGES := brcmfmac-nvram-4356-sdio cypress-firmware-4356-sdio kmod-brcmfmac \
-	kmod-gpio-button-hotplug kmod-switch-rtl8367b swconfig wpad
+	kmod-gpio-button-hotplug kmod-switch-rtl8367b swconfig wpad-openssl
 endef
 TARGET_DEVICES += scensmart_sv901-eaio
 
