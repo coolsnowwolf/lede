@@ -61,7 +61,7 @@ define Build/pine64-img
 	# Copy the idbloader and the u-boot image to the image at sector 0x40 and 0x4000
 	$(if $(BOOTLOADER_IMAGE), \
 		dd if="$(STAGING_DIR_IMAGE)"/$(UBOOT_DEVICE_NAME)-$(BOOTLOADER_IMAGE) of="$@" bs=512 seek=$(BOOTLOADER_OFFSET) conv=notrunc, \
-		dd if="$(STAGING_DIR_IMAGE)"/$(UBOOT_DEVICE_NAME)-idbloader.img of="$@" seek=64 conv=notrunc; \
+		dd if="$(STAGING_DIR_IMAGE)"/$(UBOOT_DEVICE_NAME)-idbloader.img of="$@" seek=64 conv=notrunc && \
 		dd if="$(STAGING_DIR_IMAGE)"/$(UBOOT_DEVICE_NAME)-u-boot.itb of="$@" seek=16384 conv=notrunc)
 	$(if $(ENV_IMAGE),dd if="$(STAGING_DIR_IMAGE)"/$(UBOOT_DEVICE_NAME)-$(ENV_IMAGE) of="$@" bs=512 seek=$(ENV_OFFSET) conv=notrunc)
 endef
@@ -91,6 +91,16 @@ define Device/Default
   PROFILES := Default
   KERNEL := kernel-bin
   IMAGES := sysupgrade.img.gz
+  IMAGE/sysupgrade.img.gz := boot-common | boot-script | pine64-img | gzip | append-metadata
+  UBOOT_DEVICE_NAME :=
+  IMAGE_PART_OFFSET :=
+  IMAGE_PART_ALIGN :=
+  IMAGE_GPT :=
+  IMAGE_BOOTFS :=
+  BOOTLOADER_IMAGE :=
+  BOOTLOADER_OFFSET :=
+  ENV_IMAGE :=
+  ENV_OFFSET :=
   DEVICE_DTS_DIR = $$(DTS_DIR)/rockchip
   DEVICE_DTS = $$(SOC)-$(lastword $(subst _, ,$(1)))
 endef

@@ -6,7 +6,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_VERSION:=2026.07
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 
 PKG_HASH:=78e8bfc382fe388f9b55aa1daf8c563522a037779b5d4c349d1415e381f1243e
 
@@ -89,6 +89,20 @@ define U-Boot/orangepi-r1-plus-lts-rk3328
   NAME:=Orange Pi R1 Plus LTS
   BUILD_DEVICES:= \
     xunlong_orangepi-r1-plus-lts
+endef
+
+define U-Boot/rock-pi-e-rk3328
+  $(U-Boot/rk3328/Default)
+  NAME:=ROCK Pi E
+  BUILD_DEVICES:= \
+    radxa_rock-pi-e
+endef
+
+define U-Boot/rock-pi-e-v3-rk3328
+  $(U-Boot/rk3328/Default)
+  NAME:=ROCK Pi E v3.0
+  BUILD_DEVICES:= \
+    radxa_rock-pi-e-v3
 endef
 
 
@@ -184,7 +198,7 @@ define U-Boot/rock-pi-4-rk3399
   $(U-Boot/rk3399/Default)
   NAME:=Rock Pi 4
   BUILD_DEVICES:= \
-    radxa_rock-pi-4
+    radxa_rock-pi-4a
 endef
 
 define U-Boot/rockpro64-rk3399
@@ -279,6 +293,13 @@ define U-Boot/panther-x2-rk3566
   NAME:=Panther X2
   BUILD_DEVICES:= \
     panther_x2
+endef
+
+define U-Boot/radxa-cm3-io-rk3566
+  $(U-Boot/rk3566/Default)
+  NAME:=CM3 IO
+  BUILD_DEVICES:= \
+    radxa_cm3-io
 endef
 
 define U-Boot/radxa-zero-3-rk3566
@@ -467,6 +488,8 @@ define U-Boot/generic-rk3588
     bdy_g98 \
     radxa_e52c \
     radxa_e54c \
+    radxa_rock-5b-plus \
+    radxa_rock-5t \
     seewo_srcm3588-io \
     seewo_srcm3588-sw
 endef
@@ -485,6 +508,13 @@ define U-Boot/orangepi-5-plus-rk3588
     xunlong_orangepi-5-max \
     xunlong_orangepi-5-plus \
     xunlong_orangepi-5-ultra
+endef
+
+define U-Boot/rock-5-itx-rk3588
+  $(U-Boot/rk3588/Default)
+  NAME:=ROCK 5 ITX/ITX+
+  BUILD_DEVICES:= \
+    radxa_rock-5-itx
 endef
 
 define U-Boot/rock5b-rk3588
@@ -546,6 +576,7 @@ UBOOT_TARGETS := \
   radxa-e20c-rk3528 \
   nanopi-r3s-rk3566 \
   panther-x2-rk3566 \
+  radxa-cm3-io-rk3566 \
   radxa-zero-3-rk3566 \
   rock-3c-rk3566 \
   bpi-r2-pro-rk3568 \
@@ -569,6 +600,7 @@ UBOOT_TARGETS := \
   generic-rk3588 \
   nanopc-t6-rk3588 \
   orangepi-5-plus-rk3588 \
+  rock-5-itx-rk3588 \
   rock5b-rk3588 \
   sige7-rk3588 \
   nanopi-r6c-rk3588s \
@@ -596,7 +628,9 @@ UBOOT_TARGETS := \
   nanopi-r2s-rk3328 \
   nanopi-r2s-plus-rk3328 \
   orangepi-r1-plus-rk3328 \
-  orangepi-r1-plus-lts-rk3328
+  orangepi-r1-plus-lts-rk3328 \
+  rock-pi-e-rk3328 \
+  rock-pi-e-v3-rk3328
 
 UBOOT_CONFIGURE_VARS += USE_PRIVATE_LIBGCC=yes
 
