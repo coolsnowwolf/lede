@@ -1,0 +1,71 @@
+From 80a141905909ae1f46938180e7fb8c7291363c9a Mon Sep 17 00:00:00 2001
+From: Juan Agustin Niccolini <juanagusnicco@gmail.com>
+Date: Mon, 23 Nov 2026 01:38:42 -0500
+Subject: [PATCH] tls: set the copy cursor before cloning plaintext
+
+tls_sw_sendmsg_locked() copies into the open record by cloning space
+with tls_clone_plaintext_msg() and filling it with
+sk_msg_memcopy_from_iter(), which starts at sg.curr and sg.copybreak
+as left by whatever last added to the record. The copy trusts other
+paths to leave that cursor in the right state, and they have not.
+
+Since commit d829e9c4112b ("tls: convert to generic sk_msg interface"),
+the path that adds the caller's own pages (sendpage, later splice) did
+not move sg.curr, so the next copy wrote into those pages. Commit
+c5a595000e26 ("net: tls, update curr on splice as well") fixed that by
+making the splice path leave sg.curr at sg.end with copybreak 0. That
+is only correct if the clone adds a new element. sk_msg_clone() instead
+grows the last element when the cloned range is contiguous with it, so
+sg.end does not move, and the copy starts at an unused slot, wraps
+around the ring and writes from sg.start, into the spliced pages again.
+
+The spliced pages can be page cache pages of a file the caller opened
+read-only, so an unprivileged user can change the cached contents of a
+file it cannot write.
+
+The copy path always appends after the data already in the record, so
+set the cursor there before cloning: on the last element with copybreak
+at its length, or at sg.start when the record is empty, as
+sk_msg_reset_curr() does. That holds whether the clone grows the last
+element or adds a new one, and it covers every path that adds to the
+record, whatever state it left the cursor in.
+
+This is where the cursor should have been set all along. With it set
+here, the copy never depended on the splice path moving sg.curr, so
+neither the original bug nor the one introduced by its fix would
+have existed.
+
+I found this bug during an LLM-based audit. Kyle Zeng and Eddy
+Tsalolikhin independently reported it before and are credited below.
+
+Fixes: d829e9c4112b ("tls: convert to generic sk_msg interface")
+Fixes: c5a595000e26 ("net: tls, update curr on splice as well")
+Reported-by: Eddy Tsalolikhin <eddsterxyz@gmail.com>
+Reported-by: Kyle Zeng <kylebot@openai.com>
+Closes: https://lore.kernel.org/all/20261030042138.73739-1-kylebot@openai.com/
+Cc: stable@vger.kernel.org
+Signed-off-by: Juan Agustin Niccolini <juanagusnicco@gmail.com>
+Link: https://patch.msgid.link/20261123063842.64536-1-juanagusnicco@gmail.com
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+---
+--- a/net/tls/tls_sw.c
++++ b/net/tls/tls_sw.c
+@@ -317,6 +317,17 @@ static int tls_clone_plaintext_msg(struc
+ 	 */
+ 	skip = prot->prepend_size + msg_pl->sg.size;
+ 
++	if (msg_pl->sg.size) {
++		u32 i = msg_pl->sg.end;
++
++		sk_msg_iter_var_prev(i);
++		msg_pl->sg.curr = i;
++		msg_pl->sg.copybreak = msg_pl->sg.data[i].length;
++	} else {
++		msg_pl->sg.curr = msg_pl->sg.start;
++		msg_pl->sg.copybreak = 0;
++	}
++
+ 	return sk_msg_clone(sk, msg_pl, msg_en, skip, len);
+ }
+ 
