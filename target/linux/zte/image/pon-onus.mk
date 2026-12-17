@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # ZX279133 / ZX279132 XGPON / 10G-EPON ONU & Gateway Devices
-# (SoC-level NPU flowtable offload, unified NPU-SQM + 32 MiB se-ddr, BTTL SEC/TRNG,
+# (SoC-level NPU flowtable offload, unified NPU-SQM + 16 MiB se-hash, BTTL SEC/TRNG,
 # and CPUFreq are enabled across all PON ONUs; experimental_sqm defaults to 0 so
 # untouched installs stay on verified flat single-queue Q0 wire-speed fastpath)
 #

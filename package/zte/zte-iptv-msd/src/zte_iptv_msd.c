@@ -45,6 +45,7 @@
 #define MAX_UDP_PKT		1600
 #define TX_COALESCE_BYTES	(16U * 1024U)
 #define TX_COALESCE_MS		8ULL
+#define MCAST_PACE_NS		4000000L
 #define TX_CHUNK_MAX		(128U * 1024U)
 #define HTTP_REQ_MAX		2048
 #define HTTP_HDR_OUT_MAX	1024
@@ -54,6 +55,7 @@
 enum ep_kind {
 	EP_LISTEN = 1,
 	EP_TIMER,
+	EP_PACE,
 	EP_HUB_MCAST,
 	EP_HUB_FCC_RTP,
 	EP_HUB_FCC_RTCP,
@@ -117,6 +119,7 @@ struct channel_hub {
 	uint64_t fcc_rtcp_gen;
 
 	bool mcast_joined;
+	bool mcast_paced;
 	bool have_seq;
 	uint16_t last_seq;
 	int fcc_redirects;
@@ -246,12 +249,14 @@ struct msd_ctx {
 	int ep_fd;
 	int listen_fd;
 	int tmr_fd;
+	int pace_fd;
 	uint64_t ep_gen;
 
 	uint64_t start_ms;
 	uint64_t last_rate_ms;
 	int active_clients;
 	int pending_flush_hubs;
+	int paced_hubs;
 
 	struct channel_hub hubs[MAX_HUBS];
 	struct http_client clients[MAX_CLIENTS_CAP];
@@ -438,6 +443,52 @@ static void hub_detach_client(struct channel_hub *h, struct http_client *c)
 	c->hub = NULL;
 	if (h->client_count > 0)
 		h->client_count--;
+}
+
+static void msd_update_pace_timer(struct msd_ctx *ctx)
+{
+	if (!ctx || ctx->pace_fd < 0)
+		return;
+	struct itimerspec its;
+	memset(&its, 0, sizeof(its));
+	if (ctx->paced_hubs > 0) {
+		its.it_interval.tv_nsec = MCAST_PACE_NS;
+		its.it_value.tv_nsec = MCAST_PACE_NS;
+	}
+	(void)timerfd_settime(ctx->pace_fd, 0, &its, NULL);
+}
+
+static void hub_set_mcast_paced(struct channel_hub *h, bool paced)
+{
+	if (!h || !h->ctx || h->mcast_paced == paced)
+		return;
+	if (paced) {
+		if (h->mcast_fd < 0 || h->mcast_gen == 0)
+			return;
+		struct epoll_event ev = {
+			.events = 0,
+			.data.u64 = ep_make_token(EP_HUB_MCAST, h->slot, h->mcast_gen),
+		};
+		if (epoll_ctl(h->ctx->ep_fd, EPOLL_CTL_MOD, h->mcast_fd, &ev) < 0)
+			return;
+		h->mcast_paced = true;
+		h->ctx->paced_hubs++;
+		if (h->ctx->paced_hubs == 1)
+			msd_update_pace_timer(h->ctx);
+	} else {
+		h->mcast_paced = false;
+		if (h->ctx->paced_hubs > 0)
+			h->ctx->paced_hubs--;
+		if (h->mcast_fd >= 0 && h->mcast_gen != 0) {
+			struct epoll_event ev = {
+				.events = EPOLLIN,
+				.data.u64 = ep_make_token(EP_HUB_MCAST, h->slot, h->mcast_gen),
+			};
+			(void)epoll_ctl(h->ctx->ep_fd, EPOLL_CTL_MOD, h->mcast_fd, &ev);
+		}
+		if (h->ctx->paced_hubs == 0)
+			msd_update_pace_timer(h->ctx);
+	}
 }
 
 static void hub_clear_pending_tx(struct channel_hub *h)
@@ -817,6 +868,7 @@ static int hub_start_fcc(struct channel_hub *h)
 static void hub_on_udp_readable(struct channel_hub *h, int fd, bool is_fcc)
 {
 	uint64_t gen = is_fcc ? h->fcc_rtp_gen : h->mcast_gen;
+	size_t total_pkts = 0;
 
 	if (!h->used || !h->ring || fd < 0 || gen == 0)
 		return;
@@ -829,6 +881,7 @@ static void hub_on_udp_readable(struct channel_hub *h, int fd, bool is_fcc)
 		int n = recvmmsg(fd, g_rx_msgs, BATCH_PKTS, MSG_DONTWAIT, NULL);
 		if (n <= 0)
 			break;
+		total_pkts += (size_t)n;
 
 		size_t batch_bytes = 0;
 		for (int i = 0; i < n; i++) {
@@ -902,6 +955,15 @@ static void hub_on_udp_readable(struct channel_hub *h, int fd, bool is_fcc)
 		}
 		if (n < BATCH_PKTS)
 			break;
+	}
+
+	if (!is_fcc && h->used && h->ring && h->mcast_fd == fd && h->mcast_gen == gen) {
+		if (total_pkts > 0 &&
+		    (h->fcc_st == FCC_OFF || h->fcc_st == FCC_MCAST_ACTIVE)) {
+			hub_set_mcast_paced(h, true);
+		} else if (total_pkts == 0 && h->mcast_paced) {
+			hub_set_mcast_paced(h, false);
+		}
 	}
 }
 
@@ -1106,6 +1168,7 @@ static void hub_release_if_unused(struct channel_hub *h)
 	if (!h || !h->used || h->client_count > 0)
 		return;
 	hub_clear_pending_tx(h);
+	hub_set_mcast_paced(h, false);
 	h->clients_head = NULL;
 	hub_close_fcc(h, h->fcc_st == FCC_UNICAST || h->fcc_st == FCC_SYNCING);
 	if (h->igmp_fd >= 0) {
@@ -2381,6 +2444,7 @@ int main(int argc, char **argv)
 	ctx.ep_fd = -1;
 	ctx.listen_fd = -1;
 	ctx.tmr_fd = -1;
+	ctx.pace_fd = -1;
 
 	while ((opt = getopt(argc, argv, "b:p:m:g:u:R:P:B:c:j:F:T:U:k:s:C:DNXh")) != -1) {
 		switch (opt) {
@@ -2530,6 +2594,16 @@ int main(int argc, char **argv)
 	if (epoll_ctl(ctx.ep_fd, EPOLL_CTL_ADD, ctx.tmr_fd, &tev) < 0)
 		return 1;
 
+	ctx.pace_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+	if (ctx.pace_fd < 0)
+		return 1;
+	struct epoll_event pev = {
+		.events = EPOLLIN,
+		.data.u64 = ep_make_token(EP_PACE, 0, next_ep_gen(&ctx)),
+	};
+	if (epoll_ctl(ctx.ep_fd, EPOLL_CTL_ADD, ctx.pace_fd, &pev) < 0)
+		return 1;
+
 	ctx.start_ms = mono_ms();
 	ctx.last_rate_ms = ctx.start_ms;
 	write_status_file(&ctx);
@@ -2567,6 +2641,17 @@ int main(int argc, char **argv)
 			case EP_TIMER:
 				on_timer_tick(&ctx);
 				break;
+			case EP_PACE: {
+				uint64_t exp;
+				while (read(ctx.pace_fd, &exp, sizeof(exp)) > 0) {
+				}
+				for (int j = 0; j < MAX_HUBS && ctx.paced_hubs > 0; j++) {
+					struct channel_hub *h = &ctx.hubs[j];
+					if (h->used && h->mcast_paced && h->mcast_fd >= 0)
+						hub_on_udp_readable(h, h->mcast_fd, false);
+				}
+				break;
+			}
 			case EP_HUB_MCAST:
 				if (slot < MAX_HUBS) {
 					struct channel_hub *h = &ctx.hubs[slot];
@@ -2625,6 +2710,8 @@ int main(int argc, char **argv)
 		close(ctx.listen_fd);
 	if (ctx.tmr_fd >= 0)
 		close(ctx.tmr_fd);
+	if (ctx.pace_fd >= 0)
+		close(ctx.pace_fd);
 	if (ctx.ep_fd >= 0)
 		close(ctx.ep_fd);
 	closelog();

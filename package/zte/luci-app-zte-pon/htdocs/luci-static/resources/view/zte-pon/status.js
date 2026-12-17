@@ -664,7 +664,8 @@ return view.extend({
 		var drvInit = api.flagOn(drv.initialized);
 		var serdesInactive = !drv.present || !drvInit || drv.init_stage === 'disabled';
 		var rxLos = api.flagOn(drv.rx_los);
-		var opsd = api.flagOn(drv.bosa_opsd);
+		var hasOpsd = drv.bosa_opsd !== undefined && drv.bosa_opsd !== null && drv.bosa_opsd !== '';
+		var opsd = hasOpsd && api.flagOn(drv.bosa_opsd);
 		var txOn = api.flagOn(drv.tx_enabled);
 		var pll = api.flagOn(drv.pll_locked);
 		var cdr = api.flagOn(drv.cdr_locked);
@@ -700,7 +701,8 @@ return view.extend({
 		} else {
 			signalCells = [
 				renderSignalCell('LOS', !rxLos, _('OK'), _('ALARM'), false),
-				renderSignalCell('OPSD', opsd, _('ON'), _('OFF'), true),
+				hasOpsd ? renderSignalCell('OPSD', opsd, _('ON'), _('OFF'), true)
+				        : renderMutedSignalCell('OPSD', _('N/A')),
 				renderSignalCell('TX', txOn, _('ON'), _('OFF'), true),
 				renderSignalCell('PLL', pll, _('LOCKED'), _('UNLOCKED'), false),
 				renderSignalCell('CDR', cdr, _('LOCKED'), _('UNLOCKED'), true),

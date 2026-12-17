@@ -195,7 +195,7 @@ return view.extend({
 				E('strong', {}, bandLabel + ' 频段'),
 				!is1905 ? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, '关闭该频段'), disChk ]) : '',
 				E('div', { 'class': 'zmesh-row' }, [ E('label', {}, '信道设置'), chSel ]),
-				(!is1905 || isTp) ? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, '频宽模式'), htSel ]) : '',
+				(!is1905 || isTp || node.proto === 'zte-1905') ? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, '频宽模式'), htSel ]) : '',
 				isTp
 					? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, '信号强度'), pwrLvSel ])
 					: E('div', { 'class': 'zmesh-row' }, [ E('label', {}, '发射功率 (1~30 dBm)'), pwrIn ]),
@@ -526,7 +526,8 @@ return view.extend({
 			var isExtAp = (n.proto === 'ext-ap');
 			var nodeAdminUrl = (!isLocal && !n.is_fttr_onu) ? api.formatHostUrl(n.ip, isOem ? '/' : '/cgi-bin/luci/') : '';
 
-			var bhTone = (n.backhaul_type === 'fttr') ? 'cyan' : (n.backhaul_type === 'wired' ? 'ok' : 'purple');
+			var isOnline = isLocal || (n.online !== false && !n.blocked);
+			var bhTone = !isOnline ? 'muted' : ((n.backhaul_type === 'fttr') ? 'cyan' : (n.backhaul_type === 'wired' ? 'ok' : 'purple'));
 			var badges = [
 				isLocal ? api.pill('accent', n.role === 'master' ? '有线主路由' : '主路由') : api.pill(bhTone, api.backhaulLabel(n.backhaul_type)),
 				api.pill('muted', api.protoTag(n))
@@ -537,8 +538,8 @@ return view.extend({
 			} else if (n.need_re_pair) {
 				badges.push(api.pill('warn', '需重新配对同步'));
 			} else {
-				var txTone = n.tx_status === 'rolled_back' ? 'warn' : (n.online === false ? 'err' : 'ok');
-				var txText = n.tx_status === 'rolled_back' ? '配置已回滚' : (n.online === false ? '离线' : (n.tx_status === 'applying' ? '同步中...' : '已同步'));
+				var txTone = n.blocked ? 'err' : (!isOnline ? 'muted' : (n.tx_status === 'rolled_back' ? 'warn' : 'ok'));
+				var txText = n.blocked ? '已隔离' : (!isOnline ? '离线' : (n.tx_status === 'rolled_back' ? '配置已回滚' : (n.tx_status === 'applying' ? '同步中...' : '已同步')));
 				badges.push(api.pill(txTone, txText));
 			}
 
@@ -686,9 +687,13 @@ return view.extend({
 				}
 			}
 
-			return E('div', { 'class': 'zmesh-node-card' }, [
+			var dotCls = 'zmesh-status-dot ' + (n.blocked ? 'is-err' : (isOnline ? 'is-online' : 'is-offline'));
+			return E('div', { 'class': 'zmesh-node-card' + (isOnline ? '' : ' is-offline') }, [
 				E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;' }, [
-					E('strong', { 'style': 'font-size:14.5px;' }, dispName),
+					E('div', { 'style': 'display:flex;align-items:center;gap:7px;min-width:0;' }, [
+						E('span', { 'class': dotCls, 'title': n.blocked ? '光路已隔离' : (isOnline ? '在线' : '离线') }),
+						E('strong', { 'style': 'font-size:14.5px;' }, dispName)
+					]),
 					E('div', { 'style': 'display:flex;gap:5px;flex-wrap:wrap;' }, badges)
 				]),
 				E('div', { 'class': 'zmesh-sub' },
@@ -703,20 +708,27 @@ return view.extend({
 			]);
 		});
 
+		var isEnabled = !!dash.enabled;
 		var isAgentRole = (dash.role === 'agent');
 		return E('div', { 'class': 'zmesh-root' }, [
+			!isEnabled ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
+				E('span', {}, 'Mesh 插件当前处于关闭状态（后台进程已停止）。如需管理节点，请前往「快速设置」勾选「启用 Mesh」总开关并保存。'),
+				E('a', { 'class': 'zmesh-btn zmesh-btn-primary', 'href': L.url('admin/network/zte-mesh/quick') }, '前往开启 Mesh')
+			]) : '',
 			E('div', { 'class': 'zmesh-card' }, [
 				E('div', { 'class': 'zmesh-head' }, [
 					E('div', {}, [
 						E('h3', { 'class': 'zmesh-title' }, '节点管理'),
 						E('div', { 'class': 'zmesh-sub' }, '管理主路由及已接入的 Mesh 子节点，支持网口状态查看、独立信号调节、面板指示灯控制与远程重启')
 					]),
-					!isAgentRole ? E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;' }, [
+					(isEnabled && !isAgentRole && cards.length) ? E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;' }, [
 						E('button', { 'type': 'button', 'class': 'zmesh-btn zmesh-btn-sm', 'click': function() { self.sendNodeCmd(null, 'all_leds_on', '全部节点开灯', container); } }, '全部开灯'),
 						E('button', { 'type': 'button', 'class': 'zmesh-btn zmesh-btn-sm', 'click': function() { self.sendNodeCmd(null, 'all_leds_off', '全部节点关灯', container); } }, '全部关灯')
 					]) : ''
 				]),
-				E('div', { 'class': 'zmesh-node-grid' }, cards)
+				!isEnabled ? E('div', { 'class': 'zmesh-sub', 'style': 'padding:8px 0;' }, 'Mesh 服务未启动，暂无节点信息。') :
+					(cards.length ? E('div', { 'class': 'zmesh-node-grid' }, cards) :
+						E('div', { 'class': 'zmesh-sub', 'style': 'padding:8px 0;' }, '正在等待节点状态上报，请稍后刷新。'))
 			])
 		]);
 	},

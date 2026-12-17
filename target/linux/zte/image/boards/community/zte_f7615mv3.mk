@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # ZTE ZXHN F7615MV3 (China Mobile Wi-Fi 6 PON gateway, HW V3.0, vid=29):
-#  - ZX279133 (133s Secure Boot, dual Cortex-A53), 512 MiB DDR (uniform
-#    32 MiB PON NPU SE-DDR @ 0x91000000 + dedicated 32 MiB Wi-Fi WOE offload
-#    @ 0x93000000 + 576 KiB EL3 secmon @ 0x9ff70000), 256 MiB SPI-NAND
+#  - ZX279133 (133s Secure Boot, dual Cortex-A53), 512 MiB DDR (dedicated
+#    32 MiB Wi-Fi WOE offload @ 0x93000000 + 576 KiB EL3 secmon @ 0x9ff70000),
+#    256 MiB SPI-NAND
 #    (preserves all 23 MiB OEM u-boot/others/parameter tags/wlan/usercfg/middle
 #    partitions and trailing 1 MiB bbt_reserved read-only; plans 16 MiB raw
 #    FIT kernel @ 0x01700000 + 216 MiB shared dynamic UBI @ 0x02700000).

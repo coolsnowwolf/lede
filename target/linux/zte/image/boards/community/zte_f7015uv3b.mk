@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # ZTE ZXHN F7015UV3b (China Unicom non-Wi-Fi 10G PON ONU, HW V3.0, vid=80):
-#  - ZX279133 (133s, dual Cortex-A53), 512 MiB DDR (uniform 32 MiB PON NPU
-#    SE-DDR @ 0x91000000; no Wi-Fi hardware so no WOE carveout is needed),
+#  - ZX279133 (133s, dual Cortex-A53), 512 MiB DDR (no Wi-Fi hardware so no
+#    WOE carveout is needed),
 #    256 MiB SPI-NAND (16 MiB raw FIT kernel @ 0x01700000 + 216 MiB shared
 #    dynamic UBI @ 0x02700000, preserving u-boot/others/parameter tags/wlan/
 #    usercfg/preplugin and the top 1 MiB SPI-NAND BBT region read-only).

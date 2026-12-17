@@ -4,8 +4,8 @@
 # verified on real hardware 2026-12-14).
 #
 # - ZX279133 (133s, dual Cortex-A53), 512 MiB DDR, cmdline patch=9ff70000
-#   (EL3 secmon carveout) + 32 MiB PON SE-DDR @0x91000000 + 32 MiB Wi-Fi
-#   WOE @0x93000000 (all three reserved in the DTS).
+#   (EL3 secmon carveout) + 32 MiB Wi-Fi WOE @0x93000000 (both reserved
+#   in the DTS).
 # - 256 MiB SPI-NAND on &spifc. Stock layout has 23 MiB factory/calibration
 #   partitions (u-boot/others/parameter tags/wlan/usercfg/middle, all RO),
 #   then kernel1/kernel2/osgi1/osgi2/plugin_data + JFFS2 rootfs views.

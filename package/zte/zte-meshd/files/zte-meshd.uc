@@ -1604,11 +1604,19 @@ function load_config() {
 	});
 
 	const client_aliases = {};
+	const client_pins = {};
 	uci.foreach('zte_mesh', 'client_alias', (s) => {
 		const m = lc(trim('' + (s.mac || '')));
+		if (!is_valid_mac_colon(m))
+			return;
 		const al = trim('' + (s.alias || ''));
-		if (is_valid_mac_colon(m) && length(al) > 0)
+		if (length(al) > 0)
 			client_aliases[m] = utf8_truncate(al, 48);
+		const pn = lc(replace('' + (s.pinned_node || ''), /[^0-9a-zA-Z_-]/g, ''));
+		const pb = lc(trim('' + (s.pinned_band || '')));
+		const pb_ok = (pb in [ '2g', '5g' ]) ? pb : '';
+		if (length(pn) > 0 || length(pb_ok) > 0)
+			client_pins[m] = { node_id: pn, band: pb_ok };
 	});
 
 	const enrolled = {};
@@ -1693,6 +1701,7 @@ function load_config() {
 		acl_mode: (g.acl_mode in [ 'deny', 'allow' ]) ? g.acl_mode : 'disabled',
 		acl_macs: acl_macs,
 		client_aliases: client_aliases,
+		client_pins: client_pins,
 		extra_bss: extra_bss,
 		timers: timers,
 		mesh_token: g.mesh_token || '',
@@ -3056,7 +3065,9 @@ function collect_local_wireless_telemetry() {
 			}
 			state.client_owner[m] = { node_id: state.node_id, ifname: ifname, ts: now };
 
-			if (!ext_roamer && has_roam_candidates && sig < steer_thr) {
+			const pin_loc = state.cfg.client_pins?.[m];
+			const pin_exempt = !!(pin_loc && ((length(pin_loc.node_id) && pin_loc.node_id == state.node_id) || length(pin_loc.band)));
+			if (!ext_roamer && !pin_exempt && has_roam_candidates && sig < steer_thr) {
 				if (state.cfg.ieee80211v && (now - (state.btm_cooldown[m] || -60)) >= 30) {
 					state.btm_cooldown[m] = now;
 					bus_call(name, 'bss_transition_request', { addr: mac, abridged: true });
@@ -3286,6 +3297,21 @@ function htmode_to_tp_bw(ht) {
 	return -1;
 }
 
+function htmode_to_mhz(ht) {
+	const s = trim('' + (ht || ''));
+	if (!length(s) || lc(s) == 'auto')
+		return 0;
+	if (match(s, /160$/))
+		return 160;
+	if (match(s, /80$/))
+		return 80;
+	if (match(s, /40$/))
+		return 40;
+	if (match(s, /20$/))
+		return 20;
+	return 0;
+}
+
 /* Push Policy, Channel/TxPower, MAC ACL & MLO to 1905 nodes */
 function sync_i1905_child_overrides(force, only_nid) {
 	if (state.role != 'controller' && state.role != 'master')
@@ -3408,15 +3434,29 @@ function sync_i1905_child_overrides(force, only_nid) {
 				}
 			} else {
 				const eff_pwr = (pwr_num > 0) ? pwr_num : power_level_to_dbm(pl);
-				if (ch > 0 || eff_pwr > 0) {
-					bus_call('zte.mesh.net', 'i1905_action', {
+				const prev_r = state.i1905_prev_radio_ov[nid][b_info.k] || {};
+				const bw_mhz = htmode_to_mhz(ht_raw);
+				const want_auto_ch = (ch_raw == 'auto' || (!length(ch_raw) && !!prev_r.ch));
+				const restore_pwr = (eff_pwr <= 0 && had_prev_pwr);
+				if (ch > 0 || want_auto_ch || eff_pwr > 0 || restore_pwr) {
+					const args = {
 						cmd: 'channel_sel',
 						dst_mac: p.al_mac,
 						band: b_info.idx,
-						channel: ch,
-						txpower: eff_pwr
-					});
+						txpower: (eff_pwr > 0) ? eff_pwr : (restore_pwr ? 20 : 0)
+					};
+					if (ch > 0)
+						args.channel = ch;
+					else if (want_auto_ch)
+						args.channel = 0;
+					if (bw_mhz > 0)
+						args.bandwidth = bw_mhz;
+					bus_call('zte.mesh.net', 'i1905_action', args);
 				}
+				if (ch > 0 || bw_mhz > 0)
+					state.i1905_prev_radio_ov[nid][b_info.k] = { ch: (ch > 0), bw: (bw_mhz > 0) };
+				else
+					delete state.i1905_prev_radio_ov[nid][b_info.k];
 				if (eff_pwr > 0)
 					state.i1905_prev_pwr_ov[nid][b_info.k] = (length(pl) ? pl : ('' + eff_pwr));
 				else
@@ -3847,6 +3887,25 @@ function parse_tplink_tpds_peer(nid, p) {
 		}
 	}
 
+	const parse_tp_rssi_dbm = (obj) => {
+		if (type(obj) != 'object')
+			return null;
+		const rssi_raw = obj.rssi ?? obj.sta_rssi ?? obj.rssi_dbm;
+		if (rssi_raw != null && '' + rssi_raw != '') {
+			const rv = +rssi_raw;
+			if (rv < 0 && rv >= -105)
+				return rv;
+			if (rv >= 15 && rv <= 105)
+				return -rv;
+		}
+		if (obj.signal != null && '' + obj.signal != '') {
+			const sv = +obj.signal;
+			if (sv < 0 && sv >= -105)
+				return sv;
+		}
+		return null;
+	};
+
 	const sta_obj = parse_cached_tp_json(nid, 'sta', p.tp_sta_json);
 	if (type(sta_obj) == 'object') {
 		const md = sta_obj?.mapd || sta_obj;
@@ -3860,12 +3919,11 @@ function parse_tplink_tpds_peer(nid, p) {
 			for (let s in arr) {
 				const cm = normalize_any_mac_colon(s?.mac || s?.sta_mac || s?.addr || '');
 				if (!length(cm)) continue;
-				const rssi_v = (s?.rssi != null) ? +s.rssi : ((s?.signal != null) ? +s.signal : null);
 				out.sta_map[cm] = {
 					mac: cm,
 					band: band_s,
 					vap_role: vrole,
-					rssi: (rssi_v != null && rssi_v < 0) ? rssi_v : (rssi_v != null && rssi_v > 0 ? (rssi_v - 110) : null),
+					rssi: parse_tp_rssi_dbm(s),
 					tx_mbps: +(s?.tx_rate || s?.tx_mbps || s?.down_rate || 0),
 					rx_mbps: +(s?.rx_rate || s?.rx_mbps || s?.up_rate || 0),
 					hostname: trim('' + (s?.hostname || s?.name || ''))
@@ -3939,12 +3997,7 @@ function parse_tplink_tpds_peer(nid, p) {
 			} else if (wt == '1' || wt == 'wireless' || wt == 'wifi') {
 				const wm = '' + (h?.wifi_mode ?? '');
 				const band_s = (wm == '0') ? '2.4G' : ((wm == '1' || wm == '2') ? '5G' : '');
-				let rssi_v = null;
-				if (h?.rssi != null && '' + h.rssi != '') {
-					const rv = +h.rssi;
-					if (rv < 0 && rv >= -105) rssi_v = rv;
-					else if (rv > 0 && rv <= 105) rssi_v = -rv;
-				}
+				const rssi_v = parse_tp_rssi_dbm(h);
 				const pm = +(h?.phy_mode || 0);
 				const wgen = (pm >= 4 && pm <= 7) ? pm : 0;
 				const tx_r = +(h?.tx_rate || h?.tx_mbps || 0);
@@ -4161,7 +4214,7 @@ function assemble_topology_snapshot() {
 			p_seen[m] = true;
 			push(merged_clis, { ...lc_item, mac: m, conn_type: 'wired', band: 'Wired' });
 		}
-		push(nodes, { ...peer, clients: merged_clis });
+		push(nodes, { ...peer, clients: peer.online ? merged_clis : [] });
 		seen_ids[lc('' + id)] = true;
 	}
 
@@ -4331,9 +4384,7 @@ function assemble_topology_snapshot() {
 			const lldp_m = find_lldp_match(mac_lc);
 			const hm_any = resolve_lan_meta_any(mac_lc);
 			const fdb_p = resolve_fdb_port_any(mac_lc);
-			const is_online = ((p.age_sec || 0) <= 45) ||
-					  (lldp_m != null && (lldp_m.age_sec || 0) <= 120) ||
-					  (enr != null && (hm_any?.arp_alive === true || length(fdb_p) > 0));
+			const is_online = (+(p.age_sec ?? 9999) <= 45);
 			const is_tplink = !!(p.is_tplink_ez || p.vendor == 'TP-Link' || enr?.vendor == 'TP-Link');
 			const tp_info = is_tplink ? parse_tplink_tpds_peer(nid, p) : null;
 			const lease_ip = hm_any?.ip || tp_info?.ip || lldp_m?.ip || '';
@@ -4425,8 +4476,10 @@ function assemble_topology_snapshot() {
 					if (is_online)
 						state.client_owner[cm] = { node_id: nid, ifname: ps.port || '1905', ts: now };
 
-					/* Gentle 1905 Multi-AP Steering (0x8014, S2-PRE-15): supports wired-AC multi-node & dual-band fallback */
-					if (is_online && !ext_roamer && state.cfg.ieee80211v && state.cfg.band_steer &&
+					/* Gentle 1905 Multi-AP Steering (0x8014, S2-PRE-15): exempt pinned clients */
+					const pin_c = state.cfg.client_pins?.[cm];
+					const pin_c_exempt = !!(pin_c && ((length(pin_c.node_id) && pin_c.node_id == nid) || length(pin_c.band)));
+					if (is_online && !ext_roamer && !pin_c_exempt && state.cfg.ieee80211v && state.cfg.band_steer &&
 					    sig_val != null && sig_val < (state.cfg.roam_rssi_5g - 4) &&
 					    (now - (state.btm_cooldown[cm] || -90)) >= 45) {
 						let tgt_bssid = is_valid_mac_colon(root_steer_bssid) ? root_steer_bssid : '';
@@ -4524,7 +4577,10 @@ function assemble_topology_snapshot() {
 				if (tp_info?.light_state != null)
 					lstate = tp_info.light_state;
 				const led_str = (lstate == 1) ? 'on' : ((lstate == 0) ? 'off' : 'unknown');
-				const node_ports = (tp_info && length(tp_info.ports) > 0) ? tp_info.ports : build_1905_eth_ports(p, is_online);
+				const node_ports = [];
+				for (let pt in ((tp_info && length(tp_info.ports) > 0) ? tp_info.ports : build_1905_eth_ports(p, is_online))) {
+					push(node_ports, is_online ? pt : { ...pt, up: false, speed_mbps: 0, duplex: 'unknown' });
+				}
 
 				const live_ch = {};
 				const live_pwr = {};
@@ -4603,10 +4659,10 @@ function assemble_topology_snapshot() {
 					driver: proto_tag,
 					backhaul_type: bh_type,
 					parent_node_id: state.node_id,
-					host_port_mbps: is_wds_bh ? 0 : ps.speed,
-					link_rssi_dbm: is_wds_bh ? (bh_sta?.signal ?? -58) : null,
-					link_tx_mbps: is_wds_bh ? (bh_sta?.tx_mbps || 1201) : ps.speed,
-					link_rx_mbps: is_wds_bh ? (bh_sta?.rx_mbps || 1201) : ps.speed,
+					host_port_mbps: (is_online && !is_wds_bh) ? ps.speed : 0,
+					link_rssi_dbm: (is_online && is_wds_bh) ? (bh_sta?.signal ?? -58) : null,
+					link_tx_mbps: is_online ? (is_wds_bh ? (bh_sta?.tx_mbps || 1201) : ps.speed) : 0,
+					link_rx_mbps: is_online ? (is_wds_bh ? (bh_sta?.rx_mbps || 1201) : ps.speed) : 0,
 					light_state: lstate,
 					led_state: led_str,
 					chan_util_pct: max_chan_util > 0 ? max_chan_util : null,
@@ -4623,7 +4679,7 @@ function assemble_topology_snapshot() {
 						firmware_upgrade: !!(is_tplink && is_online && length(resolved_ip) > 0)
 					},
 					wsc_stage: +(p.wsc_stage || 0),
-					tx_status: (p.wsc_provisioned || p.tp_pw_ready) ? 'synced' : (is_online ? 'discovered' : 'offline'),
+					tx_status: !is_online ? 'offline' : ((p.wsc_provisioned || p.tp_pw_ready) ? 'synced' : 'discovered'),
 					radios: (p.wsc_provisioned || p.tp_pw_ready || length(p.radios || []) > 0) ? [
 						{
 							section: 'radio2g', driver: proto_tag, band: '2g', subband: '2g',
@@ -4634,7 +4690,7 @@ function assemble_topology_snapshot() {
 							txpower_label: (live_pwr['2g'] || (!p.is_tplink_ez && +(ov.band_2g_txpower || 0))) ? '' : (tp_info?.radio_power?.['2g'] || tp_power_level_label(ov.band_2g_power_level) || '自动功率'),
 							chan_util_pct: chan_util['2g'] || 0, disabled: false,
 							supported_channels: [ 'auto', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13' ],
-							supported_htmodes: p.is_tplink_ez ?
+							supported_htmodes: (p.is_tplink_ez || p.is_zte_oem) ?
 								[ 'auto', 'HE40', 'HE20' ] :
 								[ 'HE40', 'HT40', 'HE20', 'HT20' ]
 						},
@@ -4646,17 +4702,17 @@ function assemble_topology_snapshot() {
 							power_level: tp_info?.radio_power_key?.['5g'] || ov.band_5g_power_level || '',
 							txpower_label: (live_pwr['5g'] || (!p.is_tplink_ez && +(ov.band_5g_txpower || 0))) ? '' : (tp_info?.radio_power?.['5g'] || tp_power_level_label(ov.band_5g_power_level) || '自动功率'),
 							chan_util_pct: chan_util['5g'] || 0, disabled: false,
-							supported_channels: p.is_tplink_ez ?
+							supported_channels: (p.is_tplink_ez || p.is_zte_oem) ?
 								[ 'auto', '36', '40', '44', '48', '52', '56', '60', '64', '149', '153', '157', '161', '165' ] :
 								[ 'auto', '36', '40', '44', '48', '52', '56', '60', '64', '100', '104', '108', '112', '116', '120', '124', '128', '132', '136', '140', '144', '149', '153', '157', '161', '165' ],
-							supported_htmodes: p.is_tplink_ez ?
+							supported_htmodes: (p.is_tplink_ez || p.is_zte_oem) ?
 								(((live_gen['5g'] || 0) >= 7) ? [ 'auto', 'EHT160', 'HE160', 'HE80', 'HE40', 'HE20' ] : [ 'auto', 'HE160', 'HE80', 'HE40', 'HE20' ]) :
 								(((live_gen['5g'] || 0) >= 7) ? [ 'EHT160', 'HE160', 'HE80', 'HE40', 'HE20' ] : [ 'HE160', 'HE80', 'HE40', 'HE20' ])
 						}
 					] : [],
-					clients: clis
+					clients: is_online ? clis : []
 				};
-				if (length(ps.port) && !is_wds_bh)
+				if (is_online && length(ps.port) && !is_wds_bh)
 					port_node_count[ps.port] = (port_node_count[ps.port] || 0) + 1;
 				push(nodes, node_obj);
 				seen_ids[nid] = true;
@@ -5050,12 +5106,65 @@ function assemble_topology_snapshot() {
 		for (let dm in (state.cfg.acl_macs || []))
 			deny_set[lc('' + dm)] = true;
 	}
+	const node_name_map = {};
+	const node_online_map = {};
+	for (let n in nodes) {
+		const nk = lc('' + (n.node_id || ''));
+		node_name_map[nk] = n.alias || n.hostname || n.model || n.node_id;
+		node_online_map[nk] = (n.online !== false);
+	}
 	for (let n in nodes) {
 		for (let c in (n.clients || [])) {
 			const cm = lc('' + (c.mac || ''));
+			const pin = state.cfg.client_pins?.[cm];
 			c.alias = state.cfg.client_aliases?.[cm] || '';
 			c.blocked = !!deny_set[cm];
 			c.owner_node_id = n.node_id;
+			c.pinned_node = pin?.node_id || '';
+			c.pinned_band = pin?.band || '';
+			c.pinned_node_name = length(c.pinned_node) ? (node_name_map[c.pinned_node] || c.pinned_node) : '';
+			/* Periodic AP-pinning enforcement when target AP is online */
+			if (pin && length(pin.node_id) && node_online_map[pin.node_id] &&
+			    lc('' + n.node_id) != pin.node_id &&
+			    c.conn_type != 'wired' && c.conn_type != 'lan' &&
+			    (now - (state.btm_cooldown[cm] || -90)) >= 45) {
+				let tgt_bssid = '';
+				let tgt_ch = 0;
+				const want_b = (pin.band == '2g') ? 0 : ((pin.band == '5g') ? 1 : -1);
+				for (let tn in nodes) {
+					if (lc('' + tn.node_id) != pin.node_id) continue;
+					for (let bd in (tn.bss_detail || [])) {
+						const bdm = lc('' + (bd.bssid || ''));
+						if (!is_valid_mac_colon(bdm)) continue;
+						if (want_b < 0 || bd.band == want_b) {
+							tgt_bssid = bdm;
+							break;
+						}
+					}
+					if (!length(tgt_bssid) && length(tn.rrm_own || []) > 0)
+						tgt_bssid = lc('' + (tn.rrm_own[0]?.[0] || ''));
+					for (let rr in (tn.radios || [])) {
+						if ((want_b == 0 && rr.band == '2g') || (want_b != 0 && rr.band == '5g')) {
+							if (+(rr.channel || 0) > 0) tgt_ch = +rr.channel;
+						}
+					}
+					break;
+				}
+				if (length(tgt_bssid)) {
+					state.btm_cooldown[cm] = now;
+					const cur_al = format_colon_mac(n.node_id);
+					if (length(cur_al) == 17 && n.proto != 'zwrt') {
+						bus_call('zte.mesh.net', 'i1905_action', {
+							cmd: 'acl_block', dst_mac: cur_al, sta_mac: cm, validity: 120
+						});
+						bus_call('zte.mesh.net', 'i1905_action', {
+							cmd: 'steer', dst_mac: cur_al,
+							cur_bssid: is_valid_mac_colon(c.bssid || '') ? lc(c.bssid) : '',
+							sta_mac: cm, target_bssid: tgt_bssid, channel: tgt_ch || 36
+						});
+					}
+				}
+			}
 		}
 	}
 
@@ -6484,7 +6593,7 @@ const ubus_methods = {
 	},
 
 	client_action: {
-		args: { mac: '', action: '', node_id: '', cur_bssid: '', target_bssid: '', target_node_id: '', channel: 0, ban_sec: 60, alias: '' },
+		args: { mac: '', action: '', node_id: '', cur_bssid: '', target_bssid: '', target_node_id: '', pinned_band: '', channel: 0, ban_sec: 60, alias: '' },
 		call: function(req) {
 			invalidate_status_cache(false);
 			const cm = lc(trim('' + (req.args?.mac ?? '')));
@@ -6497,11 +6606,15 @@ const ubus_methods = {
 				const sec = `alias_${sanitize_hex_mac(cm)}`;
 				const uci = cursor();
 				if (uci.load('zte_mesh')) {
+					const has_pin = !!(state.cfg.client_pins?.[cm]);
 					if (length(al) > 0) {
 						uci.set('zte_mesh', sec, 'client_alias');
 						uci.set('zte_mesh', sec, 'mac', cm);
 						uci.set('zte_mesh', sec, 'alias', al);
 						state.cfg.client_aliases[cm] = al;
+					} else if (has_pin) {
+						uci.delete('zte_mesh', sec, 'alias');
+						delete state.cfg.client_aliases[cm];
 					} else {
 						uci.delete('zte_mesh', sec);
 						delete state.cfg.client_aliases[cm];
@@ -6509,6 +6622,119 @@ const ubus_methods = {
 					uci.commit('zte_mesh');
 				}
 				return { ok: true, mac: cm, alias: al };
+			}
+
+			if (act == 'set_pin') {
+				const pn = lc(replace('' + (req.args?.target_node_id ?? ''), /[^0-9a-zA-Z_-]/g, ''));
+				const pb_raw = lc(trim('' + (req.args?.pinned_band ?? '')));
+				const pb = (pb_raw in [ '2g', '5g' ]) ? pb_raw : '';
+				const sec = `alias_${sanitize_hex_mac(cm)}`;
+				const uci = cursor();
+				if (uci.load('zte_mesh')) {
+					if (length(pn) > 0 || length(pb) > 0) {
+						uci.set('zte_mesh', sec, 'client_alias');
+						uci.set('zte_mesh', sec, 'mac', cm);
+						if (length(pn) > 0) uci.set('zte_mesh', sec, 'pinned_node', pn);
+						else uci.delete('zte_mesh', sec, 'pinned_node');
+						if (length(pb) > 0) uci.set('zte_mesh', sec, 'pinned_band', pb);
+						else uci.delete('zte_mesh', sec, 'pinned_band');
+						if (!state.cfg.client_pins) state.cfg.client_pins = {};
+						state.cfg.client_pins[cm] = { node_id: pn, band: pb };
+					} else {
+						uci.delete('zte_mesh', sec, 'pinned_node');
+						uci.delete('zte_mesh', sec, 'pinned_band');
+						if (!length(state.cfg.client_aliases?.[cm] || ''))
+							uci.delete('zte_mesh', sec);
+						if (state.cfg.client_pins) delete state.cfg.client_pins[cm];
+					}
+					uci.commit('zte_mesh');
+				}
+
+				/* Immediately enforce node ACL block/unblock & steer if client is online */
+				const snap = assemble_topology_snapshot();
+				let tgt_node = null, cur_node = null, cur_cli = null;
+				for (let n in (snap?.nodes || [])) {
+					if (length(pn) > 0 && lc('' + n.node_id) == pn)
+						tgt_node = n;
+					for (let c in (n.clients || [])) {
+						if (lc('' + c.mac) == cm) {
+							cur_node = n;
+							cur_cli = c;
+						}
+					}
+				}
+				const tgt_online = !!(tgt_node && tgt_node.online !== false);
+				const p1905 = bus_call('zte.mesh.net', 'peers_1905');
+				if (type(p1905?.peers) == 'array') {
+					for (let p in p1905.peers) {
+						const pid = lc('' + p.node_id);
+						if (!p.wsc_provisioned && !p.is_enrolled && !state.cfg.enrolled?.[pid])
+							continue;
+						const should_block = (length(pn) > 0 && tgt_online && pid != pn);
+						bus_call('zte.mesh.net', 'i1905_action', {
+							cmd: should_block ? 'acl_block' : 'acl_unblock',
+							dst_mac: p.al_mac,
+							sta_mac: cm,
+							validity: 120
+						});
+					}
+				}
+				/* Trigger immediate steer when target node or target band differs from current */
+				const steer_node = tgt_node || cur_node;
+				if (cur_node && cur_cli && steer_node && steer_node.online !== false) {
+					const cur_b_lc = (cur_cli.band == '2.4G') ? '2g' : ((cur_cli.band == '5G') ? '5g' : '');
+					const need_node_move = (length(pn) > 0 && lc('' + cur_node.node_id) != pn);
+					const need_band_move = (length(pb) > 0 && cur_b_lc != pb);
+					if (need_node_move || need_band_move) {
+						let tbssid = '';
+						let tch = 0;
+						const want_b = (pb == '2g') ? 0 : ((pb == '5g') ? 1 : -1);
+						for (let bd in (steer_node.bss_detail || [])) {
+							const bdm = lc('' + (bd.bssid || ''));
+							if (!is_valid_mac_colon(bdm)) continue;
+							if (want_b < 0 || bd.band == want_b) {
+								if (!length(cur_cli.ssid || '') || !length(bd.ssid || '') || bd.ssid == cur_cli.ssid) {
+									tbssid = bdm;
+									break;
+								}
+								if (!length(tbssid)) tbssid = bdm;
+							}
+						}
+						if (!length(tbssid) && length(steer_node.rrm_own || []) > 0)
+							tbssid = lc('' + (steer_node.rrm_own[0]?.[0] || ''));
+						for (let rr in (steer_node.radios || [])) {
+							if ((want_b == 0 && rr.band == '2g') || (want_b != 0 && rr.band == '5g')) {
+								if (+(rr.channel || 0) > 0) tch = +rr.channel;
+							}
+						}
+						if (length(tbssid) && tbssid != lc('' + (cur_cli.bssid || ''))) {
+							const cur_al = format_colon_mac(cur_node.node_id);
+							if (cur_node.node_id == state.node_id) {
+								for (let hname in bus_list()) {
+									if (index(hname, 'hostapd.') == 0 && hname != 'hostapd.zmesh_bh_ap')
+										bus_call(hname, 'bss_transition_request', { addr: cm, abridged: true, disassociation_imminent: true, disassociation_timer: 100 });
+								}
+							} else if (state.peers[lc('' + cur_node.node_id)]) {
+								const pr = state.peers[lc('' + cur_node.node_id)];
+								bus_call('zte.mesh.net', 'send', {
+									dst_ip: (pr.ip && pr.ip != '0.0.0.0') ? pr.ip : '239.255.76.15',
+									also_l2: true,
+									payload: sprintf('%J', { type: 'client_cmd', target: lc('' + cur_node.node_id), cmd: 'steer', mac: cm, target_bssid: tbssid, channel: tch || 36 })
+								});
+							} else if (length(cur_al) == 17) {
+								bus_call('zte.mesh.net', 'i1905_action', {
+									cmd: 'steer',
+									dst_mac: cur_al,
+									cur_bssid: is_valid_mac_colon(cur_cli.bssid || '') ? lc(cur_cli.bssid) : '',
+									sta_mac: cm,
+									target_bssid: tbssid,
+									channel: tch || ((want_b == 0) ? 1 : 36)
+								});
+							}
+						}
+					}
+				}
+				return { ok: true, mac: cm, pinned_node: pn, pinned_band: pb };
 			}
 
 			if (act == 'ban' || act == 'unban') {

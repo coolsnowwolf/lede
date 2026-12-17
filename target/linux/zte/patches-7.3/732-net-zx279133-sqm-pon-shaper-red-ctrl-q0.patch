@@ -2,7 +2,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 
 --- a/drivers/net/ethernet/zte/zx279133-qos.h
 +++ b/drivers/net/ethernet/zte/zx279133-qos.h
-@@ -20,7 +20,10 @@
+@@ -22,7 +22,10 @@
  	struct zte_nppt_ssch_shaper original;
  	struct zte_nppt_shaper_request request;
  	struct zte_nppt_red_buffer red_original[8];
@@ -13,7 +13,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	bool red_tcont0;
  };
  
-@@ -159,6 +162,90 @@
+@@ -172,6 +175,90 @@
  	return jhash(skb->data, min_t(unsigned int, hlen, ETH_HLEN), 0x53514d31U);
  }
  
@@ -104,7 +104,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  static inline u8 zx279133_skb_sqm_qid(const struct sk_buff *skb,
  				      u8 pcp, bool pcp_fallback)
  {
-@@ -167,6 +254,8 @@
+@@ -180,6 +267,8 @@
  	if (zx279133_qos_split_enabled()) {
  		if ((prio & ZX279133_SQM_SKB_PRIO_MASK) == ZX279133_SQM_SKB_PRIO_MAGIC)
  			return (u8)(prio & 7U);
@@ -516,32 +516,30 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  	if (port == ZX279133_QOS_PORT_PON)
  		ret = zx279133_native_usch_global_get(eth, &global);
---- a/drivers/net/ethernet/zte/zx279133-seddr.c
-+++ b/drivers/net/ethernet/zte/zx279133-seddr.c
-@@ -216,10 +216,10 @@
- 						seddr_telemetry_work);
- 	struct zte_seddr_sqm_telemetry snap = {};
- 	struct zte_seddr_sqm_telemetry __iomem *out;
--	u64 ul_bytes = 0, dl_bytes = 0;
-+	u64 ul_bytes = 0, dl_bytes = 0, sample_ns;
+@@ -1235,10 +1345,10 @@
+ {
+ 	struct zte_npu_qos_telemetry snap = {};
+ 	const struct zte_npu_qos_telemetry *cached;
+-	u64 ul_bytes = 0, dl_bytes = 0, now_ns;
++	u64 ul_bytes = 0, dl_bytes = 0, now_ns, sample_ns;
  	bool hw_ready, sample_red, red_aborted = false;
 -	bool has_pon, multi_port, usb_ul_active;
 -	u8 pon_mode, primary_xmac;
 +	bool has_pon, usb_ul_active;
 +	u8 pon_mode, primary_xmac, active_ssch_mask = 0;
  	unsigned int p, q;
- 	u32 seq;
+ 	u32 epoch;
  
-@@ -271,29 +271,46 @@
+@@ -1285,27 +1395,44 @@
  	}
  	if (eth->ndev) {
  		if (!eth->multi_port_mode ||
 -		    test_bit(eth->primary_hw_port, &eth->multi_wan_ports))
 +		    test_bit(eth->primary_hw_port, &eth->multi_wan_ports)) {
- 			ul_bytes += zx279133_seddr_dev_tx_bytes(eth->ndev);
+ 			ul_bytes += zx279133_qos_dev_tx_bytes(eth->ndev);
 -		else
 +		} else {
- 			dl_bytes += zx279133_seddr_dev_tx_bytes(eth->ndev);
+ 			dl_bytes += zx279133_qos_dev_tx_bytes(eth->ndev);
 +			if ((4U + eth->primary_xmac_index) <= 5U &&
 +			    (eth->zx201_tagging ?
 +			     netif_running(eth->ndev) :
@@ -551,10 +549,9 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +					BIT(4U + eth->primary_xmac_index);
 +		}
  	}
- 
 -	if (eth->lan_ndev)
 +	if (eth->lan_ndev) {
- 		dl_bytes += zx279133_seddr_dev_tx_bytes(eth->lan_ndev);
+ 		dl_bytes += zx279133_qos_dev_tx_bytes(eth->lan_ndev);
 +		if (netif_running(eth->lan_ndev))
 +			active_ssch_mask |= BIT(4);
 +	}
@@ -565,10 +562,10 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			continue;
 -		if (test_bit(eth->phys_ports[p].hw_port, &eth->multi_wan_ports))
 +		if (test_bit(eth->phys_ports[p].hw_port, &eth->multi_wan_ports)) {
- 			ul_bytes += zx279133_seddr_dev_tx_bytes(ndev);
+ 			ul_bytes += zx279133_qos_dev_tx_bytes(ndev);
 -		else
 +		} else {
- 			dl_bytes += zx279133_seddr_dev_tx_bytes(ndev);
+ 			dl_bytes += zx279133_qos_dev_tx_bytes(ndev);
 +			if (eth->phys_ports[p].mac_index <= 5U &&
 +			    eth->phys_ports[p].opened &&
 +			    eth->phys_ports[p].link_up)
@@ -578,14 +575,13 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	}
 +	sample_ns = ktime_get_ns();
  
- 	out = eth->se_ddr_mem;
  	hw_ready = eth->hardware_prepared;
  	has_pon = eth->has_pon_port;
 -	multi_port = eth->multi_port_mode;
  	usb_ul_active = READ_ONCE(eth->usb.smac0_active) &&
  			zx279133_qos_port_shaped(eth, 0);
  	primary_xmac = eth->primary_xmac_index;
-@@ -318,13 +335,11 @@
+@@ -1331,13 +1458,11 @@
  					break;
  				}
  				for (q = 0; q < 8; q++) {
@@ -602,7 +598,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  					snap.usch_red_qlen_sum += cur;
  					if (cur > snap.usch_red_qlen_max)
  						snap.usch_red_qlen_max = cur;
-@@ -338,18 +353,16 @@
+@@ -1351,17 +1476,15 @@
  			wan_ssch = 4 + primary_xmac;
  
  			for (q = 0; q < 8; q++) {
@@ -610,8 +606,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 -				u32 cur;
 +				u32 cur = 0;
  
- 				if (READ_ONCE(eth->se_ddr_stopping) ||
- 				    !READ_ONCE(eth->se_ddr_prepared)) {
+ 				if (!READ_ONCE(eth->qos.telem_hw_open)) {
  					red_aborted = true;
  					break;
  				}
@@ -624,7 +619,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				snap.usch_red_qlen_sum += cur;
  				if (cur > snap.usch_red_qlen_max)
  					snap.usch_red_qlen_max = cur;
-@@ -359,18 +372,16 @@
+@@ -1371,17 +1494,15 @@
  
  		if (!red_aborted && usb_ul_active) {
  			for (q = 0; q < 8; q++) {
@@ -632,8 +627,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 -				u32 cur;
 +				u32 cur = 0;
  
- 				if (READ_ONCE(eth->se_ddr_stopping) ||
- 				    !READ_ONCE(eth->se_ddr_prepared)) {
+ 				if (!READ_ONCE(eth->qos.telem_hw_open)) {
  					red_aborted = true;
  					break;
  				}
@@ -646,16 +640,15 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				snap.usch_red_qlen_sum += cur;
  				if (cur > snap.usch_red_qlen_max)
  					snap.usch_red_qlen_max = cur;
-@@ -384,7 +395,7 @@
+@@ -1394,20 +1515,18 @@
  		for (p = 0; !red_aborted && p <= 5; p++) {
  			if (p == wan_ssch || (usb_ul_active && p == 0))
  				continue;
 -			if (!multi_port && p != 4)
 +			if (!(active_ssch_mask & BIT(p)))
  				continue;
- 			if (READ_ONCE(eth->se_ddr_stopping) ||
- 			    !READ_ONCE(eth->se_ddr_prepared)) {
-@@ -392,13 +403,11 @@
+ 			if (!READ_ONCE(eth->qos.telem_hw_open)) {
+ 				red_aborted = true;
  				break;
  			}
  			for (q = 0; q < 8; q++) {
@@ -672,12 +665,12 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				snap.ssch_red_qlen_sum += cur;
  				if (cur > snap.ssch_red_qlen_max)
  					snap.ssch_red_qlen_max = cur;
-@@ -416,7 +425,7 @@
- 	snap.magic = ZTE_SEDDR_TELEMETRY_MAGIC;
- 	snap.version = ZTE_SEDDR_TELEMETRY_VERSION;
- 	snap.flags = hw_ready ? 1U : 0U;
+@@ -1426,7 +1545,7 @@
+ 	snap.flags = (hw_ready && !red_aborted) ? ZTE_NPU_QOS_TELEM_F_HW_READY : 0U;
+ 	if (sample_red && !red_aborted)
+ 		snap.flags |= ZTE_NPU_QOS_TELEM_F_RED_VALID;
 -	snap.mono_ns = ktime_get_ns();
 +	snap.mono_ns = sample_ns;
  	snap.ul_tx_bytes = ul_bytes;
  	snap.dl_tx_bytes = dl_bytes;
- 	snap.plcr_active_buckets = READ_ONCE(eth->seddr_plcr_active);
+ 	snap.plcr_active_buckets = READ_ONCE(eth->plcr_active_buckets);

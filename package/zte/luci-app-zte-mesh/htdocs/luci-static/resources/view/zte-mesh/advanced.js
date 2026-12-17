@@ -26,7 +26,8 @@ return view.extend({
 		var nodes = dash.nodes || [];
 		var protos = dash.protocols || {};
 		var fttr = dash.fttr || null;
-		var isAgent = (dash.role === 'agent');
+		var isEnabled = !!cfg.enabled;
+		var isAgent = (isEnabled && dash.role === 'agent');
 		var disAttr = isAgent ? 'disabled' : null;
 
 		var r11 = E('input', { 'type': 'checkbox', 'checked': cfg.ieee80211r !== false ? 'checked' : null, 'disabled': disAttr });
@@ -303,6 +304,8 @@ return view.extend({
 					saveAdvBtn.removeAttribute('disabled');
 					if (r && r.ok === false)
 						ui.addTimeLimitedNotification(null, E('p', {}, r.error), 4000, 'danger');
+					else if (r && r.enabled === false)
+						ui.addTimeLimitedNotification(null, E('p', {}, '高级配置已保存（Mesh 总开关未启用，开启后自动生效）'), 3000, 'notice');
 					else
 						ui.addTimeLimitedNotification(null, E('p', {}, '漫游参数、原厂安全门控、定时计划与 MAC 访问控制已保存并同步'), 3000, 'notice');
 				}).catch(function() {
@@ -312,8 +315,8 @@ return view.extend({
 		}, '保存设置') : '';
 
 		/* Mesh Protocol Diagnostic Card */
-		var diagHost = E('div', { 'class': 'zmesh-sub' }, '正在加载诊断信息...');
-		var sniffBtn = !isAgent ? E('button', {
+		var diagHost = E('div', { 'class': 'zmesh-sub' }, isEnabled ? '正在加载诊断信息...' : 'Mesh 插件当前已关闭，协议诊断服务未运行。');
+		var sniffBtn = (!isAgent && isEnabled) ? E('button', {
 			'class': 'zmesh-btn zmesh-btn-sm zmesh-btn-primary',
 			'type': 'button',
 			'click': function() {
@@ -409,7 +412,18 @@ return view.extend({
 		}
 
 		function loadDiagPanel() {
+			if (!isEnabled) {
+				dom.content(diagHost, E('div', { 'class': 'zmesh-sub' }, 'Mesh 插件当前已关闭，协议诊断服务未运行。'));
+				return Promise.resolve();
+			}
 			return api.getDiag().then(function(d) {
+				if (!d || d.ok === false) {
+					dom.content(diagHost, E('div', { 'class': 'zmesh-sub' },
+						(d && d.enabled === false) ?
+							'Mesh 插件当前已关闭，协议诊断服务未运行。' :
+							'无法获取诊断摘要（请确认 zte-meshd 服务正在运行）。'));
+					return;
+				}
 				renderDiagPanel(d);
 			}).catch(function() {
 				dom.content(diagHost, E('div', { 'class': 'zmesh-sub' }, '无法获取诊断摘要（请确认 zte-meshd 服务正在运行）。'));
@@ -418,6 +432,10 @@ return view.extend({
 		loadDiagPanel();
 
 		return E('div', { 'class': 'zmesh-root' }, [
+			!isEnabled ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
+				E('span', {}, 'Mesh 插件当前处于关闭状态（后台进程已停止）。以下高级参数可预配置，但仅在「快速设置」勾选「启用 Mesh」总开关后生效。'),
+				E('a', { 'class': 'zmesh-btn zmesh-btn-primary', 'href': L.url('admin/network/zte-mesh/quick') }, '前往开启 Mesh')
+			]) : '',
 			isAgent ? E('div', { 'class': 'zmesh-banner' }, [
 				E('span', {}, '当前处于子节点模式，漫游、定时计划与访问控制策略由主路由统一下发。')
 			]) : '',

@@ -164,7 +164,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +#endif /* __ZX279051_FULLMASK_H */
 --- a/drivers/net/phy/zx279051.c
 +++ b/drivers/net/phy/zx279051.c
-@@ -0,0 +1,1181 @@
+@@ -0,0 +1,1246 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
@@ -870,6 +870,41 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +			      phydev->advertising))
 +		an_10g |= MDIO_AN_10GBT_CTRL_ADV2_5G;
 +
++	/*
++	 * Honor DT `timing-role` (via of_set_phy_timing_role()) and ethtool
++	 * master-slave requests. Unspecified boards preserve the default
++	 * 0x2001 multi-port master-preferred base (matching LAN OEM settings);
++	 * WAN PHYs such as SR1010 / SR1010 Max declare `preferred-slave` in
++	 * DTS to clear MS_PORT_TYPE (0x2081 -> 0x0081).
++	 */
++	switch (phydev->master_slave_set) {
++	case MASTER_SLAVE_CFG_MASTER_PREFERRED:
++		an_10g |= MDIO_AN_10GBT_CTRL_MS_PORT_TYPE;
++		ctrl1000 |= CTL1000_PREFER_MASTER;
++		break;
++	case MASTER_SLAVE_CFG_SLAVE_PREFERRED:
++		an_10g &= ~MDIO_AN_10GBT_CTRL_MS_PORT_TYPE;
++		break;
++	case MASTER_SLAVE_CFG_MASTER_FORCE:
++		an_10g &= ~MDIO_AN_10GBT_CTRL_MS_PORT_TYPE;
++		an_10g |= MDIO_AN_10GBT_CTRL_MS_ENABLE |
++			  MDIO_AN_10GBT_CTRL_MS_VALUE;
++		ctrl1000 |= CTL1000_ENABLE_MASTER | CTL1000_AS_MASTER;
++		break;
++	case MASTER_SLAVE_CFG_SLAVE_FORCE:
++		an_10g &= ~MDIO_AN_10GBT_CTRL_MS_PORT_TYPE;
++		an_10g |= MDIO_AN_10GBT_CTRL_MS_ENABLE;
++		ctrl1000 |= CTL1000_ENABLE_MASTER;
++		break;
++	case MASTER_SLAVE_CFG_UNKNOWN:
++	case MASTER_SLAVE_CFG_UNSUPPORTED:
++		break;
++	default:
++		phydev_warn(phydev, "Unsupported Master/Slave mode %u\n",
++			    phydev->master_slave_set);
++		return -EOPNOTSUPP;
++	}
++
 +	ret = zx279051_set_target_mode(phydev);
 +	if (ret)
 +		return ret;
@@ -1179,7 +1214,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +static int zx279051_read_lpa(struct phy_device *phydev)
 +{
-+	int lpa, stat1000, stat;
++	int lpa, stat1000, ctrl, stat;
 +
 +	linkmode_zero(phydev->lp_advertising);
 +	lpa = zx279051_c45_an_read(phydev, MDIO_AN_LPA);
@@ -1193,12 +1228,40 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		return stat1000;
 +	mii_stat1000_mod_linkmode_lpa_t(phydev->lp_advertising, stat1000);
 +
++	ctrl = zx279051_c45_an_read(phydev, MDIO_AN_10GBT_CTRL);
++	if (ctrl < 0)
++		return ctrl;
++	if (ctrl & MDIO_AN_10GBT_CTRL_MS_ENABLE)
++		phydev->master_slave_get = (ctrl & MDIO_AN_10GBT_CTRL_MS_VALUE) ?
++					   MASTER_SLAVE_CFG_MASTER_FORCE :
++					   MASTER_SLAVE_CFG_SLAVE_FORCE;
++	else
++		phydev->master_slave_get = (ctrl & MDIO_AN_10GBT_CTRL_MS_PORT_TYPE) ?
++					   MASTER_SLAVE_CFG_MASTER_PREFERRED :
++					   MASTER_SLAVE_CFG_SLAVE_PREFERRED;
++
 +	stat = zx279051_c45_an_read(phydev, MDIO_AN_10GBT_STAT);
 +	if (stat < 0)
 +		return stat;
 +	if (stat & MDIO_AN_10GBT_STAT_LP2_5G)
 +		linkmode_set_bit(ETHTOOL_LINK_MODE_2500baseT_Full_BIT,
 +				 phydev->lp_advertising);
++
++	if (phydev->speed == SPEED_2500) {
++		if (stat & MDIO_AN_10GBT_STAT_MS_FAULT)
++			phydev->master_slave_state = MASTER_SLAVE_STATE_ERR;
++		else
++			phydev->master_slave_state = (stat & MDIO_AN_10GBT_STAT_MS_RES) ?
++						     MASTER_SLAVE_STATE_MASTER :
++						     MASTER_SLAVE_STATE_SLAVE;
++	} else if (phydev->speed == SPEED_1000) {
++		if (stat1000 & LPA_1000MSFAIL)
++			phydev->master_slave_state = MASTER_SLAVE_STATE_ERR;
++		else
++			phydev->master_slave_state = (stat1000 & LPA_1000MSRES) ?
++						     MASTER_SLAVE_STATE_MASTER :
++						     MASTER_SLAVE_STATE_SLAVE;
++	}
 +
 +	return 0;
 +}
@@ -1222,6 +1285,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	phydev->duplex = DUPLEX_UNKNOWN;
 +	phydev->pause = 0;
 +	phydev->asym_pause = 0;
++	phydev->master_slave_get = MASTER_SLAVE_CFG_UNKNOWN;
++	phydev->master_slave_state = MASTER_SLAVE_STATE_UNKNOWN;
 +	linkmode_zero(phydev->lp_advertising);
 +
 +	if (!phydev->link) {

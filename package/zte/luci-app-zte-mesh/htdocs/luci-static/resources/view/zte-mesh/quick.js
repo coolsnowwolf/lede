@@ -34,7 +34,10 @@ return view.extend({
 
 		var oemDirectChk = E('input', { 'type': 'checkbox', 'checked': cfg.oem_direct_pair !== false ? 'checked' : null });
 		var blindWanChk = E('input', { 'type': 'checkbox', 'checked': cfg.blind_plug_wan !== false ? 'checked' : null });
-		var masterHint = E('div', { 'class': 'zmesh-banner zmesh-banner-warn', 'style': (cfg.role === 'master') ? '' : 'display:none;' }, [
+		var disabledHint = E('div', { 'class': 'zmesh-banner zmesh-banner-warn', 'style': cfg.enabled ? 'display:none;' : '' }, [
+			E('span', {}, 'Mesh 总开关当前未启用：保存后将停止全部 Mesh 后台服务进程（zte-meshd / zte-mesh-transport），不占用系统资源且不干预原生 Wi-Fi 与 WPS。勾选「启用 Mesh」并保存即可启动服务。')
+		]);
+		var masterHint = E('div', { 'class': 'zmesh-banner zmesh-banner-warn', 'style': (cfg.enabled && cfg.role === 'master') ? '' : 'display:none;' }, [
 			E('span', {}, '当前已选择有线主路由模式：本机仅负责向子节点下发 Mesh 配置，不会修改本机自身的无线接口。新增子节点时请通过网线接入 LAN 口完成配对。')
 		]);
 
@@ -177,7 +180,7 @@ return view.extend({
 
 		var bssTableHost = E('div');
 		function isFormLocked() {
-			return (roleSel.value === 'agent') || (roleSel.value === 'auto' && dash.role === 'agent');
+			return (!enInput.checked) || (roleSel.value === 'agent') || (roleSel.value === 'auto' && dash.role === 'agent');
 		}
 
 		var addBssBtn = E('button', {
@@ -254,8 +257,16 @@ return view.extend({
 		}
 
 		function applyLockState() {
+			var meshOn = !!enInput.checked;
 			var lock = isFormLocked();
-			masterHint.style.display = (roleSel.value === 'master') ? '' : 'none';
+			disabledHint.style.display = meshOn ? 'none' : '';
+			masterHint.style.display = (meshOn && roleSel.value === 'master') ? '' : 'none';
+			[ roleSel, blindWanChk ].forEach(function(el) {
+				if (!meshOn)
+					el.setAttribute('disabled', 'disabled');
+				else
+					el.removeAttribute('disabled');
+			});
 			[
 				archSel, oemDirectChk, ssidInput, keyInput, showPwd, encSel, scInput,
 				ssid5gInput, key5gInput, showPwd5g, enc5gSel,
@@ -268,19 +279,19 @@ return view.extend({
 				else
 					el.removeAttribute('disabled');
 			});
+			if (saveBtn)
+				saveBtn.textContent = meshOn ? '保存并全网同步' : '保存（关闭 Mesh 服务）';
 			renderBssSlots();
 		}
-
-		roleSel.addEventListener('change', applyLockState);
-		applyLockState();
 
 		var saveBtn = E('button', {
 			'type': 'button',
 			'class': 'zmesh-btn zmesh-btn-primary',
 			'click': function() {
+				var wantOn = !!enInput.checked;
 				saveBtn.setAttribute('disabled', 'disabled');
 				api.saveQuick({
-					enabled: enInput.checked,
+					enabled: wantOn,
 					arch_mode: archSel.value,
 					role: roleSel.value,
 					oem_direct_pair: oemDirectChk.checked,
@@ -294,7 +305,7 @@ return view.extend({
 					ssid_5gh: ssid5ghInput.value,
 					key_5gh: key5ghInput.value,
 					encryption_5gh: enc5ghSel.value,
-				hidden: hiddenChk.checked,
+					hidden: hiddenChk.checked,
 					smart_connect: scInput.checked,
 					mlo_enable: mloChk.checked,
 					wifi5_compat: wifi5CompatChk.checked,
@@ -310,16 +321,23 @@ return view.extend({
 					saveBtn.removeAttribute('disabled');
 					if (r && r.ok === false)
 						ui.addTimeLimitedNotification(null, E('p', {}, r.error), 4000, 'danger');
+					else if (!wantOn)
+						ui.addTimeLimitedNotification(null, E('p', {}, 'Mesh 服务已关闭，后台进程已停止'), 3000, 'notice');
 					else
-						ui.addTimeLimitedNotification(null, E('p', {}, 'Wi-Fi 与组网设置已保存并同步下发至全网在线节点'), 3000, 'notice');
+						ui.addTimeLimitedNotification(null, E('p', {}, 'Mesh 服务已启动，Wi-Fi 与组网设置已保存并同步下发至全网在线节点'), 3000, 'notice');
 				}).catch(function() {
 					saveBtn.removeAttribute('disabled');
 				});
 			}
-		}, '保存并全网同步');
+		}, cfg.enabled ? '保存并全网同步' : '保存（关闭 Mesh 服务）');
+
+		enInput.addEventListener('change', applyLockState);
+		roleSel.addEventListener('change', applyLockState);
+		applyLockState();
 
 		return E('div', { 'class': 'zmesh-root' }, [
-			isAgent ? E('div', { 'class': 'zmesh-banner' }, [
+			disabledHint,
+			(isAgent && cfg.enabled) ? E('div', { 'class': 'zmesh-banner' }, [
 				E('span', {}, '当前处于子节点模式，无线配置由主路由统一下发；如需切换为主路由，请修改“节点角色”后保存。')
 			]) : '',
 			masterHint,

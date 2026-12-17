@@ -651,9 +651,10 @@ return view.extend({
 		var self = this;
 		var d = data || {};
 		var caps = d.wpad_caps || {};
-		var isAgent = (d.role === 'agent');
-		var isUncfg = (!d.enabled && d.onboard_state === 'unconfigured' && d.role !== 'controller' && d.role !== 'master');
-		var pairRem = Number(d.pair_remaining || 0);
+		var isEnabled = !!d.enabled;
+		var isAgent = (isEnabled && d.role === 'agent');
+		var isUncfg = false;
+		var pairRem = isEnabled ? Number(d.pair_remaining || 0) : 0;
 		self.pairRemainLocal = pairRem;
 
 		var ctrlUrl = isAgent ? api.formatControllerUrl(d.controller_ip) : '';
@@ -673,6 +674,11 @@ return view.extend({
 		var sumWired = Number(csum.wired || 0);
 
 		return E('div', { 'class': 'zmesh-root' }, [
+			!isEnabled ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
+				E('span', {}, 'Mesh 插件当前处于关闭状态（后台进程已停止，不占用系统资源）。如需启用 Mesh 组网与无线同步，请前往「快速设置」勾选「启用 Mesh」总开关并保存。'),
+				E('a', { 'class': 'zmesh-btn zmesh-btn-primary', 'href': L.url('admin/network/zte-mesh/quick') }, '前往开启 Mesh')
+			]) : '',
+
 			pairRem > 0 ? self.renderPairPanel(d, pairRem, container) : '',
 
 			rogueAlerts.length ? E('div', { 'class': 'zmesh-banner zmesh-banner-err' }, [
@@ -759,7 +765,7 @@ return view.extend({
 						E('h3', { 'class': 'zmesh-title' }, 'Mesh 网络概览'),
 						E('div', { 'class': 'zmesh-sub' }, '组网模式：' + api.archLabel(d.arch_mode) + ' · 支持有线/无线回程及兼容节点按键配对')
 					]),
-					(!isAgent && !isUncfg) ? E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;' }, [
+					(isEnabled && !isAgent && !isUncfg) ? E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;' }, [
 						hasAnyLedCap ? E('button', {
 							'type': 'button',
 							'class': 'zmesh-btn',
@@ -790,7 +796,7 @@ return view.extend({
 				E('div', { 'class': 'zmesh-stats' }, [
 					E('div', { 'class': 'zmesh-stat' }, [
 						E('div', { 'class': 'zmesh-stat-k' }, '状态 / 角色'),
-						E('div', { 'class': 'zmesh-stat-v' }, (d.enabled ? '运行中' : '未启用') + ' · ' + api.roleLabel(d.role))
+						E('div', { 'class': 'zmesh-stat-v' }, isEnabled ? ((d.service_running ? '运行中' : '启动中') + ' · ' + api.roleLabel(d.role)) : '已关闭')
 					]),
 					E('div', { 'class': 'zmesh-stat' }, [
 						E('div', { 'class': 'zmesh-stat-k' }, '主 Wi-Fi (SSID)'),
@@ -801,12 +807,12 @@ return view.extend({
 					]),
 					E('div', { 'class': 'zmesh-stat' }, [
 						E('div', { 'class': 'zmesh-stat-k' }, '在线节点'),
-						E('div', { 'class': 'zmesh-stat-v' }, String(d.online_nodes || 1) + ' 台')
+						E('div', { 'class': 'zmesh-stat-v' }, String(isEnabled ? (d.online_nodes || (d.service_running ? 1 : 0)) : 0) + ' 台')
 					]),
 					E('div', { 'class': 'zmesh-stat' }, [
 						E('div', { 'class': 'zmesh-stat-k' }, '在线终端'),
-						E('div', { 'class': 'zmesh-stat-v' }, String(d.total_clients || 0) + ' 台'),
-						(d.total_clients > 0) ? E('div', { 'class': 'zmesh-sub', 'style': 'font-size:11.5px;margin-top:2px;' },
+						E('div', { 'class': 'zmesh-stat-v' }, String(isEnabled ? (d.total_clients || 0) : 0) + ' 台'),
+						(isEnabled && d.total_clients > 0) ? E('div', { 'class': 'zmesh-sub', 'style': 'font-size:11.5px;margin-top:2px;' },
 							'5G/MLO ' + sum5gMlo + ' · 2.4G ' + sum2g + ' · 有线 ' + sumWired) : ''
 					]),
 					(fttr && fttr.hw_ready) ? E('div', { 'class': 'zmesh-stat' }, [
@@ -819,7 +825,7 @@ return view.extend({
 				])
 			]),
 
-			(function() {
+			isEnabled ? (function() {
 				var topoSvg = api.renderMeshTopologySvg(nodes, function(n) { self.showNodeDetailModal(n, container, nodes); });
 				var topoWrap = E('div', { 'class': 'zmesh-topo-wrap' }, [ topoSvg ]);
 				var topoToggleBtn = E('button', {
@@ -852,11 +858,11 @@ return view.extend({
 					]),
 					topoWrap
 				]);
-			})(),
+			})() : '',
 
-			self.renderGlobalClientsCard(d, container),
+			isEnabled ? self.renderGlobalClientsCard(d, container) : '',
 
-			neighbors.length ? E('div', { 'class': 'zmesh-card' }, [
+			(isEnabled && neighbors.length) ? E('div', { 'class': 'zmesh-card' }, [
 				E('div', { 'class': 'zmesh-head' }, [
 					E('div', {}, [
 						E('h3', { 'class': 'zmesh-title' }, '已发现的未配对设备'),

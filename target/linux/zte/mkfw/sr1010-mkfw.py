@@ -108,7 +108,7 @@ def aes_ecb(plaintext, openssl):
 #    that 512 KiB scratch buffer to 0x8f800000..0x8f880000 (7.5 MiB below
 #    tmp_kernel @ 0x90000000), giving FIT 119.8 MiB of contiguous headroom.
 # 3. pdt_start_kernel sets fdt_high=86000000 to keep FDT below the high-RAM NPU
-#    reserved-memory (0x9b500000..0xa0000000), but never sets initrd_high. As a
+#    reserved-memory (0x9d500000..0xa0000000), but never sets initrd_high. As a
 #    result, boot_ramdisk_high() relocates a 14+ MiB initrd to ~0x9df8f000,
 #    clobbering idm_reserved (0x9d700000) and se_hash_reserved (0x9e100000) so
 #    Linux cannot mark them no-map and npu.ko fails devm_ioremap_wc (-ENOMEM).
@@ -116,7 +116,7 @@ def aes_ecb(plaintext, openssl):
 #    no-relocate path (0x11b20), keeping initrd in-place inside the decrypted
 #    FIT (~0x88500000..0x89400000, well above FDT and below reserved-memory).
 UBOOT_PATCHES = (
-    (0x11AF0, "e00000b4", "800100b4", "boot_ramdisk_high default no-relocate (keep initrd below 0x9b500000)"),
+    (0x11AF0, "e00000b4", "800100b4", "boot_ramdisk_high default no-relocate (keep initrd below 0x9d500000)"),
     (0x32B58, "9476ff97", "0000b2d2", "tmp_kernel scratch buffer at 0x90000000"),
     (0x33778, "1321b1d2", "13f1b1d2", "tags buffer end 0x89080000 -> 0x8f880000"),
     (0x33788, "0120b152", "01f0b152", "tags buffer log addr 0x89000000 -> 0x8f800000"),

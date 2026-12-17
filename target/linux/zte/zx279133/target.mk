@@ -15,7 +15,7 @@ DEFAULT_PACKAGES += \
 # ZX279133 SoC-wide default hardware acceleration & diagnostics packages:
 # 1. NPPT NPU L2/L3/VLAN/PPPoE/NAT44/NAT66/4in6 flowtable hardware offload
 # 2. Cross-family tunnel fastpath (DS-Lite/MAP-E/IPIP6, 6in4/6rd, IPIP, GRE, WG, VXLAN)
-# 3. Unified NPU Smart SQM v5 + 32 MiB se-ddr (experimental_sqm=0 by default)
+# 3. Unified NPU Smart SQM v5 + 16 MiB se-hash (experimental_sqm=0 by default)
 # 4. BTTL SEC + TRNG hardware crypto (24 algs: AES-GCM/RFC4106/CCM/CBC/CTR/ECB,
 #    SM4/SM3, 3DES/DES, SHA1/224/256/384/512, MD5) & XFRM/IPsec ESP GRO offload
 # 5. Userspace OpenSSL /dev/crypto + kTLS engine & benchmark utilities

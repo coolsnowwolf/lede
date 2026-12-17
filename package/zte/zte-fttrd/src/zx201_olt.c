@@ -91,6 +91,22 @@ int zx201_reg_write(struct fttr_ctx *ctx, uint32_t reg, uint32_t val)
 	return ioctl(ctx->periph_fd, ZX201_IOC_WRITE, &req) < 0 ? -errno : 0;
 }
 
+static bool zx201_verify_read_path(struct fttr_ctx *ctx, uint32_t first_id);
+
+/*
+ * Non-A G7615V2 boards return a stable degraded chip ID (0 / 0xffffffff) even
+ * when the SPI path is healthy. A plain "id_now == expected_id" compare cannot
+ * detect a real bus wedge there (a wedge also reads all-ones), so for degraded
+ * IDs fall back to the live read-path probe instead.
+ */
+static bool zx201_chip_id_ok(struct fttr_ctx *ctx, uint32_t expected_id,
+			     uint32_t id_now)
+{
+	if (expected_id == 0U || expected_id == 0xffffffffU)
+		return zx201_verify_read_path(ctx, expected_id);
+	return id_now == expected_id;
+}
+
 static int zx201_write_checked(struct fttr_ctx *ctx, uint32_t reg, uint32_t val,
 			       uint32_t expected_id, const char *name)
 {
@@ -105,7 +121,7 @@ static int zx201_write_checked(struct fttr_ctx *ctx, uint32_t reg, uint32_t val,
 		return rc;
 	}
 	if (zx201_reg_read(ctx, ZX201_REG_CHIP_ID, &id_now) < 0 ||
-	    id_now != expected_id) {
+	    !zx201_chip_id_ok(ctx, expected_id, id_now)) {
 		fprintf(stderr,
 			"zte-fttrd: SPI WEDGE CAUSED BY reg=0x%06x (%s) before=0x%08x wrote=0x%08x chip_id=0x%08x->0x%08x\n",
 			reg, name, before, val, expected_id, id_now);
@@ -237,6 +253,46 @@ int zx201_olt_diag(void)
 	return 0;
 }
 
+/*
+ * Some ZX279201 companion revisions (non-A G7615V2 batch) return a stable
+ * 0xffffffff from the chip-ID register even though the SPI/read path is fine.
+ * The kernel 433-mfd-zx279201 patch accepts these after zx201_verify_read_path()
+ * proves the bus is alive with repeated read-only probes ("read-path verified").
+ *
+ * Mirror that logic in user space so we do not reject valid hardware. Use only
+ * registers in the kernel /dev/peripheral read whitelist that are safe to read
+ * before the OLT is initialised (no GPON-SerDes-gated blocks):
+ *   0x00000000 top status, 0x000038 gpio_out, 0x0600d0 pon_serdes_pll.
+ * A register is considered a valid probe only when two reads agree and the
+ * value is neither 0 nor all-ones.
+ */
+static bool zx201_verify_read_path(struct fttr_ctx *ctx, uint32_t first_id)
+{
+	static const uint32_t probe_regs[] = {
+		0x00000000U, 0x000038U, 0x0600d0U,
+	};
+	uint32_t id1 = 0, id2 = 0;
+
+	if (zx201_reg_read(ctx, ZX201_REG_CHIP_ID, &id1) < 0 ||
+	    zx201_reg_read(ctx, ZX201_REG_CHIP_ID, &id2) < 0)
+		return false;
+	if (first_id == id1 && id1 == id2 &&
+	    ((first_id >> 16) == 0x201dU || (first_id & 0xffffU) == 0x201dU))
+		return true;
+
+	for (size_t i = 0; i < sizeof(probe_regs) / sizeof(probe_regs[0]); i++) {
+		uint32_t v1 = 0, v2 = 0;
+
+		if (zx201_reg_read(ctx, probe_regs[i], &v1) < 0 ||
+		    zx201_reg_read(ctx, probe_regs[i], &v2) < 0)
+			continue;
+		if (v1 != 0U && v1 != 0xffffffffU && v1 == v2)
+			return true;
+	}
+
+	return false;
+}
+
 int zx201_olt_hw_init(struct fttr_ctx *ctx)
 {
 	uint32_t id = 0, link = 0, urx_init = 0, pon_pll = 0;
@@ -254,12 +310,22 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 		return -errno;
 	}
 
-	if (zx201_reg_read(ctx, ZX201_REG_CHIP_ID, &id) < 0 ||
-	    id == 0U || id == 0xffffffffU) {
-		fprintf(stderr, "zte-fttrd: invalid chip_id=0x%08x\n", id);
+	if (zx201_reg_read(ctx, ZX201_REG_CHIP_ID, &id) < 0) {
+		fprintf(stderr, "zte-fttrd: chip_id read failed\n");
 		close(ctx->periph_fd);
 		ctx->periph_fd = -1;
 		return -EIO;
+	}
+	/* Non-A ZX279201 returns a stable 0xffffffff ID. Mirror the kernel's
+	 * read-path verification instead of rejecting valid hardware outright. */
+	if (id == 0U || id == 0xffffffffU) {
+		if (!zx201_verify_read_path(ctx, id)) {
+			fprintf(stderr, "zte-fttrd: invalid chip_id=0x%08x (read path not verified)\n", id);
+			close(ctx->periph_fd);
+			ctx->periph_fd = -1;
+			return -EIO;
+		}
+		fprintf(stderr, "zte-fttrd: chip_id=0x%08x non-standard but read-path verified, proceeding (G7615V2 non-A batch)\n", id);
 	}
 	if (zx201_reg_read(ctx, ZX201_REG_INNER_LINK, &link) < 0 || !(link & 1U)) {
 		fprintf(stderr, "zte-fttrd: inner_link=0x%08x not ready (chip_id=0x%08x)\n",
@@ -276,7 +342,8 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 	/* Always start with downstream 1490nm laser safely disabled (RMW BIT0 only) */
 	if (zx201_olt_set_laser(ctx, false) < 0)
 		goto fail_wedge;
-	if (zx201_reg_read(ctx, ZX201_REG_CHIP_ID, &id_after) < 0 || id_after != id) {
+	if (zx201_reg_read(ctx, ZX201_REG_CHIP_ID, &id_after) < 0 ||
+	    !zx201_chip_id_ok(ctx, id, id_after)) {
 		fprintf(stderr, "zte-fttrd: SPI WEDGE CAUSED BY set_laser(0x004400) chip_id=0x%08x->0x%08x\n",
 			id, id_after);
 		goto fail_wedge;
@@ -350,7 +417,7 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 	/* Post-init SPI readback health guard */
 	if (zx201_reg_read(ctx, ZX201_REG_CHIP_ID, &id_after) < 0 ||
 	    zx201_reg_read(ctx, ZX201_REG_INNER_LINK, &link_after) < 0 ||
-	    id_after != id || !(link_after & 1U)) {
+	    !zx201_chip_id_ok(ctx, id, id_after) || !(link_after & 1U)) {
 		fprintf(stderr, "zte-fttrd: SPI health check FAILED after init (id=0x%08x->0x%08x link=0x%x->0x%x)\n",
 			id, id_after, link, link_after);
 		goto fail_wedge;

@@ -1944,6 +1944,15 @@ static bool build_single_wsc_m2(struct i1905_ctx *ctx,
 		}
 		uint8_t map_role_byte = teardown ? 0x10U :
 			(bss->is_backhaul ? 0x40U : (combined_fh_bh ? 0x60U : 0x20U));
+		/*
+		 * WFA Multi-AP R2 (PPM-1389): Profile-2 standard Agents reject/warn
+		 * when a Backhaul BSS (0x40/0x60) leaves both Profile-1 (0x08) and
+		 * Profile-2 (0x04) disallow bits clear. Set Profile-1 Disallowed (0x08)
+		 * on Profile-2 non-OEM peers.
+		 */
+		if (!teardown && (map_role_byte & 0x40U) &&
+		    peer && peer->map_profile >= 2U && !peer->is_zte_oem && !peer->is_tplink_ez)
+			map_role_byte |= 0x08U;
 		uint8_t map_ext[9] = {
 			WFA_WSC_OUI[0], WFA_WSC_OUI[1], WFA_WSC_OUI[2],
 			0x00, 0x01, 0x20,
@@ -3620,20 +3629,187 @@ int i1905_send_policy_config(struct i1905_ctx *ctx, const uint8_t dst_al_mac[6])
 	return rc;
 }
 
-/* CMDU 0x8006 Channel Selection Request (DEF-08) */
-int i1905_send_channel_selection(struct i1905_ctx *ctx, const uint8_t dst_al_mac[6],
-				 uint8_t band, uint8_t channel, uint8_t txpower_dbm)
+static bool cpref_append_oc(uint8_t *buf, size_t cap, size_t *off, uint8_t *oc_cnt,
+			    uint8_t oc, const uint8_t *chs, uint8_t nch, uint8_t pref)
 {
-	uint8_t tlvs[192], cpref[16], txp[8], ruid[6];
+	if (*off + 3U + nch > cap || *oc_cnt == 255U)
+		return false;
+	buf[(*off)++] = oc;
+	buf[(*off)++] = nch;
+	if (nch > 0 && chs) {
+		memcpy(buf + *off, chs, nch);
+		*off += nch;
+	}
+	buf[(*off)++] = pref;
+	(*oc_cnt)++;
+	return true;
+}
+
+static bool cpref_append_oc_allow_one(uint8_t *buf, size_t cap, size_t *off, uint8_t *oc_cnt,
+				      uint8_t oc, const uint8_t *all_chs, size_t all_cnt,
+				      uint8_t allow_ch)
+{
+	uint8_t dis[24];
+	uint8_t ndis = 0;
+
+	for (size_t i = 0; i < all_cnt && ndis < sizeof(dis); i++) {
+		if (all_chs[i] != allow_ch)
+			dis[ndis++] = all_chs[i];
+	}
+	if (ndis > 0 && !cpref_append_oc(buf, cap, off, oc_cnt, oc, dis, ndis, 0x00U))
+		return false;
+	return cpref_append_oc(buf, cap, off, oc_cnt, oc, &allow_ch, 1U, 0xF0U);
+}
+
+static uint8_t map_5g_center_80(uint8_t ch)
+{
+	if (ch >= 36U && ch <= 48U) return 42U;
+	if (ch >= 52U && ch <= 64U) return 58U;
+	if (ch >= 100U && ch <= 112U) return 106U;
+	if (ch >= 116U && ch <= 128U) return 122U;
+	if (ch >= 132U && ch <= 144U) return 138U;
+	if (ch >= 149U && ch <= 161U) return 155U;
+	return 0U;
+}
+
+static uint8_t map_5g_center_160(uint8_t ch)
+{
+	if (ch >= 36U && ch <= 64U) return 50U;
+	if (ch >= 100U && ch <= 128U) return 114U;
+	return 0U;
+}
+
+static bool build_std_channel_pref_tlv(uint8_t *tlvs, size_t tlvs_cap, size_t *off,
+				       const uint8_t ruid[6], uint8_t band,
+				       uint8_t channel, uint16_t bw_mhz)
+{
+	static const uint8_t ch_81[]  = { 1,2,3,4,5,6,7,8,9,10,11,12,13 };
+	static const uint8_t ch_83[]  = { 1,2,3,4,5,6,7,8,9 };
+	static const uint8_t ch_84[]  = { 5,6,7,8,9,10,11,12,13 };
+	static const uint8_t ch_115[] = { 36,40,44,48 };
+	static const uint8_t ch_116[] = { 36,44 };
+	static const uint8_t ch_117[] = { 40,48 };
+	static const uint8_t ch_118[] = { 52,56,60,64 };
+	static const uint8_t ch_119[] = { 52,60 };
+	static const uint8_t ch_120[] = { 56,64 };
+	static const uint8_t ch_121[] = { 100,104,108,112,116,120,124,128,132,136,140,144 };
+	static const uint8_t ch_122[] = { 100,108,116,124,132,140 };
+	static const uint8_t ch_123[] = { 104,112,120,128,136,144 };
+	static const uint8_t ch_124[] = { 149,153,157,161 };
+	static const uint8_t ch_125[] = { 149,153,157,161,165,169 };
+	static const uint8_t ch_126[] = { 149,157 };
+	static const uint8_t ch_127[] = { 153,161 };
+	static const uint8_t ch_128[] = { 42,58,106,122,138,155 };
+	static const uint8_t ch_129[] = { 50,114 };
+	uint8_t cpref[256];
+	size_t coff = 7U;
+	uint8_t oc_cnt = 0U;
+
+	memcpy(cpref, ruid, 6U);
+	cpref[6] = 0U;
+
+	if (band == 0U) {
+		uint8_t target_oc = (bw_mhz == 40U) ? ((channel >= 5U) ? 84U : 83U) : 81U;
+		static const uint8_t ocs_2g[] = { 81U, 83U, 84U };
+		for (size_t i = 0; i < sizeof(ocs_2g); i++) {
+			uint8_t oc = ocs_2g[i];
+			if (oc != target_oc) {
+				if (!cpref_append_oc(cpref, sizeof(cpref), &coff, &oc_cnt,
+						     oc, NULL, 0U, 0x00U))
+					return false;
+			} else if (oc == 81U) {
+				if (!cpref_append_oc_allow_one(cpref, sizeof(cpref), &coff, &oc_cnt,
+							       81U, ch_81, sizeof(ch_81), channel))
+					return false;
+			} else if (oc == 83U) {
+				if (!cpref_append_oc_allow_one(cpref, sizeof(cpref), &coff, &oc_cnt,
+							       83U, ch_83, sizeof(ch_83), channel))
+					return false;
+			} else {
+				if (!cpref_append_oc_allow_one(cpref, sizeof(cpref), &coff, &oc_cnt,
+							       84U, ch_84, sizeof(ch_84), channel))
+					return false;
+			}
+		}
+	} else if (band == 1U) {
+		struct { uint8_t oc; const uint8_t *chs; size_t cnt; } tbl[] = {
+			{ 115U, ch_115, sizeof(ch_115) }, { 116U, ch_116, sizeof(ch_116) },
+			{ 117U, ch_117, sizeof(ch_117) }, { 118U, ch_118, sizeof(ch_118) },
+			{ 119U, ch_119, sizeof(ch_119) }, { 120U, ch_120, sizeof(ch_120) },
+			{ 121U, ch_121, sizeof(ch_121) }, { 122U, ch_122, sizeof(ch_122) },
+			{ 123U, ch_123, sizeof(ch_123) }, { 124U, ch_124, sizeof(ch_124) },
+			{ 125U, ch_125, sizeof(ch_125) }, { 126U, ch_126, sizeof(ch_126) },
+			{ 127U, ch_127, sizeof(ch_127) }, { 128U, ch_128, sizeof(ch_128) },
+			{ 129U, ch_129, sizeof(ch_129) }
+		};
+		uint8_t oc20 = (channel >= 149U) ? 125U :
+			       ((channel >= 100U) ? 121U :
+			       ((channel >= 52U) ? 118U : 115U));
+		uint8_t oc_hi = 0U, ch_hi = channel;
+		if (bw_mhz >= 160U && map_5g_center_160(channel)) {
+			oc_hi = 129U;
+			ch_hi = map_5g_center_160(channel);
+		} else if (bw_mhz >= 80U && map_5g_center_80(channel)) {
+			oc_hi = 128U;
+			ch_hi = map_5g_center_80(channel);
+		} else if (bw_mhz == 40U) {
+			for (size_t i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
+				uint8_t oc = tbl[i].oc;
+				if (oc == 116U || oc == 117U || oc == 119U || oc == 120U ||
+				    oc == 122U || oc == 123U || oc == 126U || oc == 127U) {
+					for (size_t j = 0; j < tbl[i].cnt; j++) {
+						if (tbl[i].chs[j] == channel) {
+							oc_hi = oc;
+							ch_hi = channel;
+							break;
+						}
+					}
+				}
+			}
+		}
+		for (size_t i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
+			uint8_t oc = tbl[i].oc;
+			if (oc == oc_hi && oc_hi != 0U) {
+				if (!cpref_append_oc_allow_one(cpref, sizeof(cpref), &coff, &oc_cnt,
+							       oc, tbl[i].chs, tbl[i].cnt, ch_hi))
+					return false;
+			} else if (oc == oc20 && (oc_hi == 0U || oc_hi == 128U || oc_hi == 129U)) {
+				/* Keep primary 20MHz channel operable for 20/80/160MHz selection */
+				if (!cpref_append_oc_allow_one(cpref, sizeof(cpref), &coff, &oc_cnt,
+							       oc, tbl[i].chs, tbl[i].cnt, channel))
+					return false;
+			} else if (oc == 124U && oc20 == 125U && channel <= 161U &&
+				   (oc_hi == 0U || oc_hi == 128U)) {
+				if (!cpref_append_oc_allow_one(cpref, sizeof(cpref), &coff, &oc_cnt,
+							       oc, tbl[i].chs, tbl[i].cnt, channel))
+					return false;
+			} else {
+				if (!cpref_append_oc(cpref, sizeof(cpref), &coff, &oc_cnt,
+						     oc, NULL, 0U, 0x00U))
+					return false;
+			}
+		}
+	} else {
+		if (!cpref_append_oc(cpref, sizeof(cpref), &coff, &oc_cnt,
+				     131U, &channel, 1U, 0xF0U))
+			return false;
+	}
+
+	cpref[6] = oc_cnt;
+	return tlv_put(tlvs, tlvs_cap, off, TLV_MAP_CHANNEL_PREFERENCE, cpref, (uint16_t)coff);
+}
+
+/* CMDU 0x8006 Channel Selection Request (DEF-08) */
+int i1905_send_channel_selection_ex(struct i1905_ctx *ctx, const uint8_t dst_al_mac[6],
+				    uint8_t band, uint8_t channel, uint16_t bw_mhz,
+				    uint8_t txpower_dbm, bool restore_auto)
+{
+	uint8_t tlvs[384], cpref[16], txp[8], ruid[6];
 	const struct i1905_peer *peer = NULL;
 	const uint8_t *tx_dst = dst_al_mac;
 	int tx_if = ctx->default_ifindex;
 	size_t off = 0;
-	uint8_t opclass = (band == 0) ? 81U :
-			  (band == 2) ? 131U :
-			  (channel >= 149 ? 125U :
-			  (channel >= 100 ? 121U :
-			  (channel >= 52 ? 118U : 115U)));
+	uint8_t opclass;
 
 	memcpy(ruid, dst_al_mac, 6);
 	for (unsigned int i = 0; i < I1905_MAX_PEERS; i++) {
@@ -3652,14 +3828,49 @@ int i1905_send_channel_selection(struct i1905_ctx *ctx, const uint8_t dst_al_mac
 		}
 	}
 
+	if (band == 0) {
+		if (bw_mhz == 40U && channel >= 1U && channel <= 13U)
+			opclass = (channel >= 5U) ? 84U : 83U;
+		else
+			opclass = 81U;
+	} else if (band == 2) {
+		opclass = 131U;
+	} else {
+		/* Avoid CN-rejected opclass 121 (ch 100..144) on ZTE OEM APs */
+		if (peer && peer->is_zte_oem && channel >= 100U && channel <= 144U)
+			channel = 0U;
+		if (bw_mhz >= 160U && channel >= 36U && channel <= 64U)
+			opclass = 129U;
+		else if (bw_mhz >= 80U && ((channel >= 36U && channel <= 64U) || (channel >= 149U && channel <= 161U)))
+			opclass = 128U;
+		else if (bw_mhz == 40U && channel >= 36U && channel <= 161U)
+			opclass = (channel >= 149U) ? 126U : ((channel >= 52U) ? 119U : 116U);
+		else
+			opclass = (channel >= 149U) ? 125U :
+				  ((channel >= 100U && !(peer && peer->is_zte_oem)) ? 121U :
+				  ((channel >= 52U) ? 118U : 115U));
+	}
+
 	if (channel > 0) {
+		if (!peer || (!peer->is_zte_oem && !peer->is_tplink_ez)) {
+			if (!build_std_channel_pref_tlv(tlvs, sizeof(tlvs), &off,
+							ruid, band, channel, bw_mhz))
+				return -ENOSPC;
+		} else {
+			memcpy(cpref, ruid, 6);
+			cpref[6] = 1;
+			cpref[7] = opclass;
+			cpref[8] = 1;
+			cpref[9] = channel;
+			cpref[10] = 0xE0U; /* Preference=14 (highest explicit), Reason=0 */
+			if (!tlv_put(tlvs, sizeof(tlvs), &off, TLV_MAP_CHANNEL_PREFERENCE, cpref, 11))
+				return -ENOSPC;
+		}
+	} else if (restore_auto) {
+		/* Empty operating-class list signals Agent to clear fixed channel override */
 		memcpy(cpref, ruid, 6);
-		cpref[6] = 1;
-		cpref[7] = opclass;
-		cpref[8] = 1;
-		cpref[9] = channel;
-		cpref[10] = 0xE0U; /* Preference=14 (highest explicit), Reason=0 */
-		if (!tlv_put(tlvs, sizeof(tlvs), &off, TLV_MAP_CHANNEL_PREFERENCE, cpref, 11))
+		cpref[6] = 0;
+		if (!tlv_put(tlvs, sizeof(tlvs), &off, TLV_MAP_CHANNEL_PREFERENCE, cpref, 7))
 			return -ENOSPC;
 	}
 
@@ -3689,6 +3900,12 @@ int i1905_send_channel_selection(struct i1905_ctx *ctx, const uint8_t dst_al_mac
 	return rc;
 }
 
+int i1905_send_channel_selection(struct i1905_ctx *ctx, const uint8_t dst_al_mac[6],
+				 uint8_t band, uint8_t channel, uint8_t txpower_dbm)
+{
+	return i1905_send_channel_selection_ex(ctx, dst_al_mac, band, channel, 0U, txpower_dbm, false);
+}
+
 /*
  * CMDU 0x8016 Client Association Control Request (WFA Multi-AP §17.2.33, DEF-03):
  * ZTE multiapd ClientAssocControlRequestReceive drops multi-TLV 0x8016 frames due
@@ -3716,6 +3933,9 @@ int i1905_send_client_acl_ctrl_ex(struct i1905_ctx *ctx, const uint8_t dst_al_ma
 			break;
 		}
 	}
+
+	if (peer && peer->is_tplink_ez && peer->tp_pw_ready)
+		return i1905_send_tplink_authrej(ctx, dst_al_mac, sta_mac, block);
 
 	uint16_t vsec = block ? (validity_sec > 0U ? validity_sec : 3600U) : 0U;
 	uint8_t count = (peer && peer->bssid_count > 0) ? peer->bssid_count : 1U;
@@ -3791,6 +4011,9 @@ int i1905_send_client_steering_req(struct i1905_ctx *ctx, const uint8_t dst_al_m
 			break;
 		}
 	}
+	if (peer && peer->is_tplink_ez && peer->tp_pw_ready && has_target)
+		return i1905_send_tplink_steer(ctx, dst_al_mac, sta_mac, target_bssid);
+
 	if (!src_bssid)
 		src_bssid = dst_al_mac;
 	if (has_target && target_opclass == 0)
@@ -4051,6 +4274,91 @@ int i1905_send_tplink_reboot(struct i1905_ctx *ctx, const uint8_t dst_al_mac[6])
 			       peer->src_mac, "reboot",
 			       "{\"method\":\"do\",\"system\":{\"reboot\":null}}");
 	return 0;
+}
+
+/* TP-Link EasyMesh native remote BTM steer: encrypted sub=0x4A (steer_on_aps_request) */
+int i1905_send_tplink_steer(struct i1905_ctx *ctx, const uint8_t dst_al_mac[6],
+			    const uint8_t sta_mac[6], const uint8_t target_bssid[6])
+{
+	const struct i1905_peer *peer = NULL;
+	uint8_t val[22], pay[48], inner[192];
+	size_t poff = 0, ioff = 0;
+	int out_if;
+
+	if (!ctx || !dst_al_mac || !sta_mac || !target_bssid || is_zero_mac(target_bssid))
+		return -EINVAL;
+	for (unsigned int i = 0; i < I1905_MAX_PEERS; i++) {
+		if (ctx->peers[i].used && memcmp(ctx->peers[i].al_mac, dst_al_mac, 6) == 0) {
+			peer = &ctx->peers[i];
+			break;
+		}
+	}
+	if (!peer || !peer->is_tplink_ez || !peer->tp_pw_ready)
+		return -ENOTCONN;
+
+	memcpy(val, ctx->al_mac, 6U);
+	memcpy(val + 6U, sta_mac, 6U);
+	wr_be32(val + 12U, 0U);
+	memcpy(val + 16U, target_bssid, 6U);
+
+	pay[0] = 0x01U;
+	wr_be16(pay + 1U, (uint16_t)sizeof(val));
+	memcpy(pay + 3U, val, sizeof(val));
+	poff = 3U + sizeof(val);
+	pay[poff++] = 0x00U;
+	pay[poff++] = 0x00U;
+	pay[poff++] = 0x00U;
+
+	if (!tlv_put_tplink_sub(inner, sizeof(inner), &ioff, 0x4AU, pay, (uint16_t)poff) ||
+	    !tlv_put_tplink_common_tail(ctx, inner, sizeof(inner), &ioff))
+		return -ENOSPC;
+
+	out_if = (peer->rx_ifindex > 0) ? peer->rx_ifindex : ctx->default_ifindex;
+	ctx->steer_tx_cnt++;
+	return tp_send_encrypted_cmdu(ctx, out_if, peer->src_mac,
+				      CMDU_VENDOR_SPECIFIC, alloc_mid(ctx),
+				      false, 0x4AU, inner, ioff);
+}
+
+/* TP-Link EasyMesh native STA auth-reject / abort: encrypted sub=0x49 */
+int i1905_send_tplink_authrej(struct i1905_ctx *ctx, const uint8_t dst_al_mac[6],
+			      const uint8_t sta_mac[6], bool block)
+{
+	const struct i1905_peer *peer = NULL;
+	uint8_t val[12], pay[32], inner[192];
+	size_t poff = 0, ioff = 0;
+	int out_if;
+
+	if (!ctx || !dst_al_mac || !sta_mac)
+		return -EINVAL;
+	for (unsigned int i = 0; i < I1905_MAX_PEERS; i++) {
+		if (ctx->peers[i].used && memcmp(ctx->peers[i].al_mac, dst_al_mac, 6) == 0) {
+			peer = &ctx->peers[i];
+			break;
+		}
+	}
+	if (!peer || !peer->is_tplink_ez || !peer->tp_pw_ready)
+		return -ENOTCONN;
+
+	memcpy(val, ctx->al_mac, 6U);
+	memcpy(val + 6U, sta_mac, 6U);
+
+	pay[0] = block ? 0x01U : 0x02U;
+	wr_be16(pay + 1U, (uint16_t)sizeof(val));
+	memcpy(pay + 3U, val, sizeof(val));
+	poff = 3U + sizeof(val);
+	pay[poff++] = 0x00U;
+	pay[poff++] = 0x00U;
+	pay[poff++] = 0x00U;
+
+	if (!tlv_put_tplink_sub(inner, sizeof(inner), &ioff, 0x49U, pay, (uint16_t)poff) ||
+	    !tlv_put_tplink_common_tail(ctx, inner, sizeof(inner), &ioff))
+		return -ENOSPC;
+
+	out_if = (peer->rx_ifindex > 0) ? peer->rx_ifindex : ctx->default_ifindex;
+	return tp_send_encrypted_cmdu(ctx, out_if, peer->src_mac,
+				      CMDU_VENDOR_SPECIFIC, alloc_mid(ctx),
+				      false, 0x49U, inner, ioff);
 }
 
 /* ZTE OEM 00:19:C6 Wi-Fi 7 MLO Tunnel Notification (02 00 fe) (D-044) */
@@ -4377,16 +4685,26 @@ static void parse_sta_link_metrics_tlvs(struct i1905_peer *peer,
 				int8_t rssi_dbm = 0;
 
 				/*
-				 * Live capture on TP-Link TL-7DR6430 proves TLV 0x96 ul_raw carries
-				 * exact negotiated PHY Mbps (e.g. 2402/2162/1729/1633), whereas dl_raw
-				 * holds a corrupted 16-bit value whose high byte wraps 0x00..0xFF
-				 * (leaking bogus values like 2242/3790) and rcpi wraps erratically.
-				 * Unconditionally discard TP-Link dl_raw/rcpi and report symmetrical
-				 * negotiated PHY Mbps (rx=ul_m, tx=ul_m).
+				 * Live two-point physical verification on TP-Link TL-7DR6430 proves:
+				 * 1. ul_raw carries exact negotiated PHY Mbps (e.g. 2402/2162/1921/1729).
+				 * 2. b0[18] (rcpi) is corrupted as (hosts_info.online_host.rssi + 110) * 2 mod 256.
+				 * 3. dl_raw (b0[10..13]) holds 00 00 <frac> <int8_dbm> — a little-endian
+				 *    signed Q8.8 AP-side uplink RSSI in dBm (e.g. 00 00 c8 d5 -> -42.22 dBm,
+				 *    tracking +21 dB lockstep when LittleAir moved from -47 to -28 dBm).
+				 * Report symmetrical PHY Mbps (rx=ul_m, tx=ul_m) and decode Q8.8 RSSI.
 				 */
 				if (peer->is_tplink_ez) {
 					dl_m = ul_m;
 					rssi_dbm = 0;
+					if (b0[10] == 0x00U && b0[11] == 0x00U &&
+					    dl_raw != ul_raw &&
+					    b0[13] >= 0x97U && b0[13] <= 0xF1U) {
+						int16_t q88 = (int16_t)((uint16_t)b0[12] |
+									((uint16_t)b0[13] << 8));
+						int rssi = (q88 >= 0 ? (q88 + 128) : (q88 - 128)) / 256;
+						if (rssi >= -105 && rssi <= -15)
+							rssi_dbm = (int8_t)rssi;
+					}
 				} else {
 					if (dl_m == 0U && ul_m > 0U)
 						dl_m = ul_m;
@@ -8500,7 +8818,7 @@ void i1905_periodic_tick(struct i1905_ctx *ctx, int64_t now_mono)
 				int out_if = (p->rx_ifindex > 0) ? p->rx_ifindex : ctx->default_ifindex;
 				uint8_t step = p->tp_poll_step++ % 5U;
 				p->tp_last_ds_mono = now_mono;
-				if (step == 0U && p->tp_dev_json[0] != '\0' && (p->tp_poll_step % 25U) != 1U)
+				if (step == 0U && p->tp_dev_json[0] != '\0' && (p->tp_poll_step % 30U) != 1U)
 					step = 2U;
 				switch (step) {
 				case 0U:

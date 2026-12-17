@@ -44,6 +44,44 @@ function bus_call(obj, method, args) {
 	return res;
 }
 
+function mesh_cfg_enabled() {
+	const uci = cursor();
+	uci.load('zte_mesh');
+	return (uci.get('zte_mesh', 'global', 'enabled') == '1');
+}
+
+function ensure_mesh_service(want_en, wait_ready) {
+	if (!want_en) {
+		system('/etc/init.d/zte-meshd disable >/dev/null 2>&1; /etc/init.d/zte-meshd stop >/dev/null 2>&1');
+		_ubus = null;
+		return false;
+	}
+	system('/etc/init.d/zte-meshd enable >/dev/null 2>&1');
+	if (bus_call('zte.mesh.net', 'status') != null && bus_call('zte.mesh', 'sync_all') != null)
+		return true;
+	system('/etc/init.d/zte-meshd restart >/dev/null 2>&1');
+	_ubus = null;
+	if (wait_ready) {
+		for (let i = 0; i < 12; i++) {
+			sleep(250);
+			if (bus_call('zte.mesh', 'status') != null)
+				return true;
+		}
+	}
+	return (bus_call('zte.mesh', 'status') != null);
+}
+
+function mesh_call_ready(method, args) {
+	let res = bus_call('zte.mesh', method, args);
+	if (res != null)
+		return res;
+	if (!mesh_cfg_enabled())
+		return null;
+	if (ensure_mesh_service(true, true))
+		return bus_call('zte.mesh', method, args);
+	return null;
+}
+
 function clean_text(s, max_len) {
 	const raw = '' + (s ?? '');
 	let out = '';
@@ -156,10 +194,13 @@ const methods = {
 			let online_nodes = 0;
 			let need_re_pair_count = 0;
 			for (let n in nodes) {
-				if (n.role == 'controller' || n.role == 'master' || n.online !== false)
+				const is_node_online = (n.role == 'controller' || n.role == 'master' || n.online !== false);
+				if (is_node_online)
 					online_nodes++;
 				if (n.need_re_pair === true)
 					need_re_pair_count++;
+				if (!is_node_online)
+					continue;
 				for (let c in (n.clients || [])) {
 					total_clients++;
 					if (c.conn_type == 'wired' || c.conn_type == 'lan')
@@ -191,13 +232,14 @@ const methods = {
 			const acl_count = (type(raw_acl) == 'array') ? length(raw_acl) :
 					  ((type(raw_acl) == 'string' && length(raw_acl) > 0) ? 1 : 0);
 
+			const cfg_en = (g.enabled == '1');
 			return {
 				service_running: type(live) == 'object',
-				enabled: (live?.enabled != null) ? !!live.enabled : (g.enabled == '1'),
+				enabled: cfg_en,
 				arch_mode: live?.arch_mode || g.arch_mode || 'zwrt_hybrid',
 				role: live?.role || canonical_role(g.role),
 				role_cfg: canonical_role(g.role),
-				onboard_state: live?.onboard_state || g.onboard_state || (g.enabled == '1' ? 'standalone' : 'unconfigured'),
+				onboard_state: live?.onboard_state || g.onboard_state || (cfg_en ? 'standalone' : 'unconfigured'),
 				oem_direct_pair: (live?.oem_direct_pair != null) ? !!live.oem_direct_pair : (g.oem_direct_pair != '0'),
 				wps_gate_1905: (live?.wps_gate_1905 != null) ? !!live.wps_gate_1905 : (g.wps_gate_1905 != '0'),
 				pair_mode: live?.pair_mode || 'idle',
@@ -251,7 +293,7 @@ const methods = {
 				protocols: (type(live?.protocols) == 'object') ? live.protocols : null,
 				roam_stats: (type(live?.roam_stats) == 'object') ? live.roam_stats : null,
 				wpad_caps: probe_wpad_caps(),
-				nodes: nodes
+				nodes: cfg_en ? nodes : []
 			};
 		}
 	},
@@ -259,10 +301,23 @@ const methods = {
 	/* Sanitized OEM handshake & air-beacon diagnostic endpoint (S3-PRE-03) */
 	get_diag: {
 		call: function() {
+			const cfg_en = mesh_cfg_enabled();
+			if (!cfg_en) {
+				return {
+					ok: false,
+					enabled: false,
+					active: false,
+					remaining_sec: 0,
+					entries: [],
+					air_candidates: [],
+					pair_progress: []
+				};
+			}
 			const res = bus_call('zte.mesh', 'diag_status');
 			if (type(res) != 'object') {
 				return {
 					ok: false,
+					enabled: true,
 					active: false,
 					remaining_sec: 0,
 					entries: [],
@@ -272,6 +327,7 @@ const methods = {
 			}
 			return {
 				ok: true,
+				enabled: true,
 				active: !!res.active,
 				local_led_on: !!res.local_led_on,
 				remaining_sec: +(res.remaining_sec || 0),
@@ -580,8 +636,9 @@ const methods = {
 			}
 
 			uci.commit('zte_mesh');
-			bus_call('zte.mesh', 'sync_all');
-			return { ok: true };
+			const want_en = !!p.enabled;
+			const running = ensure_mesh_service(want_en, want_en);
+			return { ok: true, enabled: want_en, service_running: running };
 		}
 	},
 
@@ -714,12 +771,14 @@ const methods = {
 				}
 			}
 
-			if (power_only)
-				bus_call('zte.mesh', 'reload', { radio_only: true, node_id: nid });
-			else if (alias_only)
-				bus_call('zte.mesh', 'reload', { meta_only: true });
-			else
-				bus_call('zte.mesh', 'sync_all');
+			if (mesh_cfg_enabled()) {
+				if (power_only)
+					mesh_call_ready('reload', { radio_only: true, node_id: nid });
+				else if (alias_only)
+					mesh_call_ready('reload', { meta_only: true });
+				else
+					ensure_mesh_service(true, false);
+			}
 			return { ok: true };
 		}
 	},
@@ -874,8 +933,9 @@ const methods = {
 			}
 
 			uci.commit('zte_mesh');
-			bus_call('zte.mesh', 'sync_all');
-			return { ok: true };
+			const is_en = (uci.get('zte_mesh', 'global', 'enabled') == '1');
+			const running = is_en ? ensure_mesh_service(true, false) : false;
+			return { ok: true, enabled: is_en, service_running: running };
 		}
 	},
 
@@ -884,24 +944,26 @@ const methods = {
 		call: function(req) {
 			const p = req.args?.payload || {};
 			const cmd = '' + (p.cmd ?? '');
+			if (!mesh_cfg_enabled())
+				return { ok: false, error: 'Mesh 总开关未启用，请先在「快速设置」勾选“启用 Mesh”' };
 			if (cmd == 'wps_press' || cmd == 'open_pair') {
 				const pref = (p.prefer_role in [ 'controller', 'master', 'agent', 'auto' ]) ? p.prefer_role : 'auto';
-				return bus_call('zte.mesh', 'wps_press', {
+				return mesh_call_ready('wps_press', {
 					source: 'luci',
 					seconds: +(p.seconds || 120),
 					prefer_role: pref
 				}) || { ok: false, error: 'zte-meshd 服务未就绪' };
 			}
 			if (cmd == 'stop_pair')
-				return bus_call('zte.mesh', 'stop_pair') || { ok: false };
+				return mesh_call_ready('stop_pair') || { ok: false };
 			if (cmd == 'oem_sniff')
-				return bus_call('zte.mesh', 'oem_sniff', { seconds: +(p.seconds || 30) }) || { ok: false, error: 'zte-meshd 服务未就绪' };
+				return mesh_call_ready('oem_sniff', { seconds: +(p.seconds || 30) }) || { ok: false, error: 'zte-meshd 服务未就绪' };
 			if (cmd == 'sync_all')
-				return bus_call('zte.mesh', 'sync_all') || { ok: false };
+				return mesh_call_ready('sync_all') || { ok: false };
 			if (cmd == 'leave_cluster' || cmd == 'unbind')
-				return bus_call('zte.mesh', 'unbind') || { ok: false };
+				return mesh_call_ready('unbind') || { ok: false };
 			if (cmd == 'enroll_ext_ap') {
-				return bus_call('zte.mesh', 'enroll_ext_ap', {
+				return mesh_call_ready('enroll_ext_ap', {
 					mac: '' + (p.mac || ''),
 					vendor: '' + (p.vendor || ''),
 					model: '' + (p.model || ''),
@@ -909,7 +971,7 @@ const methods = {
 				}) || { ok: false, error: '纳入跨品牌节点失败' };
 			}
 			if (cmd in [ 'locate', 'led_on', 'led_off', 'all_leds_on', 'all_leds_off', 'reboot', 'reboot_onu', 'isolate_onu', 'unisolate_onu', 'remove_node' ]) {
-				return bus_call('zte.mesh', 'node_action', {
+				return mesh_call_ready('node_action', {
 					target: '' + (p.node_id || p.target || ''),
 					cmd: cmd,
 					onu_id: +(p.onu_id ?? -1)
@@ -922,20 +984,23 @@ const methods = {
 	client_action: {
 		args: { payload: {} },
 		call: function(req) {
+			if (!mesh_cfg_enabled())
+				return { ok: false, error: 'Mesh 总开关未启用，请先在「快速设置」勾选“启用 Mesh”' };
 			const p = req.args?.payload || {};
 			const mac = normalize_unicast_mac(p.mac);
 			if (!mac)
 				return { ok: false, error: '终端 MAC 地址无效' };
 			const act = '' + (p.action ?? '');
-			if (!(act in [ 'kick', 'ban', 'unban', 'steer', 'set_alias' ]))
+			if (!(act in [ 'kick', 'ban', 'unban', 'steer', 'set_alias', 'set_pin' ]))
 				return { ok: false, error: '不支持的终端操作' };
-			return bus_call('zte.mesh', 'client_action', {
+			return mesh_call_ready('client_action', {
 				mac: mac,
 				action: act,
 				node_id: lc(replace('' + (p.node_id ?? ''), /[^0-9a-zA-Z_-]/g, '')),
 				cur_bssid: normalize_unicast_mac(p.cur_bssid) || '',
 				target_bssid: normalize_unicast_mac(p.target_bssid) || '',
 				target_node_id: lc(replace('' + (p.target_node_id ?? ''), /[^0-9a-zA-Z_-]/g, '')),
+				pinned_band: lc(trim('' + (p.pinned_band ?? ''))),
 				channel: +(p.channel || 0),
 				ban_sec: +(p.ban_sec || 60),
 				alias: clean_text(p.alias, 48)
@@ -953,11 +1018,13 @@ const methods = {
 	node_upgrade: {
 		args: { payload: {} },
 		call: function(req) {
+			if (!mesh_cfg_enabled())
+				return { ok: false, error: 'Mesh 总开关未启用，请先在「快速设置」勾选“启用 Mesh”' };
 			const p = req.args?.payload || {};
 			const nid = lc(replace('' + (p.node_id || p.target || ''), /[^0-9a-zA-Z_-]/g, ''));
 			if (!length(nid) || length(nid) > 48)
 				return { ok: false, error: '目标节点 ID 无效' };
-			return bus_call('zte.mesh', 'node_upgrade', {
+			return mesh_call_ready('node_upgrade', {
 				target: nid,
 				keep_cfg: (p.keep_cfg !== false),
 				password: '' + (p.password ?? ''),

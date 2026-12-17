@@ -2,7 +2,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 
 --- a/include/uapi/linux/zte_npu_ctl.h
 +++ b/include/uapi/linux/zte_npu_ctl.h
-@@ -0,0 +1,416 @@
+@@ -0,0 +1,440 @@
 +/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
 +#ifndef _UAPI_LINUX_ZTE_NPU_CTL_H
 +#define _UAPI_LINUX_ZTE_NPU_CTL_H
@@ -418,6 +418,30 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +#define ZTE_NPU_CTL_IOC_TUN_OP		_IOWR(ZTE_NPU_CTL_IOC_MAGIC, 0x0a, struct zte_npu_tun_op_req)
 +
++/* Hardware QoS & RED queue telemetry snapshot (0x0d) */
++#define ZTE_NPU_QOS_TELEM_F_HW_READY	(1U << 0)
++#define ZTE_NPU_QOS_TELEM_F_RED_VALID	(1U << 1)
++
++struct zte_npu_qos_telemetry {
++	__u32 version;
++	__u32 flags;
++	__u64 mono_ns;
++	__u64 ul_tx_bytes;
++	__u64 dl_tx_bytes;
++	__u32 usch_red_qlen_max;
++	__u32 ssch_red_qlen_max;
++	__u32 usch_red_qlen_sum;
++	__u32 ssch_red_qlen_sum;
++	__u32 plcr_active_buckets;
++	__u32 plcr_max_buckets;
++	__u64 rx_sqm_port_hints;
++	__u16 usch_q_blocks[8];
++	__u16 ssch_q_blocks[8];
++};
++
++#define ZTE_NPU_CTL_IOC_GET_QOS_TELEMETRY \
++	_IOR(ZTE_NPU_CTL_IOC_MAGIC, 0x0d, struct zte_npu_qos_telemetry)
++
 +#endif /* _UAPI_LINUX_ZTE_NPU_CTL_H */
 --- a/drivers/net/ethernet/zte/zx279133-offload.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload.c
@@ -522,7 +546,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	       a->data.pon_tcont == b->data.pon_tcont &&
  	       a->data.egress_queue_set == b->data.egress_queue_set &&
  	       !memcmp(&a->xlate, &b->xlate, sizeof(a->xlate)) &&
-@@ -3160,26 +3179,58 @@
+@@ -3135,26 +3154,58 @@
  	return zx279133_flow_setup_block(priv, dev, data, type == TC_SETUP_FT);
  }
  
@@ -593,7 +617,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	mutex_unlock(&offload->lock);
  	schedule_work(&zx279133_ft_resync_work);
  }
-@@ -3191,6 +3242,7 @@
+@@ -3166,6 +3217,7 @@
  
  	mutex_lock(&offload->lock);
  	if (!offload->detached) {
@@ -601,7 +625,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		zx279133_clients_sync(offload);
  		active = true;
  	}
-@@ -3209,21 +3261,690 @@
+@@ -3184,21 +3236,701 @@
  	.resync = zx279133_offload_resync,
  };
  
@@ -811,6 +835,17 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +				ret = -EFAULT;
 +		}
 +		kfree(qst);
++		break;
++	}
++	case ZTE_NPU_CTL_IOC_GET_QOS_TELEMETRY: {
++		struct zte_npu_qos_telemetry telem;
++
++		if (READ_ONCE(o->detached))
++			ret = -ENODEV;
++		else
++			ret = zte_nppt_qos_telemetry(o->np, &telem);
++		if (!ret && copy_to_user(uarg, &telem, sizeof(telem)))
++			ret = -EFAULT;
 +		break;
 +	}
 +	case ZTE_NPU_CTL_IOC_QOS_OP: {
@@ -1296,7 +1331,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	cancel_work_sync(&zx279133_ft_resync_work);
 --- a/drivers/net/ethernet/zte/zx279133-qos.h
 +++ b/drivers/net/ethernet/zte/zx279133-qos.h
-@@ -2,10 +2,14 @@
+@@ -2,10 +2,16 @@
  #ifndef _ZX279133_QOS_H
  #define _ZX279133_QOS_H
  
@@ -1306,13 +1341,25 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  #include <linux/ip.h>
  #include <linux/ipv6.h>
 +#include <linux/jhash.h>
++#include <linux/mutex.h>
++#include <linux/wait.h>
  #include <linux/skbuff.h>
 +#include <linux/unaligned.h>
  #include <linux/zte_nppt_native.h>
  
  struct zx279133_eth;
-@@ -44,7 +48,18 @@
+@@ -42,9 +48,31 @@
+ struct zx279133_qos {
+ 	struct zx279133_shaper_policy policy[ZX279133_QOS_PORTS][9];
  	struct zx279133_scheduler_policy scheduler[ZX279133_QOS_PORTS];
++	struct mutex telem_lock;
++	wait_queue_head_t telem_wq;
++	atomic_t telem_readers;
++	u32 telem_epoch;
++	u32 telem_cached_epoch;
++	bool telem_hw_open;
++	bool telem_cached;
++	u8 telem_cache[96];
  };
  
 +struct zte_npu_qos_status;
@@ -1325,12 +1372,15 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +u8 zx279133_qos_live_qmask(void);
 +void zx279133_qos_fill_status(struct zx279133_eth *eth,
 +			      struct zte_npu_qos_status *st);
++struct zte_npu_qos_telemetry;
 +int zx279133_qos_ctl_op(struct zx279133_eth *eth,
 +			const struct zte_npu_qos_op_req *req);
++int zx279133_qos_sample_telemetry(struct zx279133_eth *eth,
++				  struct zte_npu_qos_telemetry *out);
  int zx279133_qos_set(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
  		     u64 owner, const struct zte_nppt_shaper_request *request);
  int zx279133_qos_clear(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
-@@ -64,58 +79,83 @@
+@@ -64,58 +92,83 @@
  #define ZX279133_SQM_SKB_PRIO_MASK	0xfffffff8U
  #define ZX279133_SQM_SKB_PRIO_MAGIC	0x53510000U
  
@@ -1444,7 +1494,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static inline u8 zx279133_skb_sqm_qid(const struct sk_buff *skb,
-@@ -123,17 +163,17 @@
+@@ -123,17 +176,17 @@
  {
  	u32 prio = skb ? READ_ONCE(skb->priority) : 0U;
  
@@ -1937,14 +1987,14 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  int zx279133_qos_resume(struct zx279133_eth *eth)
-@@ -847,9 +1052,162 @@
+@@ -847,6 +1052,348 @@
  				return ret;
  			}
  		}
 +	(void)zx279133_qos_recalc_qmask_locked(eth);
- 	return 0;
- }
- 
++	return 0;
++}
++
 +static struct net_device *zx279133_qos_resolve_dev(struct zx279133_eth *eth,
 +						   const char *name)
 +{
@@ -1978,7 +2028,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		if (READ_ONCE(qos_split_enabled))
 +			st->flags |= ZTE_NPU_QOS_F_QUEUE_SPLIT;
 +	}
-+	st->seddr_mb = (u32)(eth->se_ddr_size >> 20);
++	st->seddr_mb = 0U;
 +	st->plcr_buckets = eth->ppu_sqm_ext_active ? 2028U : 32U;
 +	st->shaper_count = 0;
 +	st->sched_count = 0;
@@ -2097,10 +2147,196 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	return ret;
 +}
 +
- static struct zx279133_eth *zx279133_qos_device(struct device *dev)
- {
- 	struct zx279133_lan_service *service = dev_get_drvdata(dev);
-@@ -915,16 +1273,6 @@
++static u64 zx279133_qos_dev_tx_bytes(struct net_device *dev)
++{
++	struct rtnl_link_stats64 storage;
++
++	if (!dev)
++		return 0;
++	return dev_get_stats(dev, &storage)->tx_bytes;
++}
++
++int zx279133_qos_sample_telemetry(struct zx279133_eth *eth,
++				  struct zte_npu_qos_telemetry *out)
++{
++	struct zte_npu_qos_telemetry snap = {};
++	const struct zte_npu_qos_telemetry *cached;
++	u64 ul_bytes = 0, dl_bytes = 0, now_ns;
++	bool hw_ready, sample_red, red_aborted = false;
++	bool has_pon, multi_port;
++	u8 pon_mode, primary_xmac;
++	unsigned int p, q;
++	u32 epoch;
++
++	static_assert(sizeof(struct zte_npu_qos_telemetry) == 96);
++
++	if (!eth || !out)
++		return -EINVAL;
++
++	mutex_lock(&eth->qos.telem_lock);
++	cached = (const struct zte_npu_qos_telemetry *)eth->qos.telem_cache;
++	now_ns = ktime_get_ns();
++	epoch = READ_ONCE(eth->qos.telem_epoch);
++	if (eth->qos.telem_cached &&
++	    eth->qos.telem_cached_epoch == epoch &&
++	    now_ns >= cached->mono_ns &&
++	    now_ns - cached->mono_ns < 100ULL * NSEC_PER_MSEC) {
++		*out = *cached;
++		mutex_unlock(&eth->qos.telem_lock);
++		return 0;
++	}
++
++	/*
++	 * Phase 1: Snapshot netdev counters and hardware state briefly under
++	 * eth->datapath_lock, registering an active reader token so
++	 * zx279133_hardware_unprepare() drains in-flight RED MMIO readers
++	 * before gating tm-aclk/pclk without holding datapath_lock across
++	 * the 168-queue indirect RED poll.
++	 */
++	mutex_lock(&eth->datapath_lock);
++	{
++		struct net_device *pon = READ_ONCE(eth->pon_ndev);
++
++		if (eth->has_pon_port && pon)
++			ul_bytes += zx279133_qos_dev_tx_bytes(pon);
++	}
++	if (eth->ndev) {
++		if (!eth->multi_port_mode ||
++		    test_bit(eth->primary_hw_port, &eth->multi_wan_ports))
++			ul_bytes += zx279133_qos_dev_tx_bytes(eth->ndev);
++		else
++			dl_bytes += zx279133_qos_dev_tx_bytes(eth->ndev);
++	}
++	if (eth->lan_ndev)
++		dl_bytes += zx279133_qos_dev_tx_bytes(eth->lan_ndev);
++	for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
++		struct net_device *ndev = READ_ONCE(eth->phys_ports[p].ndev);
++
++		if (!ndev)
++			continue;
++		if (test_bit(eth->phys_ports[p].hw_port, &eth->multi_wan_ports))
++			ul_bytes += zx279133_qos_dev_tx_bytes(ndev);
++		else
++			dl_bytes += zx279133_qos_dev_tx_bytes(ndev);
++	}
++
++	hw_ready = eth->hardware_prepared;
++	has_pon = eth->has_pon_port;
++	multi_port = eth->multi_port_mode;
++	primary_xmac = eth->primary_xmac_index;
++	pon_mode = READ_ONCE(eth->pon_mode);
++	epoch = READ_ONCE(eth->qos.telem_epoch);
++	sample_red = hw_ready && eth->red_prepared &&
++		     READ_ONCE(eth->qos.telem_hw_open) && zx279133_qos_enabled();
++	if (sample_red)
++		atomic_inc(&eth->qos.telem_readers);
++	mutex_unlock(&eth->datapath_lock);
++
++	if (sample_red) {
++		u8 wan_ssch = 0xffU;
++
++		if (has_pon) {
++			unsigned int first_t =
++				(pon_mode == 0U || pon_mode == 1U || pon_mode == 4U) ? 0U : 1U;
++			unsigned int t;
++
++			for (t = first_t; t <= 15; t++) {
++				if (!READ_ONCE(eth->qos.telem_hw_open)) {
++					red_aborted = true;
++					break;
++				}
++				for (q = 0; q < 8; q++) {
++					struct zte_nppt_red_usage_full u;
++					u32 cur;
++
++					if (zx279133_native_red_usage_full_get(
++						    eth, t * 8U + q, &u))
++						continue;
++					cur = u.output_self_raw;
++					snap.usch_red_qlen_sum += cur;
++					if (cur > snap.usch_red_qlen_max)
++						snap.usch_red_qlen_max = cur;
++					if (cur > snap.usch_q_blocks[q])
++						snap.usch_q_blocks[q] =
++							min_t(u32, cur, U16_MAX);
++				}
++				cond_resched();
++			}
++		} else {
++			wan_ssch = 4 + primary_xmac;
++
++			for (q = 0; q < 8; q++) {
++				struct zte_nppt_red_usage_full u;
++				u32 cur;
++
++				if (!READ_ONCE(eth->qos.telem_hw_open)) {
++					red_aborted = true;
++					break;
++				}
++				if (zx279133_native_red_usage_full_get(
++					    eth, 320U + wan_ssch * 8U + q, &u))
++					continue;
++				cur = u.output_self_raw;
++				snap.usch_red_qlen_sum += cur;
++				if (cur > snap.usch_red_qlen_max)
++					snap.usch_red_qlen_max = cur;
++				snap.usch_q_blocks[q] = min_t(u32, cur, U16_MAX);
++			}
++		}
++
++		for (p = 0; !red_aborted && p <= 5; p++) {
++			if (p == wan_ssch)
++				continue;
++			if (!multi_port && p != 4)
++				continue;
++			if (!READ_ONCE(eth->qos.telem_hw_open)) {
++				red_aborted = true;
++				break;
++			}
++			for (q = 0; q < 8; q++) {
++				struct zte_nppt_red_usage_full u;
++				u32 cur;
++
++				if (zx279133_native_red_usage_full_get(
++					    eth, 320U + p * 8U + q, &u))
++					continue;
++				cur = u.output_self_raw;
++				snap.ssch_red_qlen_sum += cur;
++				if (cur > snap.ssch_red_qlen_max)
++					snap.ssch_red_qlen_max = cur;
++				if (cur > snap.ssch_q_blocks[q])
++					snap.ssch_q_blocks[q] =
++						min_t(u32, cur, U16_MAX);
++			}
++			cond_resched();
++		}
++
++		if (atomic_dec_and_test(&eth->qos.telem_readers))
++			wake_up(&eth->qos.telem_wq);
++	}
++
++	snap.version = ZTE_NPU_CTL_VERSION;
++	snap.flags = (hw_ready && !red_aborted) ? ZTE_NPU_QOS_TELEM_F_HW_READY : 0U;
++	if (sample_red && !red_aborted)
++		snap.flags |= ZTE_NPU_QOS_TELEM_F_RED_VALID;
++	snap.mono_ns = ktime_get_ns();
++	snap.ul_tx_bytes = ul_bytes;
++	snap.dl_tx_bytes = dl_bytes;
++	snap.plcr_active_buckets = READ_ONCE(eth->plcr_active_buckets);
++	snap.plcr_max_buckets = READ_ONCE(eth->ppu_sqm_ext_active) ? 2028U : 32U;
++	snap.rx_sqm_port_hints = atomic64_read(&eth->rx_sqm_port_hints);
++
++	if (!red_aborted) {
++		memcpy(eth->qos.telem_cache, &snap, sizeof(snap));
++		eth->qos.telem_cached_epoch = epoch;
++		eth->qos.telem_cached = true;
++	}
++	*out = snap;
++	mutex_unlock(&eth->qos.telem_lock);
+ 	return 0;
+ }
+ 
+@@ -915,16 +1462,6 @@
  	return len;
  }
  
@@ -2119,23 +2355,22 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  {
 --- a/include/linux/zte_nppt_offload.h
 +++ b/include/linux/zte_nppt_offload.h
-@@ -174,9 +174,20 @@
+@@ -174,5 +174,19 @@
  void zte_nppt_host_watch(struct zte_nppt *np, u8 slot, const u8 *mac);
  
  bool zte_nppt_sqm_enabled(struct zte_nppt *np);
 +bool zte_nppt_qos_split_enabled(struct zte_nppt *np);
 +u8 zte_nppt_qos_default_qmask(struct zte_nppt *np);
- u32 zte_nppt_seddr_mb(struct zte_nppt *np);
- void zte_nppt_seddr_port_hint_set(struct zte_nppt *np, u16 dport, u8 hint);
- void zte_nppt_seddr_flow_qos_sync(struct zte_nppt *np, u16 slot,
- 				  u8 queue, u16 plcr_id, bool valid);
- u64 zte_nppt_seddr_port_hits(struct zte_nppt *np);
+ u64 zte_nppt_sqm_port_hits(struct zte_nppt *np);
 +
 +struct zte_npu_qos_status;
++struct zte_npu_qos_telemetry;
 +struct zte_npu_qos_op_req;
 +struct zte_npu_wan_ports_req;
 +struct zte_npu_tun_op_req;
 +int zte_nppt_qos_status(struct zte_nppt *np, struct zte_npu_qos_status *st);
++int zte_nppt_qos_telemetry(struct zte_nppt *np,
++			   struct zte_npu_qos_telemetry *out);
 +int zte_nppt_qos_op(struct zte_nppt *np, const struct zte_npu_qos_op_req *req);
 +int zte_nppt_sync_wan_ports(struct zte_nppt *np, struct zte_npu_wan_ports_req *req);
 +int zte_nppt_tun_op(struct zte_nppt *np, struct zte_npu_tun_op_req *req);
@@ -2162,7 +2397,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	struct zx279133_eth *eth;
  	struct device *dev;
  	const struct zte_nppt_client_ops *ops;
-@@ -3192,6 +3196,456 @@
+@@ -3188,6 +3192,479 @@
  }
  EXPORT_SYMBOL_GPL(zte_nppt_native_invlan_set);
  
@@ -2570,6 +2805,29 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +}
 +EXPORT_SYMBOL_GPL(zte_nppt_qos_status);
 +
++int zte_nppt_qos_telemetry(struct zte_nppt *np,
++			   struct zte_npu_qos_telemetry *out)
++{
++	struct zx279133_eth *eth;
++	int ret;
++
++	if (!np || !out)
++		return -EINVAL;
++	down_read(&np->eth_lock);
++	mutex_lock(&np->access);
++	eth = np->eth;
++	if (!eth || !eth->dev) {
++		mutex_unlock(&np->access);
++		up_read(&np->eth_lock);
++		return -ENODEV;
++	}
++	mutex_unlock(&np->access);
++	ret = zx279133_qos_sample_telemetry(eth, out);
++	up_read(&np->eth_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zte_nppt_qos_telemetry);
++
 +int zte_nppt_qos_op(struct zte_nppt *np, const struct zte_npu_qos_op_req *req)
 +{
 +	struct zx279133_eth *eth;
@@ -2619,7 +2877,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  static struct zx279133_eth *zx279133_wan_ports_eth(struct device *dev)
  {
  	struct zx279133_lan_service *service = dev_get_drvdata(dev);
-@@ -3348,6 +3802,7 @@
+@@ -3344,6 +3821,7 @@
  
  	/* Stop event producers before taking locks needed by the event worker. */
  	zx279133_hosts_quiesce(np->hosts);
@@ -2627,7 +2885,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	mutex_lock(&zte_nppt_devices_lock);
  	list_del(&np->list);
  	mutex_lock(&np->access);
-@@ -3367,6 +3822,7 @@
+@@ -3363,6 +3841,7 @@
  	if (ret)
  		list_add_tail(&np->list, &zte_nppt_quarantined);
  	mutex_unlock(&zte_nppt_devices_lock);
@@ -2635,7 +2893,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	synchronize_rcu();
  	if (!ret)
  		zte_nppt_put(np);
-@@ -3385,6 +3841,7 @@
+@@ -3381,6 +3860,7 @@
  	INIT_LIST_HEAD(&np->vlans);
  	mutex_init(&np->access);
  	init_rwsem(&np->driver_lock);
@@ -2643,7 +2901,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	np->eth = eth;
  	np->dev = get_device(eth->dev);
  	eth->flow_offload = np;
-@@ -3655,10 +4112,25 @@
+@@ -3651,10 +4131,25 @@
  
  bool zte_nppt_sqm_enabled(struct zte_nppt *np)
  {
@@ -2666,6 +2924,38 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +}
 +EXPORT_SYMBOL_GPL(zte_nppt_qos_default_qmask);
 +
- u32 zte_nppt_seddr_mb(struct zte_nppt *np)
+ u64 zte_nppt_sqm_port_hits(struct zte_nppt *np)
  {
- 	return np && np->eth ? (u32)(np->eth->se_ddr_size >> 20) : 0U;
+ 	return np && np->eth ? atomic64_read(&np->eth->rx_sqm_port_hints) : 0ULL;
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -283,6 +283,8 @@
+ 	if (eth->multi_port_mode)
+ 		zx279133_wan_port_schedule_sync(eth);
+ 
++	WRITE_ONCE(eth->qos.telem_epoch, eth->qos.telem_epoch + 1U);
++	WRITE_ONCE(eth->qos.telem_hw_open, true);
+ 	return 0;
+ 
+ err_route_off:
+@@ -305,6 +307,11 @@
+ 	if (!eth->hardware_prepared)
+ 		return;
+ 
++	WRITE_ONCE(eth->qos.telem_hw_open, false);
++	WRITE_ONCE(eth->qos.telem_epoch, eth->qos.telem_epoch + 1U);
++	wait_event(eth->qos.telem_wq,
++		   !atomic_read(&eth->qos.telem_readers));
++
+ 	zx279133_xmac_stats_stop(eth);
+ 	zx279133_ptp_stop(eth);
+ 	zx279133_xmac_set_enabled(eth, false);
+@@ -1586,6 +1593,8 @@
+ 	INIT_WORK(&eth->rx_mode_work, zx279133_rx_mode_work);
+ 	INIT_WORK(&eth->wan_port_work, zx279133_wan_port_work_fn);
+ 	seqcount_init(&eth->l2br_seq);
++	mutex_init(&eth->qos.telem_lock);
++	init_waitqueue_head(&eth->qos.telem_wq);
+ 	mutex_init(&eth->xmac_lock);
+ 	mutex_init(&eth->datapath_lock);
+ 	mutex_init(&eth->np_ind_lock);

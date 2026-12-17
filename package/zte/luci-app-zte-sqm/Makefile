@@ -4,7 +4,7 @@ LUCI_TITLE:=ZTE ZX279133/ZX279132 NPU Hardware SQM v5
 LUCI_DESCRIPTION:=Zero-builtin NPU SQM v5: uniform 8-queue pass-through until external OAF rules load, 2028-bucket PLCR-4K, MAC behavior charts, and scheduled MAC guard
 LUCI_DEPENDS:=@TARGET_zte_zx279133 +luci-base +sqm-npu-policy
 PKG_VERSION:=2.2.0
-PKG_RELEASE:=11
+PKG_RELEASE:=12
 
 define Package/luci-app-zte-sqm/postinst
 #!/bin/sh

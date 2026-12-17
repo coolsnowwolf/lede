@@ -4,7 +4,7 @@ include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=zte-meshd
 PKG_VERSION:=3.0.0
-PKG_RELEASE:=8
+PKG_RELEASE:=11
 PKG_FILE_DEPENDS:=$(CURDIR)/src $(CURDIR)/files
 PKG_LICENSE:=GPL-2.0-only
 
@@ -53,7 +53,7 @@ endef
 define Package/zte-meshd/install
 	$(INSTALL_DIR) $(1)/usr/sbin $(1)/usr/libexec/zte-mesh \
 		$(1)/usr/share/zte-mesh/backends $(1)/usr/share/zte-mesh/protocols \
-		$(1)/etc/config $(1)/etc/init.d \
+		$(1)/etc/config $(1)/etc/init.d $(1)/etc/uci-defaults \
 		$(1)/etc/hotplug.d/button $(1)/etc/rc.wps
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zte-mesh-transport $(1)/usr/libexec/zte-mesh/zte-mesh-transport
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zte-mesh-upgrade $(1)/usr/libexec/zte-mesh/zte-mesh-upgrade
@@ -70,6 +70,7 @@ define Package/zte-meshd/install
 	$(INSTALL_CONF) ./files/zte_mesh.config $(1)/etc/config/zte_mesh
 	chmod 0600 $(1)/etc/config/zte_mesh
 	$(INSTALL_BIN) ./files/zte-meshd.init $(1)/etc/init.d/zte-meshd
+	$(INSTALL_BIN) ./files/99-zte-meshd-sync $(1)/etc/uci-defaults/99-zte-meshd-sync
 	$(INSTALL_DATA) ./files/wps.button $(1)/etc/hotplug.d/button/10-zte-mesh-wps
 	$(INSTALL_BIN) ./files/10-zte-mesh.wps $(1)/etc/rc.wps/10-zte-mesh
 endef

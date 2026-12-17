@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # ZTE ZX279133 Ethernet / DSA Router Devices
-# (SoC-level NPU offload, unified NPU Smart SQM v4 + 32 MiB se-ddr, BTTL SEC/TRNG,
+# (SoC-level NPU offload, unified NPU Smart SQM v5 + 16 MiB se-hash, BTTL SEC/TRNG,
 # and CPUFreq are enabled across SR1010, SR1010 Max, and PON ONUs)
 
 ZTE_SR1010_COMMON_PACKAGES := \

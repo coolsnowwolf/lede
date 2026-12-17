@@ -4012,7 +4012,7 @@ return view.extend({
 				E('div', {}, [
 					E('div', { 'class': 'zsqm-sec-title' }, _('Live NPU & Conntrack Connections')),
 					E('div', { 'class': 'zsqm-muted' },
-						'总连接 ' + (cd.total || 0) + ' · ZCAM ' + (cd.hw_zcam || 0) + ' · SE-DDR ' + (cd.hw_ddr || 0) +
+						'总连接 ' + (cd.total || 0) + ' · ZCAM ' + (cd.hw_zcam || 0) + ' · SE-HASH ' + (cd.hw_ddr || 0) +
 						' · 硬件 PLCR 桶 ' + (cd.cap_buckets || 0) + '/' + (cd.cap_buckets_max || 2028))
 				]),
 				E('div', { 'class': 'zsqm-btn-row' }, [
@@ -4315,7 +4315,7 @@ return view.extend({
 
 		/* --- Tab 2: Autorate --- */
 		o = s.taboption('autorate', form.Flag, 'autorate', _('Enable Load-Aware NPU Autorate'),
-			'读取 32M SE-DDR 队列水位与 ICMP 延迟增量动态伸缩上下行硬件整形器；空闲时自动进入 5 秒零开销休眠。');
+			'读取 NPU USCH/SSCH 硬件 RED 队列水位与 ICMP 延迟增量动态伸缩上下行硬件整形器；空闲时自动进入 5 秒零开销休眠。');
 		o.default = '0';
 
 		o = s.taboption('autorate', form.Value, 'autorate_reflectors', _('Autorate ping reflectors'));

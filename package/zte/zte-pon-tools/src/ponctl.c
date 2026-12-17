@@ -878,7 +878,10 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	sb_puts(&sb, ",\"rx_los\":");
 	sb_put_json_str(&sb, (!have_drv || !pon_active || info.rx_los) ? "1" : "0");
 	sb_puts(&sb, ",\"bosa_opsd\":");
-	sb_put_json_str(&sb, info.bosa_opsd ? "1" : "0");
+	if (!have_drv || info.bosa_opsd == 0xffU)
+		sb_put_json_str(&sb, "");
+	else
+		sb_put_json_str(&sb, info.bosa_opsd ? "1" : "0");
 	sb_puts(&sb, ",\"pll_locked\":");
 	sb_put_json_str(&sb, (pon_active && info.pll_locked) ? "1" : "0");
 	sb_puts(&sb, ",\"cdr_locked\":");
@@ -1162,8 +1165,11 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 		printf("Signal / SerDes    : disabled (init_stage=%s, tx_laser=%u)\n",
 		       init_stage, (unsigned int)info.tx_enabled);
 	} else {
-		printf("Signal / SerDes    : LOS=%u OPSD=%u PLL=%u CDR=%u SYNC=%u (%s)\n",
-		       (unsigned int)info.rx_los, (unsigned int)info.bosa_opsd,
+		const char *opsd_str = info.bosa_opsd == 0xffU ? "N/A" :
+				       (info.bosa_opsd ? "1" : "0");
+
+		printf("Signal / SerDes    : LOS=%u OPSD=%s PLL=%u CDR=%u SYNC=%u (%s)\n",
+		       (unsigned int)info.rx_los, opsd_str,
 		       (unsigned int)info.pll_locked, (unsigned int)info.cdr_locked,
 		       (unsigned int)info.ds_synced, ex.serdes_sequence);
 	}
