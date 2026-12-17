@@ -27,6 +27,12 @@ define Package/autocore-loongarch64
   VARIANT:=loongarch64
 endef
 
+define Package/autocore-mips
+  TITLE:=MIPS CPU information for LuCI
+  DEPENDS:=@(mips||mipsel)
+  VARIANT:=mips
+endef
+
 define Package/autocore-x86
   TITLE:=x86/64 auto core loadbalance script
   DEPENDS:=@TARGET_x86 +bc +ethtool +lm-sensors +pciutils
@@ -66,6 +72,14 @@ define Package/autocore-loongarch64/install
 	$(CP) ./files/luci-mod-status-autocore.json $(1)/usr/share/rpcd/acl.d/
 endef
 
+define Package/autocore-mips/install
+	$(INSTALL_DIR) $(1)/etc/uci-defaults $(1)/sbin $(1)/usr/share/rpcd/acl.d
+	$(INSTALL_BIN) ./files/60-autocore-reload-rpcd $(1)/etc/uci-defaults/
+	$(INSTALL_BIN) ./files/mips/sbin/cpuinfo $(1)/sbin/
+	$(INSTALL_BIN) ./files/arm/sbin/tempinfo $(1)/sbin/
+	$(INSTALL_DATA) ./files/luci-mod-status-autocore.json $(1)/usr/share/rpcd/acl.d/
+endef
+
 define Package/autocore-x86/install
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/x86/autocore $(1)/etc/init.d/autocore
@@ -81,4 +95,5 @@ endef
 
 $(eval $(call BuildPackage,autocore-arm))
 $(eval $(call BuildPackage,autocore-loongarch64))
+$(eval $(call BuildPackage,autocore-mips))
 $(eval $(call BuildPackage,autocore-x86))
