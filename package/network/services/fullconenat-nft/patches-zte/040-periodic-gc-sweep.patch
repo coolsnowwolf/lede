@@ -1,0 +1,250 @@
+Subject: [PATCH] fullconenat-nft: periodically reclaim stale mappings
+
+Adapt ZWRT 7ee2d4ef7d to LEDE's notifier lifecycle. Sweep 64 buckets
+every five seconds while fullcone rules are active.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/src/nf_nat_fullcone.h
++++ b/src/nf_nat_fullcone.h
+@@ -133,6 +133,7 @@
+ void nf_nat_fullcone_handle_dying_tuples(void);
+ void nf_nat_fullcone_destroy_mappings(void);
+ void nf_nat_fullcone_dying_tuple_list_add(struct list_head *new_dying);
++void nf_nat_fullcone_gc_sweep(void);
+ 
+ /*
+  * For [FUTURE] usage
+--- a/src/nf_nat_fullcone.c
++++ b/src/nf_nat_fullcone.c
+@@ -21,6 +21,8 @@
+ #include <linux/atomic.h>
+ #include <linux/kernel.h>
+ #include <linux/jhash.h>
++#include <net/net_namespace.h>
++#include <net/netfilter/nf_conntrack_zones.h>
+ 
+ #ifdef CONFIG_NF_CONNTRACK_CHAIN_EVENTS
+ #include <linux/notifier.h>
+@@ -56,6 +58,8 @@
+ })
+ 
+ #define HASHTABLE_BUCKET_BITS 10
++#define FULLCONE_GC_BUCKETS_PER_TICK 64U
++#define FULLCONE_GC_MAX_TUPLES_PER_MAPPING 32U
+ 
+ /* static variables */
+ 
+@@ -1156,6 +1160,136 @@
+ 
+ EXPORT_SYMBOL_GPL(nf_nat_fullcone_destroy_mappings);
+ 
++static u32 gc_sweep_bucket;
++#if IS_ENABLED(CONFIG_NF_NAT_IPV6) || (IS_ENABLED(CONFIG_IPV6) && LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0))
++static u32 gc_sweep_bucket6;
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 3, 0)
++static void sweep_mapping6(struct nat_mapping6 *mapping, struct net *net,
++			   const struct nf_conntrack_zone *zone)
++#else
++static void sweep_mapping6(struct nat_mapping6 *mapping, struct net *net,
++			   const u16 zone)
++#endif
++{
++	struct list_head *iter, *first_live = NULL;
++	struct nat_mapping_original_tuple *item;
++	struct nf_conntrack_tuple_hash *tuple_hash;
++	struct nf_conn *ct;
++	u32 checked = 0;
++
++	while (!list_empty(&mapping->original_tuple_list) &&
++	       checked < FULLCONE_GC_MAX_TUPLES_PER_MAPPING) {
++		iter = mapping->original_tuple_list.next;
++		if (iter == first_live)
++			break;
++		checked++;
++		item = list_entry(iter, struct nat_mapping_original_tuple, node);
++		tuple_hash = nf_conntrack_find_get(net, zone, &item->tuple);
++		if (tuple_hash == NULL) {
++			list_del(&item->node);
++			kfree(item);
++			mapping->refer_count--;
++		} else {
++			ct = nf_ct_tuplehash_to_ctrack(tuple_hash);
++			if (likely(ct != NULL))
++				nf_ct_put(ct);
++			if (!first_live)
++				first_live = iter;
++			list_move_tail(&item->node, &mapping->original_tuple_list);
++		}
++	}
++
++	if (mapping->refer_count <= 0 || list_empty(&mapping->original_tuple_list))
++		kill_mapping6(mapping);
++}
++#endif
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 3, 0)
++static void sweep_mapping(struct nat_mapping *mapping, struct net *net,
++			  const struct nf_conntrack_zone *zone)
++#else
++static void sweep_mapping(struct nat_mapping *mapping, struct net *net,
++			  const u16 zone)
++#endif
++{
++	struct list_head *iter, *first_live = NULL;
++	struct nat_mapping_original_tuple *item;
++	struct nf_conntrack_tuple_hash *tuple_hash;
++	struct nf_conn *ct;
++	u32 checked = 0;
++
++	while (!list_empty(&mapping->original_tuple_list) &&
++	       checked < FULLCONE_GC_MAX_TUPLES_PER_MAPPING) {
++		iter = mapping->original_tuple_list.next;
++		if (iter == first_live)
++			break;
++		checked++;
++		item = list_entry(iter, struct nat_mapping_original_tuple, node);
++		tuple_hash = nf_conntrack_find_get(net, zone, &item->tuple);
++		if (tuple_hash == NULL) {
++			list_del(&item->node);
++			kfree(item);
++			mapping->refer_count--;
++		} else {
++			ct = nf_ct_tuplehash_to_ctrack(tuple_hash);
++			if (likely(ct != NULL))
++				nf_ct_put(ct);
++			if (!first_live)
++				first_live = iter;
++			list_move_tail(&item->node, &mapping->original_tuple_list);
++		}
++	}
++
++	if (mapping->refer_count <= 0 || list_empty(&mapping->original_tuple_list))
++		kill_mapping(mapping);
++}
++
++void nf_nat_fullcone_gc_sweep(void)
++{
++	struct nat_mapping *p_current;
++	struct hlist_node *tmp;
++	u32 k, bkt;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 3, 0)
++	const struct nf_conntrack_zone *zone = &nf_ct_zone_dflt;
++#else
++	const u16 zone = NF_CT_DEFAULT_ZONE;
++#endif
++
++	spin_lock_bh(&fullconenat_lock);
++	for (k = 0; k < FULLCONE_GC_BUCKETS_PER_TICK; k++) {
++		bkt = (gc_sweep_bucket + k) & (HASH_SIZE(mapping_table_by_ext_port) - 1);
++		hlist_for_each_entry_safe(p_current, tmp,
++					  &mapping_table_by_ext_port[bkt],
++					  node_by_ext_port) {
++			sweep_mapping(p_current, &init_net, zone);
++		}
++	}
++	gc_sweep_bucket = (gc_sweep_bucket + FULLCONE_GC_BUCKETS_PER_TICK) &
++			  (HASH_SIZE(mapping_table_by_ext_port) - 1);
++	spin_unlock_bh(&fullconenat_lock);
++
++#if IS_ENABLED(CONFIG_NF_NAT_IPV6) || (IS_ENABLED(CONFIG_IPV6) && LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0))
++	{
++		struct nat_mapping6 *p6_current;
++
++		spin_lock_bh(&fullconenat6_lock);
++		for (k = 0; k < FULLCONE_GC_BUCKETS_PER_TICK; k++) {
++			bkt = (gc_sweep_bucket6 + k) & (HASH_SIZE(mapping6_table_by_ext_port) - 1);
++			hlist_for_each_entry_safe(p6_current, tmp,
++						  &mapping6_table_by_ext_port[bkt],
++						  node_by_ext_port) {
++				sweep_mapping6(p6_current, &init_net, zone);
++			}
++		}
++		gc_sweep_bucket6 = (gc_sweep_bucket6 + FULLCONE_GC_BUCKETS_PER_TICK) &
++				   (HASH_SIZE(mapping6_table_by_ext_port) - 1);
++		spin_unlock_bh(&fullconenat6_lock);
++	}
++#endif
++}
++EXPORT_SYMBOL_GPL(nf_nat_fullcone_gc_sweep);
++
+ /*
+  * nfproto choices
+  * enum {
+--- a/src/nft_ext_fullcone.c
++++ b/src/nft_ext_fullcone.c
+@@ -43,15 +43,27 @@
+ 
+ int module_refer_count = 0;
+ 
++#define FULLCONE_PERIODIC_GC_INTERVAL msecs_to_jiffies(5000)
++
+ static void gc_worker(struct work_struct *work);
++static void periodic_gc_worker(struct work_struct *work);
+ static struct workqueue_struct *wq __read_mostly = NULL;
++static atomic_t periodic_gc_active = ATOMIC_INIT(0);
+ static DECLARE_DELAYED_WORK(gc_worker_wk, gc_worker);
++static DECLARE_DELAYED_WORK(periodic_gc_wk, periodic_gc_worker);
+ 
+ static void gc_worker(struct work_struct *work)
+ {
+ 	nf_nat_fullcone_handle_dying_tuples();
+ }
+ 
++static void periodic_gc_worker(struct work_struct *work)
++{
++	nf_nat_fullcone_gc_sweep();
++	if (atomic_read(&periodic_gc_active) && wq)
++		queue_delayed_work(wq, &periodic_gc_wk, FULLCONE_PERIODIC_GC_INTERVAL);
++}
++
+ struct nft_fullcone {
+ 	u32 flags;
+ 	u8 sreg_proto_min;
+@@ -225,12 +237,15 @@
+ 
+ 		if (register_ct_notifier_ret) {
+ 			/* non-zero means failure */
+-			pr_warn("failed to register a conntrack notifier. Disable active GC for mappings.\n");
++			pr_warn("failed to register a conntrack notifier; using periodic bucket GC.\n");
+ 		} else {
+ 			ct_event_notifier_registered = 1;
+ 			pr_debug("nft_fullcone_init(): ct_event_notifier registered\n");
+ 		}
+ 
++		atomic_set(&periodic_gc_active, 1);
++		if (wq)
++			queue_delayed_work(wq, &periodic_gc_wk, FULLCONE_PERIODIC_GC_INTERVAL);
+ 	}
+ 
+ 	mutex_unlock(&nf_ct_net_event_lock);
+@@ -307,6 +322,9 @@
+ 	pr_debug("nft_fullcone_common_destory(): module_refer_count is now %d\n", module_refer_count);
+ 
+ 	if (module_refer_count == 0) {
++		atomic_set(&periodic_gc_active, 0);
++		if (wq)
++			cancel_delayed_work_sync(&periodic_gc_wk);
+ 		if (ct_event_notifier_registered) {
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0) && !defined(CONFIG_NF_CONNTRACK_CHAIN_EVENTS)
+ 			nf_conntrack_unregister_notifier(ctx->net);
+@@ -492,6 +510,8 @@
+ 	wq = create_singlethread_workqueue(NF_FULLCONE_WORKQUEUE_NAME);
+ 	if (wq == NULL) {
+ 		pr_err("failed to create workqueue %s\n", NF_FULLCONE_WORKQUEUE_NAME);
++	} else if (atomic_read(&periodic_gc_active)) {
++		queue_delayed_work(wq, &periodic_gc_wk, FULLCONE_PERIODIC_GC_INTERVAL);
+ 	}
+ 
+ 	return ret;
+@@ -503,7 +523,9 @@
+ 	nft_fullcone_module_exit_inet();
+ 	nft_unregister_expr(&nft_fullcone_ipv4_type);
+ 
++	atomic_set(&periodic_gc_active, 0);
+ 	if (wq) {
++		cancel_delayed_work_sync(&periodic_gc_wk);
+ 		cancel_delayed_work_sync(&gc_worker_wk);
+ 		flush_workqueue(wq);
+ 		destroy_workqueue(wq);

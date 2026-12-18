@@ -189,6 +189,62 @@ static bool subif_vid_unlisted(const char *netdev, const uint16_t *vids,
 }
 
 /*
+ * True when any non-loopback interface holds an active IPv4 multicast group
+ * outside 224.0.0.0/24 (link-local control / mDNS) and excluding SSDP
+ * (239.255.255.250). Covers IPTV setups whose multicast GEM has no explicit
+ * MVLAN and shares a VLAN with a unicast flow (e.g. IPTV PPPoE/IPoE on the
+ * same VID).
+ */
+static bool host_has_active_mcast_group(void)
+{
+	const char *path = getenv("ZTE_PON_PROC_IGMP");
+	FILE *fp;
+	char line[256];
+	bool in_lo = false;
+
+	if (!path || !*path)
+		path = "/proc/net/igmp";
+	fp = fopen(path, "r");
+	if (!fp)
+		return false;
+
+	while (fgets(line, sizeof(line), fp) != NULL) {
+		unsigned int idx;
+		char ifname[64];
+
+		if (line[0] != '\t' && line[0] != ' ') {
+			if (sscanf(line, "%u %63s", &idx, ifname) == 2)
+				in_lo = (strcmp(ifname, "lo") == 0);
+			continue;
+		}
+		if (in_lo)
+			continue;
+
+		{
+			char hex[16];
+			unsigned long raw;
+			uint32_t ip;
+
+			if (sscanf(line, " %15[0-9A-Fa-f]", hex) != 1 ||
+			    strlen(hex) != 8)
+				continue;
+			raw = strtoul(hex, NULL, 16);
+			ip = ntohl((uint32_t)raw);
+			if ((ip & 0xF0000000U) != 0xE0000000U)
+				continue;
+			/* Skip 224.0.0.0/24 link-local & 239.255.255.250 SSDP. */
+			if ((ip & 0xFFFFFF00U) == 0xE0000000U ||
+			    ip == 0xEFFFFFFAU)
+				continue;
+			fclose(fp);
+			return true;
+		}
+	}
+	fclose(fp);
+	return false;
+}
+
+/*
  * Whether the host has an interface that receives downstream multicast of @f.
  */
 bool zte_pon_mc_flow_in_use(const struct zte_pond_ctx *ctx,
@@ -232,13 +288,17 @@ bool zte_pon_mc_flow_in_use(const struct zte_pond_ctx *ctx,
 
 	/*
 	 * An unspecified MVLAN keeps the wire VID: any VLAN sub-interface that
-	 * no unicast flow feeds belongs to this GEM.  IPTV carried on a VID
-	 * that a unicast flow feeds as well looks the same as unsolicited
-	 * multicast from here; such setups need mcast_gem=on.
+	 * no unicast flow feeds belongs to this GEM.  If IPTV shares a VID
+	 * with a unicast flow (e.g. IPTV PPPoE + multicast on VLAN 42), admit
+	 * the GEM once the host has an active non-link-local IGMP group (or
+	 * when the user sets pon.main.mcast_gem=on).
 	 */
-	if (f->uni_vid == ZTE_PON_VLAN_UNSPEC)
-		return subif_vid_unlisted(netdev, ctx->unicast_vids,
-					  ctx->unicast_vid_cnt);
+	if (f->uni_vid == ZTE_PON_VLAN_UNSPEC) {
+		if (subif_vid_unlisted(netdev, ctx->unicast_vids,
+				       ctx->unicast_vid_cnt))
+			return true;
+		return host_has_active_mcast_group();
+	}
 	return false;
 }
 

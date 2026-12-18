@@ -205,28 +205,40 @@ start_service() {
 		return 0
 	fi
 
-	config_get igmp_ver main igmp_version "3"
+	config_get igmp_ver main igmp_version "2"
 	config_get_bool quickleave main quickleave 1
 	config_get qint main query_interval "60"
 	config_get robust main robustness "2"
 	config_get v6_scope main ipv6_scope "none"
 	config_get_bool snoop_guard main snooping_guard 1
 
+	local up_l2_dev="" igmp_devs=""
+	if [ -n "$up_net" ]; then
+		up_l2_dev="$(uci -q get "network.$up_net.device" 2>/dev/null || true)"
+		[ "$up_l2_dev" = "$up_dev" ] && up_l2_dev=""
+	fi
+	igmp_devs="$up_dev${up_l2_dev:+ $up_l2_dev} $down_devs"
+
 	mkdir -p "$STATE_DIR"
 	[ -w /proc/sys/net/ipv4/igmp_max_memberships ] && echo 256 > /proc/sys/net/ipv4/igmp_max_memberships 2>/dev/null || true
-	for dl_dev in default "$up_dev" $down_devs; do
+	for dl_dev in default $igmp_devs; do
 		[ -w "/proc/sys/net/ipv4/conf/$dl_dev/rp_filter" ] && \
 			echo 0 > "/proc/sys/net/ipv4/conf/$dl_dev/rp_filter" 2>/dev/null || true
 	done
-	if [ "$igmp_ver" = "2" ] && [ -w "/proc/sys/net/ipv4/conf/$up_dev/force_igmp_version" ]; then
-		echo 2 > "/proc/sys/net/ipv4/conf/$up_dev/force_igmp_version" 2>/dev/null || true
-	elif [ -w "/proc/sys/net/ipv4/conf/$up_dev/force_igmp_version" ]; then
-		echo 0 > "/proc/sys/net/ipv4/conf/$up_dev/force_igmp_version" 2>/dev/null || true
-	fi
+	for dl_dev in $igmp_devs; do
+		if [ "$igmp_ver" = "2" ] && [ -w "/proc/sys/net/ipv4/conf/$dl_dev/force_igmp_version" ]; then
+			echo 2 > "/proc/sys/net/ipv4/conf/$dl_dev/force_igmp_version" 2>/dev/null || true
+		elif [ -w "/proc/sys/net/ipv4/conf/$dl_dev/force_igmp_version" ]; then
+			echo 0 > "/proc/sys/net/ipv4/conf/$dl_dev/force_igmp_version" 2>/dev/null || true
+		fi
+	done
 
 	for dl_dev in $down_devs; do
 		if [ "$snoop_guard" -eq 1 ] && [ -w "/sys/class/net/$dl_dev/bridge/multicast_snooping" ]; then
 			echo 1 > "/sys/class/net/$dl_dev/bridge/multicast_snooping" 2>/dev/null || true
+		fi
+		if [ -w "/sys/class/net/$dl_dev/bridge/multicast_igmp_version" ]; then
+			echo "$([ "$igmp_ver" = "2" ] && echo 2 || echo 3)" > "/sys/class/net/$dl_dev/bridge/multicast_igmp_version" 2>/dev/null || true
 		fi
 		# Disable in-kernel dummy querier on bridge while zte-iptv-omcproxy sends real IGMP queries
 		if [ -w "/sys/class/net/$dl_dev/bridge/multicast_querier" ]; then

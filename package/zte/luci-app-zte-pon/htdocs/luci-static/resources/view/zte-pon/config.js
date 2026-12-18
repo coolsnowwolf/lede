@@ -689,7 +689,7 @@ return view.extend({
 		o.rmempty = true;
 
 		o = s.taboption('advanced', form.ListValue, 'mcast_gem', _('Multicast GEM Ports'),
-			_('How to admit the multicast GEM ports the OLT provisions. Auto admits a port only while a VLAN sub-interface or the bare PON port receives its traffic; switch to On if IPTV stops working.'));
+			_('How to admit the multicast GEM ports the OLT provisions. Auto admits a port when a dedicated VLAN sub-interface, the bare PON port, or an active IPTV IGMP group uses it; switch to On when IPTV shares a unicast VLAN without an OLT-provisioned MVLAN.'));
 		o.depends('mode', 'gpon');
 		o.depends('mode', 'xgpon');
 		o.depends('mode', 'xgspon');

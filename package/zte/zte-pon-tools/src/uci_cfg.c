@@ -2291,12 +2291,18 @@ static void apply_common_pon_opt(struct zte_uci_cfg *cfg, const char *key,
 		if (gp >= 1UL && gp <= 8UL)
 			cfg->ge_ports = (uint8_t)gp;
 	} else if (!strcmp(key, "mcast_gem") && *val && !only_if_empty) {
-		if (!strcasecmp(val, "on"))
+		if (!strcasecmp(val, "on") || !strcmp(val, "1") ||
+		    !strcasecmp(val, "true") || !strcasecmp(val, "yes"))
 			cfg->mcast_gem = ZTE_MCAST_GEM_ON;
-		else if (!strcasecmp(val, "off"))
+		else if (!strcasecmp(val, "off") || !strcmp(val, "0") ||
+			 !strcasecmp(val, "false") || !strcasecmp(val, "no"))
 			cfg->mcast_gem = ZTE_MCAST_GEM_OFF;
 		else if (!strcasecmp(val, "auto"))
 			cfg->mcast_gem = ZTE_MCAST_GEM_AUTO;
+		else
+			fprintf(stderr,
+				"[uci] invalid pon.main.mcast_gem='%s' (expected auto|on|off); keeping current mode\n",
+				val);
 	}
 }
 

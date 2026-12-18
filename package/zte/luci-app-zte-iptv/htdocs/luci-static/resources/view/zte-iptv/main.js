@@ -1003,11 +1003,18 @@ return view.extend({
 						'class': 'ziptv-pill ' + (omc.running ? 'ziptv-pill-ok' : (omc.enabled ? 'ziptv-pill-warn' : 'ziptv-pill-muted'))
 					}, omc.running ? _('运行中 · PID ') + (d.pid || '-') : (omc.enabled ? _('待专网就绪') : _('未启用')))
 				]),
-				E('button', {
-					'type': 'button',
-					'class': 'btn cbi-button cbi-button-neutral',
-					'click': ui.createHandlerFn(self, function() { return self.refreshStatus(false); })
-				}, _('刷新状态'))
+				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;align-items:center;' }, [
+					E('button', {
+						'type': 'button',
+						'class': 'btn cbi-button cbi-button-action',
+						'click': ui.createHandlerFn(self, function() { return self.handleRouterSingleCablePreset(); })
+					}, _('一键光猫拨号单线复用 (WAN + IGMPv2)')),
+					E('button', {
+						'type': 'button',
+						'class': 'btn cbi-button cbi-button-neutral',
+						'click': ui.createHandlerFn(self, function() { return self.refreshStatus(false); })
+					}, _('刷新状态'))
+				])
 			]),
 			E('div', { 'class': 'ziptv-grid' }, [
 				E('div', { 'class': 'ziptv-tile' }, [
@@ -1024,7 +1031,7 @@ return view.extend({
 							: ((omc.downlink_cfg || []).join(', ') || 'lan')),
 					E('div', { 'class': 'ziptv-tile-sub' },
 						_('IGMPv%d + 快速离组：%s · 自动拦截 239.255.255.250 SSDP 泄漏').format(
-							d.igmp_version || 3, d.quickleave ? _('开启') : _('关闭')))
+							d.igmp_version || 2, d.quickleave ? _('开启') : _('关闭')))
 				]),
 				E('div', { 'class': 'ziptv-tile' }, [
 					E('div', { 'class': 'ziptv-tile-label' }, _('活跃组播流统计')),
@@ -1405,6 +1412,54 @@ return view.extend({
 		});
 	},
 
+	handleRouterSingleCablePreset: function() {
+		var self = this;
+		if (this.busyAction)
+			return Promise.resolve();
+
+		this.busyAction = true;
+		if (!uci.get('zte_omcproxy', 'main'))
+			uci.add('zte_omcproxy', 'omcproxy', 'main');
+		uci.set('zte_omcproxy', 'main', 'enabled', '1');
+		uci.set('zte_omcproxy', 'main', 'uplink', 'wan');
+		uci.set('zte_omcproxy', 'main', 'downlink', [ 'lan' ]);
+		uci.set('zte_omcproxy', 'main', 'igmp_version', '2');
+		uci.set('zte_omcproxy', 'main', 'quickleave', '1');
+		uci.set('zte_omcproxy', 'main', 'snooping_guard', '1');
+
+		ui.showModal(_('正在一键配置光猫拨号单线复用'), [
+			E('p', { 'class': 'spinning' }, _('正在绑定主宽带 WAN 上游、br-lan 下游、强制 IGMPv2 与网桥 Snooping 并重载组播代理，请稍候...'))
+		], 'cbi-modal');
+
+		return uci.save().then(function() {
+			return commitPackageUci('zte_omcproxy');
+		}).then(function() {
+			return execIptvCtl('apply-omc');
+		}).then(function() {
+			ui.hideModal();
+			self.busyAction = false;
+			ui.addTimeLimitedNotification(null, E('p', _('已一键启用光猫拨号单线复用（WAN → br-lan，强制 IGMPv2 + 快速离组 + 网桥 Snooping）。')), 4000, 'notice');
+			uci.unload('zte_omcproxy');
+			return Promise.all([
+				uci.load('zte_omcproxy'),
+				syncUiChangesIndicator(),
+				self.fetchStatus()
+			]).then(function(res) {
+				var st = res[2];
+				var p = self.omcMap
+					? self.omcMap.load().then(function() { return self.omcMap.renderContents(); }).catch(function() {})
+					: Promise.resolve();
+				return p.then(function() { self.applyStatusSnapshot(st); });
+			});
+		}).catch(function(err) {
+			ui.hideModal();
+			self.busyAction = false;
+			syncUiChangesIndicator();
+			self.refreshStatus(false).catch(function() {});
+			ui.addNotification(null, E('p', _('一键配置失败：%s').format(err && err.message ? err.message : String(err))), 'warning');
+		});
+	},
+
 	runStopService: function(pkgName, ctlSubcmd, okMsg) {
 		var self = this;
 		if (this.busyAction)
@@ -1772,10 +1827,10 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.option(form.ListValue, 'igmp_version', _('上游 IGMP 协议版本'),
-			_('默认 IGMPv3（向下兼容 v2/v1）；若部分老旧局端交换机/OLT 不响应 IGMPv3 Report，可切换为强制 IGMPv2。'));
-		o.value('3', _('IGMPv3（标准默认，支持 SSM 源特定组播）'));
-		o.value('2', _('强制 IGMPv2（兼容老旧 OLT 局端）'));
-		o.default = '3';
+			_('默认强制 IGMPv2（光猫拨号单线复用及绝大多数国内 OLT 兼容性最佳，可避免直播几秒后卡顿）；仅当运营商要求 SSM 源特定组播时再切换为 IGMPv3。'));
+		o.value('2', _('强制 IGMPv2（推荐，兼容光猫拨号与老旧 OLT）'));
+		o.value('3', _('IGMPv3（支持 SSM 源特定组播）'));
+		o.default = '2';
 
 		o = s.option(form.Flag, 'quickleave', _('开启 IGMP 快速离组 (Fast Leave)'),
 			_('下游机顶盒换台发送 Leave 时立即回收上一频道内核转发项，避免多路 4K 组播流短暂叠加挤占带宽。'));
