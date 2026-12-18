@@ -25,7 +25,8 @@ define Device/zte_zxslc-sr1010
   IMAGES := sysupgrade.bin
   IMAGE/sysupgrade.bin := sr1010-firmware
 endef
-TARGET_DEVICES += zte_zxslc-sr1010
+# The ZTE CI package set exceeds the usable space in the 41 MiB stock slot.
+# TARGET_DEVICES += zte_zxslc-sr1010
 
 # Merged 122 MiB one-way layout: 16 MiB SR1010 boot slot (`kernel` @ 0x600000,
 # H_FS_SIZE=0) + 106 MiB shared dynamic UBI (`ubi` @ 0x1600000: ubi0:rootfs +
