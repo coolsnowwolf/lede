@@ -93,7 +93,7 @@ define KernelPackage/fs-smbfs-common
 	CONFIG_SMBFS_COMMON@lt6.1 \
 	CONFIG_SMBFS@ge6.1
   DEPENDS:= \
-	+(LINUX_5_4||LINUX_5_10):kmod-crypto-arc4 \
+	+(LINUX_5_4||LINUX_5_10||LINUX_6_18||LINUX_7_3):kmod-crypto-arc4 \
 	+(LINUX_5_4||LINUX_5_10):kmod-crypto-md4 \
 	+(LINUX_6_6||LINUX_6_12||LINUX_6_18||LINUX_7_3):kmod-fs-netfs \
 	+(LINUX_6_6||LINUX_6_12||LINUX_6_18||LINUX_7_3):kmod-nls-ucs2-utils
@@ -101,7 +101,8 @@ define KernelPackage/fs-smbfs-common
 	$(LINUX_DIR)/fs/smbfs_common/cifs_arc4.ko@lt6.1 \
 	$(LINUX_DIR)/fs/smbfs_common/cifs_md4.ko@lt6.1 \
 	$(LINUX_DIR)/fs/smb/common/cifs_arc4.ko@lt6.18 \
-	$(LINUX_DIR)/fs/smb/common/cifs_md4.ko@ge6.1
+	$(LINUX_DIR)/fs/smb/common/cifs_md4.ko@ge6.1 \
+	$(LINUX_DIR)/fs/smb/common/smb_compress.ko@ge7.3
 endef
 
 define KernelPackage/fs-smbfs-common/description
