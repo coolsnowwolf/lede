@@ -11,6 +11,23 @@ CALIB_STATE=/var/run/zte-pon-calib.state
 PON_UP_SUBDEVS=""
 CALIB_NEWLY_APPLIED=0
 
+# Vendor BOSA calibration LUTs normally live in the preserved read-only JFFS2
+# partitions ("parameter tags" / "usercfg" / "wlan"). On units whose flash was
+# already wiped before an OpenWrt sysupgrade those partitions can be blank, and
+# because they stay read-only the calibration never comes back from MTD: the
+# BOSA stays uncalibrated (DDM stuck at -40 dBm / fake 67 C) and PON never
+# leaves O1 even with a valid optical link. zte-pon-calibrate already accepts an
+# out-of-tree source through ZTE_CALIB_MOCK_DIR / ZTE_CALIB_MOCK_PARAM_DIR, so
+# automatically honour a persistent copy in /etc/zte-pon-calib (expected layout:
+# /etc/zte-pon-calib/GN28L95_datas/{UX336x.ini,BOB_CHIP_SELECT}) instead of
+# requiring manual exports in this script.
+use_persistent_bosa_calib() {
+	[ -d /etc/zte-pon-calib ] || return 0
+	[ -z "${ZTE_CALIB_MOCK_DIR:-}" ] && export ZTE_CALIB_MOCK_DIR=/etc/zte-pon-calib
+	[ -z "${ZTE_CALIB_MOCK_PARAM_DIR:-}" ] && export ZTE_CALIB_MOCK_PARAM_DIR=/etc/zte-pon-calib
+	return 0
+}
+
 add_unique_word() {
 	local list="${1:-}" word="${2:-}" tok=""
 	[ -n "$word" ] || { printf '%s' "$list"; return 0; }
@@ -558,12 +575,17 @@ run_live_bosa_calibration() {
 	CALIB_NEWLY_APPLIED=0
 	auto_cal="$(uci -q get pon.main.auto_calibrate || echo 1)"
 	[ "$auto_cal" = "1" ] && [ -x /usr/sbin/zte-pon-calibrate ] || return 0
+	use_persistent_bosa_calib
 	if ! cal_err="$(/usr/sbin/zte-pon-calibrate 2>&1 >/dev/null)"; then
 		logger -t zte-pon-calibrate -p daemon.err "${cal_err:-BOSA calibration failed}"
 		return 0
 	fi
 	if calib_was_newly_applied; then
 		CALIB_NEWLY_APPLIED=1
+	fi
+	if [ "$(sed -n 's/^calib_status=//p' "$CALIB_STATE" 2>/dev/null | tr -d ' \t\r' | head -n 1)" = "missing" ]; then
+		logger -t zte-pon-calibrate -p daemon.warn \
+			"BOSA calibration data missing (vendor JFFS2 partitions empty); copy GN28L95_datas/{UX336x.ini,BOB_CHIP_SELECT} into /etc/zte-pon-calib to restore DDM and PON registration"
 	fi
 }
 
