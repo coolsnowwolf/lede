@@ -1,0 +1,72 @@
+--- a/drivers/nvmem/layouts/ascii-env.c
++++ b/drivers/nvmem/layouts/ascii-env.c
+@@ -4,6 +4,7 @@
+  *
+  * This borrow some parse logic from u-boot-env.
+  */
++#include <linux/etherdevice.h>
+ #include <linux/nvmem-consumer.h>
+ #include <linux/nvmem-provider.h>
+ #include <linux/of.h>
+@@ -83,6 +84,41 @@
+ 	return 0;
+ }
+ 
++/* product_info is tab-delimited. Export just the unique factory MAC.
++ * The caller NUL-terminates its private copy of the partition.
++ */
++static int ap8220_add_mac(struct device *dev, struct nvmem_device *nvmem, char *buf)
++{
++	struct nvmem_cell_info info = { .name = "product.mac" };
++	char *cursor = buf, *line, *value = NULL;
++	u8 addr[ETH_ALEN];
++	int ret;
++
++	while ((line = strsep(&cursor, "\n"))) {
++		if (!str_has_prefix(line, "product.mac\t"))
++			continue;
++		if (value)
++			return -EINVAL;
++		value = line + strlen("product.mac\t");
++		if (*value && value[strlen(value) - 1] == '\r')
++			value[strlen(value) - 1] = '\0';
++	}
++	if (!value || strlen(value) != 3 * ETH_ALEN - 1 ||
++	    !mac_pton(value, addr) || !is_valid_ether_addr(addr))
++		return -EINVAL;
++
++	info.np = of_get_child_by_name(dev->of_node, "product.mac");
++	if (!info.np)
++		return -ENOENT;
++	info.offset = value - buf;
++	info.bytes = strlen(value);
++	nvmem_layout_parse_mac_base(&info);
++	ret = nvmem_add_one_cell(nvmem, &info);
++	if (ret)
++		of_node_put(info.np);
++	return ret;
++}
++
+ static int ascii_env_add_cells(struct nvmem_layout *layout)
+ {
+ 	struct nvmem_device *nvmem = layout->nvmem;
+@@ -114,7 +150,10 @@
+ 	}
+ 
+ 	buf[dev_size - 1] = '\0';
+-	ret = ascii_env_parse_cells(dev, nvmem, buf, dev_size, data->delim);
++	if (of_device_is_compatible(dev->of_node, "aliyun,ap8220-product-info"))
++		ret = ap8220_add_mac(dev, nvmem, (char *)buf);
++	else
++		ret = ascii_env_parse_cells(dev, nvmem, buf, dev_size, data->delim);
+ 
+ err_kfree:
+ 	kfree(buf);
+@@ -139,6 +178,7 @@
+ };
+ 
+ static const struct of_device_id ascii_env_of_match_table[] = {
++	{ .compatible = "aliyun,ap8220-product-info" },
+ 	{ .compatible = "ascii-eq-delim-env", .data = &ascii_env_eq, },
+ 	{},
+ };
