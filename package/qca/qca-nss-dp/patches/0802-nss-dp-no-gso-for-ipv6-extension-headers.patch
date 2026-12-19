@@ -1,0 +1,57 @@
+From: milkman-wang <109866905+milkman-wang@users.noreply.github.com>
+Subject: [PATCH] nss-dp: no hardware GSO for IPv6 packets with extension headers
+
+The NSS LSO_RX parser accepts only TCP or UDP directly after the IPv6
+base header (0x4006bdb4/0x4006bfec in NSS.FW.12.1-022-HK.R,
+0x40077e94/0x400780cc in 12.1-022-CP.R, 0x4006ccb4/0x4006ceec in
+12.2-156-HK.R); any other next header takes the drop branch. IPv6 GSO
+packets carrying an extension header (Destination Options, Hop-by-Hop,
+Routing, ...) are therefore counted in lso_rx drops and freed.
+
+Disable hardware segmentation for non-encapsulated IPv6 GSO packets whose
+base-header next header is neither TCP nor UDP, and let the stack
+segment them in software. Plain IPv6 keeps TSO.
+
+On an AP8220 (IPQ8074, 12.2-156), a local TCP connection using
+IPV6_DSTOPTS delivered no data in 10 seconds while lso_rx_drops
+increased; plain IPv6 on the same link ran at 2.3 Gbit/s. An equivalent
+software-segmentation workaround restored 1.7-2.2 Gbit/s. This patch
+itself was compile-tested on 6.18.68, 6.12.122 and 5.4.213 only.
+
+---
+diff --git a/nss_dp_main.c b/nss_dp_main.c
+index 15e14dc..6c5ff85 100644
+--- a/nss_dp_main.c
++++ b/nss_dp_main.c
+@@ -28,6 +28,8 @@
+ #include <linux/of_platform.h>
+ #include <linux/of_address.h>
+ #include <linux/of_mdio.h>
++#include <linux/ipv6.h>
++#include <linux/if_vlan.h>
+ #include <linux/phy.h>
+ 
+ #if defined(NSS_DP_PPE_SUPPORT)
+@@ -616,6 +618,22 @@ static netdev_features_t __attribute__((unused)) nss_dp_feature_check(struct sk_
+ 	if (skb_vlan_tagged_multi(skb)) {
+ 		features &= ~(NETIF_F_HW_CSUM | NETIF_F_TSO | NETIF_F_TSO6);
+ 	}
++#endif
++#if defined(NSS_DP_IPQ807X) || defined(NSS_DP_IPQ60XX)
++	/*
++	 * The NSS firmware LSO parser (NSS.FW.12.1/12.2, HK and CP) only accepts a
++	 * TCP or UDP header directly after the IPv6 base header. A GSO packet with
++	 * an IPv6 extension header (e.g. Destination Options) is counted in
++	 * lso_rx drops and freed, which stalls the connection. Let the stack
++	 * segment such packets in software.
++	 */
++	if (skb_is_gso(skb) && !skb->encapsulation &&
++	    vlan_get_protocol(skb) == htons(ETH_P_IPV6)) {
++		u8 nexthdr = ipv6_hdr(skb)->nexthdr;
++
++		if (nexthdr != IPPROTO_TCP && nexthdr != IPPROTO_UDP)
++			features &= ~NETIF_F_GSO_MASK;
++	}
+ #endif
+ 	return features;
+ }
