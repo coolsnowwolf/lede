@@ -30,7 +30,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  obj-$(CONFIG_ZTE_ZX279133_RTL8372N) += zx279133-rtl8372n.o
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -149,6 +149,8 @@
+@@ -150,6 +150,8 @@
  #define ZFP_TNL_RET_WORDS			4U
  #define ZFP_TNL_RSS_BODY_PC			11200U
  #define ZFP_TNL_RSS_BODY_WORDS			116U
@@ -39,7 +39,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  #define ZFP_TUN_PC				11800U
  #define ZFP_TUN_WORDS				56U
  #define ZFP_FRAG_PC				11856U
-@@ -286,6 +288,9 @@
+@@ -293,6 +295,9 @@
  #define ZX279133_ZX201_FTTR_UNI_PORT	56U
  #define ZX279133_ZX201_UNI_PORT		57U
  #define ZX279133_ZX201_RJ45_RX_PORT	58U
@@ -49,7 +49,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  #define ZX279133_DATAPATH_USER_WAN	BIT(0)
  #define ZX279133_DATAPATH_USER_LAN	BIT(1)
  #define ZX279133_DATAPATH_USER_PORT(p)	BIT(2 + (p))
-@@ -1109,7 +1114,7 @@
+@@ -1120,7 +1125,7 @@
  	bool hl_saved;
  };
  
@@ -58,7 +58,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  #define ZX279133_MAX_L2BR_DIAGS		8
  
  enum zx279133_l2br_reject_reason {
-@@ -1234,8 +1239,38 @@
+@@ -1245,8 +1250,39 @@
  	bool woe_ext_desc_32b;
  	bool zx201_tagging;
  	bool companion_miniolt;
@@ -81,6 +81,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	u64 zfp_x2g5_orig_920[4];
  	struct net_device __rcu *miniolt_ndev;
  	struct net_device __rcu *companion_lan_ndev;
++	int companion_lan_speed;
 +	struct net_device __rcu *companion_fttr_ndev;
 +	spinlock_t fttr_fdb_lock;
 +	struct mutex fttr_isolate_lock;
@@ -97,7 +98,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	u8 primary_xmac_index;
  	u8 primary_hw_port;
  	struct zx279133_phys_port phys_ports[ZX279133_MAX_PHYS_PORTS];
-@@ -1420,6 +1455,14 @@
+@@ -1432,6 +1468,14 @@
  		u64 key;
  		unsigned long stamp;
  	} tun_sta_cache[2][16];
@@ -112,7 +113,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	u32 rx_hash_loads;
  	u8 rx_rss_map[2]; /* WAN, LAN: each bit selects one Linux RX queue. */
  	u8 saved_rx_rss_map[2];
-@@ -1578,8 +1621,11 @@
+@@ -1590,8 +1634,11 @@
  	words[1] = 0x0000ffffU;
  	words[2] = 0xffffffffU;
  	words[3] = 0x00003fffU;
@@ -125,7 +126,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static inline bool zx279133_is_pon_hw_port(const struct zx279133_eth *eth,
-@@ -1607,19 +1653,25 @@
+@@ -1619,19 +1666,25 @@
  	}
  
  	primary_first = eth->ndev && !strcmp(eth->ndev->name, "lan1");
@@ -154,7 +155,21 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			hwp = (step < ARRAY_SIZE(eth->phys_ports)) ?
  			      eth->phys_ports[step].hw_port :
  			      eth->primary_hw_port;
-@@ -1888,6 +1940,31 @@
+@@ -1889,7 +1942,13 @@
+ void zx279133_xmac_stats_work(struct work_struct *work);
+ 
+ bool zx279133_wan_mac_admitted(struct zx279133_eth *eth, const u8 *mac);
++/* All FTTR downstream, offloaded or from the CPU, uses this port queue. */
++#define ZX279133_FTTR_SSCH_QID		4U
++#define ZX279133_FTTR_TX_CTRL		(0x08000000U | (ZX279133_FTTR_SSCH_QID << 16))
++/* Burst of the companion uplink shapers, in bytes. */
++#define ZX279133_COMPANION_PACE_CAP	2560U
+ u32 zx279133_ssch_companion_fill(struct zx279133_eth *eth);
++u32 zx279133_ssch_companion_queue_fill(struct zx279133_eth *eth, u8 queue);
+ int zx279133_hardware_prepare(struct zx279133_eth *eth);
+ int zx279133_vlan_config_sync(struct zx279133_eth *eth,
+ 			      const unsigned long *vids);
+@@ -1901,6 +1960,31 @@
  void zx279133_miniolt_update_carrier(struct zx279133_eth *eth);
  int zx279133_miniolt_register(struct zx279133_eth *eth);
  int zx279133_companion_lan_register(struct zx279133_eth *eth);
@@ -188,7 +203,15 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  extern const struct zx279133_lan_service_ops zx279133_lan_service_ops;
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -874,16 +874,19 @@
+@@ -351,6 +351,7 @@
+ 	struct zx279133_eth *eth = container_of(work, struct zx279133_eth,
+ 						wan_port_work);
+ 
++	zx279133_qos_companion_pace(eth);
+ 	if (eth->flow_offload) {
+ 		zx279133_nppt_wan_port_sync(eth);
+ 		return;
+@@ -883,16 +884,19 @@
  
  				rcu_read_lock();
  				for (p = 0;
@@ -214,7 +237,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  					if (!pndev || pndev == dying_dev ||
  					    hwp >= 32 ||
-@@ -1038,6 +1041,7 @@
+@@ -1047,6 +1051,7 @@
  		return true;
  	if (base == eth->ndev || base == eth->lan_ndev ||
  	    base == rcu_access_pointer(eth->companion_lan_ndev) ||
@@ -222,7 +245,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	    base == READ_ONCE(eth->pon_ndev) ||
  	    zx279133_usb_dev_owned(eth, base))
  		return true;
-@@ -1664,6 +1668,8 @@
+@@ -1673,6 +1678,8 @@
  		of_property_read_bool(dev->of_node, "zte,companion-port");
  	eth->companion_miniolt = eth->zx201_tagging &&
  		of_property_read_bool(dev->of_node, "zte,companion-miniolt");
@@ -231,7 +254,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++)
  		zx279133_netdev_stats_init(&eth->phys_ports[i].stats);
  	zx279133_netdev_stats_init(&eth->pon_stats);
-@@ -2232,15 +2238,25 @@
+@@ -2241,15 +2248,25 @@
  		return dev_err_probe(dev, ret,
  				     "failed to register companion LAN netdev\n");
  
@@ -261,29 +284,139 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			dev_warn(dev, "failed to bring up the LAN conduit\n");
 --- a/drivers/net/ethernet/zte/zx279133-tm.c
 +++ b/drivers/net/ethernet/zte/zx279133-tm.c
-@@ -866,9 +866,16 @@
+@@ -853,7 +853,7 @@
+ static_assert(ARRAY_SIZE(zx279133_ssch_offsets) ==
+ 	      ARRAY_SIZE(((struct zx279133_eth *)0)->ssch_saved));
+ 
+-u32 zx279133_ssch_companion_fill(struct zx279133_eth *eth)
++static u32 zx279133_ssch_rate_fill(struct zx279133_eth *eth, u64 kbps)
+ {
+ 	u64 clock = 0;
+ 	unsigned int i;
+@@ -866,13 +866,67 @@
  	clock = div64_u64(clock * 768ULL, 1000ULL);
  	if (!clock)
  		return 0x1fffffffU;
 -	/* Pace 10GBASE-R XMAC0 companion uplink to 2.2 Gb/s for 2.5G RJ45 PHY */
 -	return (u32)min_t(u64, DIV_ROUND_UP_ULL(2200000ULL * 32000ULL * 1025ULL, clock),
--			  0x1fffffffULL);
-+	/* Pace 10GBASE-R XMAC0 companion uplink to 5.5 Gb/s when concurrent
-+	 * 2.5G RJ45 (UNI57) + 2.488G FTTR GPON (UNI56) are active, else 2.2 Gb/s.
-+	 */
-+	{
-+		u64 kbps = eth->companion_fttr ? 5500000ULL : 2200000ULL;
-+
-+		return (u32)min_t(u64,
-+				  DIV_ROUND_UP_ULL(kbps * 32000ULL * 1025ULL, clock),
-+				  0x1fffffffULL);
-+	}
++	return (u32)min_t(u64, DIV_ROUND_UP_ULL(kbps * 32000ULL * 1025ULL, clock),
+ 			  0x1fffffffULL);
  }
  
++/*
++ * The ZX279201 forwards what arrives on the 10GBASE-R uplink into per-port
++ * queues of about 64 KB, without flow control.  Anything sent faster than the
++ * egress port drains is lost there once ~64 KB are queued: a WOE block-ack
++ * window released at 5.5 Gb/s towards a 2.5G port already overflows it.  Pace
++ * in the SoC traffic manager instead, which has megabytes of buffer, slightly
++ * below the rate of the port the frames leave through.
++ */
++static u64 zx279133_companion_lan_kbps(struct zx279133_eth *eth)
++{
++	switch (READ_ONCE(eth->companion_lan_speed)) {
++	case SPEED_10:
++		return 9200ULL;
++	case SPEED_100:
++		return 92000ULL;
++	case SPEED_1000:
++		return 920000ULL;
++	default:
++		return 2200000ULL;
++	}
++}
++
++static bool zx279133_companion_fttr_paced(struct zx279133_eth *eth)
++{
++	return eth->companion_fttr && READ_ONCE(eth->fttr_enabled);
++}
++
++/* Whole uplink: 2.5G RJ45 (UNI57) alone, or together with the FTTR GPON (UNI56). */
++u32 zx279133_ssch_companion_fill(struct zx279133_eth *eth)
++{
++	return zx279133_ssch_rate_fill(eth, zx279133_companion_fttr_paced(eth) ?
++				       5500000ULL :
++				       zx279133_companion_lan_kbps(eth));
++}
++
++/*
++ * With FTTR active the two ports share the uplink shaper.  CPU frames for FTTR
++ * have ZX279133_FTTR_SSCH_QID to themselves, which is bound by the 2.488G FTTR
++ * downstream.  The other queues carry hardware-forwarded frames for either
++ * port: bridged ones use fixed queues, routed flows are spread over all of
++ * them.  Bound those by the RJ45 link, but never below 1G: that would slow the
++ * FTTR downstream down to the speed of whatever is plugged into the RJ45 port.
++ * A 10M or 100M link is left to the switch then, as it was before.
++ */
++u32 zx279133_ssch_companion_queue_fill(struct zx279133_eth *eth, u8 queue)
++{
++	u64 kbps = zx279133_companion_lan_kbps(eth);
++
++	if (zx279133_companion_fttr_paced(eth))
++		kbps = queue == ZX279133_FTTR_SSCH_QID ?
++		       2200000ULL : max(kbps, 920000ULL);
++	return zx279133_ssch_rate_fill(eth, kbps);
++}
++
  static int zx279133_ssch_prepare(struct zx279133_eth *eth)
+ {
++	u32 comp_port = 4U + eth->primary_xmac_index;
+ 	u32 comp_fill = eth->zx201_tagging ?
+ 			zx279133_ssch_companion_fill(eth) : 0x1fffffffU;
+ 	unsigned int i;
+@@ -905,19 +959,26 @@
+ 
+ 	for (i = 0; i < ZX279133_SSCH_QUEUE_COUNT; i++) {
+ 		u32 ssch_q_weight = (i < 64U) ? 0x1000U : 0x100U;
++		bool pace_q = eth->zx201_tagging && i / 8U == comp_port;
+ 
+ 		ret = zx279133_ssch_ind_write_locked(eth, 0, i, ssch_q_weight);
+ 		if (ret)
+ 			goto out_gate;
+-		ret = zx279133_ssch_ind_write_locked(eth, 3, i, 0x1fffffffU);
++		ret = zx279133_ssch_ind_write_locked(eth, 3, i,
++						     pace_q ?
++						     zx279133_ssch_companion_queue_fill(eth, i % 8U) :
++						     0x1fffffffU);
+ 		if (ret)
+ 			goto out_gate;
+-		ret = zx279133_ssch_ind_write_locked(eth, 4, i, 0x1fffffU);
++		ret = zx279133_ssch_ind_write_locked(eth, 4, i,
++						     pace_q ?
++						     ZX279133_COMPANION_PACE_CAP :
++						     0x1fffffU);
+ 		if (ret)
+ 			goto out_gate;
+ 	}
+ 	for (i = 0; i < ZX279133_SSCH_PORT_COUNT; i++) {
+-		bool pace_comp = eth->zx201_tagging && i == 4U &&
++		bool pace_comp = eth->zx201_tagging && i == comp_port &&
+ 				 comp_fill < 0x1fffffffU;
+ 
+ 		ret = zx279133_ssch_ind_write_locked(eth, 1, i,
+@@ -925,7 +986,9 @@
+ 		if (ret)
+ 			goto out_gate;
+ 		ret = zx279133_ssch_ind_write_locked(eth, 2, i,
+-						     pace_comp ? 2560U : 0x1fffffU);
++						     pace_comp ?
++						     ZX279133_COMPANION_PACE_CAP :
++						     0x1fffffU);
+ 		if (ret)
+ 			goto out_gate;
+ 	}
+@@ -942,6 +1005,9 @@
+ 	writel((eth->ssch_saved[2] & ~ZX279133_SSCH_FILL_TIME_MASK) | 0x400U,
+ 	       eth->base + ZX279133_SSCH_FILL_TIME);
+ 	writel(250000000, eth->base + ZX279133_SSCH_AGING_TIME);
++	if (eth->zx201_tagging)
++		writel(GENMASK(7, 0) << (eth->primary_xmac_index * 8U),
++		       eth->base + ZX279133_SSCH_QUEUE_ENABLE1);
+ 	writel((eth->ssch_saved[0] & ~ZX279133_SSCH_FLAT_CFG_MASK) |
+ 	       (eth->zx201_tagging ? 0x3043U :
+ 		(zx279133_qos_enabled() ? 0x3003U : 0x3002U)),
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -3115,6 +3115,36 @@
+@@ -3125,6 +3125,36 @@
  				 ZX279133_ZX201_UNI_PORT) << 7,
  				sdt6_entry, ARRAY_SIZE(sdt6_entry),
  				ZX279133_SMMU0_CMD_WRITE);
@@ -320,7 +453,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	}
  	if (!ret && is_eth) {
  		if (wan)
-@@ -3832,7 +3862,9 @@
+@@ -3842,7 +3872,9 @@
  		return ret;
  
  	if (!multi) {
@@ -331,7 +464,24 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			eth->woe_staid_v2_table_id = (u8)t;
  		else if (sdt_no == 0x6eU)
  			eth->woe_staid_mac_table_id = (u8)t;
-@@ -4649,7 +4681,10 @@
+@@ -3992,6 +4024,16 @@
+ 					0x0000a045U, 0U,
+ 				};
+ 
++				/* 16-bit entries indexed by tag TPID & 7: BIT(15) valid,
++				 * BIT(14) punt to the CPU with the tag kept, BIT(6)
++				 * keep the port attributes, bits 5:0 in-port. Treat
++				 * upstream PON data (0x0702) like OMCI: once the PPU
++				 * strips the tag, the GEM port fttr0 needs is lost and
++				 * the frame surfaces on the eth0 conduit instead.
++				 */
++				if (eth->companion_fttr)
++					tag_map[1] = 0x8039c045U;
++
+ 				ret = zx279133_smmu0_write(eth, base << 7,
+ 							   tag_map,
+ 							   ARRAY_SIZE(tag_map),
+@@ -4659,7 +4701,10 @@
  	      ZFP_MESH_PC + ZFP_MESH_WORDS == ZFP_TNL_RET_PC &&
  	      ZFP_TNL_RET_PC + ZFP_TNL_RET_WORDS == ZFP_TNL_RSS_BODY_PC &&
  	      (ZFP_TNL_RSS_BODY_WORDS % 4U) == 0U &&
@@ -343,7 +493,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  static_assert(ZFP_ZONE_E2A_END == ZFP_ZONE_E2B_START &&
  	      ZFP_TUN_PC == ZFP_ZONE_E2B_START &&
  	      ZFP_TUN_PC + ZFP_TUN_WORDS == ZFP_FRAG_PC &&
-@@ -7489,9 +7524,94 @@
+@@ -7506,9 +7551,94 @@
  	/*  5352 */ 0x02901c78000b8727ULL, 0x011000000a660520ULL, 0x01080a7581ce0520ULL, 0x0000000000000000ULL,
  };
  
@@ -404,9 +554,9 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	0x040001cc000001c9ULL, /* 11322: st_pkt16 [h1+14] <- r57[15:0] (HIT) */
 +	0x050421c580000522ULL, /* 11323: copy r16[18:16] <- r56[24:22] (Q4) */
 +	0x0508000800000520ULL, /* 11324: ret */
-+	0x030000007ff001c9ULL, /* 11325: st_pkt16 [h1+14] <- 0x0ffe (MISS BC) */
-+	0x0508000800000520ULL, /* 11326: ret */
-+	0x0000000000000000ULL, /* 11327: pad */
++	0x030000007ff001c9ULL, /* 11325: st_pkt16 [h1+14] <- 0x0ffe (MISS BC/MC) */
++	ZFP_MOVI_INSN(16U, 16U, 3U, ZX279133_FTTR_SSCH_QID), /* 11326: r16[18:16] <- Q4 */
++	0x0508000800000520ULL, /* 11327: ret */
 +};
 +
 +static const u64 zx279133_zfp_x2g5_core_fttr_prog[ZFP_X2G5_CORE_WORDS +
@@ -438,7 +588,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	u64 blk[4];
  	unsigned int i;
  	int ret;
-@@ -7503,66 +7623,81 @@
+@@ -7520,66 +7650,81 @@
  	    get_unaligned_be64(fw->data + 16 + 344 * 8) != ZX279133_PPU_PC344_ORIG ||
  	    get_unaligned_be64(fw->data + 16 + 921 * 8) != ZX279133_PPU_PC921_ORIG ||
  	    zx279133_ppu_check_idle_range(fw, ZFP_X2G5_IN_PC,
@@ -546,7 +696,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		 ZX279133_ZX201_UNI_PORT, ZX279133_ZX201_FTTR_UNI_PORT);
  	return 0;
  }
-@@ -7681,7 +7816,7 @@
+@@ -7698,7 +7843,7 @@
  			break;
  		}
  	}
@@ -555,7 +705,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		for (k = 0; k < ZX279133_MAX_L2_PON_BRIDGES; k++) {
  			const struct zx279133_l2br_slot *s = &eth->l2br_slots[k];
  
-@@ -7689,9 +7824,11 @@
+@@ -7706,9 +7851,11 @@
  			    !(s->lan_untag_mask & BIT(p)))
  				continue;
  			if (ut_idx < 6U) {
@@ -570,7 +720,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  				ext_prog[2U + ut_idx] = zx279133_ppu_cbr_raw(
  					ut_hit_pcs[k], 14U, 0U, 6U, lp, false);
-@@ -7824,7 +7961,7 @@
+@@ -7841,7 +7988,7 @@
  			prog[off + 1U] = 0ULL;
  			prog[off + 2U] = 0ULL;
  		}
@@ -579,7 +729,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			u8 tcoff = tg_chk_offs[k];
  			u8 eloff = eg_lan_offs[k];
  			u16 lan_vid = s->lan_vid & 0x0fffU;
-@@ -7833,12 +7970,14 @@
+@@ -7850,12 +7997,14 @@
  
  			ext_prog[tcoff + 0U] = zx279133_ppu_cbr_raw(
  				tg_nxt_pcs[k], 19U, 16U, 12U, lan_vid, true);
@@ -599,7 +749,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  					continue;
  				ext_prog[tcoff + idx] = zx279133_ppu_cbr_raw(
  					tg_hit_pcs[k], 14U, 0U, 6U, lp, false);
-@@ -7854,12 +7993,14 @@
+@@ -7871,12 +8020,14 @@
  			ext_prog[eloff + 0U] = zx279133_ppu_movi_u16(
  				3U, 0U, 16U, lan_tci);
  			idx = 1U;
@@ -619,7 +769,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  					continue;
  				ext_prog[eloff + idx] = zx279133_ppu_cbr_raw(
  					ZX279133_D13_EXT_EG_TAG_PC,
-@@ -8176,7 +8317,10 @@
+@@ -8228,7 +8379,10 @@
  			return 0;
  		eth->saved_rx_rss_map[0] = eth->rx_rss_map[0];
  		eth->saved_rx_rss_map[1] = eth->rx_rss_map[1];
@@ -631,7 +781,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		target_map[0] = 0xffU;
  		target_map[1] = 0xffU;
  	} else {
-@@ -8240,7 +8384,7 @@
+@@ -8292,7 +8446,7 @@
  	int ret = 0;
  
  	lockdep_assert_held(&eth->datapath_lock);
@@ -640,9 +790,9 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	    !READ_ONCE(eth->rx_hash_ipv6_active)) {
  		WRITE_ONCE(eth->ppu_tun_ext_active, false);
  		memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
-@@ -8351,6 +8495,19 @@
- 		if (ret)
- 			goto out_gate;
+@@ -8435,6 +8589,19 @@
+ 				eth, ZX279133_PPU_TUN_CLASS_PC,
+ 				ZX279133_PPU_TUN_CLASS_WORDS);
  	} else {
 +		static const u64 idle_blk[4] = {
 +			ZX279133_PPU_IDLE_INSN,
@@ -657,18 +807,18 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +			if (ret)
 +				goto out_gate;
 +		}
- 		ret = zx279133_np_tun_sync_rss_locked(eth, false);
- 		if (ret)
- 			goto out_gate;
-@@ -8603,6 +8760,7 @@
+ 		if (classify) {
+ 			ret = zx279133_ppu_scrub_idle_range(
+ 				eth, ZX279133_PPU_TUN_CLASS_PC,
+@@ -8695,6 +8862,7 @@
  	WRITE_ONCE(eth->zfp_tnl_4in6_active, false);
  	WRITE_ONCE(eth->zfp_tnl_rss_active, false);
  	WRITE_ONCE(eth->zfp_mesh_loaded, false);
 +	WRITE_ONCE(eth->zfp_fttr_active, false);
  	WRITE_ONCE(eth->ppu_tun_ext_active, false);
  	memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
- 	WRITE_ONCE(eth->ppu_l2br_ext_active, false);
-@@ -8888,6 +9046,32 @@
+ 	WRITE_ONCE(eth->ppu_tun_classify_active, false);
+@@ -8998,6 +9166,32 @@
  {
  	if (READ_ONCE(eth->ppu_sqm_ext_active))
  		(void)zx279133_ppu_sqm_hooks_set(eth, false);
@@ -701,7 +851,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	eth->ppu_prolog_active = false;
  	eth->ppu_usb_d22_loaded = false;
  	eth->ppu_mcode_prepared = false;
-@@ -8913,6 +9097,7 @@
+@@ -9054,6 +9248,7 @@
  	WRITE_ONCE(eth->zfp_tnl_4in6_active, false);
  	WRITE_ONCE(eth->zfp_tnl_rss_active, false);
  	WRITE_ONCE(eth->zfp_mesh_loaded, false);
@@ -709,7 +859,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static const u32 zx279133_spa_tpid_values[] = {
-@@ -9352,6 +9537,9 @@
+@@ -9493,6 +9688,9 @@
  		(void)zx279133_ppu_sqm_hooks_set(eth, true);
  	(void)zx279133_np_l2br_runtime_sync(eth);
  	(void)zx279133_np_tun_runtime_sync(eth);
@@ -776,7 +926,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	return out_dev;
  #else
  	return NULL;
-@@ -835,17 +858,26 @@
+@@ -867,17 +890,26 @@
  		u8 source_port = (word1 >> 16) & 0x3f;
  		u16 eth_proto;
  
@@ -808,7 +958,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		else if (source_port == 4)
  			rx_ndev = eth->phys_ports[0].ndev;
  		else if (source_port == 3)
-@@ -1084,7 +1116,9 @@
+@@ -1127,7 +1159,9 @@
  		    ctx->fakeip6_net_hi_be) {
  			target_dev = ctx->devs[ctx->fakeip_idx];
  		} else if (ctx->route_fib) {
@@ -819,7 +969,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  								l3_tail + 22);
  			if (target_dev)
  				route_hit = true;
-@@ -1775,6 +1809,7 @@
+@@ -1818,6 +1852,7 @@
  			} else if (eth->multi_port_mode) {
  				bool zx201_rx = eth->zx201_tagging &&
  					(source_port == eth->primary_hw_port ||
@@ -827,7 +977,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  					 source_port == ZX279133_ZX201_UNI_PORT ||
  					 source_port == ZX279133_ZX201_RJ45_RX_PORT);
  
-@@ -1799,11 +1834,61 @@
+@@ -1842,11 +1877,61 @@
  					rcu_read_unlock();
  					goto release_desc;
  				}
@@ -892,7 +1042,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				     (eth->zx201_tagging &&
  				      source_port == eth->primary_hw_port &&
  				      skb->len >= VLAN_ETH_HLEN &&
-@@ -1900,10 +1985,11 @@
+@@ -1943,10 +2028,11 @@
  				skb->ip_summed = CHECKSUM_UNNECESSARY;
  				u64_stats_inc(&stats->rx_hw_csum_packets);
  			}
@@ -906,7 +1056,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				u32 meta3 = le32_to_cpu(READ_ONCE(desc->metadata[3]));
  				bool l4_valid = zx279133_idm_rx_l4_valid(skb);
  				bool esp_valid = !l4_valid &&
-@@ -2724,6 +2810,16 @@
+@@ -2767,6 +2853,16 @@
  		    netif_running(miniolt) &&
  		    __netif_subqueue_stopped(miniolt, queue))
  			netif_wake_subqueue(miniolt, queue);
@@ -923,7 +1073,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		rcu_read_unlock();
  		for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
  			struct net_device *pdev = READ_ONCE(eth->phys_ports[p].ndev);
-@@ -2972,6 +3068,8 @@
+@@ -3015,6 +3111,8 @@
  		{
  			struct net_device *c_lan =
  				rcu_access_pointer(eth->companion_lan_ndev);
@@ -932,7 +1082,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			struct net_device *miniolt =
  				rcu_access_pointer(eth->miniolt_ndev);
  			struct net_device *pon = READ_ONCE(eth->pon_ndev);
-@@ -2979,6 +3077,8 @@
+@@ -3022,6 +3120,8 @@
  
  			if (c_lan && i < c_lan->num_tx_queues)
  				netdev_tx_reset_queue(netdev_get_tx_queue(c_lan, i));
@@ -1015,15 +1165,16 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			tx_port = eth->primary_hw_port;
  		} else if (is_pon_tx) {
  			tx_port = 6;
-@@ -673,13 +688,20 @@
+@@ -673,13 +688,22 @@
  			}
  		}
  		if (eth->zx201_tagging &&
 -		    (ndev == eth->ndev ||
 -		     ndev == rcu_access_pointer(eth->miniolt_ndev) ||
 -		     ndev == rcu_access_pointer(eth->companion_lan_ndev)))
+-			desc->metadata[4] = cpu_to_le32(0x08010000U);
 +		    ndev == rcu_access_pointer(eth->miniolt_ndev))
-+			desc->metadata[4] = cpu_to_le32(0x08010000U);
++			desc->metadata[4] = cpu_to_le32(ZX279133_FTTR_TX_CTRL);
 +		else if (eth->zx201_tagging &&
 +			 (ndev == eth->ndev ||
 +			  ndev == rcu_access_pointer(eth->companion_lan_ndev) ||
@@ -1032,7 +1183,9 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +			  (READ_ONCE(skb->priority) &
 +			   ZX279133_SQM_SKB_PRIO_MASK) !=
 +			  ZX279133_SQM_SKB_PRIO_MAGIC))
- 			desc->metadata[4] = cpu_to_le32(0x08010000U);
++			desc->metadata[4] =
++				cpu_to_le32(ndev == rcu_access_pointer(eth->companion_fttr_ndev) ?
++					    ZX279133_FTTR_TX_CTRL : 0x08010000U);
  		else
  			desc->metadata[4] = cpu_to_le32(0x08000000U |
 -							((u32)qid << 16));
@@ -1040,7 +1193,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	}
  	slot->skb = skb;
  	slot->ndev = ndev;
-@@ -2190,7 +2212,16 @@
+@@ -2198,7 +2222,16 @@
  	rcu_read_lock();
  	miniolt = rcu_dereference(eth->miniolt_ndev);
  	if (miniolt) {
@@ -1058,6 +1211,39 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			netif_carrier_on(miniolt);
  		else
  			netif_carrier_off(miniolt);
+@@ -2326,13 +2359,16 @@
+ {
+ 	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
+ 	struct phy_device *phydev = ndev->phydev;
+-	bool was_up;
++	bool was_up, respeed = false;
+ 
+ 	if (!phydev)
+ 		return;
+ 
+ 	was_up = netif_carrier_ok(ndev);
+ 	if (phydev->link) {
++		/* The speed can change with the carrier staying up */
++		respeed = READ_ONCE(eth->companion_lan_speed) != phydev->speed;
++		WRITE_ONCE(eth->companion_lan_speed, phydev->speed);
+ 		netif_carrier_on(ndev);
+ 		netif_tx_wake_all_queues(ndev);
+ 		if (!was_up)
+@@ -2341,11 +2377,13 @@
+ 				    phydev->duplex == DUPLEX_FULL ?
+ 				    "Full" : "Half");
+ 	} else {
++		respeed = READ_ONCE(eth->companion_lan_speed) != 0;
++		WRITE_ONCE(eth->companion_lan_speed, 0);
+ 		netif_carrier_off(ndev);
+ 		if (was_up)
+ 			netdev_info(ndev, "Link is Down\n");
+ 	}
+-	if (was_up != !!phydev->link)
++	if (was_up != !!phydev->link || respeed)
+ 		zx279133_wan_port_schedule_sync(eth);
+ }
+ 
 --- a/drivers/net/ethernet/zte/zx279133-offload-api.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
 @@ -387,6 +387,8 @@
@@ -1119,7 +1305,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			*gemport = ZX279133_ZX201_UNI_PORT;
  		/* All direct Ethernet WAN ports egress via SSCH (8 queues) */
  		if (role == ZX279133_FLOW_PORT_WAN && pon_tcont)
-@@ -1942,7 +1960,7 @@
+@@ -1944,7 +1962,7 @@
  							&base_dev) &&
  			    sl == base_dev &&
  			    !zx279133_is_pon_hw_port(eth, hw_port) &&
@@ -1128,7 +1314,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			    !(wan_mask & BIT(hw_port))) {
  				if (cand.lan_port_mask & BIT(hw_port)) {
  					rej = ZX279133_L2BR_REJ_LAN_VLAN_INVALID;
-@@ -1972,7 +1990,7 @@
+@@ -1974,7 +1992,7 @@
  						&base_dev) &&
  		    real_dev == base_dev &&
  		    !zx279133_is_pon_hw_port(eth, hw_port) &&
@@ -1137,7 +1323,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		    !(wan_mask & BIT(hw_port))) {
  			u16 lv = vlan_dev_vlan_id(sl);
  			u8 lpcp = (vlan_dev_get_egress_qos_mask(sl, 0) &
-@@ -2244,7 +2262,7 @@
+@@ -2251,7 +2269,7 @@
  							&base_dev) &&
  			    sl == base_dev &&
  			    !zx279133_is_pon_hw_port(eth, hw_port) &&
@@ -1146,7 +1332,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			    !(wan_mask & BIT(hw_port))) {
  				if (cand.lan_port_mask & BIT(hw_port)) {
  					rej = ZX279133_L2BR_REJ_LAN_VLAN_INVALID;
-@@ -2304,7 +2322,7 @@
+@@ -2311,7 +2329,7 @@
  							&base_dev) &&
  			    real_dev == base_dev &&
  			    !zx279133_is_pon_hw_port(eth, hw_port) &&
@@ -1155,7 +1341,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			    !(wan_mask & BIT(hw_port))) {
  				u16 lv = vlan_dev_vlan_id(sl);
  				u8 lpcp = (vlan_dev_get_egress_qos_mask(sl, 0) &
-@@ -2407,7 +2425,7 @@
+@@ -2414,7 +2432,7 @@
  							&base_dev) &&
  			    sl == base_dev &&
  			    !zx279133_is_pon_hw_port(eth, hw_port) &&
@@ -1164,7 +1350,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			    !(wan_mask & BIT(hw_port))) {
  				if (cand.lan_port_mask & BIT(hw_port))
  					return;
-@@ -2434,7 +2452,7 @@
+@@ -2441,7 +2459,7 @@
  						&base_dev) &&
  		    real_dev == base_dev &&
  		    !zx279133_is_pon_hw_port(eth, hw_port) &&
@@ -1173,7 +1359,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		    !(wan_mask & BIT(hw_port))) {
  			u16 lv = vlan_dev_vlan_id(sl);
  			u8 lpcp = (vlan_dev_get_egress_qos_mask(sl, 0) &
-@@ -2503,7 +2521,7 @@
+@@ -2510,7 +2528,7 @@
  						&base_dev) &&
  		    chk_dev == base_dev &&
  		    !zx279133_is_pon_hw_port(eth, hw_port) &&
@@ -1182,7 +1368,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		    !(wan_mask & BIT(hw_port)))
  			is_lan = true;
  		else if (!is_vlan_dev(sl) &&
-@@ -2570,7 +2588,7 @@
+@@ -2577,7 +2595,7 @@
  							&base_dev) &&
  			    sl == base_dev &&
  			    !zx279133_is_pon_hw_port(eth, hw_port) &&
@@ -1191,7 +1377,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			    !(wan_mask & BIT(hw_port))) {
  				if (cand.lan_port_mask & BIT(hw_port)) {
  					invalid = true;
-@@ -2630,7 +2648,7 @@
+@@ -2637,7 +2655,7 @@
  							&base_dev) &&
  			    real_dev == base_dev &&
  			    !zx279133_is_pon_hw_port(eth, hw_port) &&
@@ -1200,7 +1386,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			    !(wan_mask & BIT(hw_port))) {
  				u16 lv = vlan_dev_vlan_id(sl);
  				u8 lpcp = (vlan_dev_get_egress_qos_mask(sl, 0) &
-@@ -3013,10 +3031,12 @@
+@@ -3031,10 +3049,12 @@
  		   hw_port < ARRAY_SIZE(snap.lan_subif_idx) &&
  		   !snap.lan_subif_idx[hw_port] &&
  		   (snap.lan_port_mask & BIT(hw_port))) {
@@ -1217,7 +1403,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		*br_bit = (u8)BIT(match_k);
  		ok = true;
  	} else if (is_vlan_dev(dev)) {
-@@ -3030,10 +3050,12 @@
+@@ -3048,10 +3068,12 @@
  		    hw_port < ARRAY_SIZE(snap.lan_subif_idx) &&
  		    (snap.lan_tag_mask & BIT(hw_port)) &&
  		    snap.lan_subif_idx[hw_port] == port_ifindex) {
@@ -1234,7 +1420,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			*br_bit = (u8)BIT(match_k);
  			ok = true;
  		}
-@@ -3218,7 +3240,8 @@
+@@ -3236,7 +3258,8 @@
  		dev_is_pon = true;
  	} else if (!zx279133_multi_dev_hw_port(eth, dev, &dev_hw_port,
  					       &dev_base) &&
@@ -1244,10 +1430,13 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		dev_is_lan = true;
  	} else if (READ_ONCE(eth->wifi_woe_hw_active) && !is_vlan_dev(dev) &&
  		   !zx279133_wifi_dev_vport(eth, dev, &dev_wifi_vp,
-@@ -4735,6 +4758,8 @@
+@@ -4752,7 +4775,10 @@
+ 	if (np->hosts)
  		fdb_cnt += zx279133_hosts_flush_roam_mac(
  			np->hosts, req->sta_mac, req->vid, all_bh);
- 	fdb_cnt += zx279133_wifi_roam_flush_mac(eth, req->sta_mac, all_bh);
+-	fdb_cnt += zx279133_wifi_roam_flush_mac(eth, req->sta_mac, all_bh);
++	fdb_cnt += zx279133_wifi_roam_flush_mac(eth, req->sta_mac,
++						(int)req->new_ifindex, all_bh);
 +	fdb_cnt += zx279133_fttr_roam_flush_mac(eth, req->sta_mac, req->vid,
 +						all_bh);
  	mutex_unlock(&np->access);
@@ -1318,7 +1507,6 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +#define ZX279133_FTTR_FDB_AGE		(300 * HZ)
 +#define ZX279133_FTTR_CB_MAGIC_MASK	0xfffff000U
 +#define ZX279133_FTTR_CB_MAGIC		0x702f5000U
-+#define ZX279133_FTTR_SSCH_QID		4U
 +
 +/* Tail 4 bytes of skb->cb[48] survive both br_input_skb_cb and qdisc_skb_cb */
 +static_assert(sizeof(struct qdisc_skb_cb) <= 44);
@@ -2438,6 +2626,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	}
 +	zx279133_miniolt_update_carrier(eth);
 +	if (en != prev) {
++		zx279133_qos_companion_pace(eth);
 +		zx279133_nppt_wan_port_sync(eth);
 +		if (en && !READ_ONCE(eth->fttr_stopping))
 +			schedule_work(&eth->fttr_zcam_work);
@@ -2802,7 +2991,61 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +}
 --- a/drivers/net/ethernet/zte/zx279133-native.c
 +++ b/drivers/net/ethernet/zte/zx279133-native.c
-@@ -673,7 +673,10 @@
+@@ -615,28 +615,37 @@
+ 				     &copy, queue != ZTE_NPPT_SHAPER_PORT, true, true);
+ }
+ 
++/* Default pacing of the companion uplink port or of one of its queues. */
++bool zx279133_native_companion_shaper(struct zx279133_eth *eth, u8 queue,
++				      struct zte_nppt_ssch_shaper *shaper)
++{
++	u32 fill = queue == ZTE_NPPT_SHAPER_PORT ?
++		   zx279133_ssch_companion_fill(eth) :
++		   zx279133_ssch_companion_queue_fill(eth, queue);
++
++	*shaper = (struct zte_nppt_ssch_shaper) {
++		.fill = fill,
++		.cap = ZX279133_COMPANION_PACE_CAP,
++		.enabled = true,
++	};
++	return fill < 0x1fffffffU;
++}
++
+ void zx279133_native_ssch_disable(struct zx279133_eth *eth, u8 port, u8 queue)
+ {
+ 	u32 index = port * 8 + queue;
+ 	u32 reg, bit;
+ 
+-	if (queue == ZTE_NPPT_SHAPER_PORT) {
+-		if (eth->zx201_tagging &&
+-		    port == 4U + eth->primary_xmac_index) {
+-			u32 comp_fill = zx279133_ssch_companion_fill(eth);
+-
+-			if (comp_fill < 0x1fffffffU) {
+-				struct zte_nppt_ssch_shaper comp = {
+-					.fill = comp_fill,
+-					.cap = 2560U,
+-					.enabled = true,
+-				};
+-
+-				(void)zx279133_native_ssch_exact_set(
+-					eth, port, ZTE_NPPT_SHAPER_PORT, &comp);
+-				return;
+-			}
++	if (eth->zx201_tagging && port == 4U + eth->primary_xmac_index) {
++		struct zte_nppt_ssch_shaper comp;
++
++		if (zx279133_native_companion_shaper(eth, queue, &comp)) {
++			(void)zx279133_native_ssch_exact_set(eth, port, queue,
++							     &comp);
++			return;
+ 		}
++	}
++	if (queue == ZTE_NPPT_SHAPER_PORT) {
+ 		reg = ZX279133_SSCH_CFG;
+ 		bit = BIT(port + 2);
+ 	} else {
+@@ -673,7 +682,10 @@
  {
  	return port <= 7 || (port >= 16 && port <= 39) ||
  		(port >= 58 && port <= 63) ||
@@ -2814,3 +3057,75 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  int zx279133_native_vlan_mode_get(struct zx279133_eth *eth, u16 vid, u8 port,
+--- a/drivers/net/ethernet/zte/zx279133-native.h
++++ b/drivers/net/ethernet/zte/zx279133-native.h
+@@ -71,6 +71,8 @@
+ int zx279133_native_ssch_exact_set(struct zx279133_eth *eth, u8 port, u8 queue,
+ 				   const struct zte_nppt_ssch_shaper *shaper);
+ void zx279133_native_ssch_disable(struct zx279133_eth *eth, u8 port, u8 queue);
++bool zx279133_native_companion_shaper(struct zx279133_eth *eth, u8 queue,
++				      struct zte_nppt_ssch_shaper *shaper);
+ 
+ int zx279133_native_usch_global_get(struct zx279133_eth *eth,
+ 				    struct zte_nppt_ssch_global *config);
+--- a/drivers/net/ethernet/zte/zx279133-qos.c
++++ b/drivers/net/ethernet/zte/zx279133-qos.c
+@@ -947,6 +947,48 @@
+ 	}
+ }
+ 
++/*
++ * Follow the RJ45 speed and the FTTR switch with the companion uplink pacing.
++ * A shaper that SQM or an operator owns stays as is; it only gets a new value
++ * to fall back to when it is released.
++ */
++void zx279133_qos_companion_pace(struct zx279133_eth *eth)
++{
++	u8 port = 4U + eth->primary_xmac_index;
++	unsigned int p, q;
++
++	if (!eth->zx201_tagging)
++		return;
++	mutex_lock(&eth->datapath_lock);
++	if (!eth->hardware_prepared || !eth->ssch_prepared)
++		goto out;
++	for (p = 0; p < ARRAY_SIZE(eth->qos.policy); p++)
++		if (zx279133_qos_ports[p] == port)
++			break;
++	for (q = 0; q <= ZTE_NPPT_SHAPER_PORT; q++) {
++		struct zx279133_shaper_policy *policy =
++			p < ARRAY_SIZE(eth->qos.policy) ?
++			&eth->qos.policy[p][q] : NULL;
++		struct zte_nppt_ssch_shaper want, now;
++
++		if (!zx279133_native_companion_shaper(eth, q, &want))
++			continue;
++		if (policy && (policy->status.applied || policy->status.uncertain)) {
++			policy->original = want;
++			continue;
++		}
++		if (!zx279133_qos_read(eth, port, q, &now) &&
++		    zx279133_qos_equal(&now, &want))
++			continue;
++		if (zx279133_qos_write(eth, port, q, &want))
++			dev_warn_ratelimited(eth->dev,
++					     "companion uplink pacing %u/%u failed\n",
++					     port, q);
++	}
++out:
++	mutex_unlock(&eth->datapath_lock);
++}
++
+ int zx279133_qos_clear(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
+ 		       u64 owner)
+ {
+--- a/drivers/net/ethernet/zte/zx279133-qos.h
++++ b/drivers/net/ethernet/zte/zx279133-qos.h
+@@ -79,6 +79,7 @@
+ 				  struct zte_npu_qos_telemetry *out);
+ int zx279133_qos_set(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
+ 		     u64 owner, const struct zte_nppt_shaper_request *request);
++void zx279133_qos_companion_pace(struct zx279133_eth *eth);
+ int zx279133_qos_clear(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
+ 		       u64 owner);
+ int zx279133_qos_scheduler_set(struct zx279133_eth *eth,

@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Device Tree for ZTE ZXHN HX5-FM1Pro (China Mobile FTTR master, ZX279132,
+ * project-132SG, board vid=155).
+ *
+ * Derived from fxfall/ZWRT next
+ *   target/linux/zte/files/arch/arm64/boot/dts/zte/zx279132-zte-g7615.dts
+ * and cross-checked against the DTS extracted from
+ *   openwrt-zte-zx279133-zte_g7615-squashfs-sysupgrade.bin
+ * (compatible list with "zte,hx5-fm1pro", front-panel GPIO tables, optical
+ * txp/opsd polarities, and the Wi-Fi stack: PCIe0/PCIe1 + MSI0/MSI1 + WOE
+ * offload + MT7916 caldata from the "wlan" MTD partition).
+ *
+ *  - SoC:      ZTE ZXIC ZX279132 (28nm 4x Cortex-A53 @ 250..1100 MHz, pvt@600100)
+ *  - Memory:   512 MiB DDR @ 0x80000000:
+ *                * 0x8f800000..0x8fa00000  ipsec_reserved     2 MiB (BTTL SEC)
+ *                * 0x93000000..0x95000000  woe_ddr_reserved  32 MiB (Wi-Fi WOE offload)
+ *                * 0x9ef80000..0xa0000000  secmon_reserved 16.5 MiB (EL3 patch=9ef80000)
+ *  - Flash:    256 MiB SPI-NAND on &spifc @ 104 MHz (stock G7615 OEM layout,
+ *              no bbt_reserved partition on this model):
+ *              0x00000000..0x00300000  3 MiB  u-boot         (mtd1, RO)
+ *              0x00300000..0x00500000  2 MiB  others         (mtd2, RO)
+ *              0x00500000..0x00700000  2 MiB  parameter tags (mtd3, RO)
+ *              0x00700000..0x00900000  2 MiB  wlan           (mtd4, RO; MT7916 caldata)
+ *              0x00900000..0x01100000  8 MiB  usercfg        (mtd5, RO)
+ *              0x01100000..0x01700000  6 MiB  middle         (mtd6, RO)
+ *              0x01700000..0x03f00000 40 MiB  kernel         (mtd7, 64-bit FIT @ 0x1700000)
+ *              0x03f00000..0x0ff00000 192 MiB ubi            (mtd8, linux,ubi)
+ *              0x0ff00000..0x10000000  1 MiB  bbt_reserved   (mtd9, RO; NAND BBT guard)
+ *              NOTE: pins 52..57 (p3-9..p3-14, gpio3.4..9) carry &spifc SPI-NAND
+ *              CLK/CS/SIO0..3 and are marked valid=0 in OEM SPI-NAND GpioInfoTbl;
+ *              never bind parallel-NAND template GPIOs 52..54 on G7615/HX5.
+ *  - Wi-Fi:    MediaTek MT7976DN + MT7916AN AX3000 DBDC on dual-HIF PCIe0 (Gen1,
+ *              14c3:7906) + PCIe1 (Gen1, 14c3:790a) with 0-CPU WOE hardware offload
+ *  - Ethernet: 1x 2.5GbE Realtek RTL8221B (C45 @ MDIO0 PHY 1 -> XMAC1/XPCS1/Uni-SerDes Lane 1 -> lan1;
+ *              hardware reset on gpio2.4 is released high by U-Boot and intentionally
+ *              not pulsed on ifup to avoid 3..4 s link renegotiation)
+ *              3x 1GbE   Internal GE PHYs 0xb..0xd (@ MDIO0 -> SMAC1..3 -> lan2..lan4)
+ *  - Optical:  Multi-protocol (XG-PON / GPON / XGS-PON / 1G-EPON / 10G-EPON) &
+ *              multi-BOSA adaptive optical interface on hardware &i2c0 (p0-7/p0-8;
+ *              &i2c1 on p0-9/p0-10 is permanently locked for A53 Vcore Buck PWM),
+ *              txp-gpios = gpio2.2 (active-low), opsd-gpios = gpio2.1 (active-high),
+ *              pon_ben = p2-3
+ *  - USB:      Dual non-coherent USB 3.0 xHCI (&usb2 @ 0x15008000 + &usb3 @ 0x15010000)
+ *  - Front UI: 12x active-low GPIO LEDs + 3x active-low GPIO keys (reset/wps/wlan)
+ */
+/dts-v1/;
+
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+#include "zx279132-xgpon-onu.dtsi"
+
+/ {
+	model = "ZTE ZXHN HX5-FM1Pro";
+
+	/*
+	 * Own compatible first (same pattern as cmdc,hx5-9salite): the board
+	 * reports "zte,hx5-fm1pro", which platform.sh zte_dual_ubi_norm_board()
+	 * normalizes to the shared zte,g7615 flash plan. Do NOT claim
+	 * "zte,g7615" here: that would collide with the official Syzygy-based
+	 * Device/zte_g7615 image metadata (its 12 MiB kernel / dual-UBI layout
+	 * cannot boot from this board's stock 40 MiB kernel + 193 MiB UBI
+	 * under OEM U-Boot 2016.01).
+	 */
+	compatible = "zte,hx5-fm1pro", "zte,zx279132";
+
+	aliases {
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
+
+	reserved-memory {
+		/*
+		 * Carve out 32 MiB at 0x93000000 for Wi-Fi WOE offload (woe@19200000).
+		 * (An earlier "se-ddr" reserve at 0x91000000 copied from a
+		 * third-party G7615 firmware DTS was removed: no kernel driver
+		 * consumes it -- zx279133-main.c reads nppt memory-region
+		 * indices 0..2 only (bmu/se-hash/idm) -- and it silently locked
+		 * 32 MiB of RAM.)
+		 */
+		woe_ddr_reserved: buffer@93000000 {
+			reg = <0x0 0x93000000 0x0 0x02000000>;
+			no-map;
+		};
+	};
+
+	soc {
+		/*
+		 * Fallback hardware metadata for zte-pon-tools (CU vid=57 / CT vid=91,141
+		 * / CMCC & HX5-FM1Pro vid=155). Keep vendor-neutral (no hardcoded
+		 * optical_info_vendor) so BOSA auto-detection in zte-pon-calibrate /
+		 * zte-ponctl remains authoritative.
+		 */
+		bdinfo@0 {
+			compatible = "zxic,zx279133-board", "zxic,zx-board";
+			/* HX5-FM1Pro factory vid=155 (factory cmdline `vid=155`, hard evidence). */
+			board_info_id = <0x9b>;
+			/* No factory DTB available (encrypted FIT); name mirrors the board model. */
+			board_info_name = "HX5-FM1Pro", "V1.0";
+		};
+	};
+
+	/*
+	 * Active-low front-panel LEDs extracted from HX5-FM1Pro OEM GPIO
+	 * descriptors (1:1 linear mapping on 16+16+16+16+8 gpio0..gpio4).
+	 * led-wlan is hardware-verified; lan2..4 remain disabled as candidates.
+	 * Keep unhyphenated "lan1".."lan4" and "power"/"pon"/"los"/"net"
+	 * function names so 01_leds and zte-pond bind them automatically.
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led_power: led-power {
+			gpios = <&gpio3 2 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "power";
+			default-state = "on";
+		};
+
+		led-pon {
+			gpios = <&gpio1 13 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "pon";
+		};
+
+		led-los {
+			gpios = <&gpio1 14 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_RED>;
+			function = "los";
+		};
+
+		led-net {
+			gpios = <&gpio1 7 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "net";
+		};
+
+		led-lan1 {
+			gpios = <&gpio2 5 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan1";
+		};
+
+		/*
+		 * GPIO 69/70/71 (pads 69/70/71, p4-5..7) are the lan2/3/4 LEDs
+		 * per the snapshot DTS; an earlier reading of the U-Boot
+		 * vid=155 table took them for WiFi rail enables and hogged
+		 * them high, which kept the LEDs lit. They stay disabled until
+		 * confirmed; the WiFi 1v8/1v0 rails and PERST# are hogged
+		 * below (pads 35/48/25; see the gpio hog comment).
+		 */
+		/* Candidate pads (per snapshot r38708 DTS): not yet individually
+		 * lit/verified on hardware -- kept disabled until confirmed.
+		 */
+		led-lan2 {
+			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan2";
+			status = "disabled";
+		};
+
+		/* Candidate: pad 70, not yet individually verified on hardware. */
+		led-lan3 {
+			gpios = <&gpio4 6 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan3";
+			status = "disabled";
+		};
+
+		/* Candidate: pad 71, not yet individually verified on hardware. */
+		led-lan4 {
+			gpios = <&gpio4 7 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan4";
+			status = "disabled";
+		};
+
+		led-usb {
+			gpios = <&gpio4 1 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_USB;
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb2_port1>, <&usb3_port1>;
+		};
+
+		led-wlan {
+			gpios = <&gpio2 15 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WLAN;
+			linux,default-trigger = "phy0tpt";
+		};
+
+		led-wps {
+			gpios = <&gpio2 6 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WPS;
+		};
+
+		led-phone {
+			gpios = <&gpio0 13 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "phone";
+		};
+	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		reset {
+			label = "reset";
+			linux,code = <KEY_RESTART>;
+			gpios = <&gpio1 10 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+
+		wps {
+			label = "wps";
+			linux,code = <KEY_WPS_BUTTON>;
+			gpios = <&gpio1 4 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+
+		wlan {
+			label = "wlan";
+			linux,code = <KEY_RFKILL>;
+			gpios = <&gpio0 1 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+	};
+};
+
+&i2c0 {
+	status = "okay";
+};
+
+&usb2 {
+	status = "okay";
+};
+
+&mdio0 {
+	rtl8221b: ethernet-phy@1 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <0x1>;
+	};
+};
+
+&mdio1 {
+	status = "disabled";
+};
+
+&nppt {
+	label = "lan1";
+	phy-handle = <&rtl8221b>;
+};
+
+&direct_ge_ports {
+	port@1 {
+		label = "lan2";
+	};
+
+	port@2 {
+		label = "lan3";
+	};
+
+	port@3 {
+		label = "lan4";
+	};
+};
+
+&pon_port {
+	txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+	/* HX5-FM1Pro uses active-high OPSD (matches extracted firmware DTS). */
+	opsd-gpios = <&gpio2 1 GPIO_ACTIVE_HIGH>;
+};
+
+/*
+ * The wifi-3v3 rail enable is wired to pad 54 (gpio3.6 / p3-11), which is
+ * also SPIFC's SIO0. The SPIFC driver pulses it as a GPIO (wifi-3v3-gpios
+ * on &spifc) before claiming its pins: the rail holds once asserted, and
+ * the pinctrl select hands the pad back to SPIFC. It must not carry a
+ * gpio-hog (that steals the pad and SPI-NAND ID reads time out with -110).
+ *
+ * The SFC driver only selects a state named "active" (dual-flash boards),
+ * so the pinctrl state is renamed from the dtsi's "default"; without this
+ * it never claims/muxes its pins, which is also what re-muxes p3-11 back
+ * to SIO0 after the wifi-3v3 pulse.
+ */
+&spifc {
+	pinctrl-names = "active";
+	pinctrl-0 = <&spifc_pins>;
+	wifi-3v3-gpios = <&gpio3 6 GPIO_ACTIVE_HIGH>;
+	spi-max-frequency = <104000000>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <104000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+
+		/*
+		 * Stock G7615 OEM layout (vid=155, HX5-FM1Pro): 40 MiB raw kernel
+		 * partition at mtd7 (0x1700000) followed by one 193 MiB UBI
+		 * partition at mtd8 (0x3f00000) covering kernel2/osgi1/osgi2/
+		 * plugin_data (0x3f00000..0x10000000). No bbt_reserved partition
+		 * on this model. Other OEM partitions keep their factory names;
+		 * MT7916 per-unit calibration is read from "wlan" (mtd4).
+		 */
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "u-boot";
+				reg = <0x00000000 0x00300000>;
+				read-only;
+			};
+
+			partition@300000 {
+				label = "others";
+				reg = <0x00300000 0x00200000>;
+				read-only;
+			};
+
+			partition@500000 {
+				label = "parameter tags";
+				reg = <0x00500000 0x00200000>;
+				read-only;
+			};
+
+			partition@700000 {
+				label = "wlan";
+				reg = <0x00700000 0x00200000>;
+				read-only;
+			};
+
+			partition@900000 {
+				label = "usercfg";
+				reg = <0x00900000 0x00800000>;
+				read-only;
+			};
+
+			partition@1100000 {
+				label = "middle";
+				reg = <0x01100000 0x00600000>;
+				read-only;
+			};
+
+			partition@1700000 {
+				label = "kernel";
+				reg = <0x01700000 0x02800000>;
+			};
+
+			partition@3f00000 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x03f00000 0x0c000000>;
+			};
+
+			partition@ff00000 {
+				label = "bbt_reserved";
+				reg = <0x0ff00000 0x00100000>;
+				read-only;
+			};
+		};
+	};
+};
+
+/*
+ * PCIe port0/1 use the native zte,zx279132-pcie / zte,zx279132-msi nodes
+ * defined (disabled by default) in zx279132.dtsi. Only port0/1 are wired
+ * on this board (14c3:7906 Gen1 + 14c3:790a Gen1); pcie2 stays disabled.
+ */
+&msi0 { status = "okay"; };
+&pcie0 { status = "okay"; };
+&msi1 { status = "okay"; };
+&pcie1 { status = "okay"; };
+
+&woe {
+	memory-region = <&woe_ddr_reserved>;
+	status = "okay";
+};
+
+/*
+ * WiFi rail enables + PERST#, hogged high at gpiochip registration time
+ * (well before the PCIe driver probes). Verified pads per the snapshot
+ * r38708 HX5 DTS and live pinctrl readback (an earlier vid=155 U-Boot-table
+ * reading of 69/70/71 was wrong -- those are the lan2/3/4 LEDs):
+ *   wifi-1v8 = pad 35 (gpio2.3)
+ *   wifi-1v0 = pad 48 (gpio3.0)   <-- without it both MT endpoints stay dead
+ *   PERST#   = pad 25 (gpio1.9, active low; hog output-high = released)
+ * The snapshot DTS also lists wifi-3v3 on pad 54 (gpio3.6 / p3-11); that
+ * pad is SPIFC SIO0, so the rail is pulsed by the SPIFC driver instead of
+ * a hog -- see the &spifc node above.
+ */
+&gpio1 {
+	wifi-perst-hog {
+		gpio-hog;
+		gpios = <9 0>;
+		output-high;
+		line-name = "wifi-perst-enable";
+	};
+};
+
+&gpio2 {
+	wifi-1v8-hog {
+		gpio-hog;
+		gpios = <3 0>;
+		output-high;
+		line-name = "wifi-1v8-enable";
+	};
+};
+
+&gpio3 {
+	wifi-1v0-hog {
+		gpio-hog;
+		gpios = <0 0>;
+		output-high;
+		line-name = "wifi-1v0-enable";
+	};
+};

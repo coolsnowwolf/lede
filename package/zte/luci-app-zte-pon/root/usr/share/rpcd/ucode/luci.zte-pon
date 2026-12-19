@@ -267,9 +267,9 @@ function is_physical_lan_candidate(p) {
 		return false;
 	if (!match(p, /^[a-zA-Z0-9_-]+$/))
 		return false;
-	if (p == 'lo' || p == 'pon' || p == 'wan')
+	if (p == 'lo' || p == 'pon' || p == 'wan' || p == 'mini-olt')
 		return false;
-	if (match(p, /^(pon[0-9]|br-|wan[0-9]|pppoe-|phy|wlan|ra[0-9]|rai[0-9]|rax[0-9]|apcli|wl[0-9]|tun|tap|wg|veth|docker|ifb|gre|sit|teql)/))
+	if (match(p, /^(pon[0-9]|fttr[0-9]|br-|wan[0-9]|pppoe-|phy|wlan|ra[0-9]|rai[0-9]|rax[0-9]|apcli|wl[0-9]|tun|tap|wg|veth|docker|ifb|gre|sit|teql)/))
 		return false;
 	const wst = stat(`/sys/class/net/${p}/wireless`);
 	if (wst && wst.type == 'directory')
@@ -302,7 +302,9 @@ function run_read_cmd(cmd) {
 		return { code: 1, stdout: '', stderr: 'popen failed' };
 	const out = fd.read('all') || '';
 	const rc = fd.close();
-	return { code: (type(rc) == 'int') ? rc : 0, stdout: out, stderr: '' };
+	if (type(rc) != 'int')
+		return { code: 1, stdout: '', stderr: 'command wait failed' };
+	return { code: rc, stdout: out, stderr: '' };
 }
 
 function run_mgr_subcmd(subcmd, payload) {
@@ -826,29 +828,44 @@ function build_status_json() {
 		};
 	}
 
-	const r = run_read_cmd(`${PONCTL} status-json`);
-	if (r.code != 0)
-		return r;
+	let last_err = 'zte-ponctl status-json returned empty or invalid JSON';
+	let last_code = 1;
 
-	const trimmed = trim(r.stdout);
-	if (!length(trimmed))
-		return r;
+	for (let attempt = 0; attempt < 2; attempt++) {
+		const r = run_read_cmd(`${PONCTL} status-json`);
+		if (r.code != 0) {
+			last_code = r.code;
+			last_err = length(trim(r.stderr || '')) ? trim(r.stderr) : `zte-ponctl status-json exited with code ${r.code}`;
+			continue;
+		}
 
-	if (index(trimmed, '"capabilities":') >= 0) {
-		r.stdout = `${trimmed}\n`;
-		return r;
+		const trimmed = trim(r.stdout || '');
+		if (!length(trimmed)) {
+			last_code = 1;
+			last_err = 'zte-ponctl status-json returned empty output';
+			continue;
+		}
+
+		let parsed = null;
+		try {
+			parsed = json(trimmed);
+		} catch (e) {
+			parsed = null;
+		}
+		if (type(parsed) != 'object') {
+			last_code = 1;
+			last_err = 'zte-ponctl status-json returned invalid JSON';
+			continue;
+		}
+
+		if (parsed.capabilities == null) {
+			parsed.capabilities = caps;
+			return { code: 0, stdout: sprintf('%J\n', parsed), stderr: '' };
+		}
+		return { code: 0, stdout: `${trimmed}\n`, stderr: '' };
 	}
 
-	const caps_json = sprintf('%J', caps);
-	if (trimmed == '{}') {
-		r.stdout = `{"capabilities":${caps_json}}\n`;
-		return r;
-	}
-	if (substr(trimmed, 0, 1) == '{' && substr(trimmed, -1) == '}') {
-		r.stdout = `${substr(trimmed, 0, length(trimmed) - 1)},"capabilities":${caps_json}}\n`;
-		return r;
-	}
-	return r;
+	return { code: last_code, stdout: '', stderr: last_err };
 }
 
 function build_hw_regs() {
@@ -1010,6 +1027,18 @@ const methods = {
 	capture_omci_json: {
 		call: function() {
 			return run_read_cmd(`${PONCTL} omci-dump --json`);
+		}
+	},
+
+	peers_json: {
+		call: function() {
+			return run_read_cmd(`${PONCTL} peers --json`);
+		}
+	},
+
+	clear_peers: {
+		call: function() {
+			return run_read_cmd(`${PONCTL} peers clear`);
 		}
 	},
 

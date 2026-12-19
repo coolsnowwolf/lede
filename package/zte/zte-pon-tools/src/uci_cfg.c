@@ -2290,6 +2290,15 @@ static void apply_common_pon_opt(struct zte_uci_cfg *cfg, const char *key,
 
 		if (gp >= 1UL && gp <= 8UL)
 			cfg->ge_ports = (uint8_t)gp;
+	} else if (!strcmp(key, "olt_time") && *val && !only_if_empty) {
+		if (!strcasecmp(val, "utc")) {
+			cfg->olt_time = true;
+			cfg->olt_time_utc = true;
+		} else {
+			cfg->olt_time = strcmp(val, "0") != 0;
+		}
+	} else if (!strcmp(key, "olt_time_utc") && *val && !only_if_empty) {
+		cfg->olt_time_utc = strcmp(val, "0") != 0;
 	} else if (!strcmp(key, "mcast_gem") && *val && !only_if_empty) {
 		if (!strcasecmp(val, "on") || !strcmp(val, "1") ||
 		    !strcasecmp(val, "true") || !strcasecmp(val, "yes"))
@@ -2622,6 +2631,8 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 	out->ctc_oui[2] = 0x11;
 	out->ge_ports = 4;
 	out->mcast_gem = ZTE_MCAST_GEM_AUTO;
+	out->olt_time = true;
+	out->olt_time_utc = false;
 	if (detect_pon_netdev(detected_dev, sizeof(detected_dev)))
 		snprintf(out->netdev, sizeof(out->netdev), "%s", detected_dev);
 	else

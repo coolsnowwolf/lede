@@ -299,7 +299,79 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  #include <linux/capability.h>
  #include <linux/math64.h>
  #include <linux/module.h>
-@@ -179,7 +180,9 @@
+@@ -32,36 +33,58 @@
+ 	lockdep_assert_held(&eth->datapath_lock);
+ 	if (READ_ONCE(experimental_sqm) && READ_ONCE(qos_split_enabled)) {
+ 		const struct zx279133_scheduler_policy *sp = NULL;
+-		unsigned int chosen_p = 0;
+-
+-		/* Prefer WAN / PON scheduler policy, fallback to first applied port */
++		u8 reserved_qmask = BIT(0); /* Keep Q0 dedicated to ctrl_prio0 */
++		u8 shaped_qmask = 0U;
++		u8 primary_wan = 4U + eth->primary_xmac_index;
++
++		/*
++		 * Prefer PON WAN, then primary GE XMAC WAN (ZX279133 GE-only
++		 * routers), then first applied port; exclude strict and
++		 * per-queue-shaped queues across all active ports.
++		 */
+ 		if (eth->has_pon_port &&
+ 		    eth->qos.scheduler[ZX279133_QOS_PORT_PON].applied) {
+ 			sp = &eth->qos.scheduler[ZX279133_QOS_PORT_PON];
+-			chosen_p = ZX279133_QOS_PORT_PON;
+-		} else {
+-			for (p = 0; p < ARRAY_SIZE(eth->qos.scheduler); p++) {
+-				if (eth->qos.scheduler[p].applied) {
++		} else if (primary_wan < ZX279133_QOS_SSCH_PORTS &&
++			   eth->qos.scheduler[primary_wan].applied) {
++			sp = &eth->qos.scheduler[primary_wan];
++		}
++
++		for (p = 0; p < ARRAY_SIZE(eth->qos.scheduler); p++) {
++			if (eth->qos.scheduler[p].applied) {
++				if (!sp)
+ 					sp = &eth->qos.scheduler[p];
+-					chosen_p = p;
+-					break;
+-				}
++				if (eth->qos.scheduler[p].strict_queue < 8U)
++					reserved_qmask |=
++						BIT(eth->qos.scheduler[p].strict_queue);
++			}
++			for (q = 0; q < 8U; q++) {
++				if (eth->qos.policy[p][q].status.configured)
++					shaped_qmask |= BIT(q);
+ 			}
+ 		}
++
+ 		if (sp) {
+ 			u32 w_def = sp->weight[4];
+ 
+ 			mask = 0U;
+ 			for (q = 0; q < 8U; q++) {
+-				if (q == sp->strict_queue)
+-					continue;
+-				if (eth->qos.policy[chosen_p][q].status.configured)
++				if ((reserved_qmask | shaped_qmask) & BIT(q))
+ 					continue;
+ 				if (sp->weight[q] == w_def)
+ 					mask |= BIT(q);
+ 			}
+ 			if (!mask)
++				mask = (u8)(0xffU & ~(reserved_qmask | shaped_qmask));
++			if (!mask)
++				mask = (u8)(0xffU & ~reserved_qmask);
++			if (!mask)
+ 				mask = BIT(4);
++		} else {
++			/* Split active before scheduler applied: keep Q0 & shaped queues off bulk hash. */
++			mask = (u8)(0xffU & ~(reserved_qmask | shaped_qmask));
++			if (!mask)
++				mask = 0xfeU;
+ 		}
+ 	}
+ 	prev = READ_ONCE(qos_live_default_qmask);
+@@ -179,7 +202,9 @@
  		return 0;
  	if (eth->has_pon_port && dev == eth->pon_ndev)
  		return ZX279133_QOS_PORT_PON;
@@ -310,7 +382,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		u8 ssch = 4 + eth->primary_xmac_index;
  
  		return ssch < ZX279133_QOS_SSCH_PORTS ? ssch : -EOPNOTSUPP;
-@@ -201,8 +204,16 @@
+@@ -201,8 +226,16 @@
  
  	if (slot == ZX279133_QOS_PORT_PON)
  		return eth->has_pon_port ? eth->pon_ndev : NULL;
@@ -329,7 +401,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	if (slot == 4U && eth->lan_ndev)
  		return eth->lan_ndev;
  	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
-@@ -261,7 +272,8 @@
+@@ -261,7 +294,8 @@
  				   u8 port, u32 rate_kbps)
  {
  	static const u32 target_ms[8] = { 4, 5, 6, 12, 12, 15, 25, 25 };
@@ -339,7 +411,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	unsigned int q;
  
  	if (!eth->red_prepared)
-@@ -278,14 +290,33 @@
+@@ -278,14 +312,33 @@
  		}
  		policy->red_saved = true;
  	}
@@ -374,7 +446,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  		cfg.green_th0 = clamp_t(u32, (blocks * 3U) / 4U,
  					min_t(u32, 32U, blocks), blocks);
-@@ -293,6 +324,54 @@
+@@ -293,6 +346,54 @@
  		cfg.yellow_th0 = cfg.green_th0;
  		cfg.yellow_th1 = cfg.green_th1;
  
@@ -429,7 +501,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		if (port == ZX279133_QOS_PORT_PON) {
  			bool is_epon = zx279133_qos_is_epon(eth);
  			unsigned int t;
-@@ -303,16 +382,26 @@
+@@ -303,16 +404,26 @@
  			 *  - EPON/10G-EPON: odd T-CONTs (esp. T-CONT 1 Q0 = OAM Q8)
  			 *  - GPON/XG(S)-PON: T-CONT 0 (OMCI)
  			 */
@@ -460,7 +532,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		}
  	}
  }
-@@ -327,14 +416,27 @@
+@@ -327,14 +438,27 @@
  		return;
  	for (q = 0; q < 8; q++) {
  		if (port == ZX279133_QOS_PORT_PON) {
@@ -493,7 +565,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		}
  	}
  	policy->red_tcont0 = false;
-@@ -430,10 +532,18 @@
+@@ -430,10 +554,18 @@
  			clock = clk_get_rate(eth->clocks[i].clk);
  	if (!clock || clock > U32_MAX)
  		return -ERANGE;
@@ -516,7 +588,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  	if (port == ZX279133_QOS_PORT_PON)
  		ret = zx279133_native_usch_global_get(eth, &global);
-@@ -1235,10 +1345,10 @@
+@@ -1235,10 +1367,10 @@
  {
  	struct zte_npu_qos_telemetry snap = {};
  	const struct zte_npu_qos_telemetry *cached;
@@ -530,7 +602,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	unsigned int p, q;
  	u32 epoch;
  
-@@ -1285,27 +1395,44 @@
+@@ -1285,27 +1417,44 @@
  	}
  	if (eth->ndev) {
  		if (!eth->multi_port_mode ||
@@ -581,7 +653,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	usb_ul_active = READ_ONCE(eth->usb.smac0_active) &&
  			zx279133_qos_port_shaped(eth, 0);
  	primary_xmac = eth->primary_xmac_index;
-@@ -1331,13 +1458,11 @@
+@@ -1331,13 +1480,11 @@
  					break;
  				}
  				for (q = 0; q < 8; q++) {
@@ -598,7 +670,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  					snap.usch_red_qlen_sum += cur;
  					if (cur > snap.usch_red_qlen_max)
  						snap.usch_red_qlen_max = cur;
-@@ -1351,17 +1476,15 @@
+@@ -1351,17 +1498,15 @@
  			wan_ssch = 4 + primary_xmac;
  
  			for (q = 0; q < 8; q++) {
@@ -619,7 +691,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				snap.usch_red_qlen_sum += cur;
  				if (cur > snap.usch_red_qlen_max)
  					snap.usch_red_qlen_max = cur;
-@@ -1371,17 +1494,15 @@
+@@ -1371,17 +1516,15 @@
  
  		if (!red_aborted && usb_ul_active) {
  			for (q = 0; q < 8; q++) {
@@ -640,7 +712,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				snap.usch_red_qlen_sum += cur;
  				if (cur > snap.usch_red_qlen_max)
  					snap.usch_red_qlen_max = cur;
-@@ -1394,20 +1515,18 @@
+@@ -1394,20 +1537,18 @@
  		for (p = 0; !red_aborted && p <= 5; p++) {
  			if (p == wan_ssch || (usb_ul_active && p == 0))
  				continue;
@@ -665,7 +737,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				snap.ssch_red_qlen_sum += cur;
  				if (cur > snap.ssch_red_qlen_max)
  					snap.ssch_red_qlen_max = cur;
-@@ -1426,7 +1545,7 @@
+@@ -1426,7 +1567,7 @@
  	snap.flags = (hw_ready && !red_aborted) ? ZTE_NPU_QOS_TELEM_F_HW_READY : 0U;
  	if (sample_red && !red_aborted)
  		snap.flags |= ZTE_NPU_QOS_TELEM_F_RED_VALID;

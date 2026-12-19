@@ -17,6 +17,8 @@ var MGR_RPC_METHODS = {
 	'hw-regs': 'hw_regs',
 	'capture-omci': 'capture_omci',
 	'capture-omci-json': 'capture_omci_json',
+	'peers-json': 'peers_json',
+	'clear-peers': 'clear_peers',
 	'apply': 'apply',
 	'reinit': 'reinit',
 	'register': 'register',
@@ -35,6 +37,17 @@ var BIND_RPC_METHODS = {
 	'unbind-bridge': 'unbind_bridge'
 };
 
+var READONLY_MGR_CMDS = {
+	'status-json': true,
+	'bind-context': true,
+	'l2br-json': true,
+	'l2br': true,
+	'status': true,
+	'events': true,
+	'hw-regs': true,
+	'peers-json': true
+};
+
 var rpcCache = {};
 
 function getMgrRpc(methodName, params) {
@@ -43,10 +56,17 @@ function getMgrRpc(methodName, params) {
 			object: 'luci.zte-pon',
 			method: methodName,
 			params: params || [],
-			expect: { '': {} }
+			expect: { '': {} },
+			raise: true
 		});
 	}
 	return rpcCache[methodName];
+}
+
+function delayMs(ms) {
+	return new Promise(function(resolve) {
+		window.setTimeout(resolve, ms);
+	});
 }
 
 var callCleanupDownload = rpc.declare({
@@ -94,7 +114,7 @@ function unwrapMgrResp(cmd, res) {
 	return stdout;
 }
 
-function execMgr(cmd) {
+function execMgrOnce(cmd) {
 	var method = MGR_RPC_METHODS[cmd];
 	if (!method)
 		return Promise.reject(new Error('Unsupported zte-pon-mgr command: ' + cmd));
@@ -103,16 +123,30 @@ function execMgr(cmd) {
 	});
 }
 
+function execMgr(cmd) {
+	return execMgrOnce(cmd).catch(function(err) {
+		if (!READONLY_MGR_CMDS[cmd])
+			throw err;
+		return delayMs(250).then(function() {
+			return execMgrOnce(cmd);
+		});
+	});
+}
+
 function execMgrJson(cmd, fallback) {
 	var hasFallback = arguments.length >= 2;
-	return execMgr(cmd).then(function(out) {
-		var parsed = parseJsonSafe(out, null);
-		if (parsed === null) {
-			if (hasFallback)
-				return fallback;
-			throw new Error(_('Invalid JSON response from zte-pon-mgr %s').format(cmd));
-		}
-		return parsed;
+	var run = function() {
+		return execMgrOnce(cmd).then(function(out) {
+			var parsed = parseJsonSafe(out, null);
+			if (parsed === null)
+				throw new Error(_('Invalid JSON response from zte-pon-mgr %s').format(cmd));
+			return parsed;
+		});
+	};
+	return run().catch(function(err) {
+		if (!READONLY_MGR_CMDS[cmd])
+			throw err;
+		return delayMs(250).then(run);
 	}).catch(function(err) {
 		if (hasFallback)
 			return fallback;

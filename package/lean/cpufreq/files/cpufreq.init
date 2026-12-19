@@ -5,6 +5,10 @@ USE_PROCD=1
 
 NAME="cpufreq"
 CPUFREQ_PATH="/sys/devices/system/cpu/cpufreq"
+STATE_DIR="/etc/cpufreq"
+APPLYING_FILE="$STATE_DIR/applying"
+VERIFIED_FILE="$STATE_DIR/verified"
+CONFIRM_SECS=60
 
 extra_command "get_policies" "Get CPU scaling governors and frequencies"
 
@@ -36,7 +40,82 @@ write_cpufreq_config() {
 	[ -z "$value" ] || echo -n "$value" > "$2"
 }
 
-start_service() {
+policy_signature() {
+	local sig="" i gov minf maxf sdf upth
+	for i in $(ls -d "$CPUFREQ_PATH"/policy[0-9]* 2>"/dev/null" | grep -Eo "[0-9]*$"); do
+		gov="$(config_get "$NAME" "governor$i")"
+		[ -z "$gov" ] && continue
+		minf="$(config_get "$NAME" "minfreq$i")"
+		maxf="$(config_get "$NAME" "maxfreq$i")"
+		sdf="$(config_get "$NAME" "sdfactor$i")"
+		upth="$(config_get "$NAME" "upthreshold$i")"
+		sig="${sig}${i}:${minf}:${maxf}:${gov}:${sdf}:${upth};"
+	done
+	printf '%s' "$sig"
+}
+
+arm_boot_guard() {
+	local sig="$1"
+
+	[ -r "$VERIFIED_FILE" ] && [ "$(cat "$VERIFIED_FILE" 2>/dev/null)" = "$sig" ] && return 0
+
+	if [ -r "$APPLYING_FILE" ] && [ "$(cat "$APPLYING_FILE" 2>/dev/null)" = "$sig" ]; then
+		logger -t "$NAME" -p daemon.err \
+			"Previous cpufreq settings ($sig) did not survive stability window; skipping to prevent boot loop"
+		return 1
+	fi
+
+	if mkdir -p "$STATE_DIR" 2>/dev/null && printf '%s\n' "$sig" > "$APPLYING_FILE" 2>/dev/null; then
+		sync
+		return 2
+	fi
+
+	return 0
+}
+
+schedule_boot_confirm() {
+	local expected="$1"
+	(
+		sleep "$CONFIRM_SECS"
+		if [ -r "$APPLYING_FILE" ] && [ "$(cat "$APPLYING_FILE" 2>/dev/null)" = "$expected" ]; then
+			printf '%s\n' "$expected" > "$VERIFIED_FILE" 2>/dev/null && \
+				rm -f "$APPLYING_FILE" 2>/dev/null
+			sync
+		fi
+	) </dev/null >/dev/null 2>&1 &
+}
+
+start_service_zte() {
+	local sig guard_rc=0
+
+	config_load "$NAME"
+
+	sig="$(policy_signature)"
+	[ -z "$sig" ] && return 0
+
+	guard_rc=0
+	arm_boot_guard "$sig" || guard_rc=$?
+	[ "$guard_rc" -eq 1 ] && return 0
+
+	for i in $(ls -d "$CPUFREQ_PATH"/policy[0-9]* 2>"/dev/null" | grep -Eo "[0-9]*$")
+	do
+		[ -z "$(config_get "$NAME" "governor$i")" ] && continue
+
+		write_cpufreq_config "minfreq$i" "$CPUFREQ_PATH/policy$i/scaling_min_freq"
+		write_cpufreq_config "maxfreq$i" "$CPUFREQ_PATH/policy$i/scaling_max_freq"
+		# Set the limits before a governor can issue its first frequency request.
+		write_cpufreq_config "governor$i" "$CPUFREQ_PATH/policy$i/scaling_governor"
+		if [ "$(config_get "$NAME" "governor$i")" = "ondemand" ]; then
+			write_cpufreq_config "sdfactor$i" "$CPUFREQ_PATH/ondemand/sampling_down_factor"
+			write_cpufreq_config "upthreshold$i" "$CPUFREQ_PATH/ondemand/up_threshold"
+		fi
+	done
+
+	[ "$guard_rc" -eq 2 ] && schedule_boot_confirm "$sig"
+	return 0
+}
+
+start_service_default() {
 	config_load "$NAME"
 
 	for i in $(ls -d "$CPUFREQ_PATH"/policy[0-9]* 2>"/dev/null" | grep -Eo "[0-9]*$")
@@ -51,6 +130,14 @@ start_service() {
 			write_cpufreq_config "upthreshold$i" "$CPUFREQ_PATH/ondemand/up_threshold"
 		fi
 	done
+}
+
+start_service() {
+	if grep -aqE 'zte,zx27913[23]' /proc/device-tree/compatible 2>/dev/null; then
+		start_service_zte
+	else
+		start_service_default
+	fi
 }
 
 service_triggers() {

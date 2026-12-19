@@ -13,7 +13,7 @@ return view.extend({
 	render: function(res) {
 		var cfg = res[0] || {};
 		var dash = res[1] || {};
-		var isAgent = (dash.role === 'agent' && (cfg.role === 'agent' || cfg.role === 'auto'));
+		var isAgent = (cfg.role === 'agent') || (cfg.role === 'auto' && (dash.role === 'agent' || cfg.onboard_state === 'bound'));
 		var showTriband5gh = !!(dash.has_triband_5gh || (cfg.ssid_5gh && cfg.ssid_5gh.length > 0));
 
 		var enInput = E('input', { 'type': 'checkbox', 'checked': cfg.enabled ? 'checked' : null });
@@ -39,6 +39,9 @@ return view.extend({
 		]);
 		var masterHint = E('div', { 'class': 'zmesh-banner zmesh-banner-warn', 'style': (cfg.enabled && cfg.role === 'master') ? '' : 'display:none;' }, [
 			E('span', {}, '当前已选择有线主路由模式：本机仅负责向子节点下发 Mesh 配置，不会修改本机自身的无线接口。新增子节点时请通过网线接入 LAN 口完成配对。')
+		]);
+		var agentHint = E('div', { 'class': 'zmesh-banner', 'style': (isAgent && cfg.enabled) ? '' : 'display:none;' }, [
+			E('span', {}, '当前处于子节点模式：无线名称与密码由主路由配对后自动统一下发，无需手动设置。保存后接入主路由有线/光纤网络或在概览页开启配对即可同步；如需切换为主路由，请修改“节点角色”后保存。')
 		]);
 
 		var scInput = E('input', { 'type': 'checkbox', 'checked': cfg.smart_connect !== false ? 'checked' : null });
@@ -137,7 +140,7 @@ return view.extend({
 		var wifi5CompatChk = E('input', { 'type': 'checkbox', 'checked': cfg.wifi5_compat ? 'checked' : null });
 
 		var iotEn = E('input', { 'type': 'checkbox', 'checked': cfg.iot_enabled ? 'checked' : null });
-		var iotSsid = E('input', { 'class': 'zmesh-input', 'type': 'text', 'maxlength': '32', 'value': cfg.iot_ssid || ((cfg.ssid || 'ZWRT') + '-IoT') });
+		var iotSsid = E('input', { 'class': 'zmesh-input', 'type': 'text', 'maxlength': '32', 'value': cfg.iot_ssid || ((cfg.ssid || 'ZWRT') + '-IoT').slice(0, 32) });
 		var iotKey = E('input', { 'class': 'zmesh-input', 'type': 'password', 'value': cfg.iot_key || '', 'placeholder': '8~63 位 WPA2-PSK 密码（留空为开放网络）' });
 		var iotBox = E('div', { 'style': 'display:' + (cfg.iot_enabled ? 'flex' : 'none') + ';flex-direction:column;gap:12px;' }, [
 			E('div', { 'class': 'zmesh-row' }, [ E('label', {}, '2.4G IoT 专网名称 (SSID)'), iotSsid ]),
@@ -179,8 +182,11 @@ return view.extend({
 		});
 
 		var bssTableHost = E('div');
+		function isAgentMode() {
+			return (roleSel.value === 'agent') || (roleSel.value === 'auto' && (dash.role === 'agent' || cfg.onboard_state === 'bound'));
+		}
 		function isFormLocked() {
-			return (!enInput.checked) || (roleSel.value === 'agent') || (roleSel.value === 'auto' && dash.role === 'agent');
+			return (!enInput.checked) || isAgentMode();
 		}
 
 		var addBssBtn = E('button', {
@@ -258,9 +264,11 @@ return view.extend({
 
 		function applyLockState() {
 			var meshOn = !!enInput.checked;
+			var agentMode = isAgentMode();
 			var lock = isFormLocked();
 			disabledHint.style.display = meshOn ? 'none' : '';
 			masterHint.style.display = (meshOn && roleSel.value === 'master') ? '' : 'none';
+			agentHint.style.display = (meshOn && agentMode) ? '' : 'none';
 			[ roleSel, blindWanChk ].forEach(function(el) {
 				if (!meshOn)
 					el.setAttribute('disabled', 'disabled');
@@ -280,7 +288,7 @@ return view.extend({
 					el.removeAttribute('disabled');
 			});
 			if (saveBtn)
-				saveBtn.textContent = meshOn ? '保存并全网同步' : '保存（关闭 Mesh 服务）';
+				saveBtn.textContent = !meshOn ? '保存（关闭 Mesh 服务）' : (agentMode ? '保存子节点设置' : '保存并全网同步');
 			renderBssSlots();
 		}
 
@@ -323,10 +331,13 @@ return view.extend({
 						ui.addTimeLimitedNotification(null, E('p', {}, r.error), 4000, 'danger');
 					else if (!wantOn)
 						ui.addTimeLimitedNotification(null, E('p', {}, 'Mesh 服务已关闭，后台进程已停止'), 3000, 'notice');
+					else if (isAgentMode())
+						ui.addTimeLimitedNotification(null, E('p', {}, 'Mesh 子节点模式已启用，接入主路由后将自动同步无线配置'), 3500, 'notice');
 					else
 						ui.addTimeLimitedNotification(null, E('p', {}, 'Mesh 服务已启动，Wi-Fi 与组网设置已保存并同步下发至全网在线节点'), 3000, 'notice');
-				}).catch(function() {
+				}).catch(function(err) {
 					saveBtn.removeAttribute('disabled');
+					ui.addTimeLimitedNotification(null, E('p', {}, '保存失败：' + ((err && err.message) ? err.message : '通信超时或服务异常')), 4000, 'danger');
 				});
 			}
 		}, cfg.enabled ? '保存并全网同步' : '保存（关闭 Mesh 服务）');
@@ -337,9 +348,7 @@ return view.extend({
 
 		return E('div', { 'class': 'zmesh-root' }, [
 			disabledHint,
-			(isAgent && cfg.enabled) ? E('div', { 'class': 'zmesh-banner' }, [
-				E('span', {}, '当前处于子节点模式，无线配置由主路由统一下发；如需切换为主路由，请修改“节点角色”后保存。')
-			]) : '',
+			agentHint,
 			masterHint,
 			E('div', { 'class': 'zmesh-card' }, [
 				E('div', { 'class': 'zmesh-head' }, [

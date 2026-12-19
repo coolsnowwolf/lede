@@ -1302,10 +1302,38 @@ static bool probe_live_bosa_i2c(int bus, int *chip_sel_out, int *mcu_mode_out)
 			    bosa_read(fd, bus, 0x51U, 0xc7U, &v, 1U) == 0)
 				mcu = ((v & 0x01U) == 0U) ? 1 : 0;
 		} else if (id[0] == 0xa1U) {
-			sel = 4; /* GN28L96 */
-			if (bosa_select_page(fd, bus, 0x81U, 5000U) == 0 &&
-			    bosa_read(fd, bus, 0x51U, 0x89U, &v, 1U) == 0)
-				mcu = (v & 0x01U) ? 1 : 0;
+			/*
+			 * OEM bspdriver.ko (bsp_optical_XGPON_chip_select):
+			 * GN28L95 silicon rev 0xa1 returns 0xff:0x80..0x81 =
+			 * 0xa1 0xff and mirrors Page 0x02 (0x80..0x87 = 0xff)
+			 * when selecting Page 0x81; true GN28L96 implements
+			 * distinct Page 0x81 control registers.
+			 */
+			uint8_t p81[8] = { 0 };
+			bool is_l95_a1 = false;
+
+			if (id[1] == 0xffU &&
+			    bosa_select_page(fd, bus, 0x81U, 5000U) == 0 &&
+			    bosa_read(fd, bus, 0x51U, 0x80U, p81, sizeof(p81)) == 0) {
+				is_l95_a1 = true;
+				for (size_t i = 0; i < sizeof(p81); i++) {
+					if (p81[i] != 0xffU) {
+						is_l95_a1 = false;
+						break;
+					}
+				}
+			}
+			if (is_l95_a1) {
+				sel = 1; /* GN28L95 (rev 0xa1) */
+				if (bosa_select_page(fd, bus, 0x02U, 5000U) == 0 &&
+				    bosa_read(fd, bus, 0x51U, 0xc7U, &v, 1U) == 0)
+					mcu = ((v & 0x01U) == 0U) ? 1 : 0;
+			} else {
+				sel = 4; /* GN28L96 */
+				if (bosa_select_page(fd, bus, 0x81U, 5000U) == 0 &&
+				    bosa_read(fd, bus, 0x51U, 0x89U, &v, 1U) == 0)
+					mcu = (v & 0x01U) ? 1 : 0;
+			}
 		} else if (memcmp(id, "GN28L97", 7U) == 0) {
 			sel = 3; /* GN28L97 */
 			if (bosa_select_page(fd, bus, 0x81U, 5000U) == 0 &&

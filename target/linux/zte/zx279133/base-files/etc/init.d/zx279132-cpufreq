@@ -1,9 +1,13 @@
 #!/bin/sh /etc/rc.common
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# ZX279132 boot-time CPUFreq governor & 4-core SMP IRQ affinity tuning:
-#  - Strictly gated on `zte,zx279132` in /proc/device-tree/compatible so
-#    dual-core ZX279133 boards are 100% unaffected.
+# ZX279132 boot-time CPUFreq governor & 4-core SMP IRQ affinity tuning, plus
+# shared ZX279133/ZX279132 RAM-adaptive nf_conntrack_max scaling:
+#  - CPUFreq & 4-core SMP IRQ affinity remain strictly gated on `zte,zx279132`
+#    in /proc/device-tree/compatible so dual-core ZX279133 boards stay untouched.
+#  - Conntrack limit adapts to (MemTotal - CmaTotal) on both ZX279133 and
+#    ZX279132 so 4-Bulk DDR flowtables can exceed 65536 while protecting
+#    CMA-heavy boards (e.g. 96M CMA g7715v5) and <=256M boards from OOM.
 #  - Promotes the kernel's default `userspace` governor to `schedutil` on
 #    every boot so glitch-free 250..1100 MHz TOPCRM MUX scaling is active
 #    without modifying shared config-7.3.
@@ -77,10 +81,42 @@ apply_zx279132_tuning() {
 	fi
 }
 
+apply_conntrack_tuning() {
+	local mem_kb ct_max ct_buckets
+
+	# Shared ZX279133 & ZX279132: unlock 4-Bulk DDR + Bank0 HW_AGE flowtable
+	# scale above 12-sr1010-conntrack.conf's static 65536 cap, subtracting
+	# CmaTotal so 96M-CMA boards (e.g. g7715v5) and <=256M boards stay OOM-safe.
+	[ -w /proc/sys/net/netfilter/nf_conntrack_max ] || return 0
+
+	mem_kb="$(awk '
+		/^MemTotal:/ { total = $2 }
+		/^CmaTotal:/ { cma = $2 }
+		END { print (total > cma ? total - cma : 0) }
+	' /proc/meminfo 2>/dev/null)"
+	if [ "${mem_kb:-0}" -ge 400000 ] 2>/dev/null; then
+		ct_max=131072
+		ct_buckets=32768
+	elif [ "${mem_kb:-0}" -ge 200000 ] 2>/dev/null; then
+		# ~200..400 MiB usable RAM (e.g. G7615 389M, g7715v5 96M-CMA):
+		# ~2.14 KiB/bidir with cookie_ht; 81920 leaves >=40 MiB MemAvailable.
+		ct_max=81920
+		ct_buckets=32768
+	else
+		ct_max=32768
+		ct_buckets=16384
+	fi
+	[ -w /sys/module/nf_conntrack/parameters/hashsize ] && \
+		printf '%s' "$ct_buckets" > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || true
+	printf '%s' "$ct_max" > /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || true
+}
+
 boot() {
 	apply_zx279132_tuning
+	apply_conntrack_tuning
 }
 
 start() {
 	apply_zx279132_tuning
+	apply_conntrack_tuning
 }

@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Pre-stage MT7916/MT7915 4 KiB factory EEPROM in /tmp/zte-wlan before procd
+# runs S10boot/kmodloader so mt7915e direct firmware load succeeds immediately
+# without waiting on procd's serial hotplug queue or the 60s sysfs fallback.
+
+do_zte_wlan_caldata_preinit() {
+	local dev vendor device fw stage fws has_7906=0 has_7915=0
+
+	[ -x /usr/sbin/zte-wlan-caldata ] || return 0
+
+	for dev in /sys/bus/pci/devices/*; do
+		[ -r "$dev/vendor" ] && [ -r "$dev/device" ] || continue
+		read -r vendor < "$dev/vendor" 2>/dev/null || continue
+		[ "$vendor" = "0x14c3" ] || continue
+		read -r device < "$dev/device" 2>/dev/null || continue
+		case "$device" in
+			0x7906) has_7906=1 ;;
+			0x7915) has_7915=1 ;;
+		esac
+	done
+
+	[ "$has_7906" -eq 1 ] || [ "$has_7915" -eq 1 ] || return 0
+
+	mkdir -p /tmp/zte-wlan /lib/firmware/mediatek || return 0
+
+	for device in 0x7906 0x7915; do
+		case "$device" in
+			0x7906)
+				[ "$has_7906" -eq 1 ] || continue
+				stage="/tmp/zte-wlan/mt7916_eeprom.bin"
+				fws="mediatek/mt7916_eeprom.bin"
+				;;
+			0x7915)
+				[ "$has_7915" -eq 1 ] || continue
+				stage="/tmp/zte-wlan/mt7915_eeprom.bin"
+				fws="mediatek/mt7915_eeprom.bin mediatek/mt7915_eeprom_dbdc.bin"
+				;;
+		esac
+		if [ ! -s "$stage" ]; then
+			/usr/sbin/zte-wlan-caldata -e "$stage" >/dev/kmsg 2>&1 || \
+				/usr/sbin/zte-wlan-caldata -e "$stage" >/dev/null 2>&1 || continue
+		fi
+		for fw in $fws; do
+			if [ "$(readlink "/lib/firmware/$fw" 2>/dev/null)" != "$stage" ]; then
+				ln -sf "$stage" "/lib/firmware/$fw"
+			fi
+		done
+	done
+}
+
+boot_hook_add preinit_main do_zte_wlan_caldata_preinit
+boot_hook_add initramfs do_zte_wlan_caldata_preinit

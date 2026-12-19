@@ -22,7 +22,7 @@ export default {
 		const ubus_objs = (ubus_conn && ubus_conn.list()) || [];
 		const has_usteer = ('usteer' in ubus_objs);
 		const has_dawn = ('dawn' in ubus_objs);
-		const has_batadv = access('/sys/module/batman_adv') || access('/usr/sbin/batctl');
+		const has_batadv = !!(access('/sys/module/batman_adv') || access('/usr/sbin/batctl'));
 		const fttr_st = ubus_conn ? ubus_conn.call('zte.fttr', 'status') : null;
 		const has_fttr = (type(fttr_st) == 'object' && !!fttr_st.hw_ready);
 
@@ -57,7 +57,7 @@ export default {
 					id: 'openwrt_batman',
 					name: 'B.A.T.M.A.N. Advanced (bat0)',
 					support_level: has_batadv ? 'native' : 'reserved',
-					available: true,
+					available: has_batadv,
 					summary: has_batadv ?
 						'已检测到 batman-adv 模块，可启用基于 802.11s 与 bat0 的二层网状回程' :
 						'当前系统未安装 kmod-batman-adv，回退使用标准有线与 802.11s 回程'

@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/timex.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -761,7 +762,8 @@ static int16_t clamp_i16(long v)
 /*
  * Read live SFF-8472 A2 0x60..0x69 DDM telemetry and convert to ITU-T G.988
  * §9.2.1 ANI-G units:
- *  - Attr 13/14: 2's complement referred to 1 mW (dBm), 0.002 dB granularity
+ *  - Attr 10 (optical signal level) and 14 (transmit optical level): 2's
+ *    complement referred to 1 mW (dBm), 0.002 dB granularity
  *  - Test Result (0x07 Optical line supervision, 15B = 5 x 3B TLVs):
  *      0x01 Power feed voltage      : 2's complement, 20 mV resolution
  *      0x03 Received optical power  : 2's complement dBuW (dBm + 30), 0.002 dB
@@ -808,7 +810,7 @@ static bool anig_read_and_encode_ddm(struct zte_pond_ctx *ctx,
 	tx_002dbu = clamp_i16(lround((tx_dbm + 30.0) * 500.0));
 
 	if (anig) {
-		set_u16(anig, 13, (uint16_t)rx_002dbm);
+		set_u16(anig, 10, (uint16_t)rx_002dbm);
 		set_u16(anig, 14, (uint16_t)tx_002dbm);
 	}
 	if (tlv15) {
@@ -1348,6 +1350,9 @@ void zte_omci_mib_reset(struct zte_pond_ctx *ctx)
 	ctx->upload_count = 0;
 	ctx->has_table_snap = false;
 	ctx->snap_len = 0;
+	/* Most OLTs never set these: do not report those of the previous one */
+	ctx->olt_equipment_id[0] = '\0';
+	ctx->olt_version[0] = '\0';
 	ctx->avc_head = 0;
 	ctx->avc_count = 0;
 	ctx->test_res_head = 0;
@@ -1454,7 +1459,7 @@ void zte_omci_mib_reset(struct zte_pond_ctx *ctx)
 	set_u8(e, 7, 9U);
 	set_u8(e, 11, 0xffU);
 	set_u8(e, 12, 0xffU);
-	set_u16(e, 13, (uint16_t)(int16_t)(-9000)); /* -18.0 dBm default */
+	set_u16(e, 10, (uint16_t)(int16_t)(-9000)); /* -18.0 dBm default */
 	set_u16(e, 14, 1250U);                      /* +2.5 dBm default */
 	set_u8(e, 15, 0x81U);
 	set_u8(e, 16, 0x81U);
@@ -1928,6 +1933,81 @@ static size_t resp_result_only(struct zte_pond_ctx *ctx, uint16_t tci,
 				&res, 1U, tx, tx_cap);
 }
 
+/* The OLT sends whole seconds, so a smaller difference says nothing */
+#define OLT_TIME_MIN_STEP_S	2
+
+/*
+ * ONU-G Synchronize Time: year (2 bytes), month, day, hour, minute, second.
+ * ITU-T G.988 §11.2.9.2 leaves local vs UTC unspecified; default to local time
+ * matching carrier OLTs unless olt_time_utc is configured.
+ */
+#define OLT_TIME_MAX_BACKWARD_S	(24LL * 3600LL)
+#define OLT_TIME_MAX_FORWARD_S	(5LL * 365LL * 24LL * 3600LL)
+
+static bool olt_time_parse(const uint8_t *p, size_t len, bool utc, time_t *out)
+{
+	struct tm tm = { 0 }, want;
+	uint16_t year;
+
+	if (len < 7U)
+		return false;
+	year = get_be16(p);
+	if (year < 2026U || year > 2037U ||
+	    p[2] < 1U || p[2] > 12U || p[3] < 1U || p[3] > 31U ||
+	    p[4] > 23U || p[5] > 59U || p[6] > 59U)
+		return false;
+	tm.tm_year = (int)year - 1900;
+	tm.tm_mon = (int)p[2] - 1;
+	tm.tm_mday = p[3];
+	tm.tm_hour = p[4];
+	tm.tm_min = p[5];
+	tm.tm_sec = p[6];
+	tm.tm_isdst = utc ? 0 : -1;
+	want = tm;
+	*out = utc ? timegm(&tm) : mktime(&tm);
+	/* mktime()/timegm() normalize 30 February into 2 March instead of failing */
+	return *out != (time_t)-1 && tm.tm_year == want.tm_year &&
+	       tm.tm_mon == want.tm_mon && tm.tm_mday == want.tm_mday &&
+	       tm.tm_hour == want.tm_hour && tm.tm_min == want.tm_min &&
+	       tm.tm_sec == want.tm_sec;
+}
+
+/* There is no RTC, and a bridging ONU may have no route to an NTP server */
+static void olt_time_apply(struct zte_pond_ctx *ctx, const uint8_t *p, size_t len)
+{
+	struct timex tx = { 0 };
+	struct timespec ts = { 0 };
+	time_t olt, now = time(NULL);
+	long long off;
+
+	if (!ctx->cfg.olt_time || !olt_time_parse(p, len, ctx->cfg.olt_time_utc, &olt))
+		return;
+	off = (long long)olt - (long long)now;
+	if (off > -OLT_TIME_MIN_STEP_S && off < OLT_TIME_MIN_STEP_S)
+		return;
+	/*
+	 * Never roll the clock far backward past sysfixtime (breaks TLS/WG/cron)
+	 * nor jump far forward on a misconfigured/rogue OLT.
+	 */
+	if (off < -OLT_TIME_MAX_BACKWARD_S || off > OLT_TIME_MAX_FORWARD_S) {
+		zte_pond_log_event(ctx, "omci",
+				   "Ignoring out-of-range OLT time offset (%lld s)",
+				   off);
+		return;
+	}
+	/* NTP is more precise, and right even when the clock of the OLT is not */
+	if (adjtimex(&tx) >= 0 && !(tx.status & STA_UNSYNC))
+		return;
+	ts.tv_sec = olt;
+	if (clock_settime(CLOCK_REALTIME, &ts) != 0) {
+		zte_pond_log_event(ctx, "omci", "Setting the clock from the OLT failed: %s",
+				   strerror(errno));
+		return;
+	}
+	zte_pond_log_event(ctx, "omci", "Clock set from the OLT, was off by %lld s",
+			   -off);
+}
+
 int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 			size_t rx_len, uint8_t *tx, size_t tx_cap,
 			size_t *tx_len_out)
@@ -2377,8 +2457,8 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 			set_u32(e, 10, (uint32_t)(zte_mono_ms() / 10ULL));
 
 		req_mask = get_be16(payload);
-		/* Refresh live ANI-G optical RX/TX power (attr 13/14) when polled */
-		if (e->class_id == 263 && (req_mask & (attr_bit(13) | attr_bit(14))))
+		/* Refresh live ANI-G optical RX/TX power (attr 10/14) when polled */
+		if (e->class_id == 263 && (req_mask & (attr_bit(10) | attr_bit(14))))
 			(void)anig_read_and_encode_ddm(ctx, e, NULL);
 		max_vals = (dev_id == 0x0bU) ? (ZTE_PON_OMCI_MAX_PDU - 20U) : 25U;
 		memset(body, 0, dev_id == 0x0bU ? 16U : 32U);
@@ -2549,6 +2629,8 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 		/* ITU-T G.988 §11.2.9.2: Result (1B) + Success_results (1B = 0x00) */
 		static const uint8_t sync_body[2] = { OMCI_RES_SUCCESS, 0x00U };
 
+		if (class_id == 256U && entity_id == 0U)
+			olt_time_apply(ctx, payload, payload_len);
 		ctx->last_tx = (struct zte_pond_last_tx){
 			true, tci, class_id, entity_id, action, OMCI_RES_SUCCESS
 		};

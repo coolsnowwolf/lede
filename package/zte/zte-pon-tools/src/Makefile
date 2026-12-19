@@ -7,8 +7,8 @@ override CFLAGS += -std=c11 -D_GNU_SOURCE -g -fno-omit-frame-pointer \
 	-Wall -Wextra -ffunction-sections -fdata-sections
 override LDFLAGS += -Wl,--gc-sections
 
-POND_OBJS := uci_cfg.o omci_mib.o omci_flow.o epon_oam.o main.o
-PONCTL_OBJS := uci_cfg.o ponctl.o
+POND_OBJS := uci_cfg.o omci_mib.o omci_flow.o epon_oam.o pon_peers.o main.o
+PONCTL_OBJS := uci_cfg.o pon_peers.o ponctl.o
 PONCAL_OBJS := uci_cfg.o pon_calibrate.o pon_calib_bin.o pon_calib_jffs2.o
 
 all: zte-pond zte-ponctl zte-pon-calibrate

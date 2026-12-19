@@ -51,7 +51,101 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  #include <linux/sizes.h>
  #include <linux/io.h>
  #include <linux/acpi.h>
-@@ -2799,6 +2800,21 @@
+@@ -2495,13 +2496,34 @@
+ 
+ #ifdef CONFIG_SERIAL_AMBA_PL011_CONSOLE
+ 
++static void pl011_zte_wait_tx_ready(struct uart_amba_port *uap)
++{
++	unsigned int timeout = 2000;
++
++	while ((pl011_read(uap, REG_FR) & UART01x_FR_TXFF) && timeout--)
++		udelay(10);
++}
++
++static void pl011_zte_wait_not_busy(struct uart_amba_port *uap)
++{
++	unsigned int timeout = 2000;
++
++	while (((pl011_read(uap, REG_FR) ^ uap->vendor->inv_fr) &
++		uap->vendor->fr_busy) && timeout--)
++		udelay(10);
++}
++
+ static void pl011_console_putchar(struct uart_port *port, unsigned char ch)
+ {
+ 	struct uart_amba_port *uap =
+ 	    container_of(port, struct uart_amba_port, port);
+ 
+-	while (pl011_read(uap, REG_FR) & UART01x_FR_TXFF)
+-		cpu_relax();
++	if (uap->vendor == &vendor_zte) {
++		pl011_zte_wait_tx_ready(uap);
++	} else {
++		while (pl011_read(uap, REG_FR) & UART01x_FR_TXFF)
++			cpu_relax();
++	}
+ 	pl011_write(ch, uap, REG_DR);
+ 	uap->console_line_ended = (ch == '\n');
+ }
+@@ -2594,6 +2616,26 @@
+ 			pl011_console_get_options(uap, &baud, &parity, &bits);
+ 	}
+ 
++	if (uap->vendor == &vendor_zte) {
++		unsigned int cr;
++
++		/*
++		 * Drain active earlycon TX before uart_set_options() updates
++		 * IBRD/FBRD/LCRH/CR, and ensure UARTEN|TXE remain asserted for
++		 * subsequent nbcon console writes.
++		 */
++		pl011_zte_wait_not_busy(uap);
++		ret = uart_set_options(&uap->port, co, baud, parity, bits, flow);
++		if (ret)
++			return ret;
++		cr = pl011_read(uap, REG_CR);
++		if ((cr & (UART01x_CR_UARTEN | UART011_CR_TXE)) !=
++		    (UART01x_CR_UARTEN | UART011_CR_TXE))
++			pl011_write(cr | UART01x_CR_UARTEN | UART011_CR_TXE,
++				    uap, REG_CR);
++		return 0;
++	}
++
+ 	return uart_set_options(&uap->port, co, baud, parity, bits, flow);
+ }
+ 
+@@ -2685,8 +2727,12 @@
+ 		uart_console_write(&uap->port, "\n", 1, pl011_console_putchar);
+ 	uart_console_write(&uap->port, wctxt->outbuf, wctxt->len, pl011_console_putchar);
+ 
+-	while ((pl011_read(uap, REG_FR) ^ uap->vendor->inv_fr) & uap->vendor->fr_busy)
+-		cpu_relax();
++	if (uap->vendor == &vendor_zte) {
++		pl011_zte_wait_not_busy(uap);
++	} else {
++		while ((pl011_read(uap, REG_FR) ^ uap->vendor->inv_fr) & uap->vendor->fr_busy)
++			cpu_relax();
++	}
+ 
+ 	if (!uap->vendor->always_enabled)
+ 		pl011_write(old_cr, uap, REG_CR);
+@@ -2725,8 +2771,12 @@
+ 	while (!nbcon_enter_unsafe(wctxt))
+ 		nbcon_reacquire_nobuf(wctxt);
+ 
+-	while ((pl011_read(uap, REG_FR) ^ uap->vendor->inv_fr) & uap->vendor->fr_busy)
+-		cpu_relax();
++	if (uap->vendor == &vendor_zte) {
++		pl011_zte_wait_not_busy(uap);
++	} else {
++		while ((pl011_read(uap, REG_FR) ^ uap->vendor->inv_fr) & uap->vendor->fr_busy)
++			cpu_relax();
++	}
+ 
+ 	if (!uap->vendor->always_enabled)
+ 		pl011_write(old_cr, uap, REG_CR);
+@@ -2799,6 +2849,21 @@
  	uart_console_write(&dev->port, s, n, pl011_putc);
  }
  
@@ -73,7 +167,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  #ifdef CONFIG_CONSOLE_POLL
  static int pl011_getc(struct uart_port *port)
  {
-@@ -2887,6 +2903,27 @@
+@@ -2887,6 +2952,27 @@
  
  OF_EARLYCON_DECLARE(pl011, "arm,sbsa-uart", sbsa_uart_early_console_setup);
  
@@ -101,7 +195,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  /*
   * On Qualcomm Datacenter Technologies QDF2400 SOCs affected by
   * Erratum 44, traditional earlycon can be enabled by specifying
-@@ -3051,6 +3088,7 @@
+@@ -3051,6 +3137,7 @@
  {
  	struct uart_amba_port *uap;
  	struct vendor_data *vendor = id->data;
@@ -109,7 +203,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	int portnr, ret;
  	u32 val;
  
-@@ -3063,6 +3101,17 @@
+@@ -3063,6 +3150,17 @@
  	if (!uap)
  		return -ENOMEM;
  
@@ -127,7 +221,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	uap->clk = devm_clk_get(&dev->dev, NULL);
  	if (IS_ERR(uap->clk))
  		return PTR_ERR(uap->clk);
-@@ -3270,6 +3319,7 @@
+@@ -3270,6 +3368,7 @@
  };
  
  static const struct amba_id pl011_ids[] = {

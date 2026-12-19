@@ -265,7 +265,7 @@ function ensureCss() {
 	var link = document.createElement('link');
 	link.id = CSS_ID;
 	link.rel = 'stylesheet';
-	link.href = L.resource('zte-mesh/zte-mesh.css') + '?v=3.0.0-r6';
+	link.href = L.resource('zte-mesh/zte-mesh.css') + '?v=3.0.0-r7';
 	document.head.appendChild(link);
 }
 
@@ -640,19 +640,19 @@ function renderMeshTopologySvg(nodes, onSelectNode) {
 
 			var linkMeta = st.label;
 			if (isOnline && !n.need_re_pair) {
-				if (n.backhaul_type === 'fttr' && n.is_fttr_onu) {
-					linkMeta = 'FTTR · 2.5G/1.25G';
-					if (n.onu_rx_dbm !== null && n.onu_rx_dbm !== undefined && isFinite(Number(n.onu_rx_dbm)))
-						linkMeta += ' · ' + Number(n.onu_rx_dbm).toFixed(1) + 'dBm';
+				if (n.backhaul_type === 'fttr') {
+					var rxOk = (n.onu_rx_dbm !== null && n.onu_rx_dbm !== undefined && isFinite(Number(n.onu_rx_dbm)) && Number(n.onu_rx_dbm) > -39.5);
+					linkMeta = rxOk ? ('FTTR · 2.5G · ' + Number(n.onu_rx_dbm).toFixed(1) + 'dBm') : 'FTTR · 2.5G/1.25G';
 				} else {
 					var spd = (n.backhaul_type === 'wired') ?
 						formatSpeedShort(n.link_tx_mbps || n.link_rx_mbps) :
 						formatWifiSpeedShort(n.link_tx_mbps || n.link_rx_mbps);
 					if (n.backhaul_type === 'wired') {
+						var bpUp = n.backhaul_port ? String(n.backhaul_port).toUpperCase() : '';
 						if (n.link_port_shared && !spd) {
-							linkMeta = n.backhaul_port ? ('经 ' + n.backhaul_port + ' 有线') : '有线回程';
+							linkMeta = bpUp ? ('经 ' + bpUp + ' 有线') : '有线回程';
 						} else {
-							linkMeta = (n.backhaul_port ? (n.backhaul_port + ' 有线') : '有线回程') + (spd ? (' · ' + spd) : '');
+							linkMeta = (bpUp ? (bpUp + ' 有线') : '有线回程') + (spd ? (' · ' + spd) : '');
 						}
 					} else {
 						linkMeta = st.label + (spd ? (' · ' + spd) : '');
@@ -663,7 +663,8 @@ function renderMeshTopologySvg(nodes, onSelectNode) {
 			}
 
 			var gapAvail = Math.max(80, x2 - x1 - 18);
-			var pillW = Math.min(gapAvail, Math.max(76, approxTextPx(linkMeta, 11) + 20));
+			var linkMetaFit = truncPx(linkMeta, gapAvail - 16, 11);
+			var pillW = Math.min(gapAvail, Math.max(76, approxTextPx(linkMetaFit, 11) + 20));
 			svg.appendChild(svgEl('rect', {
 				x: Math.round(mx - pillW / 2),
 				y: my - 11,
@@ -682,7 +683,7 @@ function renderMeshTopologySvg(nodes, onSelectNode) {
 				fill: isOnline ? 'var(--zmesh-text)' : 'var(--zmesh-muted)',
 				'font-size': 11,
 				'font-weight': 600
-			}, [ linkMeta ]));
+			}, [ linkMetaFit ]));
 		} else {
 			var isWiredCli = (c.kind === 'client' && c.client.conn_type === 'wired');
 			var isLanCli = (c.kind === 'client' && c.client.conn_type === 'lan');
@@ -741,7 +742,8 @@ function renderMeshTopologySvg(nodes, onSelectNode) {
 			var wifiCnt = cliList.filter(function(c) { return c.conn_type !== 'wired' && c.conn_type !== 'lan'; }).length;
 			var lanCnt = cliList.filter(function(c) { return c.conn_type === 'lan'; }).length;
 			var wiredCnt = cliList.length - wifiCnt - lanCnt;
-			var titlePrefix = isRoot ? (n.role === 'master' ? '[主控AC] ' : '[主路由] ') : (isOnline ? '' : '[离线] ');
+			var isCtrlRoot = isRoot && (n.role === 'controller' || n.role === 'master');
+			var titlePrefix = isCtrlRoot ? (n.role === 'master' ? '[有线主路由] ' : '[主路由] ') : (isOnline ? '' : '[离线] ');
 			var titleStr = truncPx(titlePrefix + (n.alias || n.hostname || n.node_id), 182, 13);
 			var oemRealName = (n.proto && isOemStockProto(n.proto)) ?
 				(protoTag(n) + (n.oem_name && n.oem_name !== protoTag(n) ? (' · ' + n.oem_name) : '')) :
@@ -757,13 +759,16 @@ function renderMeshTopologySvg(nodes, onSelectNode) {
 			} else if (isOnline) {
 				if (n.is_fttr_onu) {
 					var upUnis = (n.fttr_unis || []).filter(function(u) { return !!u.link; }).length;
-					bottomText = (n.optical_health ? n.optical_health.label : '光路在线') + ' · UNI在线: ' + upUnis;
+					bottomText = (n.optical_health ? n.optical_health.label : '光路在线') + (upUnis > 0 ? (' · UNI在线: ' + upUnis) : '');
+				} else if (n.fttr_merged && n.optical_health && n.optical_health.level !== 'ok') {
+					bottomText = n.optical_health.label + ' · 终端 ' + cliList.length + ' 台';
+					bottomFill = n.optical_health.level === 'err' ? 'var(--zmesh-err)' : 'var(--zmesh-warn)';
 				} else if (n.role === 'master') {
-					bottomText = cliList.length ? ('纯主控AC · 局域网终端 ' + cliList.length + ' 台') : '纯主控下发模式 (本机无线独立)';
+					bottomText = cliList.length ? ('有线主路由 · 局域网终端 ' + cliList.length + ' 台') : '有线主路由模式 (本机无线独立)';
 				} else if (wifiCnt > 0 && (wiredCnt + lanCnt) > 0) {
 					bottomText = '无线 ' + wifiCnt + ' 台 · ' + (lanCnt > 0 ? '局域网 ' : '有线 ') + (wiredCnt + lanCnt) + ' 台';
 				} else {
-					bottomText = '关联终端: ' + cliList.length + ' 台';
+					bottomText = (n.fttr_merged ? 'FTTR 光回程 · ' : '') + '关联终端: ' + cliList.length + ' 台';
 				}
 			}
 
@@ -774,7 +779,7 @@ function renderMeshTopologySvg(nodes, onSelectNode) {
 				height: 26,
 				preserveAspectRatio: 'xMidYMid meet'
 			});
-			var isZteNode = (n.proto === 'zte-1905' || (n.vendor && /zte/i.test(n.vendor)) || (n.model && /zte|sr1010|sr7015|g7615|f7615|g7715/i.test(n.model)));
+			var isZteNode = (n.proto === 'zte-1905' || (n.vendor && /zte/i.test(n.vendor)) || (n.model && /zte|sr1010|sr7015|g7615|f7615|g7715|g100/i.test(n.model)));
 			var initRouter = resolveRouterInitialIcon(n, isZteNode);
 			setSvgImageHref(iconImg, initRouter.src, initRouter.fallback);
 			pendingIcons.push({ el: iconImg, mac: n.al_mac || n.br_mac || '', opts: { isRouter: true }, isZte: isZteNode, fallback: initRouter.fallback });

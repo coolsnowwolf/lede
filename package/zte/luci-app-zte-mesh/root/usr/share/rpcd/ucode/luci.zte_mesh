@@ -245,6 +245,19 @@ const methods = {
 			const acl_count = (type(raw_acl) == 'array') ? length(raw_acl) :
 					  ((type(raw_acl) == 'string' && length(raw_acl) > 0) ? 1 : 0);
 
+			let live_woe = null;
+			for (let n in nodes) {
+				if (n.node_id == (live?.local_node_id || '')) {
+					for (let r in (n.radios || [])) {
+						if (r?.woe?.supported) {
+							live_woe = !!r.woe.active;
+							break;
+						}
+					}
+					break;
+				}
+			}
+
 			const cfg_en = (g.enabled == '1');
 			return {
 				service_running: type(live) == 'object',
@@ -289,7 +302,7 @@ const methods = {
 				acl_count: acl_count,
 				timer_count: timer_count,
 				extra_bss_count: extra_bss_count,
-				woe_offload: uci_bool(g.woe_offload, true),
+				woe_offload: (live_woe != null) ? live_woe : uci_bool(g.woe_offload, true),
 				online_nodes: online_nodes,
 				total_clients: total_clients,
 				client_summary: {
@@ -468,188 +481,206 @@ const methods = {
 		args: { payload: {} },
 		call: function(req) {
 			const p = req.args?.payload || {};
+			const want_en = !!p.enabled;
 			const arch = (p.arch_mode in VALID_ARCH_MODES) ? p.arch_mode : 'zwrt_hybrid';
 			const role = canonical_role(p.role);
 			const sc = !!p.smart_connect;
 			const sfx = (p.essid_suffix != null && length(trim('' + p.essid_suffix)) > 0) ?
 				    trim('' + p.essid_suffix) : '-5G';
 
-			const ssid = clean_text(p.ssid, 0);
-			const err = validate_ssid_bytes(ssid, 32, sc ? '主 Wi-Fi 名称 (SSID)' : '2.4G Wi-Fi 名称 (SSID)');
-			if (err)
-				return { ok: false, error: err };
-
-			const enc = (p.encryption in [ 'sae-mixed', 'sae', 'psk2', 'none' ]) ? p.encryption : 'sae-mixed';
-			const key = '' + (p.key ?? '');
-			if (enc != 'none' && (length(key) < 8 || length(key) > 63))
-				return { ok: false, error: (sc ? '主 Wi-Fi 密码' : '2.4G Wi-Fi 密码') + '长度需为 8..63 个字符' };
-
-			let ssid_5g = clean_text(p.ssid_5g, 0);
-			if (!length(ssid_5g))
-				ssid_5g = substr(ssid, 0, 32 - length(sfx)) + sfx;
-			const enc_5g = (p.encryption_5g in [ 'sae-mixed', 'sae', 'psk2', 'none' ]) ? p.encryption_5g : enc;
-			const key_5g = (p.key_5g != null) ? ('' + p.key_5g) : key;
-
-			const ssid_5gh = clean_text(p.ssid_5gh, 0);
-			const enc_5gh = (p.encryption_5gh in [ 'sae-mixed', 'sae', 'psk2', 'none' ]) ? p.encryption_5gh : enc_5g;
-			const key_5gh = (p.key_5gh != null) ? ('' + p.key_5gh) : key_5g;
-
-			if (!sc) {
-				const err5 = validate_ssid_bytes(ssid_5g, 32, '5G Wi-Fi 名称 (SSID)');
-				if (err5)
-					return { ok: false, error: err5 };
-				if (enc_5g != 'none' && (length(key_5g) < 8 || length(key_5g) > 63))
-					return { ok: false, error: '5G Wi-Fi 密码长度需为 8..63 个字符' };
-				if (length(ssid_5gh) > 0) {
-					const err5h = validate_ssid_bytes(ssid_5gh, 32, '5G-High 高频段 Wi-Fi 名称 (SSID)');
-					if (err5h)
-						return { ok: false, error: err5h };
-					if (enc_5gh != 'none' && (length(key_5gh) < 8 || length(key_5gh) > 63))
-						return { ok: false, error: '5G-High 高频段 Wi-Fi 密码长度需为 8..63 个字符' };
-				}
-			}
-
-			const guest_en = !!p.guest_enabled;
-			const g_ssid = clean_text(p.guest_ssid || 'ZWRT-Guest', 0);
-			const g_key = '' + (p.guest_key ?? '');
-			const g_dur = +(p.guest_duration_hours ?? 0);
-			if (g_dur < 0 || g_dur > 168)
-				return { ok: false, error: '访客网络限时需在 0..168 小时之间（0 表示长期开启）' };
-			if (guest_en) {
-				const g_err = validate_ssid_bytes(g_ssid, 32, '访客 Wi-Fi 名称');
-				if (g_err)
-					return { ok: false, error: g_err };
-				if (length(g_key) > 0 && (length(g_key) < 8 || length(g_key) > 63))
-					return { ok: false, error: '访客 Wi-Fi 密码需留空（开放网络）或填写 8..63 个字符' };
-			}
-
-			const iot_en = !!p.iot_enabled;
-			const iot_ssid = clean_text(p.iot_ssid || (substr(ssid, 0, 28) + '-IoT'), 0);
-			const iot_key = '' + (p.iot_key ?? '');
-			if (iot_en) {
-				const i_err = validate_ssid_bytes(iot_ssid, 32, '2.4G IoT 专网名称');
-				if (i_err)
-					return { ok: false, error: i_err };
-				if (length(iot_key) > 0 && (length(iot_key) < 8 || length(iot_key) > 63))
-					return { ok: false, error: '2.4G IoT 专网密码需留空（开放网络）或填写 8..63 个字符' };
-			}
-
-			const valid_bss = [];
-			if (type(p.extra_bss) == 'array') {
-				if (length(p.extra_bss) > 4)
-					return { ok: false, error: '扩展多 SSID 槽位最多支持 4 个' };
-				let idx = 0;
-				for (let eb in p.extra_bss) {
-					idx++;
-					if (type(eb) != 'object')
-						continue;
-					const eb_ssid = clean_text(eb.ssid, 0);
-					const eb_err = validate_ssid_bytes(eb_ssid, 32, `扩展槽位 #${idx} SSID`);
-					if (eb_err)
-						return { ok: false, error: eb_err };
-					const eb_enc = (eb.encryption in [ 'sae-mixed', 'sae', 'psk2', 'none' ]) ? eb.encryption : 'psk2';
-					const eb_key = '' + (eb.key ?? '');
-					if (eb_enc != 'none' && (length(eb_key) < 8 || length(eb_key) > 63))
-						return { ok: false, error: `扩展槽位 #${idx} 密码长度需为 8..63 个字符` };
-					push(valid_bss, {
-						enabled: eb.enabled !== false,
-						band: (eb.band in [ '2g', '5g', 'both' ]) ? eb.band : 'both',
-						ssid: eb_ssid,
-						key: eb_key,
-						encryption: eb_enc,
-						hidden: !!eb.hidden,
-						isolate: !!eb.isolate
-					});
-				}
-			}
-
 			const uci = cursor();
 			uci.load('zte_mesh');
+			const cur_onboard = uci.get('zte_mesh', 'global', 'onboard_state') || '';
+			const live = bus_call('zte.mesh', 'status');
+			const is_agent = (role == 'agent') || (role == 'auto' && (cur_onboard == 'bound' || live?.role == 'agent'));
+			const need_wifi_cfg = want_en && !is_agent;
+
+			let ssid, enc, key, ssid_5g, enc_5g, key_5g, ssid_5gh, enc_5gh, key_5gh;
+			let guest_en, g_ssid, g_key, g_dur, iot_en, iot_ssid, iot_key;
+			const valid_bss = [];
+
+			if (need_wifi_cfg) {
+				ssid = clean_text(p.ssid, 0);
+				const err = validate_ssid_bytes(ssid, 32, sc ? '主 Wi-Fi 名称 (SSID)' : '2.4G Wi-Fi 名称 (SSID)');
+				if (err)
+					return { ok: false, error: err };
+
+				enc = (p.encryption in [ 'sae-mixed', 'sae', 'psk2', 'none' ]) ? p.encryption : 'sae-mixed';
+				key = '' + (p.key ?? '');
+				if (enc != 'none' && (length(key) < 8 || length(key) > 63))
+					return { ok: false, error: (sc ? '主 Wi-Fi 密码' : '2.4G Wi-Fi 密码') + '长度需为 8..63 个字符' };
+
+				ssid_5g = clean_text(p.ssid_5g, 0);
+				if (!length(ssid_5g))
+					ssid_5g = substr(ssid, 0, 32 - length(sfx)) + sfx;
+				enc_5g = (p.encryption_5g in [ 'sae-mixed', 'sae', 'psk2', 'none' ]) ? p.encryption_5g : enc;
+				key_5g = (p.key_5g != null) ? ('' + p.key_5g) : key;
+
+				ssid_5gh = clean_text(p.ssid_5gh, 0);
+				enc_5gh = (p.encryption_5gh in [ 'sae-mixed', 'sae', 'psk2', 'none' ]) ? p.encryption_5gh : enc_5g;
+				key_5gh = (p.key_5gh != null) ? ('' + p.key_5gh) : key_5g;
+
+				if (!sc) {
+					const err5 = validate_ssid_bytes(ssid_5g, 32, '5G Wi-Fi 名称 (SSID)');
+					if (err5)
+						return { ok: false, error: err5 };
+					if (enc_5g != 'none' && (length(key_5g) < 8 || length(key_5g) > 63))
+						return { ok: false, error: '5G Wi-Fi 密码长度需为 8..63 个字符' };
+					if (length(ssid_5gh) > 0) {
+						const err5h = validate_ssid_bytes(ssid_5gh, 32, '5G-High 高频段 Wi-Fi 名称 (SSID)');
+						if (err5h)
+							return { ok: false, error: err5h };
+						if (enc_5gh != 'none' && (length(key_5gh) < 8 || length(key_5gh) > 63))
+							return { ok: false, error: '5G-High 高频段 Wi-Fi 密码长度需为 8..63 个字符' };
+					}
+				}
+
+				guest_en = !!p.guest_enabled;
+				g_ssid = clean_text(p.guest_ssid || 'ZWRT-Guest', 0);
+				g_key = '' + (p.guest_key ?? '');
+				g_dur = +(p.guest_duration_hours ?? 0);
+				if (g_dur < 0 || g_dur > 168)
+					return { ok: false, error: '访客网络限时需在 0..168 小时之间（0 表示长期开启）' };
+				if (guest_en) {
+					const g_err = validate_ssid_bytes(g_ssid, 32, '访客 Wi-Fi 名称');
+					if (g_err)
+						return { ok: false, error: g_err };
+					if (length(g_key) > 0 && (length(g_key) < 8 || length(g_key) > 63))
+						return { ok: false, error: '访客 Wi-Fi 密码需留空（开放网络）或填写 8..63 个字符' };
+				}
+
+				iot_en = !!p.iot_enabled;
+				iot_ssid = clean_text(p.iot_ssid || (substr(ssid, 0, 28) + '-IoT'), 0);
+				iot_key = '' + (p.iot_key ?? '');
+				if (iot_en) {
+					const i_err = validate_ssid_bytes(iot_ssid, 32, '2.4G IoT 专网名称');
+					if (i_err)
+						return { ok: false, error: i_err };
+					if (length(iot_key) > 0 && (length(iot_key) < 8 || length(iot_key) > 63))
+						return { ok: false, error: '2.4G IoT 专网密码需留空（开放网络）或填写 8..63 个字符' };
+				}
+
+				if (type(p.extra_bss) == 'array') {
+					if (length(p.extra_bss) > 4)
+						return { ok: false, error: '扩展多 SSID 槽位最多支持 4 个' };
+					let idx = 0;
+					for (let eb in p.extra_bss) {
+						idx++;
+						if (type(eb) != 'object')
+							continue;
+						const eb_ssid = clean_text(eb.ssid, 0);
+						const eb_err = validate_ssid_bytes(eb_ssid, 32, `扩展槽位 #${idx} SSID`);
+						if (eb_err)
+							return { ok: false, error: eb_err };
+						const eb_enc = (eb.encryption in [ 'sae-mixed', 'sae', 'psk2', 'none' ]) ? eb.encryption : 'psk2';
+						const eb_key = '' + (eb.key ?? '');
+						if (eb_enc != 'none' && (length(eb_key) < 8 || length(eb_key) > 63))
+							return { ok: false, error: `扩展槽位 #${idx} 密码长度需为 8..63 个字符` };
+						push(valid_bss, {
+							enabled: eb.enabled !== false,
+							band: (eb.band in [ '2g', '5g', 'both' ]) ? eb.band : 'both',
+							ssid: eb_ssid,
+							key: eb_key,
+							encryption: eb_enc,
+							hidden: !!eb.hidden,
+							isolate: !!eb.isolate
+						});
+					}
+				}
+			}
+
 			if (!uci.get('zte_mesh', 'global'))
 				uci.set('zte_mesh', 'global', 'mesh');
 
-			uci.set('zte_mesh', 'global', 'enabled', p.enabled ? '1' : '0');
-			uci.set('zte_mesh', 'global', 'arch_mode', arch);
-			uci.set('zte_mesh', 'global', 'role', role);
-			if (p.blind_plug_wan != null)
-				uci.set('zte_mesh', 'global', 'blind_plug_wan', p.blind_plug_wan ? '1' : '0');
-			if (p.oem_direct_pair != null)
-				uci.set('zte_mesh', 'global', 'oem_direct_pair', p.oem_direct_pair ? '1' : '0');
+			uci.set('zte_mesh', 'global', 'enabled', want_en ? '1' : '0');
+			if (want_en)
+				uci.delete('zte_mesh', 'global', 'user_disabled');
+			else
+				uci.set('zte_mesh', 'global', 'user_disabled', '1');
+			if (want_en) {
+				uci.set('zte_mesh', 'global', 'role', role);
+				if (p.blind_plug_wan != null)
+					uci.set('zte_mesh', 'global', 'blind_plug_wan', p.blind_plug_wan ? '1' : '0');
+			}
 
-			if (p.enabled && role != 'agent') {
+			if (need_wifi_cfg) {
+				uci.set('zte_mesh', 'global', 'arch_mode', arch);
+				if (p.oem_direct_pair != null)
+					uci.set('zte_mesh', 'global', 'oem_direct_pair', p.oem_direct_pair ? '1' : '0');
 				uci.set('zte_mesh', 'global', 'onboard_state', 'standalone');
 				uci.delete('zte_mesh', 'global', 'controller_id');
 				if (length(uci.get('zte_mesh', 'global', 'mesh_token') || '') < 16)
 					uci.set('zte_mesh', 'global', 'mesh_token', gen_random_hex16());
 				if (length(uci.get('zte_mesh', 'global', 'mesh_key') || '') < 8)
 					uci.set('zte_mesh', 'global', 'mesh_key', substr(gen_random_hex16(), 0, 24));
-			} else if (role == 'agent') {
+
+				uci.set('zte_mesh', 'global', 'ssid', ssid);
+				uci.set('zte_mesh', 'global', 'key', key);
+				uci.set('zte_mesh', 'global', 'encryption', enc);
+				uci.set('zte_mesh', 'global', 'ssid_5g', ssid_5g);
+				uci.set('zte_mesh', 'global', 'key_5g', key_5g);
+				uci.set('zte_mesh', 'global', 'encryption_5g', enc_5g);
+				if (p.ssid_5gh != null) {
+					if (length(ssid_5gh) > 0) {
+						uci.set('zte_mesh', 'global', 'ssid_5gh', ssid_5gh);
+						uci.set('zte_mesh', 'global', 'key_5gh', key_5gh);
+						uci.set('zte_mesh', 'global', 'encryption_5gh', enc_5gh);
+					} else {
+						uci.delete('zte_mesh', 'global', 'ssid_5gh');
+					}
+				}
+				uci.set('zte_mesh', 'global', 'hidden', p.hidden ? '1' : '0');
+				uci.set('zte_mesh', 'global', 'smart_connect', sc ? '1' : '0');
+				uci.set('zte_mesh', 'global', 'essid_suffix', sfx);
+				if (p.mlo_enable != null)
+					uci.set('zte_mesh', 'global', 'mlo_enable', p.mlo_enable ? '1' : '0');
+				if (p.wifi5_compat != null)
+					uci.set('zte_mesh', 'global', 'wifi5_compat', p.wifi5_compat ? '1' : '0');
+				if (p.iot_enabled != null) {
+					uci.set('zte_mesh', 'global', 'iot_enabled', iot_en ? '1' : '0');
+					if (length(iot_ssid) > 0)
+						uci.set('zte_mesh', 'global', 'iot_ssid', clean_text(iot_ssid, 32));
+					if (p.iot_key != null)
+						uci.set('zte_mesh', 'global', 'iot_key', iot_key);
+				}
+				uci.set('zte_mesh', 'global', 'guest_enabled', guest_en ? '1' : '0');
+				if (length(g_ssid) > 0)
+					uci.set('zte_mesh', 'global', 'guest_ssid', clean_text(g_ssid, 32));
+				if (p.guest_key != null)
+					uci.set('zte_mesh', 'global', 'guest_key', g_key);
+				uci.set('zte_mesh', 'global', 'guest_duration_hours', '' + int(g_dur));
+
+				if (type(p.extra_bss) == 'array') {
+					const stale_bss = [];
+					uci.foreach('zte_mesh', 'bss', (s) => push(stale_bss, s['.name']));
+					for (let s in stale_bss)
+						uci.delete('zte_mesh', s);
+					let idx = 0;
+					for (let eb in valid_bss) {
+						idx++;
+						const sn = `bss_${idx}`;
+						uci.set('zte_mesh', sn, 'bss');
+						uci.set('zte_mesh', sn, 'enabled', eb.enabled ? '1' : '0');
+						uci.set('zte_mesh', sn, 'band', eb.band);
+						uci.set('zte_mesh', sn, 'ssid', eb.ssid);
+						uci.set('zte_mesh', sn, 'key', eb.key);
+						uci.set('zte_mesh', sn, 'encryption', eb.encryption);
+						uci.set('zte_mesh', sn, 'hidden', eb.hidden ? '1' : '0');
+						uci.set('zte_mesh', sn, 'isolate', eb.isolate ? '1' : '0');
+					}
+				}
+			} else if (want_en && role == 'agent') {
 				const nuci = cursor();
 				const lan_p = nuci.load('network') ? trim('' + (nuci.get('network', 'lan', 'proto') || 'static')) : 'static';
-				if (uci.get('zte_mesh', 'global', 'onboard_state') != 'bound' || lan_p == 'static') {
+				const live_st = bus_call('zte.mesh', 'status');
+				const orphaned = (type(live_st) == 'object' && !length(live_st.controller_ip || ''));
+				if (cur_onboard != 'bound' || lan_p == 'static' || orphaned) {
 					uci.set('zte_mesh', 'global', 'onboard_state', 'unconfigured');
 					uci.delete('zte_mesh', 'global', 'controller_id');
 				}
 			}
 
-			uci.set('zte_mesh', 'global', 'ssid', ssid);
-			uci.set('zte_mesh', 'global', 'key', key);
-			uci.set('zte_mesh', 'global', 'encryption', enc);
-			uci.set('zte_mesh', 'global', 'ssid_5g', ssid_5g);
-			uci.set('zte_mesh', 'global', 'key_5g', key_5g);
-			uci.set('zte_mesh', 'global', 'encryption_5g', enc_5g);
-			if (p.ssid_5gh != null) {
-				if (length(ssid_5gh) > 0) {
-					uci.set('zte_mesh', 'global', 'ssid_5gh', ssid_5gh);
-					uci.set('zte_mesh', 'global', 'key_5gh', key_5gh);
-					uci.set('zte_mesh', 'global', 'encryption_5gh', enc_5gh);
-				} else {
-					uci.delete('zte_mesh', 'global', 'ssid_5gh');
-				}
-			}
-			uci.set('zte_mesh', 'global', 'hidden', p.hidden ? '1' : '0');
-			uci.set('zte_mesh', 'global', 'smart_connect', sc ? '1' : '0');
-			uci.set('zte_mesh', 'global', 'essid_suffix', sfx);
-			if (p.mlo_enable != null)
-				uci.set('zte_mesh', 'global', 'mlo_enable', p.mlo_enable ? '1' : '0');
-			if (p.wifi5_compat != null)
-				uci.set('zte_mesh', 'global', 'wifi5_compat', p.wifi5_compat ? '1' : '0');
-			if (p.iot_enabled != null) {
-				uci.set('zte_mesh', 'global', 'iot_enabled', iot_en ? '1' : '0');
-				if (length(iot_ssid) > 0)
-					uci.set('zte_mesh', 'global', 'iot_ssid', clean_text(iot_ssid, 32));
-				if (p.iot_key != null)
-					uci.set('zte_mesh', 'global', 'iot_key', iot_key);
-			}
-			uci.set('zte_mesh', 'global', 'guest_enabled', guest_en ? '1' : '0');
-			if (length(g_ssid) > 0)
-				uci.set('zte_mesh', 'global', 'guest_ssid', clean_text(g_ssid, 32));
-			if (p.guest_key != null)
-				uci.set('zte_mesh', 'global', 'guest_key', g_key);
-			uci.set('zte_mesh', 'global', 'guest_duration_hours', '' + int(g_dur));
-
-			if (type(p.extra_bss) == 'array') {
-				const stale_bss = [];
-				uci.foreach('zte_mesh', 'bss', (s) => push(stale_bss, s['.name']));
-				for (let s in stale_bss)
-					uci.delete('zte_mesh', s);
-				let idx = 0;
-				for (let eb in valid_bss) {
-					idx++;
-					const sn = `bss_${idx}`;
-					uci.set('zte_mesh', sn, 'bss');
-					uci.set('zte_mesh', sn, 'enabled', eb.enabled ? '1' : '0');
-					uci.set('zte_mesh', sn, 'band', eb.band);
-					uci.set('zte_mesh', sn, 'ssid', eb.ssid);
-					uci.set('zte_mesh', sn, 'key', eb.key);
-					uci.set('zte_mesh', sn, 'encryption', eb.encryption);
-					uci.set('zte_mesh', sn, 'hidden', eb.hidden ? '1' : '0');
-					uci.set('zte_mesh', sn, 'isolate', eb.isolate ? '1' : '0');
-				}
-			}
-
 			uci.commit('zte_mesh');
-			const want_en = !!p.enabled;
 			const running = ensure_mesh_service(want_en, want_en);
 			return { ok: true, enabled: want_en, service_running: running };
 		}
@@ -763,8 +794,9 @@ const methods = {
 			}
 			uci.commit('zte_mesh');
 
-			if (!power_only && index(nid, 'fttr-') == 0) {
-				const target_sn = substr(nid, 5);
+			const raw_fttr_sn = lc(replace('' + (p.fttr_sn ?? ''), /[^0-9A-Za-z]/g, ''));
+			const target_sn = (index(nid, 'fttr-') == 0) ? substr(nid, 5) : raw_fttr_sn;
+			if (!power_only && length(target_sn) > 0) {
 				if (uci.load('zte_fttr')) {
 					let fttr_dirty = false;
 					uci.foreach('zte_fttr', 'onu', (s) => {
@@ -958,7 +990,7 @@ const methods = {
 			const p = req.args?.payload || {};
 			const cmd = '' + (p.cmd ?? '');
 			if (!mesh_cfg_enabled())
-				return { ok: false, error: 'Mesh 总开关未启用，请先在「快速设置」勾选“启用 Mesh”' };
+				return { ok: false, error: 'Mesh 总开关未启用，请先在「无线与组网」勾选“启用 Mesh”' };
 			if (cmd == 'wps_press' || cmd == 'open_pair') {
 				const pref = (p.prefer_role in [ 'controller', 'master', 'agent', 'auto' ]) ? p.prefer_role : 'auto';
 				return mesh_call_ready('wps_press', {
@@ -987,7 +1019,8 @@ const methods = {
 				return mesh_call_ready('node_action', {
 					target: '' + (p.node_id || p.target || ''),
 					cmd: cmd,
-					onu_id: +(p.onu_id ?? -1)
+					onu_id: +(p.onu_id ?? -1),
+					olt_node_id: '' + (p.olt_node_id || '')
 				}) || { ok: false, error: '节点动作执行失败' };
 			}
 			return { ok: false, error: '未知操作' };
@@ -998,7 +1031,7 @@ const methods = {
 		args: { payload: {} },
 		call: function(req) {
 			if (!mesh_cfg_enabled())
-				return { ok: false, error: 'Mesh 总开关未启用，请先在「快速设置」勾选“启用 Mesh”' };
+				return { ok: false, error: 'Mesh 总开关未启用，请先在「无线与组网」勾选“启用 Mesh”' };
 			const p = req.args?.payload || {};
 			const mac = normalize_unicast_mac(p.mac);
 			if (!mac)
@@ -1032,7 +1065,7 @@ const methods = {
 		args: { payload: {} },
 		call: function(req) {
 			if (!mesh_cfg_enabled())
-				return { ok: false, error: 'Mesh 总开关未启用，请先在「快速设置」勾选“启用 Mesh”' };
+				return { ok: false, error: 'Mesh 总开关未启用，请先在「无线与组网」勾选“启用 Mesh”' };
 			const p = req.args?.payload || {};
 			const nid = lc(replace('' + (p.node_id || p.target || ''), /[^0-9a-zA-Z_-]/g, ''));
 			if (!length(nid) || length(nid) > 48)

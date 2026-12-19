@@ -7,7 +7,7 @@ LUCI_PKGARCH:=all
 
 PKG_NAME:=luci-app-zte-mesh
 PKG_VERSION:=3.0.0
-PKG_RELEASE:=7
+PKG_RELEASE:=12
 PKG_LICENSE:=GPL-2.0-only
 
 include $(TOPDIR)/feeds/luci/luci.mk

@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-wlan-caldata
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -38,8 +38,9 @@ define Build/Compile
 endef
 
 define Package/zte-wlan-caldata/install
-	$(INSTALL_DIR) $(1)/usr/sbin
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/lib/preinit
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zte-wlan-caldata $(1)/usr/sbin/zte-wlan-caldata
+	$(INSTALL_DATA) ./files/86_zte_wlan_caldata $(1)/lib/preinit/86_zte_wlan_caldata
 endef
 
 $(eval $(call BuildPackage,zte-wlan-caldata))

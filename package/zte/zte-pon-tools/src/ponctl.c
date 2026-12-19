@@ -15,6 +15,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -438,17 +439,83 @@ static void read_optical_telemetry(int bus_override, int mode_hint,
 #endif
 }
 
+static bool json_container_is_complete(const char *s, size_t len)
+{
+	char stack[64];
+	size_t i = 0;
+	int depth = 0;
+	bool in_str = false;
+	bool esc = false;
+
+	if (!s || len < 2U)
+		return false;
+
+	while (i < len && isspace((unsigned char)s[i]))
+		i++;
+	if (i >= len || (s[i] != '{' && s[i] != '['))
+		return false;
+
+	for (; i < len; i++) {
+		char c = s[i];
+
+		if (in_str) {
+			if (esc) {
+				esc = false;
+			} else if (c == '\\') {
+				esc = true;
+			} else if (c == '"') {
+				in_str = false;
+			}
+			continue;
+		}
+
+		if (c == '"') {
+			in_str = true;
+		} else if (c == '{' || c == '[') {
+			if (depth >= (int)sizeof(stack))
+				return false;
+			stack[depth++] = (c == '{') ? '}' : ']';
+		} else if (c == '}' || c == ']') {
+			if (depth <= 0 || stack[depth - 1] != c)
+				return false;
+			depth--;
+			if (depth == 0) {
+				for (i++; i < len; i++) {
+					if (!isspace((unsigned char)s[i]))
+						return false;
+				}
+				return true;
+			}
+		}
+	}
+
+	return false;
+}
+
 static bool query_pond_ipc(const char *sock_path, const char *cmd,
 			   struct zte_strbuf *out)
 {
 	struct sockaddr_un sun;
+	struct timeval tv;
 	char buf[2048];
+	size_t cmd_len, off = 0;
 	int fd;
 	ssize_t n;
+	bool read_err = false;
+
+	if (out->buf) {
+		out->len = 0;
+		out->buf[0] = '\0';
+	}
 
 	fd = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (fd < 0)
 		return false;
+
+	tv.tv_sec = 2;
+	tv.tv_usec = 0;
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
 	memset(&sun, 0, sizeof(sun));
 	sun.sun_family = AF_UNIX;
@@ -458,20 +525,59 @@ static bool query_pond_ipc(const char *sock_path, const char *cmd,
 		close(fd);
 		return false;
 	}
-	if (write(fd, cmd, strlen(cmd)) < 0) {
-		close(fd);
-		return false;
+
+	cmd_len = strlen(cmd);
+	while (off < cmd_len) {
+		n = write(fd, cmd + off, cmd_len - off);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			return false;
+		}
+		if (n == 0) {
+			close(fd);
+			return false;
+		}
+		off += (size_t)n;
 	}
-	while ((n = read(fd, buf, sizeof(buf) - 1U)) > 0) {
-		buf[n] = '\0';
-		sb_puts(out, buf);
+
+	for (;;) {
+		n = read(fd, buf, sizeof(buf) - 1U);
+		if (n > 0) {
+			buf[n] = '\0';
+			sb_puts(out, buf);
+			continue;
+		}
+		if (n == 0)
+			break;
+		if (errno == EINTR)
+			continue;
+		read_err = true;
+		break;
 	}
 	close(fd);
+
+	if (read_err) {
+		if (out->buf) {
+			out->len = 0;
+			out->buf[0] = '\0';
+		}
+		return false;
+	}
+
 	while (out->len > 0 &&
 	       (out->buf[out->len - 1] == '\n' || out->buf[out->len - 1] == '\r')) {
 		out->buf[--out->len] = '\0';
 	}
-	return out->len > 0 && (out->buf[0] == '{' || out->buf[0] == '[');
+	if (!json_container_is_complete(out->buf, out->len)) {
+		if (out->buf) {
+			out->len = 0;
+			out->buf[0] = '\0';
+		}
+		return false;
+	}
+	return true;
 }
 
 static void append_netdev_json(struct zte_strbuf *sb,
@@ -2857,6 +2963,38 @@ static int cmd_cred_update(const char *dev_path, const char *pon_cfg_path,
 	return rc;
 }
 
+static int cmd_peers(const char *dev_path, const char *action, bool as_json)
+{
+	const char *why;
+	int fd, err;
+
+	if (action && strcmp(action, "clear") != 0) {
+		fprintf(stderr, "zte-ponctl: unknown peers action '%s'\n", action);
+		return 1;
+	}
+	fd = open_pon_rdonly(dev_path, NULL);
+	err = fd;
+	if (fd >= 0) {
+		err = action ? zte_peers_clear(fd) : zte_peers_show(fd, as_json);
+		close(fd);
+	}
+	if (err >= 0)
+		return 0;
+
+	if (err == -ENOTTY)
+		why = "not supported by the running kernel driver";
+	else if (err == -EOPNOTSUPP)
+		why = "not available in EPON modes";
+	else
+		why = strerror(-err);
+	if (as_json && !action) {
+		printf("{\"supported\":false,\"error\":\"%s\"}\n", why);
+		return 0;
+	}
+	fprintf(stderr, "zte-ponctl: ONU list: %s\n", why);
+	return 1;
+}
+
 static int cmd_watch(const char *dev_path, int secs)
 {
 	int s;
@@ -2971,6 +3109,8 @@ static void print_usage(void)
 		"  calibrate-bin [--force] <blob> [bus]  Program 1028B/1024B binary BOSA image\n"
 		"  datapath | gemport       Show active OMCI T-CONT/GEM/VLAN flows\n"
 		"  l2br [--json|-j]         Show zfp-l2b pure-L2 optical bridge offload status\n"
+		"  peers [--json|-j]        List the ONUs seen on this PON port (deduplicated)\n"
+		"  peers clear              Forget the ONUs recorded so far\n"
 		"  sn|mac|loid|loid-password|regid [val]  Get or set credential\n"
 		"  watch [secs]             Monitor live PON counters (default 15s)\n");
 }
@@ -3112,6 +3252,8 @@ int main(int argc, char **argv)
 	    !strcmp(sub, "loid") || !strcmp(sub, "loid-password") ||
 	    !strcmp(sub, "regid"))
 		return cmd_cred_update(dev_path, pon_cfg_path, sock_path, sub, arg1);
+	if (!strcmp(sub, "peers"))
+		return cmd_peers(dev_path, arg1, json_flag);
 	if (!strcmp(sub, "watch"))
 		return cmd_watch(dev_path, arg1 ? atoi(arg1) : 15);
 

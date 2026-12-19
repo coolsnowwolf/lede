@@ -29,7 +29,11 @@ define Device/zte_g7615v2
 	kmod-mt7915e \
 	kmod-mt7916-firmware \
 	wpad-openssl \
-	zte-wlan-caldata
+	zte-wlan-caldata \
+	zte-fttrd \
+	zte-meshd \
+	luci-app-zte-fttr \
+	luci-app-zte-mesh
   SUPPORTED_DEVICES := zte,g7615v2 zte,zxhn-g7615v2
 endef
 TARGET_DEVICES += zte_g7615v2

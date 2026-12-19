@@ -189,7 +189,16 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blob_buf_init(&b, 0);
 
 	blobmsg_add_u8(&b, "hw_ready", g_ctx.hw_ready);
+	blobmsg_add_u32(&b, "bip_errors", g_ctx.bip_watch_total);
+	blobmsg_add_u32(&b, "bip_last_delta", g_ctx.bip_watch_last_delta);
+	blobmsg_add_u32(&b, "relocks", g_ctx.relocks);
 	blobmsg_add_u8(&b, "laser_on", g_ctx.laser_on);
+	blobmsg_add_string(&b, "laser_guard", zx201_laser_lease_name(&g_ctx));
+	blobmsg_add_u32(&b, "laser_lease_ms",
+			g_ctx.lease_state == FTTR_LEASE_ARMED ? FTTR_LASER_LEASE_MS : 0U);
+	blobmsg_add_u32(&b, "laser_forced_off", g_ctx.lease_forced);
+	if (g_ctx.lease_state == FTTR_LEASE_ERROR)
+		blobmsg_add_string(&b, "laser_guard_error", strerror(-g_ctx.lease_err));
 	blobmsg_add_u8(&b, "calibrated", g_ctx.bosa.calibrated);
 	blobmsg_add_u32(&b, "cal_crc32", g_ctx.bosa.cal_crc32);
 	blobmsg_add_double(&b, "olt_tx_dbm", g_ctx.bosa.tx_power_dbm);
@@ -255,6 +264,42 @@ static const struct blobmsg_policy act_policy[__ACT_MAX] = {
 	[ACT_CMD]    = { .name = "cmd",    .type = BLOBMSG_TYPE_STRING },
 };
 
+static struct uloop_timeout g_relight_timer;
+
+static void cancel_pending_relight(void)
+{
+	g_ctx.relight_pending = false;
+	uloop_timeout_cancel(&g_relight_timer);
+}
+
+static void relight_timer_cb(struct uloop_timeout *t)
+{
+	(void)t;
+	zx201_olt_relight_complete(&g_ctx);
+	fttr_sync_datapath_sysfs(&g_ctx, true);
+	uloop_timeout_set(&g_poll_timer, 500);
+}
+
+void fttr_schedule_relight(struct fttr_ctx *ctx, int delay_ms)
+{
+	if (ctx != &g_ctx)
+		return;
+	g_relight_timer.cb = relight_timer_cb;
+	uloop_timeout_set(&g_relight_timer, delay_ms > 0 ? delay_ms : (int)FTTR_RELOCK_MS);
+}
+
+static void lease_timer_cb(struct uloop_timeout *t)
+{
+	zx201_laser_lease_feed(&g_ctx);
+	if (g_ctx.lease_lost) {
+		zx201_olt_laser_lease_lost(&g_ctx);
+		fttr_sync_datapath_sysfs(&g_ctx, true);
+	}
+	uloop_timeout_set(t, FTTR_LASER_LEASE_FEED_MS);
+}
+
+static struct uloop_timeout g_lease_timer = { .cb = lease_timer_cb };
+
 static int ubus_fttr_action(struct ubus_context *ctx, struct ubus_object *obj,
 			    struct ubus_request_data *req, const char *method,
 			    struct blob_attr *msg)
@@ -271,9 +316,11 @@ static int ubus_fttr_action(struct ubus_context *ctx, struct ubus_object *obj,
 
 	g_ctx.idle_ticks = 0;
 	if (strcmp(cmd, "laser_on") == 0) {
+		cancel_pending_relight();
 		rc = zx201_olt_set_laser(&g_ctx, g_ctx.bosa.calibrated);
 		uloop_timeout_set(&g_poll_timer, 500);
 	} else if (strcmp(cmd, "laser_off") == 0) {
+		cancel_pending_relight();
 		rc = zx201_olt_set_laser(&g_ctx, false);
 	} else if (strcmp(cmd, "rescan") == 0) {
 		(void)zx201_olt_poll_ploam_and_ranging(&g_ctx);
@@ -305,6 +352,7 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 	(void)method;
 	(void)msg;
 	load_uci_config(&g_ctx);
+	cancel_pending_relight();
 	g_ctx.idle_ticks = 0;
 	if (!g_ctx.cfg.enabled) {
 		for (int i = 0; i < FTTR_MAX_ONUS; i++)
@@ -343,10 +391,23 @@ static void omci_fd_cb(struct uloop_fd *u, unsigned int events)
 		omci_olt_handle_rx(&g_ctx);
 }
 
+/* Repeats OMCI requests that went unanswered while a slave is provisioned */
+static void prov_timer_cb(struct uloop_timeout *t)
+{
+	if (omci_olt_provision_tick(&g_ctx))
+		uloop_timeout_set(t, 250);
+}
+
+static struct uloop_timeout g_prov_timer = { .cb = prov_timer_cb };
+
 static void poll_timer_cb(struct uloop_timeout *t)
 {
 	int next_ms = 2000;
 
+	if (g_ctx.relight_pending) {
+		uloop_timeout_set(t, 500);
+		return;
+	}
 	if (!g_ctx.cfg.enabled || !g_ctx.laser_on) {
 		ux3326_poll_ddm_and_lut(&g_ctx);
 		zx201_led_update(&g_ctx);
@@ -375,6 +436,8 @@ static void poll_timer_cb(struct uloop_timeout *t)
 	}
 	zx201_led_update(&g_ctx);
 	fttr_sync_datapath_sysfs(&g_ctx, false);
+	if (!g_prov_timer.pending)
+		uloop_timeout_set(&g_prov_timer, 250);
 	uloop_timeout_set(t, next_ms);
 }
 
@@ -449,8 +512,11 @@ int main(int argc, char **argv)
 
 	g_poll_timer.cb = poll_timer_cb;
 	uloop_timeout_set(&g_poll_timer, 1000);
+	uloop_timeout_set(&g_lease_timer, FTTR_LASER_LEASE_FEED_MS);
 	uloop_run();
 
+	cancel_pending_relight();
+	uloop_timeout_cancel(&g_lease_timer);
 	/* Guaranteed laser safety shutdown (paired with kernel .release fallback) */
 	(void)zx201_olt_set_laser(&g_ctx, false);
 	(void)zx201_reg_write(&g_ctx, ZX201_REG_GPIO_OUT, 0U);

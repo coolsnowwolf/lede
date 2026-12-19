@@ -352,6 +352,27 @@ static int gn28l96_select_page(int fd, uint8_t page, useconds_t settle_us)
 	return i2c_write_reg_delay(fd, 0x51U, 0x7fU, page, settle_us);
 }
 
+static int gn28l95_soft_reset(int fd)
+{
+	/*
+	 * Semtech GN28L95 hardware soft-reset sequence (OEM GN28L95.ko
+	 * func_write_regs @ 0x2ad4 .rodata+0x2d0): atomic 5-byte write
+	 * 0x7b..0x7f = {0x5d, 0x2c, 0x6a, 0xc9, 0x0b} + 200 ms settle.
+	 * Restores clean POR state (0x6e=0x40, 0x88=0x00, 0xc2=0x00,
+	 * 0xb3=0x00) even when I2c_mod (0xc2=1) is active or APD is
+	 * clamped at 0xb3=0xc0, avoiding any need for a 12V cold POR.
+	 */
+	uint8_t cmd[] = { 0x7bU, 0x5dU, 0x2cU, 0x6aU, 0xc9U, 0x0bU };
+	int ret, r;
+
+	ret = i2c_write_delay(fd, 0x51U, cmd, (uint16_t)sizeof(cmd), 200000U);
+	if (ret)
+		return ret;
+	for (r = 0x7b; r <= 0x7e && !ret; r++)
+		ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)r, 0xffU, 3000U);
+	return ret;
+}
+
 static bool gn28l96_detect_chip_name(int fd, char *out, size_t out_sz,
 				    uint8_t *saved_page)
 {
@@ -913,16 +934,13 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 			ret = gn28l96_select_page(fd, 0x02U, 5000U);
 
 		/*
-		 * Self-heal TX+RX CML output stage (0x02:0xb6) if left in optpower
-		 * deep-sleep (0x0c): clear I2c_mod (0xc2=0x00) first to unlock Page 0x02.
+		 * Detect TX+RX CML output stage (0x02:0xb6) left in optpower
+		 * deep-sleep (0x0c); force clean soft-reset + full reprogram
+		 * instead of clearing 0xc2=0 on a live chip.
 		 */
 		if (!ret && i2c_reg_read(fd, 0x51U, 0xb6U, &cml_b6, 1U) == 0 &&
-		    (cml_b6 & 0x0fU) != (blob[0x236] & 0x0fU)) {
-			(void)i2c_write_reg_delay(fd, 0x51U, 0xc2U, 0x00U, 5000U);
-			(void)i2c_write_reg_delay(fd, 0x51U, 0xb6U,
-						  blob[0x236], 5000U);
+		    (cml_b6 & 0x0fU) != (blob[0x236] & 0x0fU))
 			cml_healed = true;
-		}
 		if (!ret && i2c_reg_read(fd, 0x51U, 0xc7U, &reg_c7, 1U) == 0)
 			is_eeprom = (reg_c7 & 0x01U) != 0U;
 
@@ -945,7 +963,12 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 
 				if (i2c_reg_read(fd, 0x51U, 0xa8U, mode_sig,
 						 sizeof(mode_sig)) == 0) {
-					for (r = 0x28; r <= 0x33; r++) {
+					/*
+					 * 0xa8..0xb2 are static mode/burst/APD cfg;
+					 * 0xb3 (mode_sig[11]) is live temp-tracked
+					 * APD DAC — only reject clamped 0xc0 fault.
+					 */
+					for (r = 0x28; r <= 0x32; r++) {
 						uint8_t m = gn28l95_table2_mask[r];
 
 						if (m && ((mode_sig[r - 0x28] & m) !=
@@ -954,6 +977,8 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 							break;
 						}
 					}
+					if (mode_sig[11] == 0xc0U)
+						static_ok = false;
 				} else {
 					static_ok = false;
 				}
@@ -1018,11 +1043,27 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 			}
 		}
 
-		/* Unlock Page 0x02 closed-loop lock (0xc2 = 0x00) before table writes */
-		if (!ret)
+		/*
+		 * NEVER clear I2c_mod (0x02:0xc2 = 0x00) on a live/initialized
+		 * GN28L95 (rev 0xa1) before reprogramming tables: doing so
+		 * while 0x88==0x6a latches the APD DAC at 0xb3=0xc0 (-13 dB
+		 * RX loss). Issue Semtech soft-reset whenever re-programming a
+		 * warm, clamped, or forced chip so loading always begins from
+		 * clean POR defaults (0x88=0x00, 0xc2=0x00, 0xb3=0x00).
+		 */
+		if (!ret) {
+			uint8_t cur_c2 = 0, cur_88 = 0, cur_b3 = 0;
+
 			ret = gn28l96_select_page(fd, 0x02U, 5000U);
-		if (!ret)
-			ret = i2c_write_reg_delay(fd, 0x51U, 0xc2U, 0x00U, 10000U);
+			if (!ret) {
+				(void)i2c_reg_read(fd, 0x51U, 0x88U, &cur_88, 1U);
+				(void)i2c_reg_read(fd, 0x51U, 0xc2U, &cur_c2, 1U);
+				(void)i2c_reg_read(fd, 0x51U, 0xb3U, &cur_b3, 1U);
+				if (force || cml_healed || cur_88 == 0x6aU ||
+				    (cur_c2 & 0x01U) || cur_b3 == 0xc0U)
+					ret = gn28l95_soft_reset(fd);
+			}
+		}
 
 		/* 1. Optional A0h (0x50:0x00..0xff); skip NACK or identical 256B EEPROM */
 		if (!ret && i2c_reg_read(fd, 0x50U, 0x00U, &probe_a0, 1U) == 0) {
@@ -1140,7 +1181,14 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 		if (!ret)
 			ret = i2c_write_reg_delay(fd, 0x51U, 0xc4U, saved_c4, 3000U);
 
-		/* 10. Table 0x02 (Page 0x02, 0x80..0xff <- blob[0x200..0x27f], hold 0xc2=0) */
+		/*
+		 * 10. Table 0x02 (Page 0x02, 0x80..0xff <- blob[0x200..0x27f]).
+		 * Match OEM GN28L95.ko (init_GN25L95 @ 0x24f8) verbatim: write
+		 * blob[0x242] (0x02:0xc2 = I2c_mod) in-place BEFORE Step 11
+		 * commit (0x94=0x45, 0x6e pulse, 0x88=0x6a). Holding 0xc2=0
+		 * across 0x88=0x6a latches GN28L95 (0xa1) APD into 0xc000 clamp
+		 * (~13 dB RX loss) until full 12V power-cycle!
+		 */
 		if (!ret)
 			ret = gn28l96_select_page(fd, 0x02U, 5000U);
 		for (r = 0; r < 128 && !ret; r++) {
@@ -1148,9 +1196,16 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 
 			if (!gn28l95_table2_mask[r])
 				continue;
-			/* Hold I2c_mod (0xc2 BIT(0)) at 0 until Step 11 final commit */
+			/*
+			 * Ensure I2c_mod (0xc2 BIT(0)) is active BEFORE Step 11
+			 * writes 0x88=0x6a (even on fallback blobs with c2=0),
+			 * and clear RAM-mode Flash-sync BIT(5) in 0x8f upfront
+			 * so we never toggle 0xc2=0 after 0x88=0x6a.
+			 */
+			if (r == 0x0f && !is_eeprom)
+				v &= (uint8_t)~0x20U;
 			if (r == 0x42)
-				v &= (uint8_t)~0x01U;
+				v |= 0x01U;
 			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)(0x80 + r),
 						  v, 3000U);
 			if (!ret)
@@ -1160,8 +1215,8 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 		/*
 		 * 11. OEM GN28L95.ko post-calibration commit (init_GN25L95 @ 0x1994
 		 * + init_module @ 0x2d84..0x2ef4): 0x94=0x45, 200 ms 0x6e BIT(6)
-		 * pulse, 0x02:0x88=0x6a, clear 0x02:0x8f BIT(5), assert I2c_mod
-		 * 0x02:0xc2=0x01, park Page 0x00, and clear Soft_TX_DIS.
+		 * pulse, 0x02:0x88=0x6a, clear 0x02:0x8f BIT(5) if set, ensure
+		 * I2c_mod 0x02:0xc2=0x01, park Page 0x00, and clear Soft_TX_DIS.
 		 */
 		if (!ret)
 			ret = i2c_write_reg_delay(fd, 0x51U, 0x94U, 0x45U, 3000U);
@@ -1186,12 +1241,21 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 			uint8_t reg8f = 0;
 
 			if (i2c_reg_read(fd, 0x51U, 0x8fU, &reg8f, 1U) == 0 &&
-			    (reg8f & 0x20U))
+			    (reg8f & 0x20U)) {
+				(void)i2c_write_reg_delay(fd, 0x51U, 0xc2U, 0x00U, 5000U);
 				(void)i2c_write_reg_delay(fd, 0x51U, 0x8fU,
 							  (uint8_t)(reg8f & ~0x20U), 5000U);
+				(void)i2c_write_reg_delay(fd, 0x51U, 0xc2U, 0x01U, 10000U);
+			}
 		}
-		if (!ret)
-			ret = i2c_write_reg_delay(fd, 0x51U, 0xc2U, 0x01U, 10000U);
+		if (!ret) {
+			uint8_t cur_c2 = 0;
+
+			if (i2c_reg_read(fd, 0x51U, 0xc2U, &cur_c2, 1U) != 0 ||
+			    !(cur_c2 & 0x01U))
+				ret = i2c_write_reg_delay(fd, 0x51U, 0xc2U,
+							  0x01U, 10000U);
+		}
 		if (!ret)
 			ret = gn28l96_select_page(fd, 0x00U, 10000U);
 		if (!ret) {

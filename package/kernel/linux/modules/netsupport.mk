@@ -510,17 +510,9 @@ $(eval $(call KernelPackage,gre6))
 define KernelPackage/tun
   SUBMENU:=$(NETWORK_SUPPORT_MENU)
   TITLE:=Universal TUN/TAP driver
-  DEPENDS:=+TARGET_zte:kmod-npu-tun
   KCONFIG:=CONFIG_TUN
   FILES:=$(LINUX_DIR)/drivers/net/tun.ko
   AUTOLOAD:=$(call AutoLoad,30,tun)
-endef
-
-# On ZTE, kmod-npu-tun owns the patched tun.ko and its autoload entry.
-define KernelPackage/tun/zte
-  KCONFIG:=
-  FILES:=
-  AUTOLOAD:=
 endef
 
 define KernelPackage/tun/description
@@ -1096,10 +1088,12 @@ endef
 
 TCP_BBR_SYSCTL_CONF:=sysctl-tcp-bbr.conf
 
+ifneq ($(CONFIG_TARGET_zte),y)
 define KernelPackage/tcp-bbr/install
 	$(INSTALL_DIR) $(1)/etc/sysctl.d
 	$(INSTALL_DATA) ./files/$(TCP_BBR_SYSCTL_CONF) $(1)/etc/sysctl.d/12-tcp-bbr.conf
 endef
+endif
 
 $(eval $(call KernelPackage,tcp-bbr))
 

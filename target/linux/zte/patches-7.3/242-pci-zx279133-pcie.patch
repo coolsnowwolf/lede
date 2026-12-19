@@ -39,7 +39,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  # pci_root.c driver but don't support standard ECAM config access.
 --- a/drivers/pci/controller/dwc/pcie-zx279133.c
 +++ b/drivers/pci/controller/dwc/pcie-zx279133.c
-@@ -0,0 +1,1365 @@
+@@ -0,0 +1,1403 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * PCIe Root Complex and MSI controller driver for ZTE ZX279133 / ZX279132 SoCs
@@ -618,21 +618,23 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		}
 +	}
 +
-+	if (pcie->phy_rst) {
-+		ret = reset_control_deassert(pcie->phy_rst);
-+		if (ret) {
-+			clk_disable_unprepare(pcie->ref_clk);
-+			clk_disable_unprepare(pcie->cci_aclk);
-+			clk_disable_unprepare(pcie->pclk);
-+			return ret;
-+		}
-+		usleep_range(5000, 6000);
-+	} else if (pcie->top_base) {
-+		val = readl(pcie->top_base + ZX_TOP_RESET_CTRL);
-+		if (!(val & ZX_TOP_PCIE_PHY_RSTN)) {
-+			writel(val | ZX_TOP_PCIE_PHY_RSTN,
-+			       pcie->top_base + ZX_TOP_RESET_CTRL);
++	if (!pcie->is_zx279132) {
++		if (pcie->phy_rst) {
++			ret = reset_control_deassert(pcie->phy_rst);
++			if (ret) {
++				clk_disable_unprepare(pcie->ref_clk);
++				clk_disable_unprepare(pcie->cci_aclk);
++				clk_disable_unprepare(pcie->pclk);
++				return ret;
++			}
 +			usleep_range(5000, 6000);
++		} else if (pcie->top_base) {
++			val = readl(pcie->top_base + ZX_TOP_RESET_CTRL);
++			if (!(val & ZX_TOP_PCIE_PHY_RSTN)) {
++				writel(val | ZX_TOP_PCIE_PHY_RSTN,
++				       pcie->top_base + ZX_TOP_RESET_CTRL);
++				usleep_range(5000, 6000);
++			}
 +		}
 +	}
 +
@@ -678,126 +680,151 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		usleep_range(500, 600);
 +}
 +
-+static void zx279132_pcie_serdes_init_locked(struct zx279133_pcie *pcie)
++static int zx279132_pcie_serdes_init_locked(struct zx279133_pcie *pcie)
 +{
 +	u32 val, base_val, phy3c, phy1dc = 0;
++	unsigned int attempt;
 +	size_t i;
-+	int ret;
++	int ret = -ETIMEDOUT;
 +
 +	/*
-+	 * 1. Select the 25 MHz crystal oscillator for PCIe SerDes refclk
-+	 *    (TOPCRM + 0x10 BIT(0) = 0), program PCIe AXI bridge attributes
-+	 *    (SYSCTRL + 0x50/0x54 = 0xaa), and enable CCI-400 coherency
-+	 *    (SYSCTRL + 0x78/0x7c |= 0x00200020) when dma-coherent is active
-+	 *    (omitted by third-party U-Boot builds such as Syzygy M6).
++	 * Follow OEM g7615-cmcc / hx5-fm1pro cold-boot ordering:
++	 *   1. Release all three RC reset/PERST# lines (SYSCTRL +
++	 *      0x40/0x48/0x4c BIT(0): 0 -> 20 ms -> 1 -> 20 ms) FIRST so
++	 *      controllers exit cold POR reset before SYSCTRL AXI/CCI setup.
++	 *   2. Program PCIe AXI bridge attributes (SYSCTRL + 0x50/0x54 = 0xaa)
++	 *      and conditionally enable CCI-400 coherency (SYSCTRL + 0x78/0x7c
++	 *      |= 0x00200020) only if not already set by stage-1 U-Boot.
++	 *      Never write TOPCRM + 0x10 nakedly outside CCF (neither OEM
++	 *      kernel touches it).
++	 *   3. Pulse shared PCIe PHY reset (TOPCRM + 0x60 BIT(6)) with an
++	 *      OEM-grade 100 ms cold-boot low hold before SerDes calibration.
 +	 *
-+	 *    Access-order redline: NEVER read/write PCIe CSR (0x15200000/2000/
-+	 *    4000) or DBI before BOTH TOPCRM + 0x60 BIT(6) and SYSCTRL +
-+	 *    0x40/0x48/0x4c BIT(0) have been released and the shared PHY PLL
-+	 *    has locked; premature CSR/DBI accesses stall the AXI bus on cold
-+	 *    boot.
++	 * Access-order redline: NEVER read/write PCIe CSR (0x15200000/2000/
++	 * 4000) or DBI before BOTH SYSCTRL + 0x40/0x48/0x4c BIT(0) and
++	 * TOPCRM + 0x60 BIT(6) have been released and the shared PHY PLL
++	 * has locked; premature CSR/DBI accesses stall the AXI bus on cold
++	 * boot.
 +	 */
-+	if (pcie->top_base) {
-+		val = readl(pcie->top_base + ZX_TOP_PCIE_REF_MUX);
-+		if (val & ZX_TOP_PCIE_REF_MUX_PLL)
-+			writel(val & ~ZX_TOP_PCIE_REF_MUX_PLL,
-+			       pcie->top_base + ZX_TOP_PCIE_REF_MUX);
-+	}
-+	if (pcie->sys_base) {
-+		writel(ZX132_SYS_AXI_CFG_VAL,
-+		       pcie->sys_base + ZX132_SYS_AXI_CFG0);
-+		writel(ZX132_SYS_AXI_CFG_VAL,
-+		       pcie->sys_base + ZX132_SYS_AXI_CFG1);
-+		if (of_dma_is_coherent(pcie->pci.dev->of_node)) {
-+			val = readl(pcie->sys_base + ZX132_SYS_CCI_COH0);
-+			writel(val | ZX132_SYS_CCI_COH_ENABLE,
-+			       pcie->sys_base + ZX132_SYS_CCI_COH0);
-+			val = readl(pcie->sys_base + ZX132_SYS_CCI_COH1);
-+			writel(val | ZX132_SYS_CCI_COH_ENABLE,
-+			       pcie->sys_base + ZX132_SYS_CCI_COH1);
++	for (attempt = 1; attempt <= 3; attempt++) {
++		/*
++		 * Match OEM ZX279132 (g7615-cmcc @ 0x47be60..0x47c028 and
++		 * hx5-fm1pro @ 0x536ca4..0x536e6c) cold-boot sequence strictly:
++		 *   1. AXI bridge (SYSCTRL + 0x50/0x54 = 0xaa) and CCI-400
++		 *      coherency (SYSCTRL + 0x78/0x7c |= 0x00200020), skipping
++		 *      redundant writes when already set (and never touching
++		 *      shared TOPCRM + 0x10).
++		 *   2. Shared PHY reset pulse FIRST (TOPCRM + 0x60 BIT(6):
++		 *      20 ms low -> 20 ms high).
++		 *   3. All three RC reset/PERST# lines SECOND (SYSCTRL +
++		 *      0x40/0x48/0x4c BIT(0): 20 ms low -> 20 ms high) AFTER
++		 *      PHY reset is deasserted so RCs never see a PHY/pipe_pclk
++		 *      reset glitch without a subsequent RC reset.
++		 */
++		if (pcie->sys_base) {
++			if (readl(pcie->sys_base + ZX132_SYS_AXI_CFG0) !=
++			    ZX132_SYS_AXI_CFG_VAL)
++				writel(ZX132_SYS_AXI_CFG_VAL,
++				       pcie->sys_base + ZX132_SYS_AXI_CFG0);
++			if (readl(pcie->sys_base + ZX132_SYS_AXI_CFG1) !=
++			    ZX132_SYS_AXI_CFG_VAL)
++				writel(ZX132_SYS_AXI_CFG_VAL,
++				       pcie->sys_base + ZX132_SYS_AXI_CFG1);
++			if (of_dma_is_coherent(pcie->pci.dev->of_node)) {
++				val = readl(pcie->sys_base + ZX132_SYS_CCI_COH0);
++				if ((val & ZX132_SYS_CCI_COH_ENABLE) !=
++				    ZX132_SYS_CCI_COH_ENABLE)
++					writel(val | ZX132_SYS_CCI_COH_ENABLE,
++					       pcie->sys_base + ZX132_SYS_CCI_COH0);
++				val = readl(pcie->sys_base + ZX132_SYS_CCI_COH1);
++				if ((val & ZX132_SYS_CCI_COH_ENABLE) !=
++				    ZX132_SYS_CCI_COH_ENABLE)
++					writel(val | ZX132_SYS_CCI_COH_ENABLE,
++					       pcie->sys_base + ZX132_SYS_CCI_COH1);
++			}
 +		}
-+	}
 +
-+	/*
-+	 * 2. Pulse shared PCIe PHY reset (TOPCRM + 0x60 BIT(6): 10 ms low ->
-+	 *    10 ms high) before resetting individual controllers or writing
-+	 *    SerDes tuning registers.
-+	 */
-+	zx279133_pcie_phy_reset_pulse(pcie, 10, 10);
++		zx279133_pcie_phy_reset_pulse(pcie, 20, 20);
 +
-+	/*
-+	 * 3. Pulse all three RC reset/PERST# lines (SYSCTRL + 0x40/0x48/0x4c
-+	 *    BIT(0): 10 ms low -> 10 ms high) so controllers exit hardware
-+	 *    reset BEFORE PHY lock, CSR reads, and DBI setup.
-+	 */
-+	if (pcie->sys_base) {
-+		writel(readl(pcie->sys_base + ZX_SYS_PCIE0_PERST) &
-+		       ~ZX_SYS_PERST_RELEASE,
-+		       pcie->sys_base + ZX_SYS_PCIE0_PERST);
-+		writel(readl(pcie->sys_base + ZX_SYS_PCIE_2000_PERST) &
-+		       ~ZX_SYS_PERST_RELEASE,
-+		       pcie->sys_base + ZX_SYS_PCIE_2000_PERST);
-+		writel(readl(pcie->sys_base + ZX132_SYS_PCIE1_PERST) &
-+		       ~ZX_SYS_PERST_RELEASE,
-+		       pcie->sys_base + ZX132_SYS_PCIE1_PERST);
++		if (pcie->sys_base) {
++			writel(readl(pcie->sys_base + ZX_SYS_PCIE0_PERST) &
++			       ~ZX_SYS_PERST_RELEASE,
++			       pcie->sys_base + ZX_SYS_PCIE0_PERST);
++			writel(readl(pcie->sys_base + ZX_SYS_PCIE_2000_PERST) &
++			       ~ZX_SYS_PERST_RELEASE,
++			       pcie->sys_base + ZX_SYS_PCIE_2000_PERST);
++			writel(readl(pcie->sys_base + ZX132_SYS_PCIE1_PERST) &
++			       ~ZX_SYS_PERST_RELEASE,
++			       pcie->sys_base + ZX132_SYS_PCIE1_PERST);
++			msleep(20);
++
++			writel(readl(pcie->sys_base + ZX_SYS_PCIE0_PERST) |
++			       ZX_SYS_PERST_RELEASE,
++			       pcie->sys_base + ZX_SYS_PCIE0_PERST);
++			writel(readl(pcie->sys_base + ZX_SYS_PCIE_2000_PERST) |
++			       ZX_SYS_PERST_RELEASE,
++			       pcie->sys_base + ZX_SYS_PCIE_2000_PERST);
++			writel(readl(pcie->sys_base + ZX132_SYS_PCIE1_PERST) |
++			       ZX_SYS_PERST_RELEASE,
++			       pcie->sys_base + ZX132_SYS_PCIE1_PERST);
++			msleep(20);
++		}
++
++		/*
++		 * 4. Hold PHY0 + PHY1/2 PLL and lane resets low (clear bits
++		 *    [29:19]), program the unified 46-entry SerDes calibration
++		 *    table, then release in three stages: BIT(30) ->
++		 *    BIT(30:28) -> BIT(30:19).
++		 */
++		val = readl(pcie->phy_base + 0x000) & 0xc007ffffU;
++		writel(val, pcie->phy_base + 0x000);
++		usleep_range(1000, 1500);
++
++		for (i = 0; i < ARRAY_SIZE(zx132_phy_init_seq); i++)
++			writel(zx132_phy_init_seq[i].val,
++			       pcie->phy_base + zx132_phy_init_seq[i].off);
++
++		base_val = readl(pcie->phy_base + 0x000);
++		writel(base_val | 0x40000000U, pcie->phy_base + 0x000);
++		usleep_range(1000, 1500);
++		writel(base_val | 0x70000000U, pcie->phy_base + 0x000);
++		usleep_range(2000, 2500);
++		writel(base_val | 0x7ff80000U, pcie->phy_base + 0x000);
 +		msleep(10);
 +
-+		writel(readl(pcie->sys_base + ZX_SYS_PCIE0_PERST) |
-+		       ZX_SYS_PERST_RELEASE,
-+		       pcie->sys_base + ZX_SYS_PCIE0_PERST);
-+		writel(readl(pcie->sys_base + ZX_SYS_PCIE_2000_PERST) |
-+		       ZX_SYS_PERST_RELEASE,
-+		       pcie->sys_base + ZX_SYS_PCIE_2000_PERST);
-+		writel(readl(pcie->sys_base + ZX132_SYS_PCIE1_PERST) |
-+		       ZX_SYS_PERST_RELEASE,
-+		       pcie->sys_base + ZX132_SYS_PCIE1_PERST);
-+		msleep(10);
-+	}
++		/*
++		 * 5. Poll PHY + 0x1dc BIT(6) == 1 entirely inside the PHY MMIO
++		 *    block (never probing disabled RC CSRs). Abort before any
++		 *    CSR/DBI access if PLL lock never succeeds.
++		 */
++		ret = readl_poll_timeout(pcie->phy_base + ZX132_PHY_STS12,
++					 phy1dc,
++					 !!(phy1dc & ZX132_PHY_STS12_PLL_READY),
++					 1000, 100000);
++		val = readl(pcie->phy_base + 0x000);
++		phy3c = readl(pcie->phy_base + ZX132_PHY_STS0);
++		if (!ret) {
++			dev_info(pcie->pci.dev,
++				 "ZX279132 PCIe PHY ready (phy0=0x%08x phy3c=0x%08x phy1dc=0x%08x)\n",
++				 val, phy3c, phy1dc);
++			zx279133_phy_cold_boot = true;
++			zx279133_phy_initialized = true;
++			return 0;
++		}
 +
-+	/*
-+	 * 4. Hold PHY0 + PHY1/2 PLL and lane resets low (clear bits [29:19]),
-+	 *    program the unified 46-entry SerDes calibration table, then
-+	 *    release in three stages: BIT(30) -> BIT(30:28) -> BIT(30:19).
-+	 */
-+	val = readl(pcie->phy_base + 0x000) & 0xc007ffffU;
-+	writel(val, pcie->phy_base + 0x000);
-+	usleep_range(1000, 1500);
-+
-+	for (i = 0; i < ARRAY_SIZE(zx132_phy_init_seq); i++)
-+		writel(zx132_phy_init_seq[i].val,
-+		       pcie->phy_base + zx132_phy_init_seq[i].off);
-+
-+	base_val = readl(pcie->phy_base + 0x000);
-+	writel(base_val | 0x40000000U, pcie->phy_base + 0x000);
-+	usleep_range(1000, 1500);
-+	writel(base_val | 0x70000000U, pcie->phy_base + 0x000);
-+	usleep_range(2000, 2500);
-+	writel(base_val | 0x7ff80000U, pcie->phy_base + 0x000);
-+	msleep(10);
-+
-+	/*
-+	 * 5. Poll PHY + 0x1dc BIT(6) == 1 entirely inside the PHY MMIO block
-+	 *    (never probing disabled RC CSRs).
-+	 */
-+	ret = readl_poll_timeout(pcie->phy_base + ZX132_PHY_STS12, phy1dc,
-+				 !!(phy1dc & ZX132_PHY_STS12_PLL_READY),
-+				 1000, 50000);
-+	val = readl(pcie->phy_base + 0x000);
-+	phy3c = readl(pcie->phy_base + ZX132_PHY_STS0);
-+	if (ret)
 +		dev_warn(pcie->pci.dev,
-+			 "ZX279132 PCIe PHY ready timeout (phy0=0x%08x phy3c=0x%08x phy1dc=0x%08x)\n",
-+			 val, phy3c, phy1dc);
-+	else
-+		dev_info(pcie->pci.dev,
-+			 "ZX279132 PCIe PHY ready (phy0=0x%08x phy3c=0x%08x phy1dc=0x%08x)\n",
-+			 val, phy3c, phy1dc);
++			 "ZX279132 PCIe PHY ready timeout (try %u/3, phy0=0x%08x phy3c=0x%08x phy1dc=0x%08x)\n",
++			 attempt, val, phy3c, phy1dc);
++		if (attempt < 3)
++			msleep(20);
++	}
 +
-+	zx279133_phy_cold_boot = true;
-+	zx279133_phy_initialized = true;
++	dev_err(pcie->pci.dev,
++		"ZX279132 PCIe PHY PLL failed to lock; aborting before CSR/DBI access\n");
++	return ret;
 +}
 +
-+static void zx279133_pcie_serdes_init_once(struct zx279133_pcie *pcie)
++static int zx279133_pcie_serdes_init_once(struct zx279133_pcie *pcie)
 +{
 +	const struct zx_serdes_reg *tbl;
 +	size_t tbl_len, i;
@@ -806,12 +833,10 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +	guard(mutex)(&zx279133_phy_mutex);
 +	if (zx279133_phy_initialized)
-+		return;
++		return 0;
 +
-+	if (pcie->is_zx279132) {
-+		zx279132_pcie_serdes_init_locked(pcie);
-+		return;
-+	}
++	if (pcie->is_zx279132)
++		return zx279132_pcie_serdes_init_locked(pcie);
 +
 +	/*
 +	 * OEM zx133_pcie_controller_setup() (0xffffffc0103ebb28..0x103ec464):
@@ -870,6 +895,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +	zx279133_phy_cold_boot = true;
 +	zx279133_phy_initialized = true;
++	return 0;
 +}
 +
 +static void zx279133_pcie_program_msi_hw(struct zx279133_pcie *pcie)
@@ -1059,9 +1085,21 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	if (ret)
 +		return ret;
 +
-+	zx279133_pcie_serdes_init_once(pcie);
++	ret = zx279133_pcie_serdes_init_once(pcie);
++	if (ret)
++		return ret;
 +
 +	if (pcie->is_zx279132) {
++		/*
++		 * Stop any stale LTSSM state left across warm resets now that
++		 * shared PHY PLL is locked and RC resets are released, before
++		 * unmasking CSR interrupts and programming DBI/iATU.
++		 */
++		val = readl(pcie->csr_base + ZX_PCIE_CSR_APP_CTRL);
++		if (val & ZX_PCIE_CSR_LTSSM_EN)
++			writel(val & ~ZX_PCIE_CSR_LTSSM_EN,
++			       pcie->csr_base + ZX_PCIE_CSR_APP_CTRL);
++
 +		/* Unmask per-RC CSR wrapper interrupt channels on cold boot */
 +		writel(1, pcie->csr_base + ZX132_PCIE_CSR_INT_EN0);
 +		writel(1, pcie->csr_base + ZX132_PCIE_CSR_INT_EN1);

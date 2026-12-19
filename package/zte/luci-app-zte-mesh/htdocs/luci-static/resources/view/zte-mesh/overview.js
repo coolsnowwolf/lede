@@ -140,6 +140,7 @@ return view.extend({
 			api.saveNodeOverride({
 				node_id: node.node_id,
 				alias: aliasInput.value.trim(),
+				fttr_sn: node.fttr_sn || '',
 				alias_only: true
 			}).then(function(res) {
 				saveAliasBtn.disabled = false;
@@ -242,33 +243,38 @@ return view.extend({
 			E('div', { 'style': 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0 14px;padding:10px 12px;background:var(--zmesh-surface-alt);border:1px solid var(--zmesh-border);border-radius:var(--zmesh-radius-sm);' }, quickCtrlRow)
 		];
 
-		if (node.is_fttr_onu || (node.onu_rx_dbm !== null && node.onu_rx_dbm !== undefined)) {
+		if (node.is_fttr_onu || node.fttr_merged || (node.onu_rx_dbm !== null && node.onu_rx_dbm !== undefined && Number(node.onu_rx_dbm) > -39.5)) {
 			var unis = Array.isArray(node.fttr_unis) ? node.fttr_unis : [];
-			var uniRows = unis.map(function(u) {
-				return E('tr', {}, [
-					E('td', {}, 'UNI ' + u.port),
-					E('td', {}, u.link ? api.pill('ok', '已连接') : api.pill('muted', '未插线')),
-					E('td', { 'style': 'font-family:var(--zmesh-mono);' }, u.link ? ((u.speed_mbps || 1000) + ' Mbps') : '-'),
-					E('td', {}, u.vlan_id ? ('VLAN ' + u.vlan_id) : '透传 (Untagged)')
-				]);
-			});
+			var hasRx = (node.onu_rx_dbm !== null && node.onu_rx_dbm !== undefined && isFinite(Number(node.onu_rx_dbm)) && Number(node.onu_rx_dbm) > -39.5);
+			var hasTx = (node.onu_tx_dbm !== null && node.onu_tx_dbm !== undefined && isFinite(Number(node.onu_tx_dbm)) && Number(node.onu_tx_dbm) > -39.5);
+			var hasOltRx = (node.olt_rx_dbm !== null && node.olt_rx_dbm !== undefined && isFinite(Number(node.olt_rx_dbm)) && Number(node.olt_rx_dbm) > -39.5);
+			var distStr = (node.distance_m !== null && node.distance_m !== undefined && isFinite(Number(node.distance_m))) ? (Number(node.distance_m).toFixed(1) + ' m') : '-';
 
-			blocks.push(E('div', { 'class': 'zmesh-stats', 'style': 'margin:10px 0;' }, [
+			var fttrStats = [
 				E('div', { 'class': 'zmesh-stat' }, [
-					E('div', { 'class': 'zmesh-stat-k' }, 'ONU 接收光功率'),
-					E('div', { 'class': 'zmesh-stat-v' }, (node.onu_rx_dbm !== null && node.onu_rx_dbm !== undefined) ? (Number(node.onu_rx_dbm).toFixed(2) + ' dBm') : '-')
+					E('div', { 'class': 'zmesh-stat-k' }, '从光猫收光 (RX)'),
+					E('div', { 'class': 'zmesh-stat-v' }, hasRx ? (Number(node.onu_rx_dbm).toFixed(2) + ' dBm') : '-')
 				]),
 				E('div', { 'class': 'zmesh-stat' }, [
-					E('div', { 'class': 'zmesh-stat-k' }, '主网关 OLT 回光'),
-					E('div', { 'class': 'zmesh-stat-v' }, (node.olt_rx_dbm !== null && node.olt_rx_dbm !== undefined) ? (Number(node.olt_rx_dbm).toFixed(2) + ' dBm') : '-')
+					E('div', { 'class': 'zmesh-stat-k' }, hasTx ? '从光猫发光 (TX)' : '主光猫回光 (OLT RX)'),
+					E('div', { 'class': 'zmesh-stat-v' }, hasTx ? (Number(node.onu_tx_dbm).toFixed(2) + ' dBm') : (hasOltRx ? (Number(node.olt_rx_dbm).toFixed(2) + ' dBm') : '-'))
 				]),
 				E('div', { 'class': 'zmesh-stat' }, [
-					E('div', { 'class': 'zmesh-stat-k' }, '光纤测距'),
-					E('div', { 'class': 'zmesh-stat-v' }, (node.distance_m !== null && node.distance_m !== undefined) ? (node.distance_m + ' m') : '-')
+					E('div', { 'class': 'zmesh-stat-k' }, '光纤测距' + (node.fttr_sn ? (' · ' + node.fttr_sn) : '')),
+					E('div', { 'class': 'zmesh-stat-v' }, distStr)
 				])
-			]));
+			];
+			blocks.push(E('div', { 'class': 'zmesh-stats', 'style': 'margin:10px 0;' }, fttrStats));
 
-			if (unis.length) {
+			if (node.is_fttr_onu && unis.length) {
+				var uniRows = unis.map(function(u) {
+					return E('tr', {}, [
+						E('td', {}, 'UNI ' + u.port),
+						E('td', {}, u.link ? api.pill('ok', '已连接') : api.pill('muted', '未插线')),
+						E('td', { 'style': 'font-family:var(--zmesh-mono);' }, u.link ? ((u.speed_mbps || 1000) + ' Mbps') : '-'),
+						E('td', {}, u.vlan_id ? ('VLAN ' + u.vlan_id) : '透传 (Untagged)')
+					]);
+				});
 				blocks.push(E('div', { 'class': 'zmesh-table-wrap', 'style': 'margin-bottom:12px;' }, [
 					E('table', { 'class': 'zmesh-table' }, [
 						E('thead', {}, E('tr', {}, [
@@ -288,9 +294,10 @@ return view.extend({
 			var rows = clients.map(function(c) {
 				var sig = (c.signal !== null && c.signal !== undefined) ? (c.signal + ' dBm') : '-';
 				var spd = api.formatSpeedShort(c.port_speed_mbps || c.tx_mbps || c.rx_mbps);
-				var upM = Number(c.rx_mbps || 0) || Number(c.tx_mbps || 0);
-				var downM = Number(c.tx_mbps || 0) || Number(c.rx_mbps || 0);
-				var wifiRate = (upM || downM) ? ('↑ ' + upM + ' / ↓ ' + downM + ' Mbps') : 'IEEE 1905.1 上报';
+				var upM = Number(c.rx_mbps || 0);
+				var downM = Number(c.tx_mbps || 0);
+				var wifiRate = (upM && downM) ? ('↑ ' + upM + ' / ↓ ' + downM + ' Mbps') :
+					(downM ? ('↓ ' + downM + ' Mbps') : (upM ? ('↑ ' + upM + ' Mbps') : 'IEEE 1905.1 上报'));
 				var rate = (c.conn_type === 'wired') ?
 					(spd ? ('有线直连 ' + spd) : '有线接入') :
 					((c.conn_type === 'lan') ?
@@ -379,8 +386,8 @@ return view.extend({
 		}, '删除节点') : '';
 		blocks.push(E('div', { 'class': 'button-row', 'style': 'margin-top:14px;display:flex;justify-content:flex-end;align-items:center;gap:8px;flex-wrap:wrap;' }, [
 			E('button', { 'type': 'button', 'class': 'btn cbi-button cbi-button-neutral zmesh-btn', 'click': ui.hideModal }, '关闭'),
-			node.is_fttr_onu ? E('a', { 'class': 'btn zmesh-btn', 'href': L.url('admin/network/zte-fttr') }, '前往 FTTR 全光组网详情') : '',
-			isTpStockRe ? E('span', { 'class': 'zmesh-pill muted', 'title': '该型号入网后原厂固件默认关闭独立 Web 页面，参数由主路由统一管理' }, '独立后台不可访问') : '',
+			(node.is_fttr_onu || node.fttr_merged) ? E('a', { 'class': 'btn zmesh-btn', 'href': L.url('admin/network/zte-fttr') }, '前往 FTTR 全光组网详情') : '',
+			isTpStockRe ? E('span', { 'class': 'zmesh-pill zmesh-pill-muted', 'title': '该型号入网后原厂固件默认关闭独立 Web 页面，参数由主路由统一管理' }, '独立后台不可访问') : '',
 			nodeUrl ? E('a', { 'class': 'btn zmesh-btn', 'href': nodeUrl, 'target': '_blank', 'rel': 'noopener' }, '访问该节点后台 (' + node.ip + ')') : '',
 			delBtn
 		]));
@@ -582,9 +589,10 @@ return view.extend({
 			api.decorateOUI(hostCell, c.mac, false);
 			var sig = (c.signal !== null && c.signal !== undefined) ? (c.signal + ' dBm') : '-';
 			var spd = api.formatSpeedShort(c.port_speed_mbps || c.tx_mbps || c.rx_mbps);
-			var upM = Number(c.rx_mbps || 0) || Number(c.tx_mbps || 0);
-			var downM = Number(c.tx_mbps || 0) || Number(c.rx_mbps || 0);
-			var wifiRateTxt = (upM || downM) ? ('↑ ' + upM + ' / ↓ ' + downM + ' Mbps') : '-';
+			var upM = Number(c.rx_mbps || 0);
+			var downM = Number(c.tx_mbps || 0);
+			var wifiRateTxt = (upM && downM) ? ('↑ ' + upM + ' / ↓ ' + downM + ' Mbps') :
+				(downM ? ('↓ ' + downM + ' Mbps') : (upM ? ('↑ ' + upM + ' Mbps') : '-'));
 			var rateTxt = (c.conn_type === 'wired') ?
 				(spd ? ('有线直连 ' + spd) : '有线直连') :
 				((c.conn_type === 'lan') ?
@@ -653,7 +661,7 @@ return view.extend({
 		var caps = d.wpad_caps || {};
 		var isEnabled = !!d.enabled;
 		var isAgent = (isEnabled && d.role === 'agent');
-		var isUncfg = false;
+		var isUncfg = (isEnabled && d.onboard_state === 'unconfigured' && !isAgent);
 		var pairRem = isEnabled ? Number(d.pair_remaining || 0) : 0;
 		self.pairRemainLocal = pairRem;
 
@@ -663,10 +671,16 @@ return view.extend({
 		var neighbors = Array.isArray(d.discovered_neighbors) ? d.discovered_neighbors : [];
 		var rogueAlerts = Array.isArray(d.rogue_dhcp_alerts) ? d.rogue_dhcp_alerts : [];
 		var weakOnu = nodes.find(function(n) {
-			return n.is_fttr_onu && n.online && n.optical_health && n.optical_health.level === 'warn';
+			return (n.is_fttr_onu || n.fttr_merged) && n.online && n.optical_health &&
+				(n.optical_health.level === 'warn' || n.optical_health.level === 'err');
 		});
 		var hasAnyLedCap = nodes.some(function(n) {
 			return !n.is_fttr_onu && n.online !== false && n.capabilities && n.capabilities.led;
+		});
+		var hasEhtRadio = nodes.some(function(n) {
+			return Array.isArray(n.radios) && n.radios.some(function(r) {
+				return /EHT/i.test(String(r.htmode || ''));
+			});
 		});
 		var csum = d.client_summary || {};
 		var sum5gMlo = Number(csum.wifi_5g || 0) + Number(csum.wifi_mlo || 0);
@@ -675,7 +689,7 @@ return view.extend({
 
 		return E('div', { 'class': 'zmesh-root' }, [
 			!isEnabled ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
-				E('span', {}, 'Mesh 插件当前处于关闭状态（后台进程已停止，不占用系统资源）。如需启用 Mesh 组网与无线同步，请前往「快速设置」勾选「启用 Mesh」总开关并保存。'),
+				E('span', {}, 'Mesh 插件当前处于关闭状态（后台进程已停止，不占用系统资源）。如需启用 Mesh 组网与无线同步，请前往「无线与组网」勾选「启用 Mesh」总开关并保存。'),
 				E('a', { 'class': 'zmesh-btn zmesh-btn-primary', 'href': L.url('admin/network/zte-mesh/quick') }, '前往开启 Mesh')
 			]) : '',
 
@@ -688,14 +702,14 @@ return view.extend({
 			]) : '',
 
 			d.pair_conflict_mac ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
-				E('span', {}, '多主防冲突提醒：检测到局域网内另一台母路由 (' + d.pair_conflict_mac + ') 也开启了配对。本机已锁定母路由身份不会降级；如需将对方纳管为子路由，请先在对方页面解绑或恢复未配置态。')
+				E('span', {}, '多主防冲突提醒：检测到局域网内另一台主路由 (' + d.pair_conflict_mac + ') 也开启了配对。本机已锁定主路由身份不会降级；如需将对方纳管为子节点，请先在对方页面解绑或恢复独立路由。')
 			]) : '',
 
 			(fttr && fttr.rogue_alarm) ? E('div', { 'class': 'zmesh-banner zmesh-banner-err' }, [
 				E('span', {}, '告警：检测到 FTTR 光路长发光流氓从光猫告警（槽位 #' + fttr.rogue_slot + ' 已自动硬件隔离），请检查光纤尾纤与从光猫状态。'),
 				E('a', { 'class': 'zmesh-btn', 'href': L.url('admin/network/zte-fttr') }, '前往 FTTR 光路排障')
-			]) : (weakOnu ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
-				E('span', {}, '光路提醒：从光猫 [' + (weakOnu.alias || weakOnu.fttr_sn) + '] 当前收光 ' + Number(weakOnu.onu_rx_dbm).toFixed(1) + ' dBm 光衰偏大，请检查隐形光纤是否有折弯挤压。'),
+			]) : (weakOnu ? E('div', { 'class': 'zmesh-banner ' + (weakOnu.optical_health.level === 'err' ? 'zmesh-banner-err' : 'zmesh-banner-warn') }, [
+				E('span', {}, '光路提醒：从光猫 [' + (weakOnu.alias || weakOnu.fttr_sn) + '] 当前收光 ' + Number(weakOnu.onu_rx_dbm).toFixed(1) + ' dBm，' + (Number(weakOnu.onu_rx_dbm) > -8 ? '光功率偏强，建议检查是否需要加装光衰减器或分光器。' : '光衰偏大，请检查隐形光纤是否有折弯挤压。')),
 				E('a', { 'class': 'zmesh-btn', 'href': L.url('admin/network/zte-fttr') }, '查看光功率 DDM')
 			]) : ''),
 
@@ -713,19 +727,19 @@ return view.extend({
 			(isAgent || isUncfg) ? E('div', { 'class': 'zmesh-banner' }, [
 				E('span', {},
 					isAgent ?
-						('当前设备处于【受控子路由 Agent】模式，Wi-Fi 与漫游策略由母路由 (' + (d.controller_ip || 'L2-1905') + ') 统一同步；长按机身 WPS ≥8 秒或点击右侧按钮可解绑恢复 192.168.1.1。') :
-						'当前设备尚未激活 Mesh（默认静默防误绑）：无物理 WPS 键的主网关可直接点“作为母路由开启并配对”，再去按原厂子路由的易展 / Mesh / WPS 键；若本机当子路由则点“作为子路由接入”。'),
+						('当前设备处于【受控子节点 Agent】模式，Wi-Fi 与漫游策略由主路由 (' + (d.controller_ip || 'L2-1905') + ') 统一同步；长按机身 WPS ≥8 秒或点击右侧按钮可解绑恢复 192.168.1.1。') :
+						'当前设备尚未激活 Mesh（默认静默防误绑）：无物理 WPS 键的主路由可直接点“作为主路由开启并配对”，再去按原厂子节点的易展 / Mesh / WPS 键；若本机当子节点则点“作为子节点接入”。'),
 				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;' }, [
 					isUncfg ? E('button', {
 						'type': 'button',
 						'class': 'zmesh-btn zmesh-btn-primary',
 						'click': function() { self.triggerWpsPair(container, 'controller'); }
-					}, '作为母路由开启并配对 (120s)') : '',
-					E('button', {
+					}, '作为主路由开启并配对 (120s)') : '',
+					(isUncfg || (isAgent && !d.controller_ip)) ? E('button', {
 						'type': 'button',
 						'class': isUncfg ? 'zmesh-btn' : 'zmesh-btn zmesh-btn-primary',
 						'click': function() { self.triggerWpsPair(container, 'agent'); }
-					}, '作为子路由接入母路由 (120s)'),
+					}, '作为子节点接入主路由 (120s)') : '',
 					(isAgent && d.enabled) ? E('button', {
 						'type': 'button',
 						'class': 'zmesh-btn zmesh-btn-danger',
@@ -751,7 +765,7 @@ return view.extend({
 							);
 						}
 					}, '解绑恢复独立路由') : '',
-					ctrlUrl ? E('a', { 'class': 'zmesh-btn', 'href': ctrlUrl }, '跳转母路由管理页') : ''
+					ctrlUrl ? E('a', { 'class': 'zmesh-btn', 'href': ctrlUrl }, '跳转主路由管理页') : ''
 				])
 			]) : '',
 
@@ -771,7 +785,11 @@ return view.extend({
 							'class': 'zmesh-btn',
 							'click': function() {
 								var turnOff = (d.led_enabled !== false);
-								api.meshAction({ cmd: turnOff ? 'all_leds_off' : 'all_leds_on' }).then(function() {
+								api.meshAction({ cmd: turnOff ? 'all_leds_off' : 'all_leds_on' }).then(function(r) {
+									if (r && r.ok === false) {
+										ui.addTimeLimitedNotification(null, E('p', {}, r.error || '指示灯切换失败'), 4000, 'danger');
+										return;
+									}
 									ui.addTimeLimitedNotification(null, E('p', {}, turnOff ? '已关闭支持控制的节点指示灯' : '已开启节点指示灯'), 3000, 'notice');
 									self.refresh(container);
 								});
@@ -781,7 +799,11 @@ return view.extend({
 							'type': 'button',
 							'class': 'zmesh-btn',
 							'click': function() {
-								api.meshAction({ cmd: 'sync_all' }).then(function() {
+								api.meshAction({ cmd: 'sync_all' }).then(function(r) {
+									if (r && r.ok === false) {
+										ui.addTimeLimitedNotification(null, E('p', {}, r.error || '配置同步下发失败'), 4000, 'danger');
+										return;
+									}
 									ui.addTimeLimitedNotification(null, E('p', {}, '已向在线子节点下发配置同步'), 3000, 'notice');
 								});
 							}
@@ -801,9 +823,10 @@ return view.extend({
 					E('div', { 'class': 'zmesh-stat' }, [
 						E('div', { 'class': 'zmesh-stat-k' }, '主 Wi-Fi (SSID)'),
 						E('div', { 'class': 'zmesh-stat-v' },
-							(d.smart_connect === false && d.ssid_5g && d.ssid_5g !== d.ssid) ?
-							((d.ssid || '-') + ' / ' + d.ssid_5g + (d.ssid_5gh ? (' / ' + d.ssid_5gh) : '')) :
-							((d.ssid || '-') + (d.mlo_enable ? ' · MLO' : '') + (d.iot_enabled ? ' + IoT' : '')))
+							((d.smart_connect === false && d.ssid_5g && d.ssid_5g !== d.ssid) ?
+								((d.ssid || '-') + ' / ' + d.ssid_5g + (d.ssid_5gh ? (' / ' + d.ssid_5gh) : '')) :
+								((d.ssid || '-') + ((d.mlo_enable && hasEhtRadio) ? ' · MLO' : ''))) +
+							(d.iot_enabled ? ' + IoT' : ''))
 					]),
 					E('div', { 'class': 'zmesh-stat' }, [
 						E('div', { 'class': 'zmesh-stat-k' }, '在线节点'),

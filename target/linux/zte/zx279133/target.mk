@@ -25,6 +25,7 @@ DEFAULT_PACKAGES += \
 DEFAULT_PACKAGES += \
 	kmod-zte-npu \
 	kmod-npu-tun \
+	kmod-tcp-bbr \
 	kmod-zte-fnoffload \
 	npu-qos sqm-npu-policy luci-app-zte-sqm luci-i18n-zte-sqm-zh-cn \
 	zte-core \

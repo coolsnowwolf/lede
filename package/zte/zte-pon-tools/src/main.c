@@ -18,6 +18,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#define ZTE_PEERS_SYNC_MS	60000ULL
+
 static volatile sig_atomic_t g_stop_flag = 0;
 static volatile sig_atomic_t g_reload_flag = 0;
 
@@ -1536,6 +1538,7 @@ int main(int argc, char **argv)
 					"IPC socket %s failed: %s",
 					sock_path, strerror(-ctx->sock_fd));
 	ctx->next_sock_check_ms = zte_mono_ms() + 2000ULL;
+	ctx->next_peers_sync_ms = zte_mono_ms() + ZTE_PEERS_SYNC_MS;
 
 	zte_pond_log_event_prio(ctx, LOG_NOTICE, "init",
 				"zte-pond v%s started (mode=%s, dev=%s)",
@@ -1594,6 +1597,11 @@ int main(int argc, char **argv)
 		if (ctx->pon_fd >= 0 && now_ms >= ctx->next_led_poll_ms) {
 			ctx->next_led_poll_ms = now_ms + 1000ULL;
 			sync_kernel_state(ctx);
+		}
+		if (ctx->pon_fd >= 0 && now_ms >= ctx->next_peers_sync_ms) {
+			ctx->next_peers_sync_ms = now_ms + ZTE_PEERS_SYNC_MS;
+			if (!zte_mode_is_epon(ctx->cfg.pon_mode))
+				(void)zte_peers_sync(ctx->pon_fd, false);
 		}
 		if (ctx->datapath_dirty) {
 			if (now_ms >= ctx->datapath_due_ms) {
@@ -1762,8 +1770,11 @@ int main(int argc, char **argv)
 		     (st.st_dev == ctx->sock_dev && st.st_ino == ctx->sock_ino)))
 			unlink(sock_path);
 	}
-	if (ctx->pon_fd >= 0)
+	if (ctx->pon_fd >= 0) {
+		if (!zte_mode_is_epon(ctx->cfg.pon_mode))
+			(void)zte_peers_sync(ctx->pon_fd, true);
 		close(ctx->pon_fd);
+	}
 
 	zte_secure_zero(&ctx->cfg, sizeof(ctx->cfg));
 	zte_secure_zero(&ctx->fac, sizeof(ctx->fac));

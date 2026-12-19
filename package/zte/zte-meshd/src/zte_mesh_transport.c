@@ -778,10 +778,14 @@ static bool is_allowed_l2_rx_if(int rx_ifindex, char ifn_out[IFNAMSIZ])
 	if (rx_ifindex <= 0 || !if_indextoname((unsigned int)rx_ifindex, ifn_out))
 		return false;
 	if (strcmp(ifn_out, "lo") == 0 ||
-	    strcmp(ifn_out, "pon") == 0 ||
 	    strncmp(ifn_out, "pon.", 4) == 0 ||
 	    strncmp(ifn_out, "pppoe-", 6) == 0)
 		return false;
+	if (strcmp(ifn_out, "pon") == 0) {
+		char pon_br[128];
+		snprintf(pon_br, sizeof(pon_br), "/sys/class/net/%s/brif/pon", g_ifname);
+		return access(pon_br, F_OK) == 0;
+	}
 	if (rx_ifindex == g_lan_ifindex)
 		return true;
 	if (g_wan_eth_ifindex > 0 && rx_ifindex == g_wan_eth_ifindex &&

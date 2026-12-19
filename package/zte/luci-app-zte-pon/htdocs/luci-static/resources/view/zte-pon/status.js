@@ -453,8 +453,21 @@ return view.extend({
 			: '-';
 
 		var loidLabel = (drv.loid ? (drv.loid + ' · ') : '') + formatAuthStatus(drv, pond);
+		var ctrlStateMap = {
+			ready: _('Ready'),
+			idle: _('Idle'),
+			starting: _('Starting'),
+			waiting_link: _('Waiting for link'),
+			waiting_o5: _('Waiting for O5'),
+			provisioning: _('Provisioning'),
+			auth_failed: _('Auth Failed'),
+			disabled: _('Disabled'),
+			oam_auth: _('OAM Auth'),
+			oam_discovery: _('OAM Discovery')
+		};
+		var ctrlState = pond ? (pond.backend_state || 'idle') : '';
 		var ctrlPlane = pond
-			? ((pond.protocol || 'omci').toUpperCase() + ' · ' + (pond.backend_state || 'idle'))
+			? ((pond.protocol || 'omci').toUpperCase() + ' · ' + (ctrlStateMap[ctrlState] || ctrlState))
 			: _('Stopped');
 
 		var modelBadge = (fac.model || '') + (fac.hw_ver ? ' (' + fac.hw_ver + ')' : '');

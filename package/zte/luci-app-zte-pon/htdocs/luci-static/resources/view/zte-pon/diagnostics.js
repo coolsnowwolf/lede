@@ -62,6 +62,15 @@ function copyTextFallback(text) {
 	});
 }
 
+function fmtPeerTime(sec) {
+	var d = new Date(Number(sec) * 1000);
+	function two(n) { return String(n).padStart(2, '0'); }
+	if (!(Number(sec) > 0))
+		return '-';
+	return d.getFullYear() + '-' + two(d.getMonth() + 1) + '-' + two(d.getDate()) +
+		' ' + two(d.getHours()) + ':' + two(d.getMinutes());
+}
+
 function renderKvRow(label, value) {
 	return E('div', { 'class': 'zpon-kv-row' }, [
 		E('span', { 'class': 'zpon-kv-k' }, label),
@@ -79,6 +88,8 @@ return view.extend({
 	omciWrap: null,
 	eventsWrap: null,
 	regsPre: null,
+	peersData: null,
+	peersWrap: null,
 
 	load: function() {
 		var self = this;
@@ -92,7 +103,8 @@ return view.extend({
 				return {};
 			}),
 			api.execMgrJson('capture-omci-json', { total_captured: 0, count: 0, frames: [] }),
-			api.execMgr('events').catch(function() { return '[]'; })
+			api.execMgr('events').catch(function() { return '[]'; }),
+			api.execMgrJson('peers-json', null)
 		]);
 	},
 
@@ -224,6 +236,72 @@ return view.extend({
 		]);
 	},
 
+	peersBadgeText: function() {
+		var d = this.peersData;
+		return (d && d.supported)
+			? _('ONUs found: %d').format(d.count || 0)
+			: _('N/A');
+	},
+
+	renderPeers: function() {
+		var d = this.peersData;
+
+		if (!d)
+			return E('div', { 'class': 'zpon-empty' }, _('The ONU list could not be read.'));
+		if (!d.supported)
+			return E('div', { 'class': 'zpon-empty' },
+				_('The ONU list is not available: %s').format(d.error || '-'));
+
+		var peers = Array.isArray(d.peers) ? d.peers : [];
+		var body = peers.length
+			? E('div', { 'class': 'zpon-table-wrap' }, [
+				E('table', { 'class': 'zpon-table' }, [
+					E('thead', {}, [
+						E('tr', {}, [
+							E('th', {}, _('ONU-ID')),
+							E('th', {}, _('Serial Number')),
+							E('th', {}, _('Registrations')),
+							E('th', {}, _('First Seen')),
+							E('th', {}, _('Last Registered')),
+							E('th', {}, _('Note'))
+						])
+					]),
+					E('tbody', {}, peers.map(function(p) {
+						return E('tr', {}, [
+							E('td', { 'class': 'zpon-mono' }, String(p.onu_id)),
+							E('td', { 'class': 'zpon-mono' }, p.sn || '-'),
+							E('td', { 'class': 'zpon-mono' }, String(p.regs || 0)),
+							E('td', { 'class': 'zpon-mono' }, fmtPeerTime(p.first)),
+							E('td', { 'class': 'zpon-mono' }, fmtPeerTime(p.last)),
+							E('td', {}, p.self
+								? api.pill('ok', _('This unit'))
+								: (p.replaced ? api.pill('muted', _('Replaced')) : ''))
+						]);
+					}))
+				])
+			])
+			: E('div', { 'class': 'zpon-empty' }, _('No ONU has been recorded yet.'));
+
+		return E('div', {}, [
+			body,
+			E('div', { 'class': 'zpon-card-sub', 'style': 'margin-top:8px;' },
+				_('Recording since %s · replaced: %d · registrations heard since the driver was loaded: %d')
+					.format(fmtPeerTime(d.since), d.replaced || 0, d.assign_rx || 0))
+		]);
+	},
+
+	refreshPeers: function(badgeEl) {
+		var self = this;
+		return api.execMgrJson('peers-json').then(function(d) {
+			self.peersData = d;
+			badgeEl.textContent = self.peersBadgeText();
+			self.peersWrap.innerHTML = '';
+			self.peersWrap.appendChild(self.renderPeers());
+		}).catch(function(err) {
+			api.notify('error', _('Failed to read the ONU list: %s').format(err && err.message ? err.message : String(err)));
+		});
+	},
+
 	runBackupDownload: function(btn, cmd, filename, label) {
 		btn.disabled = true;
 		api.execMgrJson(cmd).then(function(res) {
@@ -247,6 +325,47 @@ return view.extend({
 		var opt = status.optical || {};
 		this.omciData = (res && res[1]) || { total_captured: 0, count: 0, frames: [] };
 		this.eventsData = parseEvents(res && res[2]);
+		this.peersData = (res && res[3]) || null;
+
+		/* 0. ONUs sharing this PON port */
+		var peersBadge = api.pill('info', this.peersBadgeText());
+		this.peersWrap = E('div', {}, [this.renderPeers()]);
+		var peersCard = E('section', { 'class': 'zpon-card' }, [
+			E('div', { 'class': 'zpon-card-header' }, [
+				E('div', {}, [
+					E('h3', { 'class': 'zpon-card-title' }, _('ONUs on This PON Port')),
+					E('div', { 'class': 'zpon-card-sub' }, _('Every ONU is listed once, after it has registered with the OLT while this unit was listening. ONUs that stayed online all the time are not visible, so the number is a minimum that grows over time.'))
+				]),
+				E('div', { 'class': 'zpon-toolbar' }, [
+					peersBadge,
+					E('button', {
+						'type': 'button',
+						'class': 'zpon-btn zpon-btn-primary',
+						'click': function(ev) {
+							var b = ev.currentTarget;
+							b.disabled = true;
+							self.refreshPeers(peersBadge).then(function() { b.disabled = false; });
+						}
+					}, _('Refresh')),
+					E('button', {
+						'type': 'button',
+						'class': 'zpon-btn zpon-btn-danger',
+						'click': function(ev) {
+							var b = ev.currentTarget;
+							if (!confirm(_('Forget all recorded ONUs? This cannot be undone.')))
+								return;
+							b.disabled = true;
+							api.execMgr('clear-peers').then(function() {
+								return self.refreshPeers(peersBadge);
+							}).catch(function(err) {
+								api.notify('error', _('Error: %s').format(err && err.message ? err.message : String(err)));
+							}).then(function() { b.disabled = false; });
+						}
+					}, _('Clear'))
+				])
+			]),
+			this.peersWrap
+		]);
 
 		/* 1. OMCI Frame Inspector */
 		var omciBadge = api.pill('info', _('Captured: %d · Showing: %d').format(
@@ -440,6 +559,7 @@ return view.extend({
 		]);
 
 		return E('div', { 'class': 'zpon-root' }, [
+			peersCard,
 			omciCard,
 			eventsCard,
 			backupCard,

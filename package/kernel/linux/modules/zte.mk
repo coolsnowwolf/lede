@@ -145,18 +145,14 @@ $(eval $(call KernelPackage,zte-npu-pon))
 
 define KernelPackage/npu-tun
   SUBMENU:=$(NETWORK_SUPPORT_MENU)
-  TITLE:=NPU-accelerated universal TUN/TAP direct-injection driver
-  DEPENDS:=@TARGET_zte +kmod-zte-npu
-  KCONFIG:=CONFIG_TUN
-  FILES:=$(LINUX_DIR)/drivers/net/tun.ko
-  AUTOLOAD:=$(call AutoLoad,30,tun)
+  TITLE:=NPU-accelerated TUN/TAP metapackage
+  DEPENDS:=@TARGET_zte +kmod-tun +kmod-zte-npu
 endef
 
 define KernelPackage/npu-tun/description
- NPU-accelerated TUN/TAP driver providing zero-sk_buff
- 64-frame batched XDP direct-injection (ndo_xdp_xmit), hardware L4 checksum
- offload propagation, and automatic multi-TUN discovery for Mihomo, EasyTier,
- Tailscale, Sing-box, OpenVPN, and standard /dev/net/tun applications.
+ Compatibility metapackage pulling in kmod-tun (carrying the ZTE NPU
+ ndo_xdp_xmit batched direct-injection fastpath) together with kmod-zte-npu
+ for Mihomo, EasyTier, Tailscale, Sing-box, OpenVPN, and /dev/net/tun apps.
 endef
 
 $(eval $(call KernelPackage,npu-tun))

@@ -1575,6 +1575,36 @@ static void handle_zml2_cmdu(struct i1905_ctx *ctx, int rx_ifindex,
 			ctx->ev_cb(ctx->cb_priv, "controller_conflict",
 				   src_mac, rx_ifname, "{}");
 		}
+	} else if (sub == ZML2_SUB_CTRL_ANNOUNCE && !ctx->is_controller &&
+		   !ctx->is_unconfigured_agent && (auto_wired || pair_open) &&
+		   memcmp(src_mac, ctx->al_mac, 6) != 0) {
+		uint16_t jlen = rd_be16(head_v + 8);
+		char jstr[280];
+		bool peer_est = true;
+		int peer_tier = -1;
+
+		if (10U + jlen <= head_vlen) {
+			size_t cp = (jlen < sizeof(jstr) - 1) ? jlen : (sizeof(jstr) - 1);
+			memcpy(jstr, head_v + 10, cp);
+			jstr[cp] = '\0';
+			if (strstr(jstr, "\"established\":0") != NULL)
+				peer_est = false;
+			peer_tier = parse_json_int_field(jstr, "\"tier\":", -1);
+		}
+		if (peer_tier < 0)
+			peer_tier = peer_est ? (int)ZWRT_TIER_EXPLICIT_CTRL : (int)ZWRT_TIER_AUTO_STANDALONE;
+		if ((peer_est || pair_open) &&
+		    (now_mono - ctx->last_auto_req_mono) >= (pair_open ? 2 : 5)) {
+			ctx->last_auto_req_mono = now_mono;
+			if (ctx->ev_cb) {
+				char evbuf[96];
+				snprintf(evbuf, sizeof(evbuf),
+					 "{\"auto_wired\":%d,\"peer_tier\":%d,\"established\":%d}",
+					 auto_wired ? 1 : 0, peer_tier, peer_est ? 1 : 0);
+				ctx->ev_cb(ctx->cb_priv, "wired_ctrl_announce",
+					   src_mac, rx_ifname, evbuf);
+			}
+		}
 	} else if (sub == ZML2_SUB_ONBOARD_REQ && ctx->is_controller && ctx->enabled) {
 		if (!pair_open && ctx->role_tier < ZWRT_TIER_AUTO_STANDALONE)
 			return;

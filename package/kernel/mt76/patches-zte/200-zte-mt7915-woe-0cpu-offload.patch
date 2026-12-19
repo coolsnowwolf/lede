@@ -1306,7 +1306,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  struct pci_driver mt7915_hif_driver = {
 --- a/mt7915/zte_woe.c
 +++ b/mt7915/zte_woe.c
-@@ -0,0 +1,2045 @@
+@@ -0,0 +1,2039 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279132 / ZX279133 0-CPU Hardware WOE Adapter for mt76 / mt7915e (MT7916)
@@ -1407,7 +1407,6 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +struct mt7915_zte_woe_ctx {
 +	struct mt7915_dev *dev;
 +	bool active;
-+	bool is_zx279132;
 +	bool ser_in_progress;
 +	bool reorder_ready;
 +	bool red_relaxed;
@@ -1518,11 +1517,11 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +/*
 + * D-16b RX punt trap (0x62 Origin Desc, 0x63 / word1 BIT(29) Reorder Desc):
-+ *  - ZX279132 (G7615): IDM does not swap trap payload words -> arrives in BE32
-+ *    (verified against g7615-ct/mt7916.ko unconditional desc_endian_change()).
-+ *  - ZX279133 (G7615AV5/G7615V2/F7615UV3b): WOE 0x5010=0x3 swaps LE->BE into
-+ *    PPU SRAM and IDM+0x0000 BIT(13)=1 swaps BE->LE on egress to DDR -> arrives
-+ *    in LE32 (verified against g7615av5/mt7916.ko wlan_offload_init @ 0x13b278).
++ * Both ZX279132 (G7615: ZX132_WOE_RX_SWAP=ZTE_WOE_RX_SWAP_DEFAULT) and
++ * ZX279133 (G7615AV5/F7615UV3b: WOE 0x5010=0x3) swap LE->BE into PPU SRAM,
++ * and zx279133-idm.c programs IDM+0x0000 |= 0x3000 (BIT(13)=1) on BOTH SoCs
++ * to swap BE->LE on egress to DDR -> trap payloads always arrive in LE32
++ * (live-verified on ZX279132 G7615: dw0=0x9a0c0000, dw1=0xc07c0000 in LE32).
 + * Copies the punted frame out of the direct-mapped coherent RX slab into a
 + * fresh SKB, IMMEDIATELY recycles the slab PA back to SPSC, and wakes mt76's
 + * own NAPI so rx_check() and rx_skb() always run inside mt76 NAPI context.
@@ -1530,11 +1529,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +static inline u32 mt7915_woe_trap_word(const struct mt7915_zte_woe_ctx *ctx,
 +				       const void *data, u32 off)
 +{
-+	const u8 *p = (const u8 *)data + off;
-+
-+	if (ctx->is_zx279132)
-+		return get_unaligned_be32(p);
-+	return get_unaligned_le32(p);
++	(void)ctx;
++	return get_unaligned_le32((const u8 *)data + off);
 +}
 +
 +static void mt7915_woe_desc_endian_change(u8 *buf, unsigned int words)
@@ -1594,8 +1590,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +				return;
 +			}
 +			memcpy(lp_buf, trap_skb->data, sizeof(lp_buf));
-+			if (!ctx->is_zx279132)
-+				mt7915_woe_desc_endian_change(lp_buf, 3U);
++			mt7915_woe_desc_endian_change(lp_buf, 3U);
 +			dw0 = get_unaligned_be32(lp_buf + 1U);
 +			dw1 = get_unaligned_be32(lp_buf + 5U);
 +		} else {
@@ -2354,7 +2349,6 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +			continue;
 +		}
 +
-+		ctx->is_zx279132 = b->info.is_zx279132;
 +		b->token_start = b->info.token_start;
 +		b->token_end = b->info.token_start + b->info.token_count - 1U;
 +		if (zte_woe_register_wifi_ops(i, &mt7915_zte_woe_hw_ops, b))

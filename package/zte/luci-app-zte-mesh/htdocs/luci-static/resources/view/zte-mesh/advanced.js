@@ -176,6 +176,8 @@ return view.extend({
 		var seenCli = {};
 		nodes.forEach(function(n) {
 			(n.clients || []).forEach(function(c) {
+				if (c.conn_type === 'wired' || c.conn_type === 'lan')
+					return;
 				var m = String(c.mac || '').toLowerCase();
 				if (m && !seenCli[m]) {
 					seenCli[m] = true;
@@ -256,8 +258,8 @@ return view.extend({
 					(n.proto === 'zte-1905' ? '中兴标准转发' :
 						(n.proto === 'tplink-easymesh' ? 'TP-Link 易展标准转发' :
 							(n.proto === 'ext-ap' ? '有线 AP 转发' : '标准转发'))));
-			var bhCap = n.is_fttr_onu ?
-				'GPON / XGPON 光回程' :
+			var bhCap = (n.is_fttr_onu || n.backhaul_type === 'fttr') ?
+				'FTTR 光回程 (GPON 2.5G/1.25G)' :
 				(n.proto === 'tplink-easymesh' ? 'EasyMesh / 有线回程' :
 					(n.proto === 'ext-ap' ? '有线接入' :
 						(r0.supports_80211s ? '有线 / 802.11s / WDS' :
@@ -433,7 +435,7 @@ return view.extend({
 
 		return E('div', { 'class': 'zmesh-root' }, [
 			!isEnabled ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
-				E('span', {}, 'Mesh 插件当前处于关闭状态（后台进程已停止）。以下高级参数可预配置，但仅在「快速设置」勾选「启用 Mesh」总开关后生效。'),
+				E('span', {}, 'Mesh 插件当前处于关闭状态（后台进程已停止）。以下高级参数可预配置，但仅在「无线与组网」勾选「启用 Mesh」总开关后生效。'),
 				E('a', { 'class': 'zmesh-btn zmesh-btn-primary', 'href': L.url('admin/network/zte-mesh/quick') }, '前往开启 Mesh')
 			]) : '',
 			isAgent ? E('div', { 'class': 'zmesh-banner' }, [
@@ -544,7 +546,10 @@ return view.extend({
 							E('th', {}, '回程方式'),
 							E('th', {}, '转发方式')
 						])),
-						E('tbody', {}, halRows)
+						E('tbody', {}, halRows.length ? halRows : [
+							E('tr', {}, E('td', { 'colspan': 4, 'style': 'text-align:center;padding:14px;color:var(--zmesh-muted);' },
+								isEnabled ? '暂无在线节点' : 'Mesh 服务未启动'))
+						])
 					])
 				])
 			]),

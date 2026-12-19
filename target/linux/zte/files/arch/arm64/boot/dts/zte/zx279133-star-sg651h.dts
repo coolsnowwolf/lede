@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Device Tree for STAR (Fujian Star-net) SG651H (ZX279133 XG-PON ONU).
+ *
+ * Derived from the OEM U-Boot DTB captured as "sg651h fdt.dts"
+ * (board_info SG651 V1.2, id 0x80008, U-Boot V1.0.5 20260831).  The shared
+ * ONU hardware (DDR, CPU, clocks, UART, watchdog, PVT, IPsec, USB3, MDIO0
+ * internal PHYs, NPPT/PON, direct GE ports, reserved memory, I2C) comes
+ * from "zx279133-xgpon-onu.dtsi".  This file only adds board specifics:
+ *
+ *  - 1x 2.5GbE Motorcomm YT8821 @ MDIO1 addr 5 (2500base-x)
+ *  - UX3361 BOSA GPIOs: txp = gpio0.9, opsd = gpio2.1
+ *  - front-panel LEDs / restore key / OEM bdinfo
+ *  - 256 MiB SPI-NAND with the OEM layout and a concatenated 224 MiB UBI
+ *  - second xHCI controller (&usb2); PCIe/MSI and WOE stay disabled
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+#include "zx279133-xgpon-onu.dtsi"
+
+/ {
+	model = "STAR SG651H";
+	compatible = "star,sg651h", "zte,sg651", "zte,zx279133";
+
+	aliases {
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
+
+	/*
+	 * The OEM parameter-tags partition sits at 0x0a700000, inside the
+	 * reclaimable rootfs/framework/apps span.  Stitch the two remaining
+	 * UBI spans into one 224 MiB "ubi" MTD (0x1b00000..0xa700000 and
+	 * 0xaa00000..0xfe00000) and leave the OEM tags partition read-only.
+	 */
+	ubi-concat {
+		compatible = "mtd-concat";
+		devices = <&ubi_part0 &ubi_part1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x0 0xe000000>;
+			};
+		};
+	};
+
+	soc {
+		/* Preserve the OEM U-Boot bdinfo contract (SG651 V1.2, vid 0x80008). */
+		bdinfo@0 {
+			compatible = "zxic,zx279133-board", "zxic,zx-board";
+			board_info_id = <0x80008>;
+			board_info_name = "SG651", "V1.2";
+			outerphy_desc_name = "", "phy_YT8821", "";
+		};
+	};
+
+	/*
+	 * OEM zxic,zx-leds nodes all carry GPIO flag 1, i.e. active-low in
+	 * the standard Linux <phandle pin flags> encoding.  Translate that
+	 * one-for-one to gpio-leds; zte-pond finds PON/LOS by function name.
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led_power: led-power {
+			function = LED_FUNCTION_POWER;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio0 13 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+			retain-state-shutdown;
+		};
+
+		led-pon {
+			function = "pon";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio1 8 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-los {
+			function = "los";
+			color = <LED_COLOR_ID_RED>;
+			gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-wan {
+			function = "net";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio2 6 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-usb1 {
+			function = "usb1";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio2 3 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb3_port1>;
+			default-state = "off";
+		};
+
+		led-phone1 {
+			function = "phone";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio1 5 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		/* OEM led_lan0..3 == front-panel LAN1..LAN4. */
+		led-lan1 {
+			function = "lan1";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 2 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan2 {
+			function = "lan2";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan3 {
+			function = "lan3";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 4 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan4 {
+			function = "lan4";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		/* OEM restore key: gpio0.0, GPIO flag 1 -> active low. */
+		button-restore {
+			label = "restore";
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+	};
+};
+
+&mdio1 {
+	status = "okay";
+
+	/*
+	 * OEM bdinfo.outerphy-reset-gpio = gpio1.1 with flag 0 (active high).
+	 * Pulse it for 50 ms and allow 300 ms for the PHY to come back before
+	 * the C45 probe.  CONFIG_MOTORCOMM_PHY is not enabled in this tree, so
+	 * the generic ieee802.3-c45 binding is the correct starting point;
+	 * the ZX279133 patches already recognise PHY ID 0x4f51ea10 (YT8821).
+	 */
+	reset-gpios = <&gpio1 1 GPIO_ACTIVE_HIGH>;
+	reset-delay-us = <50000>;
+	reset-post-delay-us = <300000>;
+
+	yt8821: ethernet-phy@5 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <0x5>;
+	};
+};
+
+&nppt {
+	label = "lan1";
+	phy-handle = <&yt8821>;
+};
+
+&direct_ge_ports {
+	port@1 {
+		label = "lan2";
+	};
+
+	port@2 {
+		label = "lan3";
+	};
+
+	port@3 {
+		label = "lan4";
+	};
+};
+
+&pon_port {
+	/* OEM pon_plat.txp-gpio = gpio0.9 flag 1 -> TX_DIS active low. */
+	txp-gpios = <&gpio0 9 GPIO_ACTIVE_LOW>;
+	/*
+	 * Same UX3361 BOSA / gpio2.1 wiring as SG350H: a low level means
+	 * optical signal present, so report OPSD active-low like the other
+	 * ZWRT ONU boards.  (The OEM DTB stores flag 0 here; that field is
+	 * driver-specific, unlike the standard gpio flags on LEDs/txp.)
+	 */
+	opsd-gpios = <&gpio2 1 GPIO_ACTIVE_LOW>;
+};
+
+/* Keep usb2 disabled until live hardware confirms a second physical USB port. */
+&usb2 {
+	status = "disabled";
+};
+
+&spifc {
+	spi-max-frequency = <50000000>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <50000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			/*
+			 * Keep the OEM mtd declaration order:
+			 *   0x00000000..0x00200000   u-boot
+			 *   0x0a700000..0x0aa00000  parameter tags (RO)
+			 *   0x00200000..0x01700000  kernel (21 MiB)
+			 *   0x01700000..0x01800000  others (RO)
+			 *   0x01800000..0x01b00000  wlan (RO)
+			 *   0x01b00000..0x0a700000  UBI part 0
+			 *   0x0aa00000..0x0fe00000  UBI part 1
+			 *   0x0fe00000..0x10000000  GN25L95_datas (RO)
+			 */
+			partition@0 {
+				label = "u-boot";
+				reg = <0x00000000 0x00200000>;
+				read-only;
+			};
+
+			partition@a700000 {
+				label = "parameter tags";
+				reg = <0x0a700000 0x00300000>;
+				read-only;
+			};
+
+			/*
+			 * Reclaim OEM kernel0 (6M) + kernel1 (6M) = 12 MiB for ZWRT FIT
+			 * (typical gzip FIT is 4.5..5.5 MiB) while keeping OEM usercfg
+			 * (9M, used by zte-pon-calibrate fallback) untouched and read-only.
+			 * All partitions remain read-only until U-Boot bootm/FIT format
+			 * and rollback are verified on live hardware.
+			 */
+			partition@200000 {
+				label = "kernel";
+				reg = <0x00200000 0x00c00000>;
+				read-only;
+			};
+
+			partition@e00000 {
+				label = "usercfg";
+				reg = <0x00e00000 0x00900000>;
+				read-only;
+			};
+
+			partition@1700000 {
+				label = "others";
+				reg = <0x01700000 0x00100000>;
+				read-only;
+			};
+
+			partition@1800000 {
+				label = "wlan";
+				reg = <0x01800000 0x00300000>;
+				read-only;
+			};
+
+			ubi_part0: partition@1b00000 {
+				label = "ubi-part0";
+				reg = <0x01b00000 0x08c00000>;
+				read-only;
+			};
+
+			ubi_part1: partition@aa00000 {
+				label = "ubi-part1";
+				reg = <0x0aa00000 0x05400000>;
+				read-only;
+			};
+
+			partition@fe00000 {
+				label = "GN25L95_datas";
+				reg = <0x0fe00000 0x00200000>;
+				read-only;
+			};
+		};
+	};
+};
