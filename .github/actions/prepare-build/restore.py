@@ -18,7 +18,7 @@ def output(*args):
     return subprocess.check_output(args, text=True).strip()
 
 
-def cache_key(settings):
+def cache_names(settings, revision="HEAD"):
     # Use source tree IDs instead of the commit ID. Package updates should
     # reuse the toolchain, but kernel headers also depend on target patches.
     board, subtarget = settings.splitlines()[:2]
@@ -26,27 +26,34 @@ def cache_key(settings):
     series = re.findall(r"^CONFIG_LINUX_(\d+_\d+)=y$", config, re.M)
     paths = ["Makefile", "rules.mk", "config", "include/", "scripts", "tools", "toolchain",
              "target/linux/generic/", f"target/linux/{board}/", f"target/linux/{board}/{subtarget}/"]
-    trees = output("git", "ls-tree", "HEAD", "--", *paths).splitlines()
+    trees = output("git", "ls-tree", revision, "--", *paths).splitlines()
     if len(series) == 1:
         # A patch for another kernel series cannot affect these headers.
         suffix = "-" + series[0].replace("_", ".")
         trees = [t for t in trees if not re.search(r"-\d+\.\d+$", t) or t.endswith(suffix)]
     # Include options referenced by the actual build recipes, including
     # package selections which enable extra tools (e.g. kmod-b43).
-    symbols = set(output("git", "grep", "-hoE", "CONFIG_[a-zA-Z0-9_-]+", "HEAD",
+    symbols = set(output("git", "grep", "-hoE", "CONFIG_[a-zA-Z0-9_-]+", revision,
                          "--", "rules.mk", "include/kernel*.mk", "include/hardening.mk",
                          "tools/*Makefile", "tools/*.mk",
                          "toolchain/*Makefile", "toolchain/*.mk").splitlines())
     options = [line for line in config.splitlines()
                if line.partition("=")[0] in symbols or line.startswith("CONFIG_LINUX_")]
     # Some installed tools contain absolute paths to the build workspace.
-    key = ["v1", os.getcwd(), platform.machine(), Path("/etc/os-release").read_text(),
-           output("gcc", "-dumpfullversion"), output("getconf", "GNU_LIBC_VERSION"),
-           trees, settings, sorted(options)]
-    return hashlib.sha256(json.dumps(key).encode()).hexdigest()
+    host = ["v1", os.getcwd(), platform.machine(), Path("/etc/os-release").read_text(),
+            output("gcc", "-dumpfullversion"), output("getconf", "GNU_LIBC_VERSION")]
+
+    def name(inputs):
+        key = [*host, inputs, settings, sorted(options)]
+        digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+        return f"lede-toolchain-{board}-{subtarget}-{digest}.tar.zst"
+
+    # Base files, device trees and image recipes are applied after toolchain installation.
+    inputs = [t for t in trees if not t.endswith(("/base-files", "/dts", "/image"))]
+    return name(inputs), name(trees)
 
 
-def release_asset(target, name, env):
+def release_asset(target, name, settings, env):
     # checkout fetches all tags. Only consider releases on this commit's history.
     tags = output("git", "tag", "--merged", "HEAD", "--sort=-version:refname",
                   "--list", f"{target}-*").splitlines()
@@ -63,8 +70,16 @@ def release_asset(target, name, env):
                 release["target_commitish"] != output("git", "rev-parse", f"refs/tags/{tag}^{{commit}}")):
             continue
         for asset in release["assets"]:
-            if (asset["name"] == name and asset["state"] == "uploaded" and
-                    asset["uploader"]["login"] == BOT and asset.get("digest")):
+            if (not asset["name"].startswith(f"lede-toolchain-{target}-") or
+                    asset["state"] != "uploaded" or asset["uploader"]["login"] != BOT or
+                    not asset.get("digest")):
+                continue
+            if asset["name"] == name:
+                return tag, asset
+            # Older releases hashed the firmware directories too. Require both
+            # their exact original key and matching toolchain inputs today.
+            compatible, original = cache_names(settings, release["target_commitish"])
+            if compatible == name and asset["name"] == original:
                 return tag, asset
     return None
 
@@ -110,14 +125,15 @@ def main():
                       "val.TARGET_CROSS", "val.tools_enabled", "val.TARGET_CFLAGS")
     board, subtarget, toolchain, cross, enabled, _ = settings.splitlines()
     target = f"{board}-{subtarget}"
-    name = f"lede-toolchain-{target}-{cache_key(settings)}.tar.zst"
+    name, _ = cache_names(settings)
     print(f"Looking for {name}", flush=True)
     hit = False
     message = f"No matching toolchain for {target}. Building from source."
     try:
-        match = release_asset(target, name, gh_env)
+        match = release_asset(target, name, settings, gh_env)
         if match:
             tag, asset = match
+            print(f"Restoring {asset['name']} from {tag}", flush=True)
             restore(asset, toolchain, cross, enabled, gh_env)
             hit = True
             message = f"Reused host tools and toolchain from `{tag}`."
