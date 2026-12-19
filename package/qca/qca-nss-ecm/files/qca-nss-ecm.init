@@ -40,34 +40,15 @@ get_front_end_mode() {
 	esac
 }
 
-support_bridge() {
-	# NSS support bridge acceleration
-	[ -d /sys/kernel/debug/ecm/ecm_nss_ipv4 ] && [ -d /sys/kernel/debug/ecm/ecm_nss_ipv6 ] && return 0
-}
-
-enable_bridge_filtering() {
-	sysctl -w net.bridge.bridge-nf-call-arptables=0
-	sysctl -w net.bridge.bridge-nf-call-iptables=0
-	sysctl -w net.bridge.bridge-nf-call-ip6tables=0
-
-	if ([ -z "$(grep "net.bridge.bridge-nf-call-arptables=0" /etc/sysctl.d/qca-nss-ecm.conf)" ] && \
-		[ -z "$(grep "net.bridge.bridge-nf-call-iptables=0" /etc/sysctl.d/qca-nss-ecm.conf)" ] && \
-		[ -z "$(grep "net.bridge.bridge-nf-call-ip6tables=0" /etc/sysctl.d/qca-nss-ecm.conf)" ] \
-	); then
-		echo 'net.bridge.bridge-nf-call-arptables=0' >> /etc/sysctl.d/qca-nss-ecm.conf
-		echo 'net.bridge.bridge-nf-call-iptables=0' >> /etc/sysctl.d/qca-nss-ecm.conf
-		echo 'net.bridge.bridge-nf-call-ip6tables=0' >> /etc/sysctl.d/qca-nss-ecm.conf
-	fi
-}
-
-disable_bridge_filtering() {
-	sysctl -w net.bridge.bridge-nf-call-arptables=0
-	sysctl -w net.bridge.bridge-nf-call-iptables=0
-	sysctl -w net.bridge.bridge-nf-call-ip6tables=0
-
-	sed '/net.bridge.bridge-nf-call-arptables/d' -i /etc/sysctl.d/qca-nss-ecm.conf
-	sed '/net.bridge.bridge-nf-call-iptables/d' -i /etc/sysctl.d/qca-nss-ecm.conf
-	sed '/net.bridge.bridge-nf-call-ip6tables/d' -i /etc/sysctl.d/qca-nss-ecm.conf
+# Bridge policy belongs to system sysctl configuration. Report actual
+# settings without changing administrator overrides or persisting on reload.
+check_bridge_policy() {
+	local family value
+	for family in arptables iptables ip6tables; do
+		value="$(sysctl -n "net.bridge.bridge-nf-call-$family" 2>/dev/null)" || continue
+		[ "$value" = 0 ] || logger -t qca-nss-ecm "bridge-nf-call-$family=$value; verify NAT reflection"
+	done
+	return 0
 }
 
 load_ecm() {
@@ -78,14 +59,10 @@ load_ecm() {
 	[ -e /sys/kernel/debug/ecm/ecm_classifier_default/accel_delay_pkts ] && \
 		echo 24 > /sys/kernel/debug/ecm/ecm_classifier_default/accel_delay_pkts
 
-	if support_bridge; then
-		enable_bridge_filtering
-	fi
+	check_bridge_policy
 }
 
 unload_ecm() {
-	disable_bridge_filtering
-
 	if [ -d /sys/module/ecm ]; then
 		#
 		# Stop ECM frontends
@@ -119,13 +96,6 @@ start() {
 	# If the acceleration engine is NSS, enable wifi redirect
 	[ -d /sys/kernel/debug/ecm/ecm_nss_ipv4 ] && sysctl -w dev.nss.general.redirect=1
 
-	# If bridge filtering is enabled, apply and persist the sysctl flags
-	local bridge_filtering_enabled="$(uci_get ecm @general[0] enable_bridge_filtering)"
-	if [ "$bridge_filtering_enabled" -eq 1 ]; then
-		echo "Bridge filtering is enabled in the ECM config, this will cause issues with NAT loopback!"
-		enable_bridge_filtering
-	fi
-
 	if [ -d /sys/module/qca_ovsmgr ]; then
 		insmod ecm_ovs
 	fi
@@ -139,12 +109,6 @@ stop() {
 
 	# If the acceleration engine is NSS, disable wifi redirect
 	[ -d /sys/kernel/debug/ecm/ecm_nss_ipv4 ] && sysctl -w dev.nss.general.redirect=0
-
-	# If bridge filtering is enabled, reset the sysctl flags
-	local bridge_filtering_enabled="$(uci_get ecm @general[0] enable_bridge_filtering)"
-	if [ "$bridge_filtering_enabled" -eq 1 ]; then
-		disable_bridge_filtering
-	fi
 
 	if [ -d /sys/module/ecm_ovs ]; then
 		rmmod ecm_ovs
