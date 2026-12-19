@@ -16,6 +16,7 @@
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/magic.h>
+#include <linux/of.h>
 #include <linux/mtd/mtd.h>
 #include <linux/mtd/partitions.h>
 #include <linux/byteorder/generic.h>
@@ -43,6 +44,16 @@ int mtd_get_squashfs_len(struct mtd_info *master,
 		pr_alert("error occured while reading from \"%s\"\n",
 			 master->name);
 		return -EIO;
+	}
+
+	/* AP8220 rootfs holds UBI, with SquashFS inside a volume. Preserve
+	 * the parser miss and all genuine read/unknown-format diagnostics.
+	 */
+	if (!offset && le32_to_cpu(sb.s_magic) == swab32(UBI_EC_MAGIC) &&
+	    mtd_type_is_nand(master) && !strcmp(master->name, "rootfs") &&
+	    of_machine_is_compatible("aliyun,ap8220")) {
+		pr_info("AP8220 rootfs is UBI; deferring to volume discovery\n");
+		return -EINVAL;
 	}
 
 	if (le32_to_cpu(sb.s_magic) != SQUASHFS_MAGIC) {
