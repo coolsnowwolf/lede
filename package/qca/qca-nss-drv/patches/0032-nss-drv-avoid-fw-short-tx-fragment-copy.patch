@@ -1,0 +1,414 @@
+From: milkman-wang <109866905+milkman-wang@users.noreply.github.com>
+Subject: [PATCH] qca-nss-drv: avoid the NSS firmware short TX fragment copy
+
+On IPQ807x the NSS firmware copies every non-final piece of a wire frame
+that is shorter than 16 bytes, together with the head of the following
+data, into an IMEM staging slot using NSS CPU loads (core0 EDMA TX
+callback; "cmpi a1,#15; jmphi" at 0x40019478 in NSS.FW.12.1-022-HK.R as
+shipped by nss-firmware-ipq8074, 0x4001a198 in 12.2-156-HK.R, then a
+memcpy to SG_base + 64*idx + 32). No source cache invalidation was
+identified on this copy path. The observed corruption is consistent with
+stale source cache lines, although the exact cache mechanism has not
+been directly verified. With TX checksum offload enabled the hardware
+generates a valid checksum over the corrupted data (e.g. TLS "bad record
+mac" in proxied downloads); without it the receiver sees TCP checksum
+errors.
+
+Host-originated TCP written by several threads, or by a proxy that
+writes data as it arrives, produces such layouts: each thread appends to
+its own task_frag page right behind bytes that an earlier skb already
+sent. On an AP8220 (IPQ8074, 12.2-156) a 4-thread writer showed 4-9
+corrupted byte runs per 760 MB.
+
+Before submitting an skb to the NSS data plane, check the layout the
+firmware will see for non-final pieces shorter than 16 bytes after MSS
+slicing and for more than the 17 entries of the firmware fragment table.
+Replace offending ranges with private 16-byte fragments, or repack the
+whole payload into private pages when page_pool references, zerocopy,
+linear payload or the fragment limit prevent safe reuse. frag_list skbs
+other than a linear parent with linear children (the only shape the
+fraglist transmit path handles) are always repacked. Packet contents,
+GSO metadata and checksum offsets are preserved; socket memory
+accounting is not changed. Shared skbs that would need changes are
+dropped, also before pskb_expand_head() in __nss_data_plane_buf(); shared
+frag_list skbs are always dropped (the fraglist path clears frag_list).
+
+An equivalent host-side workaround (netfilter hook, same algorithm for
+local TCP) was tested on that AP8220: no corruption in 6 GB of local TCP
+traffic, single-flow throughput within the 674-735 Mbps baseline, about
+2% of local TCP skbs rewritten. This patch itself was compile-tested on
+6.18.68, 6.12.122 and 5.4.213 only.
+
+---
+diff --git a/nss_data_plane/nss_data_plane.c b/nss_data_plane/nss_data_plane.c
+index cfc9ab3..c295e41 100644
+--- a/nss_data_plane/nss_data_plane.c
++++ b/nss_data_plane/nss_data_plane.c
+@@ -18,6 +18,14 @@
+ #include "nss_core.h"
+ #include "nss_tx_rx_common.h"
+ #include "nss_data_plane_hal.h"
++#include <linux/skbuff.h>
++#include <linux/tcp.h>
++#include <linux/udp.h>
++#include <linux/mm.h>
++#include <linux/version.h>
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0))
++#include <linux/skbuff_ref.h>
++#endif
+ 
+ /*
+  * nss_data_plane_param
+@@ -143,6 +151,327 @@ static int __nss_data_plane_deinit(struct nss_dp_data_plane_ctx *dpc)
+ 	return NSS_TX_SUCCESS;
+ }
+ 
++/*
++ * NSS firmware short-fragment workaround (IPQ807x, NSS.FW.12.1-022 / 12.2-156).
++ *
++ * The core0 EDMA TX callback copies every non-final piece of a wire frame
++ * that is shorter than 16 bytes, together with the head of the following
++ * data, into an IMEM staging slot using NSS CPU loads. No invalidation of the
++ * host source cache lines was found on that path, and the observed corruption
++ * matches stale source lines. Rewrite such layouts so that, after slicing at
++ * gso_size, every non-final piece of every frame is at least 16 bytes, and the
++ * firmware fragment table (17 entries) is never exceeded.
++ */
++
++#define NSS_DP_FW_MIN_PIECE 16
++#define NSS_DP_FW_MAX_FRAGS 17	/* firmware fragment table, independent of MAX_SKB_FRAGS */
++
++
++struct nss_dp_piece {
++	struct page *page;
++	u32 off;
++	u32 len;
++	bool fresh;
++};
++
++static inline void nss_dp_frag_set(skb_frag_t *f, struct page *page, u32 off, u32 len)
++{
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0))
++	skb_frag_fill_page_desc(f, page, off, len);
++#else
++	__skb_frag_set_page(f, page);
++	skb_frag_off_set(f, off);
++	skb_frag_size_set(f, len);
++#endif
++}
++
++struct nss_dp_layout {
++	u32 H;		/* bytes before the first payload piece */
++	u32 P;		/* payload bytes (frames cover [0, P)) */
++	u32 M;		/* frame payload size */
++	u32 plin;	/* linear payload that is a separate piece (GSO only) */
++	bool gso;
++};
++
++/* Does one piece [s, s+len) of the payload violate the rule? */
++static inline bool nss_dp_piece_bad(const struct nss_dp_layout *l, u32 s, u32 len)
++{
++	u32 e = s + len, n, r;
++
++	if (!len || e >= l->P)
++		return false;
++	if (l->gso) {
++		r = e % l->M;
++		n = r ? min(len, r) : 0;
++	} else {
++		n = len;
++	}
++	return n && n < NSS_DP_FW_MIN_PIECE;
++}
++
++/*
++ * Walk the pieces in the order the firmware sees them; also check the table
++ * size. The frag_list transmit path only handles a linear parent with linear
++ * children, so any other frag_list shape counts as a violation.
++ */
++static bool nss_dp_shortfrag_violates(const struct sk_buff *skb, const struct nss_dp_layout *l)
++{
++	const struct skb_shared_info *sh = skb_shinfo(skb);
++	const struct sk_buff *it;
++	u32 s = 0;
++	int i, n = sh->nr_frags + !!l->plin;
++
++	if (skb_has_frag_list(skb) && sh->nr_frags)
++		return true;
++
++	if (nss_dp_piece_bad(l, s, l->plin))
++		return true;
++	s += l->plin;
++	for (i = 0; i < sh->nr_frags; i++) {
++		u32 len = skb_frag_size(&sh->frags[i]);
++
++		if (nss_dp_piece_bad(l, s, len))
++			return true;
++		s += len;
++	}
++	skb_walk_frags(skb, it) {
++		if (skb_is_nonlinear(it) || nss_dp_piece_bad(l, s, skb_headlen(it)))
++			return true;
++		s += skb_headlen(it);
++		n++;
++	}
++	return n > NSS_DP_FW_MAX_FRAGS;
++}
++
++/*
++ * Install a new frags[] table holding the whole payload after H; the linear
++ * payload (if any) and any frag_list are released. skb->truesize is left
++ * alone: it may already be charged to a socket.
++ */
++static void nss_dp_shortfrag_install(struct sk_buff *skb, struct nss_dp_piece *out, int nout, u32 H)
++{
++	struct skb_shared_info *sh = skb_shinfo(skb);
++	int i;
++
++	for (i = 0; i < nout; i++)
++		if (!out[i].fresh)
++			get_page(out[i].page);
++	for (i = 0; i < sh->nr_frags; i++)
++		skb_frag_unref(skb, i);
++	if (skb_has_frag_list(skb)) {
++		kfree_skb_list(sh->frag_list);
++		sh->frag_list = NULL;
++	}
++	for (i = 0; i < nout; i++)
++		nss_dp_frag_set(&sh->frags[i], out[i].page, out[i].off, out[i].len);
++	sh->nr_frags = nout;
++	skb_set_tail_pointer(skb, H);
++	skb->data_len = skb->len - H;
++}
++
++/* Copy the whole payload into private pages; no chunk end leaves a 1..15 byte piece. */
++static int nss_dp_shortfrag_repack(struct sk_buff *skb, const struct nss_dp_layout *l)
++{
++	struct nss_dp_piece out[NSS_DP_FW_MAX_FRAGS];
++	u32 pos = 0;
++	int nout = 0, i;
++
++	while (pos < l->P) {
++		u32 e = min_t(u32, l->P, pos + PAGE_SIZE), r;
++		struct page *pg;
++
++		if (e < l->P && l->gso) {
++			r = e % l->M;
++			if (r && r < NSS_DP_FW_MIN_PIECE && e - r > pos)
++				e -= r;
++		}
++		if (nout == NSS_DP_FW_MAX_FRAGS)
++			goto fail;
++		pg = alloc_page(GFP_ATOMIC);
++		if (!pg)
++			goto fail;
++		if (skb_copy_bits(skb, l->H + pos, page_address(pg), e - pos)) {
++			__free_page(pg);
++			goto fail;
++		}
++		out[nout].page = pg;
++		out[nout].off = 0;
++		out[nout].len = e - pos;
++		out[nout].fresh = true;
++		nout++;
++		pos = e;
++	}
++	nss_dp_shortfrag_install(skb, out, nout, l->H);
++	return 0;
++fail:
++	for (i = 0; i < nout; i++)
++		__free_page(out[i].page);
++	return -ENOMEM;
++}
++
++/*
++ * Replace each offending stretch with a fresh 16-byte (or frame-tail)
++ * fragment. Only for plain page frags: no linear payload, no frag_list, no
++ * page_pool or zerocopy pages (those take nss_dp_shortfrag_repack()).
++ * Returns 1 if the result would not fit the firmware fragment table.
++ */
++static int nss_dp_shortfrag_windows(struct sk_buff *skb, const struct nss_dp_layout *l)
++{
++	struct skb_shared_info *sh = skb_shinfo(skb);
++	struct nss_dp_piece out[NSS_DP_FW_MAX_FRAGS];
++	u32 pos = 0, fpos = 0;
++	int fi = 0, nout = 0, i;
++
++	while (pos < l->P) {
++		u32 fend = l->gso ? min_t(u32, l->P, (pos / l->M + 1) * l->M) : l->P;
++		u32 plen = min(skb_frag_size(&sh->frags[fi]) - fpos, fend - pos);
++		u32 adv;
++
++		if (plen >= NSS_DP_FW_MIN_PIECE || pos + plen == fend) {
++			struct page *pg = skb_frag_page(&sh->frags[fi]);
++			u32 off = skb_frag_off(&sh->frags[fi]) + fpos;
++
++			if (nout && !out[nout - 1].fresh && out[nout - 1].page == pg &&
++			    out[nout - 1].off + out[nout - 1].len == off) {
++				out[nout - 1].len += plen;
++			} else {
++				if (nout == NSS_DP_FW_MAX_FRAGS)
++					goto toomany;
++				out[nout].page = pg;
++				out[nout].off = off;
++				out[nout].len = plen;
++				out[nout].fresh = false;
++				nout++;
++			}
++			adv = plen;
++		} else {
++			u32 wlen = min_t(u32, NSS_DP_FW_MIN_PIECE, fend - pos);
++			void *buf;
++
++			if (nout == NSS_DP_FW_MAX_FRAGS)
++				goto toomany;
++			buf = netdev_alloc_frag(SKB_DATA_ALIGN(NSS_DP_FW_MIN_PIECE));
++			if (!buf)
++				goto fail;
++			if (skb_copy_bits(skb, l->H + pos, buf, wlen)) {
++				skb_free_frag(buf);
++				goto fail;
++			}
++			out[nout].page = virt_to_head_page(buf);
++			out[nout].off = buf - page_address(out[nout].page);
++			out[nout].len = wlen;
++			out[nout].fresh = true;
++			nout++;
++			adv = wlen;
++		}
++		pos += adv;
++		fpos += adv;
++		while (fi < sh->nr_frags && fpos >= skb_frag_size(&sh->frags[fi])) {
++			fpos -= skb_frag_size(&sh->frags[fi]);
++			fi++;
++		}
++	}
++	nss_dp_shortfrag_install(skb, out, nout, l->H);
++	return 0;
++toomany:
++	for (i = 0; i < nout; i++)
++		if (out[i].fresh)
++			put_page(out[i].page);
++	return 1;
++fail:
++	for (i = 0; i < nout; i++)
++		if (out[i].fresh)
++			put_page(out[i].page);
++	return -ENOMEM;
++}
++
++/* Fill in the frame layout without modifying the skb. Returns false if unknown. */
++static bool nss_dp_shortfrag_layout(const struct sk_buff *skb, struct nss_dp_layout *l)
++{
++	l->gso = skb_is_gso(skb) && skb_shinfo(skb)->gso_size;
++	if (l->gso) {
++		/* the NSS builds new headers per segment: frames carry payload only */
++		if (skb->encapsulation || !skb_transport_header_was_set(skb))
++			return false;
++		l->H = skb_transport_offset(skb);
++		if (skb_shinfo(skb)->gso_type & (SKB_GSO_TCPV4 | SKB_GSO_TCPV6)) {
++			if (l->H + sizeof(struct tcphdr) > skb_headlen(skb))
++				return false;
++			l->H += tcp_hdrlen(skb);
++		} else if (skb_shinfo(skb)->gso_type & SKB_GSO_UDP_L4) {
++			l->H += sizeof(struct udphdr);
++		} else {
++			return false;
++		}
++		if (l->H > skb_headlen(skb) || l->H >= skb->len)
++			return false;
++		l->M = skb_shinfo(skb)->gso_size;
++		l->plin = skb_headlen(skb) - l->H;
++	} else {
++		/* one frame; the linear part is its first piece */
++		l->H = skb_headlen(skb);
++		l->M = skb->len - l->H;
++		l->plin = 0;
++	}
++	l->P = skb->len - l->H;
++	return true;
++}
++
++/*
++ * Returns 0 when the skb may be handed to the NSS, negative when it must be
++ * dropped (a known-bad layout is never transmitted).
++ */
++static int nss_dp_fix_short_frags(struct sk_buff *skb)
++{
++	struct nss_dp_layout l;
++	bool repack;
++	int rc;
++
++	if (!skb_is_nonlinear(skb))
++		return 0;
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0))
++	if (!skb_frags_readable(skb))
++		goto fail;	/* the NSS cannot DMA unreadable netmem */
++#endif
++	if (skb_shared(skb)) {
++		/* the fraglist transmit path clears frag_list: never on a shared skb */
++		if (skb_has_frag_list(skb))
++			goto fail;
++		/* read-only: a short linear head counts as a violation here */
++		if (!nss_dp_shortfrag_layout(skb, &l))
++			return 0;
++		if ((!l.gso && skb_headlen(skb) < NSS_DP_FW_MIN_PIECE) ||
++		    nss_dp_shortfrag_violates(skb, &l))
++			goto fail;
++		return 0;
++	}
++	if (!skb_is_gso(skb) && skb_headlen(skb) < NSS_DP_FW_MIN_PIECE &&
++	    !pskb_may_pull(skb, min_t(u32, skb->len, NSS_DP_FW_MIN_PIECE)))
++		goto fail;
++	if (!skb_is_nonlinear(skb) || !nss_dp_shortfrag_layout(skb, &l))
++		return 0;
++	if (!nss_dp_shortfrag_violates(skb, &l))
++		return 0;
++
++	if (skb_unclone(skb, GFP_ATOMIC))
++		goto fail;
++	repack = skb_zcopy(skb) || skb_has_frag_list(skb) || l.plin ||
++		 skb_shinfo(skb)->nr_frags > NSS_DP_FW_MAX_FRAGS;
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0))
++	repack |= skb->pp_recycle;	/* page_pool refcounts are not plain get/put_page */
++#endif
++	rc = repack ? 1 : nss_dp_shortfrag_windows(skb, &l);
++	if (rc > 0)
++		rc = nss_dp_shortfrag_repack(skb, &l);
++	if (rc)
++		goto fail;
++	if (skb_zcopy(skb))
++		skb_zcopy_clear(skb, false);
++	return 0;
++fail:
++	return -ENOMEM;
++}
++
+ /*
+  * __nss_data_plane_buf()
+  *	Called by nss-dp to pass a sk_buff for xmit
+@@ -167,6 +496,12 @@ static netdev_tx_t __nss_data_plane_buf(struct nss_dp_data_plane_ctx *dpc, struc
+ 	}
+ 
+ 	if (skb_cloned(skb) || extra_head > 0) {
++		/*
++		 * pskb_expand_head() must not see a shared skb.
++		 */
++		if (unlikely(skb_shared(skb)))
++			goto drop;
++
+ 		/*
+ 		 * If it is a clone and headroom is already enough,
+ 		 * We just make a copy and clear the clone flag.
+@@ -187,6 +522,11 @@ static netdev_tx_t __nss_data_plane_buf(struct nss_dp_data_plane_ctx *dpc, struc
+ 		}
+ 	}
+ 
++	if (unlikely(nss_dp_fix_short_frags(skb))) {
++		nss_warning("%px: unable to rewrite short TX fragments\n", dp);
++		goto drop;
++	}
++
+ 	status = nss_phys_if_buf(dp->nss_ctx, skb, dp->if_num);
+ 	if (likely(status == NSS_TX_SUCCESS)) {
+ 		return NETDEV_TX_OK;
