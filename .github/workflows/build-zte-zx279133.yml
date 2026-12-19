@@ -138,7 +138,14 @@ jobs:
           jq -r '.profiles[].images[] | "\(.sha256)  \(.name)"' "$images/profiles.json" |
             (cd firmware && sha256sum -c -)
 
-          while read -r device; do
+          # Let Make expand IMAGES after applying each device's inherited defaults.
+          # shellcheck disable=SC2016
+          make -rs --no-print-directory -C target/linux/zte/image TOPDIR="$PWD" DUMP=1 SUBTARGET=zx279133 \
+            'Device/DumpInfo=$(1) $(if $(strip $(IMAGES)),$(IMAGES),initramfs-only)' |
+            sort -u > zte-images.txt
+          cut -d ' ' -f1 zte-images.txt | diff -u zte-devices.txt -
+
+          while read -r device expected; do
             echo "Checking $device"
             prefix=$(jq -er --arg d "$device" '.profiles[$d].image_prefix' "$images/profiles.json")
             root="$kernel/target-dir-$device"
@@ -164,14 +171,20 @@ jobs:
             done
 
             test -s "firmware/$prefix-initramfs.itb"
-            case "$device" in
-              zte_f7615mv3) ;; # RAM-only profile
-              *)
+            case "$expected" in
+              initramfs-only)
+                test ! -e "firmware/$prefix-squashfs-sysupgrade.bin"
+                ;;
+              sysupgrade.bin)
                 test -s "$kernel/root.squashfs+pkg=$device"
                 test -s "firmware/$prefix-squashfs-sysupgrade.bin"
                 ;;
+              *)
+                echo "::error::Unexpected image list for $device: $expected"
+                exit 1
+                ;;
             esac
-          done < zte-devices.txt
+          done < zte-images.txt
 
           cd firmware
           sha256sum ./* > ../sha256sums
