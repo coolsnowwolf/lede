@@ -1,0 +1,48 @@
+name: Prepare LEDE build
+description: Reuse matching host tools and cross compiler from a previous firmware release
+runs:
+  using: composite
+  steps:
+    - name: Restore host tools and toolchain
+      id: cache
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: python3 "$GITHUB_ACTION_PATH/restore.py"
+
+    - name: Download sources
+      shell: bash
+      env:
+        CURL_OPTIONS: --speed-limit 1024 --speed-time 60
+        CACHE_HIT: ${{ steps.cache.outputs.hit }}
+      run: |
+        goals=()
+        if [[ "$CACHE_HIT" != true ]]; then
+          goals+=(tools/flock/compile tools/download toolchain/download)
+        fi
+        # The top-level download loop only returns the last target's status.
+        for goal in "${goals[@]}" package/download target/download; do
+          make -j24 "$goal" || make -j1 V=s "$goal"
+        done
+
+    - name: Build and stage the toolchain for release
+      if: steps.cache.outputs.hit != 'true'
+      shell: bash
+      env:
+        TOOLCHAIN: ${{ steps.cache.outputs.toolchain }}
+        ASSET: ${{ steps.cache.outputs.asset }}
+      run: |
+        # Use the same aggregate target as 'make world'. Archive before
+        # packages can install additional host tools or target libraries.
+        stamp="$PWD/staging_dir/$TOOLCHAIN/stamp/.toolchain_compile"
+        make -j24 -l"$(($(nproc) + 2))" "$stamp" || make -j1 V=s "$stamp"
+        mkdir -p firmware
+        tmp="$RUNNER_TEMP/$ASSET"
+        if tar -I 'zstd -T0 -3' -cf "$tmp" -C staging_dir host "$TOOLCHAIN" &&
+           [[ $(stat -c %s "$tmp") -lt 2147483648 ]]; then
+          mv "$tmp" "firmware/$ASSET"
+          echo "Staged \`$ASSET\` for the firmware release." >> "$GITHUB_STEP_SUMMARY"
+        else
+          rm -f "$tmp"
+          echo "::warning::Could not stage the toolchain within the release asset size limit"
+        fi
