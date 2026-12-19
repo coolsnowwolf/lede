@@ -896,10 +896,10 @@ define Device/mediatek_mt7988a-rfb
 				   pad-to 44M | mt7988-bl2 spim-nand-comb |\
 				   pad-to 45M | mt7988-bl31-uboot rfb-snand |\
 				   pad-to 51M | mt7988-bl2 nor-comb |\
-				   pad-to 51M | mt7988-bl31-uboot rfb-nor |\
+				   pad-to 52M | mt7988-bl31-uboot rfb-nor |\
 				   pad-to 55M | mt7988-bl2 emmc-comb |\
 				   pad-to 56M | mt7988-bl31-uboot rfb-emmc |\
-				   pad-to 62M | mt798x-gpt emmc |\
+				   pad-to 62M | mt798x-gpt emmc | check-size 64m |\
 				$(if $(CONFIG_TARGET_ROOTFS_SQUASHFS),\
 				   pad-to 64M | append-image squashfs-sysupgrade.itb | check-size |\
 				) \
