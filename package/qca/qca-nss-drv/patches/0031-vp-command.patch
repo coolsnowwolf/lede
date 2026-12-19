@@ -1,0 +1,167 @@
+--- a/nss_ppe_vp.c
++++ b/nss_ppe_vp.c
+@@ -27,7 +27,7 @@
+ #define NSS_PPE_VP_TX_TIMEOUT 1000 /* 1 Second */
+ 
+ static struct nss_vp_mapping *vp_map[NSS_MAX_DYNAMIC_INTERFACES] = {NULL};
+-unsigned char nss_ppe_vp_cmd[NSS_PPE_VP_MAX_CMD_STR] __read_mostly;
++static char nss_ppe_vp_cmd[] = "interface [dynamic-interface-type]";
+ 
+ /*
+  * Private data structure
+@@ -89,18 +89,6 @@
+ }
+ 
+ /*
+- * nss_ppe_vp_proc_help()
+- *	Print usage information for ppe_vp configure sysctl.
+- */
+-static void nss_ppe_vp_proc_help(void)
+-{
+-	nss_info_always("== for dynamic interface types read following file ==");
+-	nss_info_always("/sys/kernel/debug/qca-nss-drv/stats/dynamic_if/type_names");
+-	nss_info_always("NSS PPE VP create: echo <interface name> <dynamic interface type> > /proc/sys/nss/ppe_vp/create");
+-	nss_info_always("NSS PPE VP destroy: echo <interface name> <dynamic interface type> > /proc/sys/nss/ppe_vp/destroy");
+-}
+-
+-/*
+  * nss_ppe_vp_del_map()
+  *	Delete mapping between NSS interface number and VP number.
+  */
+@@ -215,48 +203,25 @@
+  * Since ath0 has only one type i.e. ath0 is NSS_DYNAMIC_INTERFACE_TYPE_VAP, the above command can be rewritten as
+  * echo ath0 > /proc/sys/nss/ppe_vp/create => Here 6 can be ignored.
+  */
+-static nss_if_num_t nss_ppe_vp_parse_vp_cmd(compat_const struct ctl_table *ctl, int write, void __user *buffer, size_t *lenp, loff_t *ppos)
++static int nss_ppe_vp_parse_vp_cmd(struct nss_ctx_instance *nss_ctx, const void *buffer, size_t count)
+ {
+ 	int32_t if_num;
+ 	struct net_device *dev;
+-	uint32_t  dynamic_if_type = (uint32_t)NSS_DYNAMIC_INTERFACE_TYPE_NONE;
+-	struct nss_ctx_instance *nss_ctx = nss_ppe_vp_get_context();
+-	char *pos;
+-	char cmd_buf[NSS_PPE_VP_MAX_CMD_STR] = {0}, dev_name[NSS_PPE_VP_MAX_CMD_STR] = {0};
+-	size_t count = *lenp;
+-	int ret = proc_dostring(ctl, write, buffer, lenp, ppos);
+-
+-	if (!write) {
+-		nss_ppe_vp_proc_help();
+-		return ret;
+-	}
+-
+-	if (!nss_ctx) {
+-		nss_warning("%px: NSS Context not found.", nss_ctx);
+-		return -ENODEV;
+-	}
+-
+-	NSS_VERIFY_CTX_MAGIC(nss_ctx);
+-
+-	if (count >= NSS_PPE_VP_MAX_CMD_STR) {
+-		nss_ppe_vp_proc_help();
+-		nss_warning("%px: Input string too big", nss_ctx);
+-		return -E2BIG;
+-	}
+-
+-	if (copy_from_user(cmd_buf, buffer, count)) {
+-		nss_warning("%px: Cannot copy user's entry to kernel memory", nss_ctx);
+-		return -EFAULT;
+-	}
+-
+-	if ((pos = strrchr(cmd_buf, '\n')) != NULL) {
+-		*pos = '\0';
+-	}
+-
+-	if (sscanf(cmd_buf, "%s %u", dev_name, &dynamic_if_type) < 0) {
+-		nss_warning("%px: PPE VP command parse failed", nss_ctx);
+-		return -EFAULT;
+-	}
++	uint32_t dynamic_if_type = NSS_DYNAMIC_INTERFACE_TYPE_NONE;
++	char cmd_buf[NSS_PPE_VP_MAX_CMD_STR];
++	char *dev_name, *arg;
++
++	/* proc_sys_call_handler already copied this into a kernel buffer. */
++	if (!count || count >= sizeof(cmd_buf) || memchr(buffer, 0, count))
++		return -EINVAL;
++	memcpy(cmd_buf, buffer, count);
++	cmd_buf[count] = 0;
++	arg = strim(cmd_buf);
++	dev_name = strsep(&arg, " \t");
++	if (!*dev_name || strlen(dev_name) >= IFNAMSIZ)
++		return -EINVAL;
++	if (arg && kstrtou32(skip_spaces(arg), 10, &dynamic_if_type))
++		return -EINVAL;
+ 
+ 	dev = dev_get_by_name(&init_net, dev_name);
+ 	if (!dev) {
+@@ -699,6 +664,12 @@
+ 	int32_t if_num;
+ 	nss_tx_status_t nss_tx_status;
+ 
++	/* Reads only return usage. Never interpret a read as interface zero. */
++	if (!write)
++		return proc_dostring(ctl, 0, buffer, lenp, ppos);
++	if (*ppos)
++		return -EINVAL;
++
+ 	if (!nss_ctx) {
+ 		nss_warning("%px: NSS Context not found.", nss_ctx);
+ 		return -ENODEV;
+@@ -706,11 +677,9 @@
+ 
+ 	NSS_VERIFY_CTX_MAGIC(nss_ctx);
+ 
+-	if_num = nss_ppe_vp_parse_vp_cmd(ctl, write, buffer, lenp, ppos);
+-	if (if_num < 0) {
+-		nss_warning("%px: Invalid interface number: %d", nss_ctx, if_num);
+-		return -EFAULT;
+-	}
++	if_num = nss_ppe_vp_parse_vp_cmd(nss_ctx, buffer, *lenp);
++	if (if_num < 0)
++		return if_num;
+ 
+ 	if (nss_ppe_vp_get_ppe_port_by_nssif(nss_ctx, if_num) < 0) {
+ 		nss_warning("%px: VP is not present for interface: %d", nss_ctx, if_num);
+@@ -723,6 +692,7 @@
+ 		return -EBUSY;
+ 	}
+ 
++	*ppos += *lenp;
+ 	return 0;
+ }
+ 
+@@ -736,6 +706,12 @@
+ 	struct nss_ctx_instance *nss_ctx = nss_ppe_vp_get_context();
+ 	nss_tx_status_t nss_tx_status;
+ 
++	/* Reads only return usage. Never interpret a read as interface zero. */
++	if (!write)
++		return proc_dostring(ctl, 0, buffer, lenp, ppos);
++	if (*ppos)
++		return -EINVAL;
++
+ 	if (!nss_ctx) {
+ 		nss_warning("%px: NSS Context not found.", nss_ctx);
+ 		return -ENODEV;
+@@ -743,11 +719,9 @@
+ 
+ 	NSS_VERIFY_CTX_MAGIC(nss_ctx);
+ 
+-	if_num = nss_ppe_vp_parse_vp_cmd(ctl, write, buffer, lenp, ppos);
+-	if (if_num < 0) {
+-		nss_warning("%px: Invalid interface number: %d", nss_ctx, if_num);
+-		return -EFAULT;
+-	}
++	if_num = nss_ppe_vp_parse_vp_cmd(nss_ctx, buffer, *lenp);
++	if (if_num < 0)
++		return if_num;
+ 
+ 	nss_info("%px: NSS interface number: %d", nss_ctx, if_num);
+ 
+@@ -762,6 +736,7 @@
+ 		return -EBUSY;
+ 	}
+ 
++	*ppos += *lenp;
+ 	return 0;
+ }
+ 
