@@ -51,6 +51,11 @@ jobs:
 
       - name: Configure and check all MediaTek Filogic profiles
         run: |
+          export LC_ALL=C
+          awk '$1 == "TARGET_DEVICES" && $2 == "+=" { print $3 }' target/linux/mediatek/image/filogic.mk |
+            sort > mediatek-filogic-devices.txt
+          test -s mediatek-filogic-devices.txt
+
           options=(
             CONFIG_TARGET_mediatek=y
             CONFIG_TARGET_mediatek_filogic=y
@@ -68,7 +73,17 @@ jobs:
             CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
             CONFIG_PACKAGE_luci-app-package-manager=y
             CONFIG_PACKAGE_luci-i18n-package-manager-zh-cn=y
+            CONFIG_PACKAGE_luci-app-ssr-plus=m
+            CONFIG_PACKAGE_luci-i18n-ssr-plus-zh-cn=m
+            CONFIG_PACKAGE_xray-core=m
           )
+          # The SD card recovery partition is 32 MiB. Install SSR Plus and Xray
+          # in each device's SquashFS while keeping the shared initramfs small.
+          # SSR Plus selects the nftables socket module through Kconfig only.
+          packages="luci-app-ssr-plus luci-i18n-ssr-plus-zh-cn xray-core kmod-nft-socket"
+          while read -r device; do
+            options+=("CONFIG_TARGET_DEVICE_PACKAGES_mediatek_filogic_DEVICE_${device}=\"$packages\"")
+          done < mediatek-filogic-devices.txt
           printf '%s\n' "${options[@]}" > .config
           make defconfig
           for option in "${options[@]}"; do
@@ -79,10 +94,6 @@ jobs:
           sed -i -E 's/^([[:space:]]*option[[:space:]]+lang[[:space:]]+).*/\1zh_cn/' \
             feeds/luci/modules/luci-base/root/etc/config/luci
 
-          export LC_ALL=C
-          awk '$1 == "TARGET_DEVICES" && $2 == "+=" { print $3 }' target/linux/mediatek/image/filogic.mk |
-            sort > mediatek-filogic-devices.txt
-          test -s mediatek-filogic-devices.txt
           sed -n 's/^CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_\(.*\)=y$/\1/p' .config |
             sort | diff -u mediatek-filogic-devices.txt -
 
@@ -148,6 +159,11 @@ jobs:
             grep -q '^default-settings - ' "firmware/$prefix.manifest"
             grep -q '^autocore-arm - ' "firmware/$prefix.manifest"
             grep -q '^luci-app-openclash - ' "firmware/$prefix.manifest"
+            grep -q '^luci-app-ssr-plus - ' "firmware/$prefix.manifest"
+            grep -q '^luci-i18n-ssr-plus-zh-cn - ' "firmware/$prefix.manifest"
+            grep -q '^xray-core - ' "firmware/$prefix.manifest"
+            grep -q '^kmod-nft-socket - ' "firmware/$prefix.manifest"
+            grep -q '^kmod-nf-socket - ' "firmware/$prefix.manifest"
             test -s "$kernel/root.squashfs+pkg=$id"
             jq -e --arg d "$device" '
               .profiles[$d].images | any(.type == "sysupgrade" and .filesystem == "squashfs")
@@ -209,7 +225,8 @@ jobs:
           - $(jq '[.profiles[].images[]] | length' profiles.json) firmware images
 
           Choose the sysupgrade image for your exact device and flash layout.
-          Each manifest lists the packages installed for that profile.
+          Each manifest lists the packages in the device's SquashFS, including SSR Plus and Xray.
+          The smaller recovery initramfs omits SSR Plus and Xray to fit the 32 MiB recovery partition.
           EOF
           gh release create "mediatek-filogic-$version" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
