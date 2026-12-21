@@ -143,10 +143,10 @@ discover_direct_ports() {
 		ports="$(add_unique_port "$ports" "$nppt_name")"
 	fi
 
-	# Normalize natural lan1..lan4 order if present (e.g. F7005MV3: lan1 lan2 lan3 lan4).
+	# Normalize natural lan1..lan5 order if present (e.g. F7005MV3: lan1 lan2 lan3 lan4).
 	if [ -n "$ports" ]; then
 		local ordered="" tok
-		for tok in lan1 lan2 lan3 lan4; do
+		for tok in lan1 lan2 lan3 lan4 lan5; do
 			case " $ports " in
 			*" $tok "*) ordered="$(add_unique_port "$ordered" "$tok")" ;;
 			esac
@@ -167,6 +167,42 @@ board_config_update
 if is_dsa_router_topology; then
 	wan_dev="$(dt_read_label "$NPPT_DT" "eth0")"
 	lan_devs="$(discover_dsa_lan_ports)"
+
+	# A switch port labelled "wan" is the WAN-facing port.  In that case the
+	# NPPT conduit (labelled eth4 on SR7420) is a LAN conduit, not the WAN
+	# device; on SR1010 the switch ports are all LAN and the NPPT conduit is
+	# the WAN.  This keeps the decision entirely driven by DT labels.
+	switch_wan=""
+	for cand in \
+		"$NPPT_DT/switch/ports" \
+		"$NPPT_DT/switch/ethernet-ports" \
+		/proc/device-tree/soc/mdio@*/switch@*/ports \
+		/proc/device-tree/soc/mdio@*/switch@*/ethernet-ports; do
+		[ -d "$cand" ] || continue
+		for idx in 4 5 6 7; do
+			[ "$(dt_read_label "$cand/port@$idx" "")" = "wan" ] || continue
+			switch_wan="wan"
+			break
+		done
+		[ -n "$switch_wan" ] && break
+	done
+
+	if [ -n "$switch_wan" ]; then
+		trimmed=""
+		for port in $lan_devs; do
+			[ "$port" = "$switch_wan" ] && continue
+			trimmed="${trimmed:+$trimmed }$port"
+		done
+		lan_devs="$trimmed"
+
+		conduit="$(dt_read_label "$NPPT_DT" "")"
+		if [ -n "$conduit" ] && [ "$conduit" != "$switch_wan" ] &&
+		   dt_node_enabled "$NPPT_DT/ethernet-lan-cpu"; then
+			lan_devs="$conduit${lan_devs:+ $lan_devs}"
+		fi
+		wan_dev="$switch_wan"
+	fi
+
 	ucidef_set_interfaces_lan_wan "$lan_devs" "$wan_dev"
 else
 	result="$(discover_direct_ports)"
@@ -178,6 +214,13 @@ else
 		ucidef_set_interface_lan "$lan_devs"
 	fi
 fi
+
+# Device-side compat version, must equal DEVICE_COMPAT_VERSION of the image.
+case "$(board_name)" in
+zte,g100s-17n3)
+	ucidef_set_compat_version "2.0"
+	;;
+esac
 
 board_config_flush
 

@@ -241,6 +241,7 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 			blobmsg_add_u32(&b, "port", (uint32_t)(p + 1));
 			blobmsg_add_u8(&b, "link", o->unis[p].link_up);
 			blobmsg_add_u32(&b, "speed_mbps", o->unis[p].speed_mbps);
+			blobmsg_add_u32(&b, "max_speed_mbps", o->unis[p].max_speed_mbps ? o->unis[p].max_speed_mbps : 1000U);
 			blobmsg_add_u32(&b, "vlan_id", o->unis[p].vlan_id);
 			blobmsg_close_table(&b, ut);
 		}

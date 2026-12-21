@@ -4,7 +4,7 @@
 # without waiting on procd's serial hotplug queue or the 60s sysfs fallback.
 
 do_zte_wlan_caldata_preinit() {
-	local dev vendor device fw stage fws has_7906=0 has_7915=0
+	local dev vendor device fw stage fws jffs_arg fallback has_7906=0 has_7915=0 has_7993=0
 
 	[ -x /usr/sbin/zte-wlan-caldata ] || return 0
 
@@ -16,14 +16,18 @@ do_zte_wlan_caldata_preinit() {
 		case "$device" in
 			0x7906) has_7906=1 ;;
 			0x7915) has_7915=1 ;;
+			0x7993) has_7993=1 ;;
 		esac
 	done
 
-	[ "$has_7906" -eq 1 ] || [ "$has_7915" -eq 1 ] || return 0
+	[ "$has_7906" -eq 1 ] || [ "$has_7915" -eq 1 ] || [ "$has_7993" -eq 1 ] || return 0
 
 	mkdir -p /tmp/zte-wlan /lib/firmware/mediatek || return 0
+	[ "$has_7993" -eq 1 ] && mkdir -p /lib/firmware/mediatek/mt7996
 
-	for device in 0x7906 0x7915; do
+	for device in 0x7906 0x7915 0x7993; do
+		jffs_arg=""
+		fallback=""
 		case "$device" in
 			0x7906)
 				[ "$has_7906" -eq 1 ] || continue
@@ -35,11 +39,24 @@ do_zte_wlan_caldata_preinit() {
 				stage="/tmp/zte-wlan/mt7915_eeprom.bin"
 				fws="mediatek/mt7915_eeprom.bin mediatek/mt7915_eeprom_dbdc.bin"
 				;;
+			0x7993)
+				[ "$has_7993" -eq 1 ] || continue
+				stage="/tmp/zte-wlan/mt7993_eeprom.bin"
+				fws="mediatek/mt7996/g100s-17n3-eeprom.bin"
+				jffs_arg="caldata"
+				fallback="/lib/firmware/mediatek/mt7996/mt7990_eeprom_2i5i.bin"
+				;;
 		esac
 		if [ ! -s "$stage" ]; then
-			/usr/sbin/zte-wlan-caldata -e "$stage" >/dev/kmsg 2>&1 || \
-				/usr/sbin/zte-wlan-caldata -e "$stage" >/dev/null 2>&1 || continue
+			if [ -n "$jffs_arg" ]; then
+				/usr/sbin/zte-wlan-caldata -f "$jffs_arg" -e "$stage" >/dev/kmsg 2>&1 || \
+					/usr/sbin/zte-wlan-caldata -f "$jffs_arg" -e "$stage" >/dev/null 2>&1 || true
+			else
+				/usr/sbin/zte-wlan-caldata -e "$stage" >/dev/kmsg 2>&1 || \
+					/usr/sbin/zte-wlan-caldata -e "$stage" >/dev/null 2>&1 || continue
+			fi
 		fi
+		[ -s "$stage" ] || { [ -n "$fallback" ] && [ -s "$fallback" ] && stage="$fallback"; } || continue
 		for fw in $fws; do
 			if [ "$(readlink "/lib/firmware/$fw" 2>/dev/null)" != "$stage" ]; then
 				ln -sf "$stage" "/lib/firmware/$fw"

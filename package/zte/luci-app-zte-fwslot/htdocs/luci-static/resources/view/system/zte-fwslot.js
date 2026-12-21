@@ -89,6 +89,9 @@ return view.extend({
 				: s.slot === info.next ? _('Starts next')
 				: '';
 
+			if (s.valid && s.trial && s.slot === running)
+				state += ' – ' + _('trial boot: a reset falls back');
+
 			return E('tr', { 'class': 'tr' }, [
 				E('td', { 'class': 'td', 'data-title': _('Slot') }, String(s.slot)),
 				E('td', { 'class': 'td', 'data-title': _('System') }, s.valid ? systemName(s.version) : '–'),
@@ -98,6 +101,7 @@ return view.extend({
 			]);
 		});
 
+		var trial = (running >= 0 && slots[running] && slots[running].trial);
 		var action;
 
 		if (running < 0)
@@ -116,7 +120,9 @@ return view.extend({
 		return E('div', { 'class': 'cbi-map' }, [
 			E('h2', _('Firmware Slots')),
 			E('div', { 'class': 'cbi-map-descr' },
-				_('The router has two firmware slots. Each holds a complete system, for example this one and the vendor firmware. The router starts the slot that was installed or selected last. Switching erases nothing.')),
+				_('The router has two firmware slots. Each holds a complete system, for example this one and the vendor firmware. The router starts the slot that was installed or selected last. Switching erases nothing; when a freshly written slot does not come up, the router falls back to the other one on the next reset.')),
+			trial ? E('p', { 'class': 'alert-message warning' },
+				_('This system is still on trial: until the boot is confirmed, a reset starts the other slot.')) : '',
 			E('div', { 'class': 'cbi-section' }, [
 				E('table', { 'class': 'table' }, [
 					E('tr', { 'class': 'tr table-titles' }, [

@@ -56,7 +56,8 @@ define Device/zte_f7615mv30
     kmod-mt7915e \
     kmod-mt7916-firmware \
     wpad-openssl \
-    zte-wlan-caldata
+    zte-wlan-caldata \
+    $(ZTE_WIFI_MESH_PACKAGES)
   # sysupgrade board_name whitelist: ZWRT's DTS compatible first entry is
   # zte,f7615mv30. Do NOT add zte,133 / zte,zx279133 (SoC-wide strings would
   # let any ZX279133 board flash this image) or zte,f7615v3 (UV3b-only legacy).

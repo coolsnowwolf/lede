@@ -1,0 +1,115 @@
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/net/wireless/ath/ath12k/wmi.c
++++ b/drivers/net/wireless/ath/ath12k/wmi.c
+@@ -499,6 +499,7 @@
+ 	struct ath12k_pdev_cap *pdev_cap = &pdev->cap;
+ 	struct ath12k_fw_pdev *fw_pdev;
+ 	u32 supported_bands;
++	bool band_forced = false;
+ 	u32 phy_map;
+ 	u32 hw_idx, phy_idx = 0;
+ 	int i;
+@@ -524,13 +525,43 @@
+ 	mac_caps = wmi_mac_phy_caps + phy_idx;
+ 	supported_bands = le32_to_cpu(mac_caps->supported_bands);
+ 
++	/*
++	 * SR7420: QCN6224 cards with an unprogrammed OTP report the full
++	 * 2.4 GHz + 5 GHz band set for every pdev in the service-ready-ext
++	 * message, so both cards come up as 5 GHz.  The vendor cnss2 driver
++	 * feeds the board id from DT before the firmware is loaded and the
++	 * firmware then reports the per-card band.  ath12k cannot inject the
++	 * board id that early, so force the per-card band from the same DT
++	 * property here: board-id 1 is the 2.4 GHz card, board-id 2 the
++	 * 5 GHz card.  Assign (not OR) the capability below when clamping,
++	 * otherwise the bits already reported survive.
++	 */
++	if (ab->dev->of_node) {
++		u32 dt_board_id;
++
++		if (!of_property_read_u32(ab->dev->of_node,
++					  "qcom,ath12k-board-id",
++					  &dt_board_id)) {
++			if (dt_board_id == 1) {
++				supported_bands = WMI_HOST_WLAN_2GHZ_CAP;
++				band_forced = true;
++			} else if (dt_board_id == 2) {
++				supported_bands = WMI_HOST_WLAN_5GHZ_CAP;
++				band_forced = true;
++			}
++		}
++	}
++
+ 	if (!(supported_bands & WMI_HOST_WLAN_2GHZ_CAP) &&
+ 	    !(supported_bands & WMI_HOST_WLAN_5GHZ_CAP))
+ 		return -EINVAL;
+ 
+ 	pdev->pdev_id = ath12k_wmi_mac_phy_get_pdev_id(mac_caps);
+ 	pdev->hw_link_id = ath12k_wmi_mac_phy_get_hw_link_id(mac_caps);
+-	pdev_cap->supported_bands |= supported_bands;
++	if (band_forced)
++		pdev_cap->supported_bands = supported_bands;
++	else
++		pdev_cap->supported_bands |= supported_bands;
+ 	pdev_cap->ampdu_density = le32_to_cpu(mac_caps->ampdu_density);
+ 
+ 	fw_pdev = &ab->fw_pdev[ab->fw_pdev_count];
+@@ -4696,7 +4727,7 @@
+ 	struct ath12k_wmi_dma_ring_caps_params *dma_caps;
+ 	struct ath12k_dbring_cap *dir_buff_caps;
+ 	int ret;
+-	u32 i;
++	u32 i, n;
+ 
+ 	dma_caps_parse->n_dma_ring_caps = 0;
+ 	dma_caps = (struct ath12k_wmi_dma_ring_caps_params *)ptr;
+@@ -4721,27 +4752,37 @@
+ 		return ret;
+ 
+ 	dir_buff_caps = ab->db_caps;
++	/*
++	 * Newer WLAN.WBE firmware also advertises direct-buffer rings for
++	 * module ids this backports tree does not know about (CV upload,
++	 * Wi-Fi radar).  Treating every unknown module id as a fatal
++	 * -EINVAL aborted the whole service-ready-ext TLV and left the hw
++	 * group unstartable ("failed to parse tlv -22" followed by
++	 * "unable to start hw group").  Keep the known rings, skip the rest
++	 * and compress the capability array so num_db_cap matches the
++	 * number of populated entries.
++	 */
++	n = 0;
+ 	for (i = 0; i < dma_caps_parse->n_dma_ring_caps; i++) {
+ 		if (le32_to_cpu(dma_caps[i].module_id) >= WMI_DIRECT_BUF_MAX) {
+-			ath12k_warn(ab, "Invalid module id %d\n",
++			ath12k_warn(ab, "skipping unknown dma ring module id %d\n",
+ 				    le32_to_cpu(dma_caps[i].module_id));
+-			ret = -EINVAL;
+-			goto free_dir_buff;
++			continue;
+ 		}
+ 
+-		dir_buff_caps[i].id = le32_to_cpu(dma_caps[i].module_id);
+-		dir_buff_caps[i].pdev_id =
++		dir_buff_caps[n].id = le32_to_cpu(dma_caps[i].module_id);
++		dir_buff_caps[n].pdev_id =
+ 			DP_HW2SW_MACID(le32_to_cpu(dma_caps[i].pdev_id));
+-		dir_buff_caps[i].min_elem = le32_to_cpu(dma_caps[i].min_elem);
+-		dir_buff_caps[i].min_buf_sz = le32_to_cpu(dma_caps[i].min_buf_sz);
+-		dir_buff_caps[i].min_buf_align = le32_to_cpu(dma_caps[i].min_buf_align);
++		dir_buff_caps[n].min_elem = le32_to_cpu(dma_caps[i].min_elem);
++		dir_buff_caps[n].min_buf_sz = le32_to_cpu(dma_caps[i].min_buf_sz);
++		dir_buff_caps[n].min_buf_align = le32_to_cpu(dma_caps[i].min_buf_align);
++		n++;
+ 	}
+ 
++	ab->num_db_cap = n;
++
+ 	return 0;
+ 
+-free_dir_buff:
+-	ath12k_wmi_free_dbring_caps(ab);
+-	return ret;
+ }
+ 
+ static void

@@ -904,13 +904,20 @@ return view.extend({
 				E('div', {}, _('下挂机顶盒以自身物理 MAC 直连完成 Option 60 / Option 125 认证'))
 			];
 		} else {
-			ipoeMainText = ipoe.ipaddr ? (ipoe.ipaddr + (ipoe.mask ? ('/' + ipoe.mask) : '')) : _('等待获取专网 IPv4...');
+			var isPppoe = (st.auth_type === 'pppoe' || ipoe.proto === 'pppoe');
+			var protoTag = isPppoe ? 'PPPoE' : ((st.auth_type === 'static_unauth' || ipoe.proto === 'static') ? _('静态 IP') : 'IPoE/DHCP');
+			ipoeMainText = ipoe.ipaddr ? (ipoe.ipaddr + (ipoe.mask ? ('/' + ipoe.mask) : '')) :
+				(isPppoe ? _('等待 PPPoE 专网拨号上线...') : _('等待获取专网 IPv4...'));
 			var dnsStr = (Array.isArray(ipoe.dns) && ipoe.dns.length) ? ipoe.dns.join(', ') : '-';
+			var macStr = ipoe.macaddr ? (' · MAC: ' + ipoe.macaddr) : '';
 			ipoeSubNodes = [
-				E('div', {}, _('网关：%s · 接口：%s').format(ipoe.gateway || '-', ipoe.device || '-')),
+				E('div', {}, _('协议：%s · 网关：%s · 接口：%s%s').format(protoTag, ipoe.gateway || '-', ipoe.device || '-', macStr)),
 				E('div', {}, _('专网 DNS：%s').format(dnsStr)),
-				E('div', {}, _('独立路由表 #%d：%d 条活跃路由 (Option 121: %d 条) · 在线：%s').format(
-					st.ip4table || 108, ipoe.table_routes || 0, ipoe.opt121_count || 0, fmtDuration(ipoe.uptime)))
+				E('div', {}, isPppoe ?
+					_('独立路由表 #%d：%d 条活跃路由 · 在线：%s').format(
+						st.ip4table || 108, ipoe.table_routes || 0, fmtDuration(ipoe.uptime)) :
+					_('独立路由表 #%d：%d 条活跃路由 (Option 121: %d 条) · 在线：%s').format(
+						st.ip4table || 108, ipoe.table_routes || 0, ipoe.opt121_count || 0, fmtDuration(ipoe.uptime)))
 			];
 		}
 
@@ -922,7 +929,10 @@ return view.extend({
 				'class': 'btn cbi-button cbi-button-action',
 				'click': ui.createHandlerFn(self, function() {
 					return execIptvCtl('renew').then(function() {
-						ui.addTimeLimitedNotification(null, E('p', _('已向 IPTV IPoE 接口发送 DHCP 重新拨号请求（含动态时间戳刷新）。')), 3000, 'notice');
+						ui.addTimeLimitedNotification(null, E('p',
+							st.auth_type === 'pppoe' ?
+								_('已向 IPTV PPPoE 专网接口发送重新拨号请求。') :
+								_('已向 IPTV IPoE 接口发送 DHCP 重新拨号请求（含动态时间戳刷新）。')), 3000, 'notice');
 						return self.refreshStatus(false);
 					});
 				})
@@ -1558,7 +1568,7 @@ return view.extend({
 		s.addremove = false;
 
 		s.tab('basic', _('基础拓扑与 VLAN'));
-		s.tab('auth', _('IPoE 认证与 Option 60'));
+		s.tab('auth', _('专网拨号与认证 (IPoE / PPPoE)'));
 		s.tab('subnet', _('专网子网与路由隔离'));
 
 		var ipoeDeps = [
@@ -1566,13 +1576,19 @@ return view.extend({
 			{ mode: 'ipoe_route' },
 			{ mode: 'ipoe_bridge', bridge_router_ipoe: '1' }
 		];
+		var dhcpDeps = [];
+		[ 'none', 'ascii', 'hex', 'auth' ].forEach(function(at) {
+			ipoeDeps.forEach(function(d) {
+				dhcpDeps.push(Object.assign({ auth_type: at }, d));
+			});
+		});
 
 		var o;
 		o = s.taboption('basic', form.ListValue, 'mode', _('专网接入拓扑模式'),
-			_('若无需插运营商机顶盒、只用全屋 Wi-Fi/Apple TV/电视 App 观看，强烈推荐「纯上游 IPoE 接入」（不占用任何物理 LAN 口）；若有专用机顶盒需要插线，可选择「IPoE 路由绑定口」或「二层桥接透传」。'));
-		o.value('ipoe_wan_only', _('纯上游 IPoE / 组播接入（不抽离物理 LAN 口，100% 保留于 br-lan）'));
-		o.value('ipoe_route', _('IPoE 路由拨号 + br-iptv 物理口绑定（独立专网子网 + 策略路由）'));
-		o.value('ipoe_bridge', _('IPoE / 组播二层 VLAN 桥接透传（机顶盒直连拨号 + 双 VLAN 组播桥）'));
+			_('支持 IPoE / PPPoE / 静态 IP 等专网拨号（在「专网拨号与认证」页切换）。若无需插运营商机顶盒、只用全屋 Wi-Fi/Apple TV/电视 App 观看，强烈推荐「纯上游专网接入」（不占用任何物理 LAN 口）；若有专用机顶盒需要插线，可选择「路由拨号绑定口」或「二层桥接透传」。'));
+		o.value('ipoe_wan_only', _('纯上游专网 / 组播接入（IPoE / PPPoE，不抽离物理 LAN 口，100% 保留于 br-lan）'));
+		o.value('ipoe_route', _('路由拨号 + br-iptv 物理口绑定（IPoE / PPPoE + 独立专网子网与策略路由）'));
+		o.value('ipoe_bridge', _('二层 VLAN 桥接透传（机顶盒直连拨号 + 双 VLAN 组播桥）'));
 		o.default = 'ipoe_wan_only';
 		o.rmempty = false;
 
@@ -1626,8 +1642,8 @@ return view.extend({
 		o.depends('mode', 'ipoe_bridge');
 		this.lanPortsOpt = o;
 
-		o = s.taboption('basic', form.Flag, 'bridge_router_ipoe', _('桥接同时启用路由器旁路 IPoE 拨号'),
-			_('开启后，除了绑定口下挂机顶盒直连二层透传外，路由器自身也会在 br-iptv 上按「IPoE 认证」页填写的 Option 60 参数获取专网 IP（进 108 路由表 + 独立防火墙隔离域），实现机顶盒看电视与全屋 FCC/RTSP 单播转换兼得。'));
+		o = s.taboption('basic', form.Flag, 'bridge_router_ipoe', _('桥接同时启用路由器旁路拨号 (IPoE / PPPoE)'),
+			_('开启后，除了绑定口下挂机顶盒直连二层透传外，路由器自身也会在 br-iptv 上按「专网拨号与认证」页配置（IPoE / PPPoE / 静态 IP）获取专网地址（进 108 路由表 + 独立防火墙隔离域），实现机顶盒看电视与全屋 FCC/RTSP 单播转换兼得。'));
 		o.default = '0';
 		o.depends('mode', 'ipoe_bridge');
 
@@ -1637,8 +1653,8 @@ return view.extend({
 		o.rmempty = false;
 		o.depends('mode', 'ipoe_bridge');
 
-		o = s.taboption('basic', form.Value, 'macaddr', _('上游克隆 MAC 地址'),
-			_('可选：克隆原装机顶盒 MAC 以通过局端绑定校验（纯二层桥接由机顶盒自身发包无需克隆；若开启桥接旁路拨号，请勿克隆同一网桥下在线机顶盒的 MAC 以防冲突）。'));
+		o = s.taboption('basic', form.Value, 'macaddr', _('上游克隆 / 独立 MAC 地址'),
+			_('可选：指定 IPTV 专网子接口的独立单播 MAC（例如克隆原装机顶盒 MAC，或为 WAN + IPTV 双 PPPoE 拨号指定独立源 MAC 避免 BRAS 同 MAC 会话冲突）。PPPoE 模式下留空且开启「自动生成独立源 MAC」时会自动派生固定 MAC。'));
 		o.datatype = 'macaddr';
 		o.placeholder = 'AA:BB:CC:DD:EE:FF';
 		o.rmempty = true;
@@ -1648,17 +1664,61 @@ return view.extend({
 		o.depends({ mode: 'ipoe_bridge', bridge_router_ipoe: '0' });
 		o.renderWidget = function() {
 			return E('div', { 'style': 'padding:8px 12px;border-radius:6px;background:rgba(37,99,235,0.08);font-size:13px;' },
-				_('当前为纯二层透传桥接，源 MAC 与 DHCP Option 60/125 均由下挂机顶盒直接发出；若希望由路由器拨号，请在上一页勾选「桥接同时启用路由器旁路 IPoE 拨号」或改选 IPoE 模式。'));
+				_('当前为纯二层透传桥接，源 MAC 与 DHCP Option 60/125 或 PPPoE 拨号均由下挂机顶盒直接发出；若希望由路由器拨号，请在上一页勾选「桥接同时启用路由器旁路拨号」或改选纯上游/路由拨号模式。'));
 		};
 
-		o = s.taboption('auth', form.ListValue, 'auth_type', _('IPoE / 专网获取地址方式'));
-		o.value('none', _('无认证纯 DHCP（不附加自定义 Option 60）'));
-		o.value('ascii', _('明文 ASCII Option 60 (vendorid)'));
-		o.value('hex', _('十六进制 Hex Option 60 (0x3c:...)'));
-		o.value('auth', _('账号 + 密码自动封装 Option 60（支持明文 / MD5 / TLV 模板）'));
+		o = s.taboption('auth', form.ListValue, 'auth_type', _('专网获取地址 / 拨号方式'));
+		o.value('none', _('IPoE 无认证纯 DHCP（不附加自定义 Option 60）'));
+		o.value('ascii', _('IPoE 明文 ASCII Option 60 (vendorid)'));
+		o.value('hex', _('IPoE 十六进制 Hex Option 60 (0x3c:...)'));
+		o.value('auth', _('IPoE 账号 + 密码自动封装 Option 60（支持明文 / MD5 / TLV 模板）'));
+		o.value('pppoe', _('PPPoE 账号密码拨号（独立专网会话 + 隔离路由表，不抢占主宽带）'));
 		o.value('static_unauth', _('免拨号静态专网 IP（适用于纯组播或固定静态专网）'));
 		o.default = 'none';
 		ipoeDeps.forEach(function(d) { o.depends(d); });
+
+		o = s.taboption('auth', form.Value, 'pppoe_user', _('PPPoE 专网拨号账号'),
+			_('运营商下发的 IPTV 专网 PPPoE 用户名（持久化保存至 zte_iptv，重启及应用配置后不会丢失）。'));
+		o.placeholder = 'iptv12345678@iptv';
+		o.rmempty = true;
+		o.validate = function(section_id, value) {
+			if (!value || !String(value).trim())
+				return _('PPPoE 拨号模式必须填写 IPTV 专网账号');
+			return true;
+		};
+		ipoeDeps.forEach(function(d) { o.depends(Object.assign({ auth_type: 'pppoe' }, d)); });
+
+		o = s.taboption('auth', form.Value, 'pppoe_pass', _('PPPoE 专网拨号密码'));
+		o.password = true;
+		o.rmempty = true;
+		ipoeDeps.forEach(function(d) { o.depends(Object.assign({ auth_type: 'pppoe' }, d)); });
+
+		o = s.taboption('auth', form.Flag, 'pppoe_auto_mac', _('自动为 IPTV 子接口派生独立源 MAC（推荐）'),
+			_('主宽带与 IPTV 在同一物理光口同时 PPPoE 双拨时，共用物理口 MAC 易被 BRAS 判为重复会话导致掉线。开启后在「上游克隆 / 独立 MAC 地址」留空时自动基于光口 MAC 与 VLAN ID 确定性派生合法单播 MAC（每次重启恒定不变）；若您已手填克隆 MAC，则以手填值为准。'));
+		o.default = '1';
+		o.rmempty = false;
+		ipoeDeps.forEach(function(d) { o.depends(Object.assign({ auth_type: 'pppoe' }, d)); });
+
+		o = s.taboption('auth', form.ListValue, 'pppoe_mcast_mode', _('单 VLAN PPPoE 组播承载接口'),
+			_('仅在「独立组播 VLAN ID」留空时生效（若已填写独立组播 VLAN，组播会自动走独立组播 VLAN）。多数地区组播直接随 PPPoE 接口下发；若局端 OLT（如华为 MA5800）仅在裸 802.1q VLAN 层嗅探 IGMP、忽略 PPPoE 隧道内 IGMP，请切换为「裸走下层 802.1q VLAN 子接口」。'));
+		o.value('pppoe', _('跟随 PPPoE 专网会话接口 (pppoe-zte_iptv_wan，默认)'));
+		o.value('vlan', _('裸走下层 802.1q VLAN 子接口 (pon.<VLAN>，PPPoE 承载单播/FCC)'));
+		o.default = 'pppoe';
+		o.rmempty = false;
+		o.depends({ mode: 'ipoe_wan_only', auth_type: 'pppoe' });
+		o.depends({ mode: 'ipoe_route', auth_type: 'pppoe' });
+
+		o = s.taboption('auth', form.Value, 'pppoe_service', _('PPPoE 服务名 / AC Name（可选）'),
+			_('多数地区留空即可，仅在运营商要求指定 PPPoE Service Name 时填写。'));
+		o.rmempty = true;
+		ipoeDeps.forEach(function(d) { o.depends(Object.assign({ auth_type: 'pppoe' }, d)); });
+
+		o = s.taboption('auth', form.Value, 'pppoe_mtu', _('PPPoE 接口 MTU（可选）'),
+			_('留空由 netifd 自动协商（常见 1492 / 1480），范围 576–1500。'));
+		o.datatype = 'range(576,1500)';
+		o.placeholder = '1492';
+		o.rmempty = true;
+		ipoeDeps.forEach(function(d) { o.depends(Object.assign({ auth_type: 'pppoe' }, d)); });
 
 		o = s.taboption('auth', form.Value, 'static_ipaddr', _('静态专网 IPv4 地址'));
 		o.datatype = 'ip4addr("nomask")';
@@ -1723,30 +1783,30 @@ return view.extend({
 
 		o = s.taboption('auth', form.Value, 'hostname', _('Option 12 主机名 (Hostname)'));
 		o.placeholder = 'ZTE-STB';
-		ipoeDeps.forEach(function(d) { o.depends(d); });
+		dhcpDeps.forEach(function(d) { o.depends(d); });
 
 		o = s.taboption('auth', form.Value, 'clientid', _('Option 61 客户端标识 (Client ID)'));
 		o.placeholder = '01:aa:bb:cc:dd:ee:ff';
-		ipoeDeps.forEach(function(d) { o.depends(d); });
+		dhcpDeps.forEach(function(d) { o.depends(d); });
 
 		o = s.taboption('auth', form.Flag, 'clientid_clone_mac', _('自动将克隆 MAC 同步为 Option 61'));
 		o.default = '0';
-		ipoeDeps.forEach(function(d) { o.depends(d); });
+		dhcpDeps.forEach(function(d) { o.depends(d); });
 
 		o = s.taboption('auth', form.Value, 'reqopts', _('Option 55 请求参数列表 (reqopts)'));
 		o.placeholder = '1 3 6 15 28 33 42 43 121 125 249';
 		o.validate = validateReqOpts;
-		ipoeDeps.forEach(function(d) { o.depends(d); });
+		dhcpDeps.forEach(function(d) { o.depends(d); });
 
 		o = s.taboption('auth', form.Flag, 'strict_reqopts', _('严格替换默认 Option 55 (-o)'));
 		o.default = '0';
-		ipoeDeps.forEach(function(d) { o.depends(d); });
+		dhcpDeps.forEach(function(d) { o.depends(d); });
 
 		o = s.taboption('auth', form.DynamicList, 'sendopts', _('自定义附加 DHCP 发送项 (sendopts)'),
 			_('支持 Option 125 (0x7d:0000...)、Option 43 等任意附加项。'));
 		o.placeholder = '0x7d:00000000...';
 		o.validate = validateSendOpt;
-		ipoeDeps.forEach(function(d) { o.depends(d); });
+		dhcpDeps.forEach(function(d) { o.depends(d); });
 
 		o = s.taboption('subnet', form.Value, 'ip4table', _('策略路由表编号 (ip4table)'),
 			_('默认使用 108 号独立路由表承载 IPTV 网关与 Option 121 路由（内置防漏流阻断路由），绝不抢占主宽带默认路由或串入代理隧道。'));

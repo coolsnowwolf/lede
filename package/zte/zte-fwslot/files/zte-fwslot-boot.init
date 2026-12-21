@@ -1,0 +1,43 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Early-boot half of the SR7420 A/B fallback: confirm that this slot really came
+# up, so the trial boot armed by /lib/preinit/65_zte_fwslot_trial is disarmed.
+#
+# The confirmation runs early and blocks the rcS sequence (START=18, before
+# dropbear at S19), so ssh and the serial console only become usable after the
+# slot is confirmed.  A reset before that point would make the bootloader fall
+# back to the other slot, so the console must not let an operator do that by
+# accident.  The short delay leaves a small window for late rootfs failures.
+# `zte-fwslot boot-ok` is a no-op when the running slot is not on trial, so a
+# healthy boot does not write flash.
+
+START=18
+
+trial_running() {
+	local idx
+
+	idx=$(zte-fwslot info -j 2>/dev/null | jsonfilter -e '@.running' 2>/dev/null)
+	[ -n "$idx" ] || return 1
+	[ "$(zte-fwslot info -j 2>/dev/null | jsonfilter -e "@.slots[$idx].trial")" = "true" ]
+}
+
+board_ok() {
+	grep -q "zte,zx279133-sr7420" /proc/device-tree/compatible 2>/dev/null
+}
+
+boot() {
+	local delay="${ZTE_FWSLOT_CONFIRM_DELAY:-5}"
+
+	board_ok || return 0
+
+	if trial_running; then
+		echo "zte-fwslot-boot: trial boot in progress; confirming in ${delay}s - do not reset the board until 'boot confirmed' appears" >/dev/kmsg
+		sleep "$delay"
+	fi
+	if [ -w /dev/kmsg ]; then
+		zte-fwslot boot-ok >>/dev/kmsg 2>&1
+	else
+		zte-fwslot boot-ok >/dev/null 2>&1
+	fi
+}

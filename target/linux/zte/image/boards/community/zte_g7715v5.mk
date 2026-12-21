@@ -14,7 +14,9 @@ define Device/zte_g7715v5
   DEVICE_DTS_CONFIG := config-1
   KERNEL_SIZE := 16384k
   DEVICE_PACKAGES += kmod-zte-zx279201 kmod-leds-zx279133-sr \
-	kmod-ath12k ath12k-firmware-qcn9274 wpad-openssl
+	kmod-ath12k ath12k-firmware-qcn9274 wpad-openssl \
+	zte-fttrd luci-app-zte-fttr \
+	$(ZTE_WIFI_MESH_PACKAGES)
   SUPPORTED_DEVICES := zte,g7715v5 zte,zxhn-g7715v5 zte,zx279133-g7715v5
 endef
 TARGET_DEVICES += zte_g7715v5

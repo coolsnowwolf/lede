@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * STAR-NET SG659HZ (China Unicom XG-PON ONU, ZX279133)
+ *
+ * Board facts verified from a stock V3.0.2 SPI-NAND dump:
+ *  - SoC: ZX279133 (dual Cortex-A53), 512 MiB DDR @ 0x80000000.
+ *  - Flash: 256 MiB Unim SPI-NAND (128 KiB erase blocks, boot-mode strap 3).
+ *  - Ethernet: 1x 2.5GbE Motorcomm YT8821 on MDIO1 address 5, reset on
+ *    gpio1.1 (GPIO17, active-low; OEM bdinfo "outerphy-reset-gpio") +
+ *    3x 1GbE internal GE PHYs @ MDIO0 0xb..0xd (SoC dtsi).
+ *  - PON: BOSA on I2C0 (gpio0.7 SCL / gpio0.8 SDA), TX-disable gpio0.9
+ *    active-low, OPSD gpio2.1 active-high, optical_info_vendor GN28L97.
+ *  - Wi-Fi: MediaTek MT7916 Wi-Fi 6 DBDC, dual PCIe0/PCIe1 functions
+ *    (0x14c3:790a + 0x14c3:7906), 32 MiB WOE window @ 0x93000000.
+ *  - USB: dual xHCI controllers (&usb2 @ 0x15008000, &usb3 @ 0x15010000).
+ *  - Panel: LEDs and keys listed below (all active-low, from OEM DT).
+ *  - OEM U-Boot metadata: ZXICVID = 0x00080009 -> FIT conf@00080009;
+ *    BootImageNum = 0 (slot A = OEM kernel0 @ 0x00200000).
+ *
+ * Linux flash layout (reclaimed flash; all calibration partitions kept RO):
+ *  - 0x00000000 boot             2 MiB RO
+ *  - 0x00200000 kernel1          6 MiB    OEM kernel0/A slot, U-Boot boots it
+ *    (labeled "kernel1" because platform.sh writes the 0x99999999 pure-FIT
+ *    kernel-slot image to the MTD named kernel1)
+ *  - 0x00800000 ubiconcat0       6 MiB    reclaimed OEM kernel1/B slot
+ *  - 0x00e00000 usercfg          9 MiB RO
+ *  - 0x01700000 others           1 MiB RO (UpModeInfo/BootImageNum + ZXICVID)
+ *  - 0x01800000 wlan             3 MiB RO (MT7916 factory calibration)
+ *  - 0x01b00000 ubiconcat1     140 MiB    rootfs0+rootfs1+framework0+framework1
+ *  - 0x0a700000 parameter tags   3 MiB RO
+ *  - 0x0aa00000 ubiconcat2      84 MiB    apps+plugin
+ *  - 0x0fe00000 GN25L95_datas    2 MiB RO
+ *  Total shared UBI: 230 MiB (0x0e600000).
+ *
+ * The OEM kernel0 slot is only 6 MiB, so the 0x99999999 FIT kernel must be
+ * lzma-compressed (gzip does not fit the 5.5 MiB usable slot budget).
+ */
+/dts-v1/;
+
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+#include "zx279133-xgpon-onu.dtsi"
+
+/ {
+	model = "STAR-NET SG659HZ";
+	compatible = "star,sg659hz", "star,sg659", "zte,zx279133";
+
+	aliases {
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
+
+	/* Front-panel LEDs, all active-low (measured from OEM DT). */
+	leds {
+		compatible = "gpio-leds";
+
+		led_power: led-power {
+			gpios = <&gpio0 13 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_POWER;
+			default-state = "on";
+			retain-state-shutdown;
+		};
+
+		led-pon {
+			gpios = <&gpio1 8 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "pon";
+			default-state = "off";
+		};
+
+		led-los {
+			gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_RED>;
+			function = "los";
+			default-state = "off";
+		};
+
+		/* Internet/WAN lamp; zte-pond drives it through the "net" role. */
+		led-net {
+			gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "net";
+			default-state = "off";
+		};
+
+		led-wlan {
+			gpios = <&gpio4 1 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WLAN;
+			linux,default-trigger = "phy0tpt";
+			default-state = "off";
+		};
+
+		led-usb {
+			gpios = <&gpio2 3 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_USB;
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb2_port1>, <&usb3_port1>;
+			default-state = "off";
+		};
+
+		led-phone {
+			gpios = <&gpio1 5 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "phone";
+			default-state = "off";
+		};
+
+		led-lan2 {
+			gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan2";
+			default-state = "off";
+		};
+
+		led-lan3 {
+			gpios = <&gpio4 4 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan3";
+			default-state = "off";
+		};
+
+		led-lan4 {
+			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan4";
+			default-state = "off";
+		};
+	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		button-reset {
+			label = "reset";
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+
+		button-wps {
+			label = "wps";
+			gpios = <&gpio1 7 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WPS_BUTTON>;
+			debounce-interval = <60>;
+		};
+
+		button-wlan {
+			label = "wlan";
+			gpios = <&gpio1 6 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WLAN>;
+			debounce-interval = <60>;
+		};
+	};
+
+	reserved-memory {
+		/* 32 MiB Wi-Fi WOE window; se_ddr stays at 0x91000000 (dtsi). */
+		woe_ddr_reserved: buffer@93000000 {
+			reg = <0x0 0x93000000 0x0 0x02000000>;
+			no-map;
+		};
+	};
+
+	soc {
+		/* Preserve OEM U-Boot bdinfo contract ("SG659", "V1.2", id 0x80006). */
+		bdinfo@0 {
+			compatible = "zxic,zx279133-board", "zxic,zx-board";
+			board_info_id = <0x00080006>;
+			board_info_name = "SG659", "V1.2";
+			port_info = <0x0 0x3 0x0 0x4 0x1 0x1 0x2 0x1
+				     0x0 0x1 0x0 0x0 0x0 0x1 0x0>;
+			enet_info = <0x0 0x7 0x8 0x1 0x7 0x4 0x0 0x1
+				     0x0 0x1 0x1 0x1 0x0 0x1 0x0 0x1
+				     0x1 0x2 0x0 0x1 0x0 0x1 0x1 0x3>;
+			outerphy_desc_name = "", "phy_YT8821", "";
+			outerphy_desc_mode = <0x0 0x5 0x0>;
+		};
+	};
+
+	/*
+	 * Boot-mode gated concat of the reclaimed SPI-NAND spans into the shared
+	 * "ubi" MTD (linux,ubi: ubi0:rootfs + ubi0:rootfs_data):
+	 *   ubiconcat0  @0x00800000   6 MiB (OEM kernel1/B slot)
+	 *   ubiconcat1  @0x01b00000 140 MiB (rootfs0/1 + framework0/1)
+	 *   ubiconcat2  @0x0aa00000  84 MiB (apps + plugin)
+	 */
+	ubi-concat-spi {
+		compatible = "mtd-concat";
+		zte,boot-mode-mask = <0x3>;
+		zte,boot-mode-match = <0x3>;
+		devices = <&spi_ubiconcat0 &spi_ubiconcat1 &spi_ubiconcat2>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x00000000 0x0e600000>;
+			};
+		};
+	};
+};
+
+&mdio1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&mdio1_pins>;
+	status = "okay";
+
+	/* GPIO17 = gpio1.1; idle level is high, so reset is active-low. */
+	reset-gpios = <&gpio1 1 GPIO_ACTIVE_LOW>;
+	reset-delay-us = <50000>;
+	reset-post-delay-us = <300000>;
+
+	/*
+	 * The OEM uni-phy list only names 0x05 for the YT8821; a raw bus scan
+	 * also sees an address-0 alias/broadcast responder.  Use 0x05.
+	 */
+	yt8821: ethernet-phy@5 {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <5>;
+
+		leds {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			led@0 {
+				reg = <0>;
+				color = <LED_COLOR_ID_GREEN>;
+				function = "lan1";
+			};
+		};
+	};
+};
+
+&nppt {
+	label = "lan1";
+	/*
+	 * YT8821 drives 2500BASE-X when the DTS interface is 2500base-x
+	 * (FORCE_BX2500: 2.5G only).  Start in SGMII so its config_init
+	 * selects AUTO_BX2500_SGMII and phylink can advertise
+	 * 10/100/1000/2500 and switch interfaces with the link speed.
+	 */
+	phy-mode = "sgmii";
+	phy-handle = <&yt8821>;
+};
+
+&direct_ge_ports {
+	port@1 {
+		label = "lan2";
+	};
+
+	port@2 {
+		label = "lan3";
+	};
+
+	port@3 {
+		label = "lan4";
+	};
+};
+
+&pon_port {
+	txp-gpios = <&gpio0 9 GPIO_ACTIVE_LOW>;
+	opsd-gpios = <&gpio2 1 GPIO_ACTIVE_LOW>;
+};
+
+&usb2 {
+	status = "okay";
+};
+
+&spifc {
+	spi-max-frequency = <50000000>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <50000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "boot";
+				reg = <0x00000000 0x00200000>;
+				read-only;
+			};
+
+			partition@200000 {
+				label = "kernel1";
+				reg = <0x00200000 0x00600000>;
+			};
+
+			spi_ubiconcat0: partition@800000 {
+				label = "ubiconcat0";
+				reg = <0x00800000 0x00600000>;
+			};
+
+			partition@e00000 {
+				label = "usercfg";
+				reg = <0x00e00000 0x00900000>;
+				read-only;
+			};
+
+			partition@1700000 {
+				label = "others";
+				reg = <0x01700000 0x00100000>;
+				read-only;
+			};
+
+			partition@1800000 {
+				label = "wlan";
+				reg = <0x01800000 0x00300000>;
+				read-only;
+			};
+
+			spi_ubiconcat1: partition@1b00000 {
+				label = "ubiconcat1";
+				reg = <0x01b00000 0x08c00000>;
+			};
+
+			partition@a700000 {
+				label = "parameter tags";
+				reg = <0x0a700000 0x00300000>;
+				read-only;
+			};
+
+			spi_ubiconcat2: partition@aa00000 {
+				label = "ubiconcat2";
+				reg = <0x0aa00000 0x05400000>;
+			};
+
+			partition@fe00000 {
+				label = "GN25L95_datas";
+				reg = <0x0fe00000 0x00200000>;
+				read-only;
+			};
+		};
+	};
+};
+
+&msi0 {
+	status = "okay";
+};
+
+&pcie0 {
+	zte,mt7916-disable-intx;
+	status = "okay";
+};
+
+&msi1 {
+	status = "okay";
+};
+
+&pcie1 {
+	zte,mt7916-disable-intx;
+	status = "okay";
+};
+
+&woe {
+	memory-region = <&woe_ddr_reserved>;
+	status = "okay";
+};

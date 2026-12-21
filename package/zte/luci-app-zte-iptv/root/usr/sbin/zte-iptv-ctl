@@ -642,6 +642,75 @@ populate_ipoe_dhcp_options() {
 	fi
 }
 
+validate_unicast_mac() {
+	local mac="$1" b0_hex b0_dec lower
+	case "${mac}" in
+		[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]) ;;
+		*) return 1 ;;
+	esac
+	lower="$(printf '%s' "${mac}" | tr 'A-F' 'a-f')"
+	case "${lower}" in
+		00:00:00:00:00:00|ff:ff:ff:ff:ff:ff) return 1 ;;
+	esac
+	b0_hex="${lower%%:*}"
+	b0_dec=$((0x${b0_hex}))
+	[ $((b0_dec & 1)) -eq 0 ]
+}
+
+derive_iptv_pppoe_mac() {
+	local parent_dev="$1" vid="${2:-45}" orig="" b0 b1 b2 b3 b4 b5 nb0 nb5 cand hi lo
+	case "${vid}" in ''|*[!0-9]*) vid=45 ;; esac
+	if [ -r "/sys/class/net/${parent_dev}/address" ]; then
+		orig="$(cat "/sys/class/net/${parent_dev}/address" 2>/dev/null | tr 'A-F' 'a-f' | tr -d '\r\n' || true)"
+	fi
+	if validate_unicast_mac "${orig}"; then
+		IFS=: read -r b0 b1 b2 b3 b4 b5 <<-EOF
+		${orig}
+		EOF
+		nb0=$(( (0x${b0} | 2) & 254 ))
+		nb5=$(( (0x${b5} + (vid % 251) + 1) & 255 ))
+		cand="$(printf '%02x:%s:%s:%s:%s:%02x' "${nb0}" "${b1}" "${b2}" "${b3}" "${b4}" "${nb5}")"
+		if [ "${cand}" = "${orig}" ]; then
+			nb5=$(( (nb5 ^ 1) & 255 ))
+			cand="$(printf '%02x:%s:%s:%s:%s:%02x' "${nb0}" "${b1}" "${b2}" "${b3}" "${b4}" "${nb5}")"
+		fi
+		printf '%s' "${cand}"
+		return 0
+	fi
+	hi=$(( (vid >> 8) & 255 ))
+	lo=$(( vid & 255 ))
+	printf '02:5a:54:45:%02x:%02x' "${hi}" "${lo}"
+}
+
+configure_iptv_wan_proto() {
+	local sec="$1" wan_dev="$2" eff_mac="$3" auth_type="$4"
+	local st_ip st_mask st_gw p_user p_pass p_svc p_mtu
+	if [ "${auth_type}" = "static_unauth" ]; then
+		st_ip="$(uci -q get zte_iptv.main.static_ipaddr 2>/dev/null || echo 10.254.253.2)"
+		st_mask="$(uci -q get zte_iptv.main.static_netmask 2>/dev/null || echo 255.255.255.252)"
+		st_gw="$(uci -q get zte_iptv.main.static_gateway 2>/dev/null || true)"
+		uci set "network.${sec}.proto=static"
+		uci set "network.${sec}.ipaddr=${st_ip}"
+		uci set "network.${sec}.netmask=${st_mask}"
+		[ -n "${st_gw}" ] && uci set "network.${sec}.gateway=${st_gw}"
+	elif [ "${auth_type}" = "pppoe" ]; then
+		p_user="$(uci -q get zte_iptv.main.pppoe_user 2>/dev/null || true)"
+		p_pass="$(uci -q get zte_iptv.main.pppoe_pass 2>/dev/null || true)"
+		p_svc="$(uci -q get zte_iptv.main.pppoe_service 2>/dev/null || true)"
+		p_mtu="$(uci -q get zte_iptv.main.pppoe_mtu 2>/dev/null || true)"
+		uci set "network.${sec}.proto=pppoe"
+		uci set "network.${sec}.username=${p_user}"
+		uci set "network.${sec}.password=${p_pass}"
+		uci set "network.${sec}.keepalive=5 5"
+		[ -n "${p_svc}" ] && uci set "network.${sec}.service=${p_svc}"
+		[ -n "${p_mtu}" ] && uci set "network.${sec}.mtu=${p_mtu}"
+	else
+		uci set "network.${sec}.proto=dhcp"
+		uci set "network.${sec}.classlessroute=1"
+		populate_ipoe_dhcp_options "${sec}" "${wan_dev}" "${eff_mac}"
+	fi
+}
+
 configure_iptv_wan_firewall() {
 	local mcast_subif="${1:-}" sync_main="${2:-0}"
 	uci set firewall.zte_iptv_wan='zone'
@@ -752,6 +821,7 @@ apply_config() {
 	local wan_subif mcast_subif="" table_id
 	local lan_ip="" lan_mask="" lan_cidr="" main_lan_ip main_lan_mask main_lan_cidr=""
 	local auth_type opt60_payload bridge_ipoe bridge_snoop
+	local pppoe_user pppoe_mtu pppoe_auto_mac pppoe_mcast_mode eff_mac="" mcast_iface_dev=""
 	local dhcp_en dhcp_start dhcp_limit dhcp_lease custom_dns dns_csv
 	local mcast_ip mcast_mask sync_main st_ip st_mask st_gw msd_port
 	local wait_br wait_brif
@@ -864,20 +934,45 @@ apply_config() {
 	mcast_prio="$(uci -q get zte_iptv.main.mcast_prio 2>/dev/null || true)"
 	macaddr="$(uci -q get zte_iptv.main.macaddr 2>/dev/null || true)"
 	if [ -n "${macaddr}" ]; then
-		case "${macaddr}" in
-			[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]) ;;
-			*) fail_json "克隆 MAC 地址格式无效: ${macaddr}" ;;
-		esac
+		validate_unicast_mac "${macaddr}" || fail_json "克隆 MAC 地址格式无效或非单播 MAC: ${macaddr}"
 	fi
 
 	bridge_ipoe="$(uci -q get zte_iptv.main.bridge_router_ipoe 2>/dev/null || echo 0)"
 	bridge_snoop="$(uci -q get zte_iptv.main.bridge_igmp_snooping 2>/dev/null || echo 0)"
 	[ "${bridge_snoop}" = "1" ] || bridge_snoop='0'
 	auth_type="$(uci -q get zte_iptv.main.auth_type 2>/dev/null || echo none)"
+	case "${auth_type}" in
+		none|ascii|hex|auth|static_unauth|pppoe) ;;
+		*) fail_json "不支持的专网认证/拨号方式: ${auth_type}" ;;
+	esac
+	pppoe_auto_mac="$(uci -q get zte_iptv.main.pppoe_auto_mac 2>/dev/null || echo 1)"
+	[ "${pppoe_auto_mac}" = "0" ] || pppoe_auto_mac='1'
+	pppoe_mcast_mode="$(uci -q get zte_iptv.main.pppoe_mcast_mode 2>/dev/null || echo pppoe)"
+	case "${pppoe_mcast_mode}" in
+		pppoe|vlan) ;;
+		*) pppoe_mcast_mode='pppoe' ;;
+	esac
+
 	if [ "${mode}" != "ipoe_bridge" ] || [ "${bridge_ipoe}" = "1" ]; then
 		if [ "${auth_type}" = "hex" ]; then
 			opt60_payload="$(build_option60_payload_hex || true)"
 			[ -n "${opt60_payload}" ] || fail_json "十六进制 Option 60 格式无效（请输入偶数位十六进制字节，如 0x3c:435443...）"
+		elif [ "${auth_type}" = "pppoe" ]; then
+			[ -r /lib/netifd/proto/ppp.sh ] || fail_json "当前固件未安装 ppp-mod-pppoe（缺少 /lib/netifd/proto/ppp.sh），无法启用 PPPoE 拨号"
+			pppoe_user="$(uci -q get zte_iptv.main.pppoe_user 2>/dev/null || true)"
+			[ -n "${pppoe_user}" ] || fail_json "PPPoE 拨号模式必须填写 IPTV 专网账号"
+			pppoe_mtu="$(uci -q get zte_iptv.main.pppoe_mtu 2>/dev/null || true)"
+			if [ -n "${pppoe_mtu}" ]; then
+				case "${pppoe_mtu}" in
+					*[!0-9]*) fail_json "PPPoE MTU 必须为 576-1500 之间的数字" ;;
+				esac
+				[ "${pppoe_mtu}" -ge 576 ] && [ "${pppoe_mtu}" -le 1500 ] || fail_json "PPPoE MTU 必须在 576 到 1500 之间"
+			fi
+		fi
+		if [ -n "${macaddr}" ]; then
+			eff_mac="${macaddr}"
+		elif [ "${auth_type}" = "pppoe" ] && [ "${pppoe_auto_mac}" = "1" ]; then
+			eff_mac="$(derive_iptv_pppoe_mac "${wan_dev}" "${vlan_id}")"
 		fi
 	fi
 
@@ -959,9 +1054,9 @@ apply_config() {
 	uci set "network.zte_iptv_wan_dev.name=${wan_subif}"
 	uci set network.zte_iptv_wan_dev.rpfilter='0'
 	uci set network.zte_iptv_wan_dev.ipv6='0'
-	# Only clone MAC onto pon.<VID> when pon.<VID> itself is the L3 IPoE interface (never in L2 bridge)
-	if [ "${mode}" != "ipoe_bridge" ] && [ -n "${macaddr}" ]; then
-		uci set "network.zte_iptv_wan_dev.macaddr=${macaddr}"
+	# Only set MAC onto pon.<VID> when pon.<VID> itself carries router L3/PPPoE dial (never in pure L2 bridge)
+	if [ "${mode}" != "ipoe_bridge" ] && [ -n "${eff_mac}" ]; then
+		uci set "network.zte_iptv_wan_dev.macaddr=${eff_mac}"
 	fi
 	configure_8021q_pcp zte_iptv_wan_dev "${vlan_prio}"
 
@@ -996,9 +1091,9 @@ apply_config() {
 			uci set network.zte_iptv_wan_dev.multicast_router='2'
 			[ -n "${mcast_subif}" ] && uci set network.zte_iptv_mcast_dev.multicast_router='2'
 		fi
-		# Only set MAC on br-iptv when router itself runs DHCP on br-iptv; pure L2 bridge uses physical STB MAC
-		if [ "${bridge_ipoe}" = "1" ] && [ -n "${macaddr}" ]; then
-			uci set "network.zte_iptv_br.macaddr=${macaddr}"
+		# Only set MAC on br-iptv when router itself runs L3/PPPoE dial on br-iptv; pure L2 bridge uses physical STB MAC
+		if [ "${bridge_ipoe}" = "1" ] && [ -n "${eff_mac}" ]; then
+			uci set "network.zte_iptv_br.macaddr=${eff_mac}"
 		fi
 		uci add_list "network.zte_iptv_br.ports=${wan_subif}"
 		if [ -n "${mcast_subif}" ]; then
@@ -1013,17 +1108,15 @@ apply_config() {
 		done
 
 		if [ "${bridge_ipoe}" = "1" ]; then
-			# Optional router-side IPoE client directly on br-iptv in table 108 with isolated firewall zone
+			# Optional router-side IPoE/PPPoE client directly on br-iptv in table 108 with isolated firewall zone
 			uci set network.zte_iptv_wan='interface'
-			uci set network.zte_iptv_wan.proto='dhcp'
 			uci set network.zte_iptv_wan.device='br-iptv'
 			uci set "network.zte_iptv_wan.ip4table=${table_id}"
 			uci set network.zte_iptv_wan.defaultroute='0'
 			uci set network.zte_iptv_wan.peerdns='0'
-			uci set network.zte_iptv_wan.classlessroute='1'
 			uci set network.zte_iptv_wan.ipv6='0'
 			uci set network.zte_iptv_wan.metric='108'
-			populate_ipoe_dhcp_options zte_iptv_wan "${wan_dev}" "${macaddr}"
+			configure_iptv_wan_proto zte_iptv_wan "${wan_dev}" "${eff_mac}" "${auth_type}"
 			configure_iptv_wan_firewall "" "${sync_main}"
 		else
 			uci set network.zte_iptv_lan='interface'
@@ -1041,27 +1134,20 @@ apply_config() {
 		uci set network.zte_iptv_wan.peerdns='0'
 		uci set network.zte_iptv_wan.ipv6='0'
 		uci set network.zte_iptv_wan.metric='108'
-
-		if [ "${auth_type}" = "static_unauth" ]; then
-			st_ip="$(uci -q get zte_iptv.main.static_ipaddr 2>/dev/null || echo 10.254.253.2)"
-			st_mask="$(uci -q get zte_iptv.main.static_netmask 2>/dev/null || echo 255.255.255.252)"
-			st_gw="$(uci -q get zte_iptv.main.static_gateway 2>/dev/null || true)"
-			uci set network.zte_iptv_wan.proto='static'
-			uci set "network.zte_iptv_wan.ipaddr=${st_ip}"
-			uci set "network.zte_iptv_wan.netmask=${st_mask}"
-			[ -n "${st_gw}" ] && uci set "network.zte_iptv_wan.gateway=${st_gw}"
-		else
-			uci set network.zte_iptv_wan.proto='dhcp'
-			uci set network.zte_iptv_wan.classlessroute='1'
-			populate_ipoe_dhcp_options zte_iptv_wan "${wan_dev}" "${macaddr}"
-		fi
+		configure_iptv_wan_proto zte_iptv_wan "${wan_dev}" "${eff_mac}" "${auth_type}"
 
 		if [ -n "${mcast_subif}" ]; then
+			mcast_iface_dev="${mcast_subif}"
+		elif [ "${auth_type}" = "pppoe" ] && [ "${pppoe_mcast_mode}" = "vlan" ]; then
+			# Single-VLAN PPPoE + bare-VLAN IGMP/IPoE multicast (OLT snoops 802.1q IPv4 IGMP, not PPPoE)
+			mcast_iface_dev="${wan_subif}"
+		fi
+		if [ -n "${mcast_iface_dev}" ]; then
 			mcast_ip="$(uci -q get zte_iptv.main.mcast_ipaddr 2>/dev/null || echo 10.254.254.2)"
 			mcast_mask="$(uci -q get zte_iptv.main.mcast_netmask 2>/dev/null || echo 255.255.255.252)"
 			uci set network.zte_iptv_mcast='interface'
 			uci set network.zte_iptv_mcast.proto='static'
-			uci set "network.zte_iptv_mcast.device=${mcast_subif}"
+			uci set "network.zte_iptv_mcast.device=${mcast_iface_dev}"
 			uci set "network.zte_iptv_mcast.ipaddr=${mcast_ip}"
 			uci set "network.zte_iptv_mcast.netmask=${mcast_mask}"
 			uci set "network.zte_iptv_mcast.ip4table=${table_id}"
@@ -1069,7 +1155,7 @@ apply_config() {
 			uci set network.zte_iptv_mcast.ipv6='0'
 		fi
 
-		configure_iptv_wan_firewall "${mcast_subif}" "${sync_main}"
+		configure_iptv_wan_firewall "${mcast_iface_dev}" "${sync_main}"
 
 		if [ "${mode}" = "ipoe_route" ]; then
 			uci set network.zte_iptv_br='device'
@@ -1182,6 +1268,10 @@ apply_config() {
 			uci set firewall.zte_iptv_mcast_fwd.family='ipv4'
 			uci set firewall.zte_iptv_mcast_fwd.target='ACCEPT'
 		fi
+	fi
+
+	if [ "${auth_type}" = "pppoe" ] || [ "${auth_type}" = "static_unauth" ]; then
+		rm -f "${STATE_DIR}/opt121.routes" "${STATE_DIR}/lease.env" 2>/dev/null || true
 	fi
 
 	uci commit zte_iptv
@@ -1446,26 +1536,41 @@ emit_status_json() {
 				json_load "${ubus_wan}" 2>/dev/null || exit 0
 				json_get_var u_up up
 				json_get_var u_pend pending
+				json_get_var u_proto proto
 				json_get_var u_dev l3_device
 				json_get_var u_dev2 device
 				json_get_var u_uptime uptime
-				printf 'u_up=%s\nu_pend=%s\nu_dev=%s\nu_uptime=%s\n' \
-					"${u_up:-0}" "${u_pend:-0}" "${u_dev:-${u_dev2}}" "${u_uptime:-0}"
+				printf 'u_up=%s\nu_pend=%s\nu_proto=%s\nu_dev=%s\nu_uptime=%s\n' \
+					"${u_up:-0}" "${u_pend:-0}" "${u_proto:-}" "${u_dev:-${u_dev2}}" "${u_uptime:-0}"
 				if json_is_a ipv4-address array && json_select ipv4-address && json_select 1 2>/dev/null; then
 					json_get_var u_addr address
 					json_get_var u_mask mask
-					printf 'u_addr=%s\nu_mask=%s\n' "${u_addr:-}" "${u_mask:-}"
+					json_get_var u_ptp ptp
+					printf 'u_addr=%s\nu_mask=%s\nu_ptp=%s\n' "${u_addr:-}" "${u_mask:-}" "${u_ptp:-}"
 					json_select ..
+					json_select ..
+				fi
+				if json_is_a dns-server array && json_select dns-server 2>/dev/null; then
+					idx=1
+					u_dns=""
+					while json_get_var d "${idx}" 2>/dev/null && [ -n "${d}" ]; do
+						case "${d}" in *:*) ;; *) u_dns="${u_dns:+${u_dns} }${d}" ;; esac
+						idx=$((idx + 1))
+					done
+					printf 'u_dns=%s\n' "${u_dns}"
 					json_select ..
 				fi
 			) > "${tmp_ubus}" 2>/dev/null || true
 			if [ -f "${tmp_ubus}" ]; then
 				ipoe_up="$([ "$(read_kv_val "${tmp_ubus}" u_up)" = "1" ] && echo true || echo false)"
 				ipoe_pending="$([ "$(read_kv_val "${tmp_ubus}" u_pend)" = "1" ] && echo true || echo false)"
+				ipoe_proto="$(read_kv_val "${tmp_ubus}" u_proto)"
 				ipoe_dev="$(read_kv_val "${tmp_ubus}" u_dev)"
 				ipoe_uptime="$(read_kv_val "${tmp_ubus}" u_uptime)"
 				ipoe_ip="$(read_kv_val "${tmp_ubus}" u_addr)"
 				ipoe_mask="$(read_kv_val "${tmp_ubus}" u_mask)"
+				ipoe_gw="$(read_kv_val "${tmp_ubus}" u_ptp)"
+				ipoe_dns="$(read_kv_val "${tmp_ubus}" u_dns)"
 				rm -f "${tmp_ubus}"
 			fi
 		fi
@@ -1481,8 +1586,8 @@ emit_status_json() {
 			[ -n "${ipoe_dev}" ] || ipoe_dev="$(read_kv_val "${STATE_DIR}/lease.env" l3_device)"
 			[ -n "${ipoe_ip}" ] || ipoe_ip="$(read_kv_val "${STATE_DIR}/lease.env" ip)"
 			[ -n "${ipoe_mask}" ] || ipoe_mask="$(read_kv_val "${STATE_DIR}/lease.env" mask)"
-			ipoe_gw="$(read_kv_val "${STATE_DIR}/lease.env" router | awk '{print $1}')"
-			ipoe_dns="$(read_kv_val "${STATE_DIR}/lease.env" dns)"
+			[ -n "${ipoe_gw}" ] || ipoe_gw="$(read_kv_val "${STATE_DIR}/lease.env" router | awk '{print $1}')"
+			[ -n "${ipoe_dns}" ] || ipoe_dns="$(read_kv_val "${STATE_DIR}/lease.env" dns)"
 			ipoe_lease="$(read_kv_val "${STATE_DIR}/lease.env" lease)"
 			[ -n "${ipoe_ip}" ] && ipoe_up="true"
 		fi
@@ -1587,8 +1692,8 @@ emit_status_json() {
 	emit_json_str_array "${briptv_members}"
 	printf '},'
 
-	printf '"ipoe":{"up":%s,"pending":%s,"device":"%s","ipaddr":"%s","mask":"%s","gateway":"%s","dns":' \
-		"${ipoe_up}" "${ipoe_pending}" "$(json_escape "${ipoe_dev}")" \
+	printf '"ipoe":{"up":%s,"pending":%s,"proto":"%s","device":"%s","ipaddr":"%s","mask":"%s","gateway":"%s","dns":' \
+		"${ipoe_up}" "${ipoe_pending}" "$(json_escape "${ipoe_proto:-}")" "$(json_escape "${ipoe_dev}")" \
 		"$(json_escape "${ipoe_ip}")" "$(json_escape "${ipoe_mask}")" "$(json_escape "${ipoe_gw}")"
 	emit_json_str_array "${ipoe_dns}"
 	printf ',"uptime":%d,"lease":%d,"opt121_count":%d,"table_routes":%d,"opt60_hex":"%s","opt60_active_hex":"%s"},' \
@@ -1654,9 +1759,17 @@ case "${cmd}" in
 		acquire_lock
 		if [ "$(uci -q get zte_iptv.main.enabled 2>/dev/null || echo 0)" = "1" ] && \
 		   uci -q get network.zte_iptv_wan >/dev/null 2>&1; then
-			refresh_dynamic_opt60_if_needed
-			ubus call network.interface.zte_iptv_wan renew >/dev/null 2>&1 9>&- || \
-				ifup zte_iptv_wan >/dev/null 2>&1 9>&- || true
+			if [ "$(uci -q get network.zte_iptv_wan.proto 2>/dev/null || true)" = "pppoe" ]; then
+				ubus call network.interface.zte_iptv_wan down >/dev/null 2>&1 9>&- || \
+					ifdown zte_iptv_wan >/dev/null 2>&1 9>&- || true
+				sleep 1
+				ubus call network.interface.zte_iptv_wan up >/dev/null 2>&1 9>&- || \
+					ifup zte_iptv_wan >/dev/null 2>&1 9>&- || true
+			else
+				refresh_dynamic_opt60_if_needed
+				ubus call network.interface.zte_iptv_wan renew >/dev/null 2>&1 9>&- || \
+					ifup zte_iptv_wan >/dev/null 2>&1 9>&- || true
+			fi
 		fi
 		printf '{"ok":true}\n'
 		;;

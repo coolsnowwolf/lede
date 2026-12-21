@@ -1,0 +1,324 @@
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/drivers/leds/Kconfig
++++ b/drivers/leds/Kconfig
+@@ -1055,6 +1055,16 @@
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called leds-zx279133-sr.
+ 
++config LEDS_ZX279133_LEDBOARD
++	tristate "ZTE ZX279133 SR7420 front-panel RGB LED MCU"
++	depends on LEDS_CLASS_MULTICOLOR && I2C
++	help
++	  The ZTE ZXSLC SR7420 drives its RGB LED boards through a Puya
++	  PY32F030 MCU at I2C address 0x38.  This driver sends the vendor's
++	  8-byte LED frames and exposes a multicolor LED plus a raw frame
++	  sysfs attribute.
++
++
+ source "drivers/leds/blink/Kconfig"
+ 
+ comment "Flash and Torch LED drivers"
+--- a/drivers/leds/Makefile
++++ b/drivers/leds/Makefile
+@@ -114,6 +114,7 @@
+ obj-$(CONFIG_LEDS_USER)			+= uleds.o
+ 
+ obj-$(CONFIG_LEDS_ZX279133_SR)		+= leds-zx279133-sr.o
++obj-$(CONFIG_LEDS_ZX279133_LEDBOARD)	+= leds-zx279133-ledboard.o
+ 
+ # Flash and Torch LED Drivers
+ obj-$(CONFIG_LEDS_CLASS_FLASH)		+= flash/
+--- a/drivers/leds/leds-zx279133-ledboard.c
++++ b/drivers/leds/leds-zx279133-ledboard.c
+@@ -0,0 +1,290 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ZTE ZX279133 / SR7420 front-panel RGB LED MCU (Puya PY32F030)
++ *
++ * The SR7420 (ZXSLC BE7200 MAX) drives its three RGB LED boards through a
++ * Puya PY32F030 Cortex-M0+ MCU.  The SoC talks to it over I2C (7-bit
++ * address 0x38, write-only) with fixed 8-byte frames:
++ *
++ *   byte 0: LedMode   (0 solid, 1 breathe, 2 blink, 3 strobe, 4 flow,
++ *                      5 color gradient, 6 color breathe, 7 color blink,
++ *                      8 color strobe; 0xfe = all off)
++ *   byte 1: red
++ *   byte 2: green
++ *   byte 3: blue
++ *   byte 4: brightness 0..100
++ *   byte 5: speed (5 slow, 3..4 medium, <=2 fast)
++ *   byte 6: reserved
++ *   byte 7: reserved
++ *
++ * Factory frames seen in the vendor dmesg (ledboard.ko printk):
++ *   00 ff 00 00 64 05 00 00  (boot,  solid red,   100 %, slow)
++ *   04 ff ff ff 64 05 00 00  (ready, flow white,  100 %, slow)
++ *   fe 00 00 00 00 04 00 00  (all off, cspd LedBoardActionOff)
++ *
++ * Vendor stack: cspd -> /dev/led_board ioctl(2) -> ledboard.ko ->
++ * ledboard_gpio_i2c_write_data(0x38) -> bit-banged I2C on GPIO7/GPIO8
++ * (p0-6/p0-7).  On ZWRT the same MCU sits on the SoC i2c0 controller
++ * (p0-6/p0-7), so this driver is a plain i2c client.  It exposes a
++ * multicolor LED ("sr7420:rgb") plus a raw "frame" sysfs knob for the
++ * user-space LED state machine (STARTING/STARTUP/OFFLINE/... events).
++ */
++
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/led-class-multicolor.h>
++#include <linux/leds.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/slab.h>
++#include <linux/sysfs.h>
++
++#define ZXLED_FRAME_LEN		8
++
++#define ZXLED_DEFAULT_MODE	0x00	/* solid */
++#define ZXLED_DEFAULT_BRIGHT	0x64	/* 100 % */
++#define ZXLED_DEFAULT_SPEED	0x05	/* slow */
++
++struct zxled {
++	struct i2c_client *client;
++	struct mutex lock;		/* serializes frame writes */
++	struct led_classdev_mc mc;
++	struct mc_subled subled[3];
++	int last_errno;			/* errno of the last frame write */
++	unsigned int error_count;	/* failed frame writes since probe */
++};
++
++static int zxled_send(struct zxled *priv, const u8 frame[ZXLED_FRAME_LEN])
++{
++	int ret;
++
++	mutex_lock(&priv->lock);
++	ret = i2c_master_send(priv->client, frame, ZXLED_FRAME_LEN);
++	mutex_unlock(&priv->lock);
++	if (ret < 0) {
++		int prev = priv->last_errno;
++
++		priv->last_errno = ret;
++		priv->error_count++;
++		if (prev != ret)
++			dev_err(&priv->client->dev,
++				"LED MCU frame write failed: %d\n", ret);
++		return ret;
++	}
++	if (ret != ZXLED_FRAME_LEN) {
++		int prev = priv->last_errno;
++
++		priv->last_errno = -EIO;
++		priv->error_count++;
++		if (prev != -EIO)
++			dev_err(&priv->client->dev,
++				"LED MCU short frame write: %d\n", ret);
++		return -EIO;
++	}
++	priv->last_errno = 0;
++	return 0;
++}
++
++static int zxled_send_params(struct zxled *priv, u8 mode, u8 r, u8 g, u8 b,
++			     u8 bright, u8 speed)
++{
++	u8 frame[ZXLED_FRAME_LEN] = { mode, r, g, b, bright, speed, 0, 0 };
++
++	return zxled_send(priv, frame);
++}
++
++static int zxled_mc_brightness_set(struct led_classdev *cdev,
++				   enum led_brightness brightness)
++{
++	struct led_classdev_mc *mccdev = lcdev_to_mccdev(cdev);
++	struct zxled *priv = container_of(mccdev, struct zxled, mc);
++	int ret;
++
++	led_mc_calc_color_components(mccdev, brightness);
++
++	ret = zxled_send_params(priv, ZXLED_DEFAULT_MODE,
++				mccdev->subled_info[0].brightness,
++				mccdev->subled_info[1].brightness,
++				mccdev->subled_info[2].brightness,
++				brightness ? ZXLED_DEFAULT_BRIGHT : 0,
++				ZXLED_DEFAULT_SPEED);
++	if (ret)
++		dev_err_ratelimited(cdev->dev,
++				    "failed to set LED frame: %d\n", ret);
++	return ret;
++}
++
++static ssize_t frame_show(struct device *dev, struct device_attribute *attr,
++			  char *buf)
++{
++	struct zxled *priv = dev_get_drvdata(dev);
++	unsigned int intensity[3] = { 0 };
++	int i;
++
++	mutex_lock(&priv->lock);
++	for (i = 0; i < 3; i++)
++		intensity[i] = priv->mc.subled_info[i].intensity;
++	mutex_unlock(&priv->lock);
++
++	return sysfs_emit(buf, "%02x%02x%02x%02x%02x%02x0000\n",
++			  ZXLED_DEFAULT_MODE, intensity[0], intensity[1],
++			  intensity[2],
++			  priv->mc.led_cdev.brightness ? ZXLED_DEFAULT_BRIGHT : 0,
++			  ZXLED_DEFAULT_SPEED);
++}
++
++static ssize_t frame_store(struct device *dev, struct device_attribute *attr,
++			   const char *buf, size_t count)
++{
++	struct zxled *priv = dev_get_drvdata(dev);
++	unsigned int f[ZXLED_FRAME_LEN];
++	u8 frame[ZXLED_FRAME_LEN];
++	int ret, i;
++
++	if (count < ZXLED_FRAME_LEN * 2)
++		return -EINVAL;
++
++	ret = sscanf(buf, "%2x%2x%2x%2x%2x%2x%2x%2x",
++		     &f[0], &f[1], &f[2], &f[3],
++		     &f[4], &f[5], &f[6], &f[7]);
++	if (ret != ZXLED_FRAME_LEN)
++		return -EINVAL;
++
++	for (i = 0; i < ZXLED_FRAME_LEN; i++) {
++		if (f[i] > 0xff)
++			return -EINVAL;
++		frame[i] = f[i];
++	}
++
++	ret = zxled_send(priv, frame);
++	if (ret)
++		return ret;
++
++	mutex_lock(&priv->lock);
++	priv->mc.subled_info[0].intensity = frame[1];
++	priv->mc.subled_info[1].intensity = frame[2];
++	priv->mc.subled_info[2].intensity = frame[3];
++	mutex_unlock(&priv->lock);
++	return count;
++}
++static DEVICE_ATTR_RW(frame);
++
++static ssize_t last_error_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct zxled *priv = dev_get_drvdata(dev);
++	int err;
++
++	mutex_lock(&priv->lock);
++	err = priv->last_errno;
++	mutex_unlock(&priv->lock);
++	return sysfs_emit(buf, "%d\n", err);
++}
++static DEVICE_ATTR_RO(last_error);
++
++static ssize_t error_count_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct zxled *priv = dev_get_drvdata(dev);
++	unsigned int count;
++
++	mutex_lock(&priv->lock);
++	count = priv->error_count;
++	mutex_unlock(&priv->lock);
++	return sysfs_emit(buf, "%u\n", count);
++}
++static DEVICE_ATTR_RO(error_count);
++
++static struct attribute *zxled_attrs[] = {
++	&dev_attr_frame.attr,
++	&dev_attr_last_error.attr,
++	&dev_attr_error_count.attr,
++	NULL,
++};
++
++static const struct attribute_group zxled_attr_group = {
++	.attrs = zxled_attrs,
++};
++
++static int zxled_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct zxled *priv;
++	int ret;
++
++	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
++		return dev_err_probe(dev, -ENODEV,
++				     "adapter lacks plain I2C transfers\n");
++
++	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	priv->client = client;
++	mutex_init(&priv->lock);
++	i2c_set_clientdata(client, priv);
++
++	priv->subled[0].color_index = LED_COLOR_ID_RED;
++	priv->subled[0].channel = 0;
++	priv->subled[0].intensity = 0;
++	priv->subled[1].color_index = LED_COLOR_ID_GREEN;
++	priv->subled[1].channel = 1;
++	priv->subled[1].intensity = 0;
++	priv->subled[2].color_index = LED_COLOR_ID_BLUE;
++	priv->subled[2].channel = 2;
++	priv->subled[2].intensity = 0;
++
++	priv->mc.num_colors = 3;
++	priv->mc.subled_info = priv->subled;
++	priv->mc.led_cdev.brightness_set_blocking = zxled_mc_brightness_set;
++	priv->mc.led_cdev.max_brightness = 255;
++	priv->mc.led_cdev.color = LED_COLOR_ID_RGB;
++
++	priv->mc.led_cdev.name = "sr7420:rgb";
++	{
++		static struct led_init_data init_data = {
++			.devicename = "sr7420",
++			.default_label = ":rgb",
++		};
++
++		ret = devm_led_classdev_multicolor_register_ext(dev,
++								&priv->mc,
++								&init_data);
++	}
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to register RGB LED\n");
++
++	ret = devm_device_add_group(dev, &zxled_attr_group);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to add sysfs groups\n");
++
++	dev_info(dev, "SR7420 RGB LED MCU at 0x%02x\n", client->addr);
++	return 0;
++}
++
++static const struct of_device_id zxled_of_match[] = {
++	{ .compatible = "zte,zx279133-ledboard" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, zxled_of_match);
++
++static const struct i2c_device_id zxled_i2c_ids[] = {
++	{ "zx279133-ledboard", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, zxled_i2c_ids);
++
++static struct i2c_driver zxled_driver = {
++	.driver = {
++		.name = "leds-zx279133-ledboard",
++		.of_match_table = zxled_of_match,
++	},
++	.probe = zxled_probe,
++	.id_table = zxled_i2c_ids,
++};
++module_i2c_driver(zxled_driver);
++
++MODULE_DESCRIPTION("ZTE ZX279133 SR7420 front-panel RGB LED MCU driver");
++MODULE_LICENSE("GPL");
++MODULE_AUTHOR("SR7420 ZWRT bring-up");

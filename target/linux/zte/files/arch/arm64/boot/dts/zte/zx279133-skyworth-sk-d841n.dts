@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Device Tree for Skyworth SK-D841N (China Mobile GPON/XG-PON ONU with POTS,
+ * HW V2.0, vid=5 / TDY0A)
+ *
+ * Derived from the live vendor firmware of a reference unit
+ * (SW V2.0.0 2024-06-03, kernel 4.19.136+, U-Boot 2.0.0 20240603233129) by
+ * reading /sys/firmware/fdt, /proc/mtd and dmesg over the OEM telnet shell:
+ *
+ *  - SoC:   ZTE ZXIC ZX279133 (dual Cortex-A53) + 512 MiB DDR @ 0x80000000
+ *  - Flash: 256 MiB SPI-NAND (GigaDevice/ESMT ID c892c892, 128 KiB eraseblock)
+ *  - Board: vid = 5, board_info_name "TDY0A" / "V2.0", outerphy_desc[1] =
+ *           "phy_RTL8226" -- the *same* board_info the SK-D840N uses.
+ *  - Eth:   1x 2.5GbE Realtek RTL8226/RTL8221B (C45 @ MDIO1 PHY 5 -> NPPT,
+ *           2500Base-X / SGMII auto-rate -> lan1) + 3x 1GbE internal GPHYs
+ *           0xb..0xd (@ MDIO0 -> SMAC1..3 -> lan2..4).
+ *  - USB:   dual USB 3.1 xHCI (0x15008000 + 0x15010000), both populated.
+ *  - Voice: Silicon Labs Si3218x SLIC (SPI0, reset gpio0.6, dmesg
+ *           "Siliconlab chip Si3218x found! id:0xaa") -- **not supported by
+ *           this firmware**: the POTS port stays dead, the phoneapp0/1 slots
+ *           are reclaimed for the UBI below.
+ *  - Wi-Fi: none; led_wlan / led_wps are fitted but unused.
+ *
+ * Boot path: stock `zxboot` boots the *active* slot from /tagparam/flag_type
+ * ("current : 0" on the reference unit) -> kernel0 @ 0x00200000, a 32 MiB
+ * 0x99999999 ZTE kernel-slot header wrapping a pure FIT (same format as the
+ * D840N kernel1 slot). This port therefore labels that physical slot
+ * "kernel1" (the name the ZTE sysupgrade path expects) and reclaims the
+ * *inactive* OEM kernel1 slot @ 0x02200000 together with the whole vendor
+ * application tail (phoneapp0..awifi, 164 MiB @ 0x05c00000) into one
+ * concatenated 196 MiB dynamic UBI -- exactly the D840N footprint.
+ *
+ * Partition map (taken from the bootloader env, eraseblock 128 KiB; the
+ * zxboot mtdparts and /proc/mtd agree byte for byte):
+ *   0x00000000   2 MiB  boot           zxboot 2.0.0        (read-only)
+ *   0x00200000  32 MiB  kernel1        our pure-FIT slot (phys. OEM kernel0)
+ *   0x02200000  32 MiB  ubiconcat0     reclaimed OEM kernel1
+ *   0x04200000   6 MiB  others         UpModeInfo/ZXICVID  (read-only)
+ *   0x04800000   4 MiB  parameter tags TAGH0201 paramtag   (read-only)
+ *   0x04c00000   8 MiB  usercfg        BOSA calibration   (read-only)
+ *   0x05400000   4 MiB  middleware     /important_bak     (read-only)
+ *   0x05800000   4 MiB  wlan           BOSA LUTs          (read-only)
+ *   0x05c00000 164 MiB  ubiconcat1     reclaimed phoneapp0 + osgi0 +
+ *                                      plugin_data + osgi1 + phoneapp1 + awifi
+ */
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+#include "zx279133-xgpon-onu.dtsi"
+
+/ {
+	model = "Skyworth SK-D841N";
+	compatible = "skyworth,sk-d841n", "zte,zx279133";
+
+	aliases {
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
+
+	reserved-memory {
+		/* EL3 Secure Monitor / PSCI resident region. */
+		secmon_reserved: buffer@9ff70000 {
+			reg = <0x0 0x9ff70000 0x0 0x00090000>;
+			no-map;
+		};
+	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		/*
+		 * Vendor `keys@restore` (gpio0.0, zx-code 0xa409/0xa40f).
+		 * The OEM `keys@wps` (gpio1.7) and `keys@wlan` (gpio1.6)
+		 * buttons are fitted but meaningless without Wi-Fi, so they
+		 * are intentionally left out.
+		 */
+		button-reset {
+			label = "reset";
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+	};
+
+	/*
+	 * Front-panel LEDs taken from the OEM `leds_5` node
+	 * (`sky_valied_vid = <0x5 0x4>`), all active low:
+	 *  - PWR      gpio0.10  (default on)
+	 *  - PON      gpio3.15  (driven by zte-pond via :pon)
+	 *  - LOS      gpio0.9   (red, driven by zte-pond via :los)
+	 *  - WAN      gpio1.8   (driven by zte-pond via :net, Candidate)
+	 *  - LAN1     driven by the RTL8221B PHY LED0 pin, not a SoC GPIO
+	 *  - LAN2..4  gpio4.3..4.5 (OEM led_lan1..led_lan3, Candidate)
+	 *  - USB      gpio1.5   (OEM led_usb1, led-id 0x34; verified)
+	 *  - PHONE    gpio2.3   (OEM led_phone1, led-id 0x51, POTS unsupported)
+	 *  - WLAN     gpio4.1   (OEM led_wlan, no radio fitted, Candidate)
+	 * Verified on hardware: PWR, PON, LOS, USB. The remaining pins are
+	 * taken from the OEM `leds_5` node and are marked Candidate until
+	 * individually verified.
+	 * The OEM `led_wps` (gpio0.13) is omitted: p0-13 stays muxed as the CPU
+	 * PWM output by &pwm_pins, so that pad cannot drive an LED here.
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led_power: led-power {
+			function = LED_FUNCTION_POWER;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio0 10 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+
+		led-pon {
+			function = "pon";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio3 15 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-los {
+			function = "los";
+			color = <LED_COLOR_ID_RED>;
+			gpios = <&gpio0 9 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-wan {
+			function = "wan";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio1 8 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan2 {
+			function = "lan2";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan3 {
+			function = "lan3";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 4 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan4 {
+			function = "lan4";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-usb {
+			function = LED_FUNCTION_USB;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio1 5 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb2_port1>, <&usb3_port1>;
+			default-state = "off";
+		};
+
+		led-phone {
+			function = "phone";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio2 3 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-wlan {
+			function = "wlan";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 1 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+	};
+
+	soc {
+		/*
+		 * Fallback hardware metadata for zte-pon-tools. The reference
+		 * unit reports "vid: 5, name: TDY0A" in dmesg, i.e. the same
+		 * board_info as the SK-D840N; keep vendor-neutral (no static
+		 * PON mode / optical vendor) so runtime BOSA and protocol
+		 * auto-adaptation stays authoritative.
+		 */
+		bdinfo@0 {
+			compatible = "zxic,zx279133-board", "zxic,zx-board";
+			board_info_id = <0x5>;
+			board_info_name = "TDY0A", "V2.0";
+			outerphy_desc_name = "", "phy_RTL8226", "";
+		};
+	};
+
+	/*
+	 * Concatenate the two non-contiguous reclaimable SPI-NAND spans into a
+	 * single 196 MiB (0x0c400000) shared dynamic UBI ("ubi0:rootfs" +
+	 * "ubi0:rootfs_data") while keeping the vendor data partitions at their
+	 * stock offsets.  others / parameter tags / usercfg / middleware are
+	 * pinned read-only together with boot and wlan; they can be restored
+	 * from the pre-flash backup if needed.
+	 *  - ubiconcat0:  32 MiB @ 0x02200000 (inactive OEM kernel1 slot)
+	 *  - ubiconcat1: 164 MiB @ 0x05c00000 (phoneapp0 + osgi0 + plugin_data
+	 *                                      + osgi1 + phoneapp1 + awifi)
+	 */
+	ubi-concat {
+		compatible = "mtd-concat";
+		zte,boot-mode-mask = <0x3>;
+		zte,boot-mode-match = <0x3>;
+		devices = <&ubiconcat0 &ubiconcat1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x00000000 0x0c400000>;
+			};
+		};
+	};
+};
+
+/* Enable the second USB 3.1 xHCI controller (&usb3 is enabled in template). */
+&usb2 {
+	status = "okay";
+};
+
+/* Release p0-9 (gpio0.10 = led-power) from pwm_pins, keeping p0-13 for CPU PWM. */
+&pwm_pins {
+	pins = "p0-13";
+};
+
+/*
+ * Realtek RTL8226 / RTL8221B C45 2.5G PHY at MDIO1 address 5 (vendor
+ * pon_plat mdio_8226_id = 1, dmesg "phy_name:[phy_RTL8226]_[1]"). The 2.5G
+ * port LED is wired to the PHY LED0 pin (not a SoC GPIO) and managed via
+ * the standard PHY LED netdev trigger offload.
+ */
+&mdio1 {
+	status = "okay";
+
+	rtl8221b: ethernet-phy@5 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <0x5>;
+
+		leds {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			led@0 {
+				reg = <0>;
+				color = <LED_COLOR_ID_GREEN>;
+				function = "lan1";
+			};
+		};
+	};
+};
+
+&nppt {
+	label = "lan1";
+	phy-handle = <&rtl8221b>;
+};
+
+&direct_ge_ports {
+	port@1 {
+		label = "lan2";
+	};
+
+	port@2 {
+		label = "lan3";
+	};
+
+	port@3 {
+		label = "lan4";
+	};
+};
+
+/*
+ * BOSA laser TX power-down sits on gpio2.2 (active low) and optical signal
+ * detect on gpio2.1 (active high, vendor `opsd-gpio = <&gpio2 1 0>`); burst
+ * enable p2-2 is inherited via pon_ben_pins. The TXP polarity matches the
+ * homologous TDY0A design and is verified on hardware: the ONU reaches
+ * O5 (Operation) with tx_laser=1 and valid DDM TX power on a live PON link.
+ * &pon_serdes stays disabled so
+ * zx279133-pon can switch SerDes and MAC across XG-PON / GPON / XGS-PON /
+ * 1G-EPON / 10G-EPON at runtime.
+ */
+&pon_port {
+	txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+	opsd-gpios = <&gpio2 1 GPIO_ACTIVE_HIGH>;
+};
+
+&spifc {
+	spi-max-frequency = <50000000>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <50000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "boot";
+				reg = <0x00000000 0x00200000>;
+				read-only;
+			};
+
+			/*
+			 * OEM kernel0 slot: the slot zxboot actually boots while
+			 * flag_type reads "current : 0".  Labelled "kernel1" because
+			 * that is the partition name the ZTE sysupgrade path
+			 * (zte_onu_do_upgrade) writes the 0x99999999 pure-FIT
+			 * image to.
+			 */
+			partition@200000 {
+				label = "kernel1";
+				reg = <0x00200000 0x02000000>;
+			};
+
+			/*
+			 * Reclaimed inactive OEM kernel1 slot (32 MiB).  zxboot only
+			 * boots it when flag_type is switched, so it is safe to hand
+			 * to the OpenWrt UBI as long as flag_type keeps pointing at
+			 * the active slot.
+			 */
+			ubiconcat0: partition@2200000 {
+				label = "ubiconcat0";
+				reg = <0x02200000 0x02000000>;
+			};
+
+			/* UpModeInfo/BootImageNum @ +0x0, ZXICVID @ +0x580000. */
+			partition@4200000 {
+				label = "others";
+				reg = <0x04200000 0x00600000>;
+				read-only;
+			};
+
+			/* Primary TAGH0201 paramtag (MAC, PON SN, "SK-D841N"). */
+			partition@4800000 {
+				label = "parameter tags";
+				reg = <0x04800000 0x00400000>;
+				read-only;
+			};
+
+			/* Preserved JFFS2 (/userconfig): BOSA LUTs, *_datas_backup. */
+			partition@4c00000 {
+				label = "usercfg";
+				reg = <0x04c00000 0x00800000>;
+				read-only;
+			};
+
+			/* Preserved JFFS2 (/important_bak): paramtag & flag_type backup. */
+			partition@5400000 {
+				label = "middleware";
+				reg = <0x05400000 0x00400000>;
+				read-only;
+			};
+
+			/* Preserved JFFS2 (/wlan): primary GN28L9x/UX336x BOSA LUTs. */
+			partition@5800000 {
+				label = "wlan";
+				reg = <0x05800000 0x00400000>;
+				read-only;
+			};
+
+			/*
+			 * Merged OEM phoneapp0 (2M) + phoneapp1 (2M) + osgi0 (30M) +
+			 * osgi1 (30M) + plugin_data (96M) + awifi (4M) = 164 MiB.
+			 */
+			ubiconcat1: partition@5c00000 {
+				label = "ubiconcat1";
+				reg = <0x05c00000 0x0a400000>;
+			};
+		};
+	};
+};

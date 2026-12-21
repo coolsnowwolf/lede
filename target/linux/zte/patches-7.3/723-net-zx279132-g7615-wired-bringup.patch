@@ -25,7 +25,124 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 
 --- a/drivers/phy/zte/phy-zx279133-uni-serdes.c
 +++ b/drivers/phy/zte/phy-zx279133-uni-serdes.c
-@@ -274,6 +274,10 @@
+@@ -55,42 +55,51 @@
+ #define ZX279132_UNI_SERDES_STEP_US		1000
+ #define ZX279132_UNI_SERDES_CDR_WAIT_US		20000
+ 
++struct zx279133_uni_serdes;
++
++struct zx279133_uni_serdes_lane {
++	struct zx279133_uni_serdes *priv;
++	struct phy *phy;
++	phy_interface_t interface;
++	u32 lane;
++	bool mode_changed;
++	bool powered;
++};
++
+ struct zx279133_uni_serdes {
+ 	struct device *dev;
+ 	void __iomem *serdes;
+ 	struct clk_bulk_data clocks[2];
+ 	struct reset_control_bulk_data resets[2];
+-	struct phy *phy;
+-	/* Protects the powered state and clock/reset lifecycle. */
++	struct zx279133_uni_serdes_lane lanes[2];
++	/* Protects lane powered states and shared clock/reset lifecycle. */
+ 	struct mutex lock;
+-	phy_interface_t interface;
+-	u32 lane;
++	unsigned int clk_users;
++	u32 default_lane;
+ 	bool is_zx279132;
+-	bool mode_changed;
+-	bool powered;
+ };
+ 
+-static inline u32 zx279132_uni_lane_off(const struct zx279133_uni_serdes *priv)
++static inline u32 zx279132_uni_lane_off(u32 lane)
+ {
+-	return priv->lane ? ZX279132_UNI_SERDES_LANE_STRIDE : 0U;
++	return lane ? ZX279132_UNI_SERDES_LANE_STRIDE : 0U;
+ }
+ 
+-static inline u32 zx279132_uni_tx_en(const struct zx279133_uni_serdes *priv)
++static inline u32 zx279132_uni_tx_en(u32 lane)
+ {
+-	return priv->lane ? ZX279132_UNI_SERDES_LANE1_TX_EN :
+-			    ZX279132_UNI_SERDES_LANE0_TX_EN;
++	return lane ? ZX279132_UNI_SERDES_LANE1_TX_EN :
++		      ZX279132_UNI_SERDES_LANE0_TX_EN;
+ }
+ 
+-static inline u32 zx279132_uni_rx_en(const struct zx279133_uni_serdes *priv)
++static inline u32 zx279132_uni_rx_en(u32 lane)
+ {
+-	return priv->lane ? ZX279132_UNI_SERDES_LANE1_RX_EN :
+-			    ZX279132_UNI_SERDES_LANE0_RX_EN;
++	return lane ? ZX279132_UNI_SERDES_LANE1_RX_EN :
++		      ZX279132_UNI_SERDES_LANE0_RX_EN;
+ }
+ 
+-static inline u32 zx279132_uni_en_mask(const struct zx279133_uni_serdes *priv)
++static inline u32 zx279132_uni_en_mask(u32 lane)
+ {
+-	return priv->lane ? ZX279132_UNI_SERDES_LANE1_EN_MASK :
+-			    ZX279132_UNI_SERDES_LANE0_EN_MASK;
++	return lane ? ZX279132_UNI_SERDES_LANE1_EN_MASK :
++		      ZX279132_UNI_SERDES_LANE0_EN_MASK;
+ }
+ 
+ /* Vendor uni_mode_eth_10gbase_r_cfg(), used for Uni mode 1. */
+@@ -216,13 +225,14 @@
+ 	return 0;
+ }
+ 
+-static void zx279133_uni_serdes_disable_hw(struct zx279133_uni_serdes *priv)
++static void zx279133_uni_serdes_disable_hw(struct zx279133_uni_serdes *priv,
++					   u32 lane)
+ {
+ 	if (priv->is_zx279132) {
+-		u32 lane_off = zx279132_uni_lane_off(priv);
++		u32 lane_off = zx279132_uni_lane_off(lane);
+ 
+ 		writel(readl(priv->serdes + ZX279132_UNI_SERDES_LANE_CTRL) &
+-		       ~zx279132_uni_en_mask(priv),
++		       ~zx279132_uni_en_mask(lane),
+ 		       priv->serdes + ZX279132_UNI_SERDES_LANE_CTRL);
+ 		writel(readl(priv->serdes + lane_off + ZX279132_UNI_SERDES_CFG0) &
+ 		       ~ZX279132_UNI_SERDES_CFG0_EN,
+@@ -234,16 +244,17 @@
+ 	}
+ }
+ 
+-static void zx279133_uni_serdes_write_profile(struct zx279133_uni_serdes *priv)
++static void zx279133_uni_serdes_write_profile(struct zx279133_uni_serdes_lane *l)
+ {
++	struct zx279133_uni_serdes *priv = l->priv;
+ 	const u32 *profile;
+ 	unsigned int count;
+ 	unsigned int i;
+-	u32 base_off = priv->is_zx279132 ? zx279132_uni_lane_off(priv) : 0U;
++	u32 base_off = priv->is_zx279132 ? zx279132_uni_lane_off(l->lane) : 0U;
+ 
+ 	if (priv->is_zx279132) {
+ 		count = ZX279132_UNI_SERDES_PROFILE_WORDS;
+-		switch (priv->interface) {
++		switch (l->interface) {
+ 		case PHY_INTERFACE_MODE_2500BASEX:
+ 			profile = zx279132_uni_2500_profile;
+ 			break;
+@@ -257,7 +268,7 @@
+ 		}
+ 	} else {
+ 		count = ZX279133_UNI_SERDES_PROFILE_WORDS;
+-		switch (priv->interface) {
++		switch (l->interface) {
+ 		case PHY_INTERFACE_MODE_2500BASEX:
+ 			profile = zx279133_uni_2500_profile;
+ 			break;
+@@ -274,15 +285,19 @@
  	for (i = 0; i < count; i++) {
  		u32 val = profile[i];
  
@@ -36,8 +153,74 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		/*
  		 * OEM plat_132.ko:uni_serdes1_mode_set() keeps offset +0x258
  		 * at 0x08b80050 (whereas uni_serdes_init(0) overrides +0x58 to
-@@ -334,9 +338,15 @@
- 		zx279133_uni_serdes_disable_hw(priv);
+ 		 * 0x28b80050 for lane 0).
+ 		 */
+-		if (priv->is_zx279132 && priv->lane == 1 && i == 22)
++		if (priv->is_zx279132 && l->lane == 1 && i == 22)
+ 			val = ZX279132_UNI_SERDES_LANE1_REG58_VAL;
+ 		else if (!priv->is_zx279132 && i == 6 &&
+-			 priv->interface == PHY_INTERFACE_MODE_10GBASER)
++			 l->interface == PHY_INTERFACE_MODE_10GBASER)
+ 			val = 0x0b016000;
+ 		writel(val, priv->serdes + base_off + i * 4);
+ 	}
+@@ -291,7 +306,8 @@
+ static int zx279133_uni_serdes_set_mode(struct phy *phy, enum phy_mode mode,
+ 					int submode)
+ {
+-	struct zx279133_uni_serdes *priv = phy_get_drvdata(phy);
++	struct zx279133_uni_serdes_lane *l = phy_get_drvdata(phy);
++	struct zx279133_uni_serdes *priv = l->priv;
+ 
+ 	if (mode != PHY_MODE_ETHERNET)
+ 		return -EOPNOTSUPP;
+@@ -304,9 +320,9 @@
+ 		return -EOPNOTSUPP;
+ 
+ 	mutex_lock(&priv->lock);
+-	if (priv->interface != submode) {
+-		priv->interface = submode;
+-		priv->mode_changed = true;
++	if (l->interface != submode) {
++		l->interface = submode;
++		l->mode_changed = true;
+ 	}
+ 	mutex_unlock(&priv->lock);
+ 
+@@ -315,42 +331,53 @@
+ 
+ static int zx279133_uni_serdes_power_on(struct phy *phy)
+ {
+-	struct zx279133_uni_serdes *priv = phy_get_drvdata(phy);
++	struct zx279133_uni_serdes_lane *l = phy_get_drvdata(phy);
++	struct zx279133_uni_serdes *priv = l->priv;
+ 	u32 pll_reg, pll_mask, status;
++	bool clk_enabled = false;
+ 	int ret;
+ 
+ 	mutex_lock(&priv->lock);
+-	if (priv->powered && !priv->mode_changed) {
++	if (l->powered && !l->mode_changed) {
+ 		ret = 0;
+ 		goto out_unlock;
+ 	}
+ 
+-	if (!priv->powered) {
+-		ret = clk_bulk_prepare_enable(ARRAY_SIZE(priv->clocks),
+-					      priv->clocks);
+-		if (ret)
+-			goto out_unlock;
++	if (!l->powered) {
++		if (!priv->clk_users) {
++			ret = clk_bulk_prepare_enable(ARRAY_SIZE(priv->clocks),
++						      priv->clocks);
++			if (ret)
++				goto out_unlock;
++			clk_enabled = true;
++		}
+ 	} else {
+-		zx279133_uni_serdes_disable_hw(priv);
++		zx279133_uni_serdes_disable_hw(priv, l->lane);
  	}
  
 -	ret = zx279133_uni_serdes_reset_pulse(priv);
@@ -54,7 +237,216 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	}
  
  	if (priv->is_zx279132) {
- 		u32 lane_off = zx279132_uni_lane_off(priv);
+-		u32 lane_off = zx279132_uni_lane_off(priv);
++		u32 lane_off = zx279132_uni_lane_off(l->lane);
+ 
+ 		status = readl(priv->serdes + ZX279132_UNI_SERDES_LANE_CTRL);
+-		writel(status & ~zx279132_uni_en_mask(priv),
++		writel(status & ~zx279132_uni_en_mask(l->lane),
+ 		       priv->serdes + ZX279132_UNI_SERDES_LANE_CTRL);
+ 		usleep_range(ZX279132_UNI_SERDES_STEP_US,
+ 			     ZX279132_UNI_SERDES_STEP_US + 200);
+ 
+-		zx279133_uni_serdes_write_profile(priv);
++		zx279133_uni_serdes_write_profile(l);
+ 
+ 		status = readl(priv->serdes + ZX279132_UNI_SERDES_LANE_CTRL);
+-		writel(status | zx279132_uni_tx_en(priv),
++		writel(status | zx279132_uni_tx_en(l->lane),
+ 		       priv->serdes + ZX279132_UNI_SERDES_LANE_CTRL);
+ 		usleep_range(ZX279132_UNI_SERDES_STEP_US,
+ 			     ZX279132_UNI_SERDES_STEP_US + 200);
+@@ -362,7 +389,7 @@
+ 			     ZX279132_UNI_SERDES_STEP_US + 200);
+ 
+ 		status = readl(priv->serdes + ZX279132_UNI_SERDES_LANE_CTRL);
+-		writel(status | zx279132_uni_rx_en(priv),
++		writel(status | zx279132_uni_rx_en(l->lane),
+ 		       priv->serdes + ZX279132_UNI_SERDES_LANE_CTRL);
+ 		usleep_range(ZX279132_UNI_SERDES_STEP_US,
+ 			     ZX279132_UNI_SERDES_STEP_US + 200);
+@@ -389,12 +416,12 @@
+ 				   ZX279132_UNI_SERDES_READY_MASK,
+ 				   1000, ZX279132_UNI_SERDES_CDR_WAIT_US);
+ 	} else {
+-		zx279133_uni_serdes_write_profile(priv);
++		zx279133_uni_serdes_write_profile(l);
+ 		status = readl(priv->serdes + ZX279133_UNI_SERDES_MODE_CTRL);
+ 		writel(status | ZX279133_UNI_SERDES_ENABLE,
+ 		       priv->serdes + ZX279133_UNI_SERDES_MODE_CTRL);
+ 
+-		if (priv->interface == PHY_INTERFACE_MODE_2500BASEX) {
++		if (l->interface == PHY_INTERFACE_MODE_2500BASEX) {
+ 			pll_reg = ZX279133_UNI_SERDES_SC_PLL_STATUS;
+ 			pll_mask = ZX279133_UNI_SERDES_SC_PLL_LOCK;
+ 		} else {
+@@ -427,31 +454,41 @@
+ 			if (ret)
+ 				dev_warn(priv->dev,
+ 					 "Uni SerDes %s CDR not yet locked (rx_status=%#x); deferring to peer rate switch\n",
+-					 phy_modes(priv->interface), status);
++					 phy_modes(l->interface), status);
+ 		}
+ 	}
+ 
+ 	if (priv->is_zx279132)
+ 		dev_info(priv->dev,
+ 			 "Uni SerDes lane %u %s profile ready, status %#x/%#x\n",
+-			 priv->lane, phy_modes(priv->interface),
++			 l->lane, phy_modes(l->interface),
+ 			 readl(priv->serdes + pll_reg),
+-			 readl(priv->serdes + zx279132_uni_lane_off(priv) +
++			 readl(priv->serdes + zx279132_uni_lane_off(l->lane) +
+ 			       ZX279132_UNI_SERDES_RX_STATUS));
+ 	else
+ 		dev_info(priv->dev, "Uni SerDes %s profile ready, status %#x/%#x\n",
+-			 phy_modes(priv->interface),
++			 phy_modes(l->interface),
+ 			 readl(priv->serdes + pll_reg),
+ 			 readl(priv->serdes + ZX279133_UNI_SERDES_RX_STATUS));
+-	priv->powered = true;
+-	priv->mode_changed = false;
++	if (!l->powered) {
++		l->powered = true;
++		priv->clk_users++;
++	}
++	l->mode_changed = false;
+ 	ret = 0;
+ 	goto out_unlock;
+ 
+ err_disable_clocks:
+-	zx279133_uni_serdes_disable_hw(priv);
+-	clk_bulk_disable_unprepare(ARRAY_SIZE(priv->clocks), priv->clocks);
+-	priv->powered = false;
++	zx279133_uni_serdes_disable_hw(priv, l->lane);
++	if (l->powered) {
++		l->powered = false;
++		if (priv->clk_users && --priv->clk_users == 0)
++			clk_bulk_disable_unprepare(ARRAY_SIZE(priv->clocks),
++						   priv->clocks);
++	} else if (clk_enabled) {
++		clk_bulk_disable_unprepare(ARRAY_SIZE(priv->clocks),
++					   priv->clocks);
++	}
+ out_unlock:
+ 	mutex_unlock(&priv->lock);
+ 	return ret;
+@@ -459,13 +496,16 @@
+ 
+ static int zx279133_uni_serdes_power_off(struct phy *phy)
+ {
+-	struct zx279133_uni_serdes *priv = phy_get_drvdata(phy);
++	struct zx279133_uni_serdes_lane *l = phy_get_drvdata(phy);
++	struct zx279133_uni_serdes *priv = l->priv;
+ 
+ 	mutex_lock(&priv->lock);
+-	if (priv->powered) {
+-		zx279133_uni_serdes_disable_hw(priv);
+-		clk_bulk_disable_unprepare(ARRAY_SIZE(priv->clocks), priv->clocks);
+-		priv->powered = false;
++	if (l->powered) {
++		zx279133_uni_serdes_disable_hw(priv, l->lane);
++		l->powered = false;
++		if (priv->clk_users && --priv->clk_users == 0)
++			clk_bulk_disable_unprepare(ARRAY_SIZE(priv->clocks),
++						   priv->clocks);
+ 	}
+ 	mutex_unlock(&priv->lock);
+ 
+@@ -479,12 +519,34 @@
+ 	.owner = THIS_MODULE,
+ };
+ 
++static struct phy *zx279133_uni_serdes_xlate(struct device *dev,
++					     const struct of_phandle_args *args)
++{
++	struct zx279133_uni_serdes *priv = dev_get_drvdata(dev);
++	u32 lane;
++
++	if (args->args_count == 0)
++		lane = priv->default_lane;
++	else if (args->args_count == 1)
++		lane = args->args[0];
++	else
++		return ERR_PTR(-EINVAL);
++
++	if (lane >= ARRAY_SIZE(priv->lanes))
++		return ERR_PTR(-EINVAL);
++
++	return priv->lanes[lane].phy;
++}
++
+ static void zx279133_uni_serdes_cleanup(void *data)
+ {
+ 	struct zx279133_uni_serdes *priv = data;
++	unsigned int lane;
+ 
+-	if (priv->phy)
+-		zx279133_uni_serdes_power_off(priv->phy);
++	for (lane = 0; lane < ARRAY_SIZE(priv->lanes); lane++) {
++		if (priv->lanes[lane].phy)
++			zx279133_uni_serdes_power_off(priv->lanes[lane].phy);
++	}
+ }
+ 
+ static int zx279133_uni_serdes_probe(struct platform_device *pdev)
+@@ -492,7 +554,7 @@
+ 	struct device *dev = &pdev->dev;
+ 	struct zx279133_uni_serdes *priv;
+ 	struct phy_provider *provider;
+-	struct phy *phy;
++	unsigned int lane;
+ 	int ret;
+ 
+ 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+@@ -504,11 +566,11 @@
+ 						     "zte,zx279132-uni-serdes");
+ 	if (priv->is_zx279132) {
+ 		of_property_read_u32(dev->of_node, "zte,serdes-lane",
+-				     &priv->lane);
+-		if (priv->lane > 1)
++				     &priv->default_lane);
++		if (priv->default_lane >= ARRAY_SIZE(priv->lanes))
+ 			return dev_err_probe(dev, -EINVAL,
+ 					     "unsupported ZX279132 Uni SerDes lane %u\n",
+-					     priv->lane);
++					     priv->default_lane);
+ 	}
+ 	mutex_init(&priv->lock);
+ 	priv->serdes = devm_platform_ioremap_resource(pdev, 0);
+@@ -529,19 +591,26 @@
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to get Uni SerDes resets\n");
+ 
+-	phy = devm_phy_create(dev, NULL, &zx279133_uni_serdes_ops);
+-	if (IS_ERR(phy))
+-		return dev_err_probe(dev, PTR_ERR(phy), "failed to create PHY\n");
++	for (lane = 0; lane < ARRAY_SIZE(priv->lanes); lane++) {
++		struct phy *phy;
+ 
+-	phy_set_drvdata(phy, priv);
+-	priv->phy = phy;
++		phy = devm_phy_create(dev, NULL, &zx279133_uni_serdes_ops);
++		if (IS_ERR(phy))
++			return dev_err_probe(dev, PTR_ERR(phy),
++					     "failed to create PHY lane %u\n",
++					     lane);
++		priv->lanes[lane].priv = priv;
++		priv->lanes[lane].phy = phy;
++		priv->lanes[lane].lane = lane;
++		phy_set_drvdata(phy, &priv->lanes[lane]);
++	}
+ 	platform_set_drvdata(pdev, priv);
+ 
+ 	ret = devm_add_action_or_reset(dev, zx279133_uni_serdes_cleanup, priv);
+ 	if (ret)
+ 		return ret;
+ 
+-	provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
++	provider = devm_of_phy_provider_register(dev, zx279133_uni_serdes_xlate);
+ 	return PTR_ERR_OR_ZERO(provider);
+ }
+ 
 --- a/drivers/net/ethernet/zte/zx279133-mac.c
 +++ b/drivers/net/ethernet/zte/zx279133-mac.c
 @@ -347,6 +347,7 @@

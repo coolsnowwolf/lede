@@ -361,6 +361,12 @@ static void read_optical_telemetry(int bus_override, int mode_hint,
 	      zte_find_active_pon_i2c_bus(mode_hint);
 	if (bus < 0)
 		return;
+	/* On ZX279511 boards (e.g. CMDC DCMG150) where GPON calibration and
+	 * live A2 DDM sit on the primary I2C bus rather than the aux bus,
+	 * prefer the calibrated bus unless the caller explicitly passed -b. */
+	if (bus_override < 0 && opt->calib_bus >= 0 && opt->calib_bus != bus &&
+	    strstr(opt->calib_chip, "ZX279511"))
+		bus = opt->calib_bus;
 	snprintf(opt->i2c_bus, sizeof(opt->i2c_bus), "%d", bus);
 	opt->calibrated = zte_bosa_calib_status_ok(opt->calib_status) &&
 			  (opt->calib_bus < 0 || opt->calib_bus == bus);
@@ -394,7 +400,9 @@ static void read_optical_telemetry(int bus_override, int mode_hint,
 			return;
 		}
 
-		if ((bus == zte_find_gpon_i2c_bus() ?
+		/* Aux GPON BOSAs and ZX279511 A2 DDM do not auto-increment reliably. */
+		if (((bus == zte_find_gpon_i2c_bus() ||
+		      strstr(opt->chip, "ZX279511")) ?
 		     i2c_reg_read_bytewise(fd, 0x51U, 0x60U, a2, 10U) :
 		     i2c_reg_read(fd, 0x51U, 0x60U, a2, 10U)) == 0) {
 			for (i = 0; i < 10; i++) {

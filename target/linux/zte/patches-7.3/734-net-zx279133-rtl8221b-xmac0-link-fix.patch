@@ -332,7 +332,117 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  int zx279133_xpcs_set_bypass(struct zx279133_eth *eth, bool enabled)
-@@ -591,26 +629,31 @@
+@@ -396,6 +434,85 @@
+ 				     ZX279133_XPCS_BYPASS_REG, value);
+ }
+ 
++static inline bool zx279133_is_xmac1_10gbaser(const struct zx279133_eth *eth,
++					      phy_interface_t interface)
++{
++	return !eth->is_zx279132 && eth->primary_xmac_index == 1 &&
++	       !eth->zx201_tagging &&
++	       interface == PHY_INTERFACE_MODE_10GBASER;
++}
++
++static int zx279133_xmac_baser_init(struct zx279133_eth *eth,
++				    phy_interface_t interface);
++
++/*
++ * Program the XPCS for XMAC1 10GBASE-R before phylink samples MMD3 3.1.
++ * Strictly used on XMAC1 standalone 10GBASE-R boards (e.g. SR7420).
++ */
++static int zx279133_xpcs_10gbaser_setup(struct zx279133_eth *eth)
++{
++	int control;
++	int ret;
++
++	ret = zx279133_xpcs_init(eth);
++	if (ret)
++		return ret;
++
++	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2, MII_BMCR,
++				   BMCR_ANENABLE, 0);
++	if (ret)
++		return ret;
++	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2,
++				   ZX279133_XPCS_VR_MII_AN_CTRL,
++				   ZX279133_XPCS_AN_INTR_EN |
++				   ZX279133_XPCS_SGMII_LINK_STS |
++				   ZX279133_XPCS_PCS_MODE_MASK, 0);
++	if (ret)
++		return ret;
++	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2,
++				   ZX279133_XPCS_VR_MII_DIG_CTRL1,
++				   ZX279133_XPCS_MAC_AUTO_SW |
++				   ZX279133_XPCS_2G5_EN, 0);
++	if (ret)
++		return ret;
++	ret = zx279133_xpcs_modify(eth, MDIO_MMD_PCS,
++				   ZX279133_XPCS_VR_XS_PCS_DIG_CTRL1,
++				   BIT(10) | BIT(9) | BIT(12) |
++				   ZX279133_XPCS_2G5_EN, 0);
++	if (ret)
++		return ret;
++	ret = zx279133_xpcs_modify(eth, MDIO_MMD_PCS,
++				   ZX279133_XPCS_VR_XS_PCS_DIG_CTRL1, 0,
++				   BIT(13));
++	if (ret)
++		return ret;
++	ret = zx279133_xpcs_modify(eth, MDIO_MMD_PCS, 0x8007,
++				   GENMASK(12, 10), 0);
++	if (ret)
++		return ret;
++	ret = zx279133_xpcs_modify(eth, MDIO_MMD_PCS,
++				   ZX279133_XPCS_VR_XS_PCS_XAUI_CTRL, BIT(0),
++				   0);
++	if (ret)
++		return ret;
++	ret = zx279133_xpcs_write(eth, MDIO_MMD_PCS, MDIO_CTRL2, 0);
++	if (ret)
++		return ret;
++	control = zx279133_xpcs_read(eth, MDIO_MMD_PCS, MDIO_CTRL1);
++	if (control < 0)
++		return control;
++	ret = zx279133_xpcs_write(eth, MDIO_MMD_PCS, MDIO_CTRL1,
++				  control | MDIO_CTRL1_LPOWER);
++	if (ret)
++		return ret;
++	usleep_range(214000, 216000);
++	ret = zx279133_xpcs_write(eth, MDIO_MMD_PCS, MDIO_CTRL1,
++				  control & ~MDIO_CTRL1_LPOWER);
++	if (ret)
++		return ret;
++	return zx279133_xpcs_set_bypass(eth, true);
++}
++
+ static int zx279133_mac_prepare(struct phylink_config *config,
+ 				unsigned int mode, phy_interface_t interface)
+ {
+@@ -405,8 +522,13 @@
+ 	int restore_ret;
+ 	int ret;
+ 
+-	if (!eth->hardware_prepared || eth->serdes_interface == interface)
++	if (!eth->hardware_prepared)
++		return 0;
++	if (eth->serdes_interface == interface) {
++		if (zx279133_is_xmac1_10gbaser(eth, interface))
++			return zx279133_xmac_baser_init(eth, interface);
+ 		return 0;
++	}
+ 	if (interface != PHY_INTERFACE_MODE_10GBASER &&
+ 	    interface != PHY_INTERFACE_MODE_2500BASEX &&
+ 	    interface != PHY_INTERFACE_MODE_SGMII)
+@@ -431,6 +553,8 @@
+ 		eth->host_interface = interface;
+ 		eth->serdes_rearm_needed = true;
+ 		usleep_range(2000, 2500);
++		if (zx279133_is_xmac1_10gbaser(eth, interface))
++			return zx279133_xmac_baser_init(eth, interface);
+ 		return 0;
+ 	}
+ 
+@@ -591,26 +715,31 @@
  	if (!eth->serdes)
  		return 0;
  
@@ -380,7 +490,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	}
  
  	if (eth->serdes_powered) {
-@@ -631,9 +674,23 @@
+@@ -631,17 +760,33 @@
  	readl_poll_timeout(eth->base + 0x84, xmac_link,
  			   xmac_link & BIT(eth->primary_xmac_index),
  			   1000, link_timeout_us);
@@ -407,7 +517,70 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	return 0;
  }
  
-@@ -735,6 +792,15 @@
+ static int zx279133_xmac_baser_init(struct zx279133_eth *eth,
+ 				    phy_interface_t interface)
+ {
+-	bool restart_uni = !eth->is_zx279132 && eth->zx201_tagging &&
+-			   interface == PHY_INTERFACE_MODE_10GBASER;
++	bool xmac1_10g = zx279133_is_xmac1_10gbaser(eth, interface);
++	bool restart_uni = (!eth->is_zx279132 && eth->zx201_tagging &&
++			    interface == PHY_INTERFACE_MODE_10GBASER) ||
++			   xmac1_10g;
+ 	u32 gate, value;
+ 	int poll_ret, ret;
+ 
+@@ -652,7 +797,8 @@
+ 	 */
+ 	zx279133_xmac_set_enabled(eth, false);
+ 	gate = zx279133_nppt_gate_get(eth, BIT(4));
+-	writel(0, eth->base + zx279133_xmac_sopc_send_reg(eth));
++	if (!xmac1_10g)
++		writel(0, eth->base + zx279133_xmac_sopc_send_reg(eth));
+ 
+ 	ret = zx279133_xpcs_init(eth);
+ 	if (ret)
+@@ -664,6 +810,8 @@
+ 		eth->serdes_powered = false;
+ 	}
+ 	zx279133_xmac_reset(eth);
++	if (xmac1_10g)
++		usleep_range(10000, 12000);
+ 	if (restart_uni) {
+ 		ret = phy_power_on(eth->serdes);
+ 		if (ret)
+@@ -689,13 +837,24 @@
+ 	value = readl(eth->base + 0x343f0);
+ 	writel(value & ~zx279133_xmac_sopc_duplex_mask(eth),
+ 	       eth->base + 0x343f0);
+-	poll_ret = readl_poll_timeout(eth->base + zx279133_xmac_sopc_ready_reg(eth),
+-				      value, value & BIT(0), 100, 10000);
+-	if (poll_ret)
+-		dev_warn(eth->dev,
+-			 "%s: XMAC%u SOPC clear-ready timeout (0x%x=0x%08x)\n",
+-			 phy_modes(interface), eth->primary_xmac_index,
+-			 zx279133_xmac_sopc_ready_reg(eth), value);
++	if (xmac1_10g) {
++		void __iomem *xmac = eth->base + zx279133_xmac_base(eth);
++
++		writel(readl(xmac + ZX279133_XMAC_TX_CTRL) | 0x10000,
++		       xmac + ZX279133_XMAC_TX_CTRL);
++		writel(0x3e800086, xmac + 0x4);
++		writel(0x80000001, xmac + 0x20);
++		writel(readl(xmac + 0x3400) | 0x200, xmac + 0x3400);
++	} else {
++		poll_ret = readl_poll_timeout(
++			eth->base + zx279133_xmac_sopc_ready_reg(eth),
++			value, value & BIT(0), 100, 10000);
++		if (poll_ret)
++			dev_warn(eth->dev,
++				 "%s: XMAC%u SOPC clear-ready timeout (0x%x=0x%08x)\n",
++				 phy_modes(interface), eth->primary_xmac_index,
++				 zx279133_xmac_sopc_ready_reg(eth), value);
++	}
+ 	usleep_range(4295, 4395);
+ 	writel(1, eth->base + zx279133_xmac_sopc_send_reg(eth));
+ 	zx279133_xmac_set_enabled(eth, true);
+@@ -735,6 +894,15 @@
  	if (ret)
  		goto out_restore_gate;
  
@@ -423,7 +596,26 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	zx279133_xmac_program(eth, speed_code, duplex);
  
  	ret = zx279133_xmac_post_uni_rearm(eth, "sgmii");
-@@ -804,6 +870,29 @@
+@@ -784,6 +952,9 @@
+ 	    interface != PHY_INTERFACE_MODE_SGMII)
+ 		return -EOPNOTSUPP;
+ 
++	if (zx279133_is_xmac1_10gbaser(eth, interface))
++		return zx279133_xpcs_10gbaser_setup(eth);
++
+ 	/* The mode-specific image is applied in mac_link_up(), after PCS link-up. */
+ 	return zx279133_xpcs_set_bypass(eth, true);
+ }
+@@ -797,13 +968,37 @@
+ 
+ 	mutex_lock(&eth->xmac_lock);
+ 	WRITE_ONCE(eth->primary_link_up, false);
+-	if (eth->hardware_prepared)
++	if (eth->hardware_prepared &&
++	    !zx279133_is_xmac1_10gbaser(eth, interface))
+ 		zx279133_xmac_set_enabled(eth, false);
+ 	mutex_unlock(&eth->xmac_lock);
+ 	zx279133_miniolt_update_carrier(eth);
  	zx279133_wan_port_schedule_sync(eth);
  }
  
@@ -453,7 +645,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  static void zx279133_mac_link_up(struct phylink_config *config,
  				 struct phy_device *phy, unsigned int mode,
  				phy_interface_t interface, int speed, int duplex,
-@@ -826,16 +915,9 @@
+@@ -826,21 +1021,22 @@
  			goto out_unlock;
  		}
  
@@ -472,9 +664,22 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		if (ret) {
  			dev_err(eth->dev,
  				"SGMII XMAC initialization failed: %d\n", ret);
+ 			goto out_unlock;
+ 		}
++	} else if (zx279133_is_xmac1_10gbaser(eth, interface)) {
++		if (speed != SPEED_10000) {
++			dev_info(eth->dev,
++				 "unsupported %s link speed %d, XMAC not enabled\n",
++				 phy_modes(interface), speed);
++			goto out_unlock;
++		}
++		/* XMAC1 was initialized in mac_prepare() before MMD3 3.1 poll. */
+ 	} else {
+ 		int expected = (interface == PHY_INTERFACE_MODE_10GBASER) ?
+ 			       SPEED_10000 : SPEED_2500;
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -678,7 +678,7 @@
+@@ -677,7 +677,7 @@
   */
  #define ZX279133_XMAC_STAT_TX_OCTETS	0x2050
  #define ZX279133_XMAC_STAT_TX_FRAMES	0x2070
@@ -483,3 +688,16 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  #define ZX279133_XMAC_STAT_RX_FRAMES	0x2400
  #define ZX279133_XMAC_STAT_RX_OCTETS	0x2420
  
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -4577,6 +4577,10 @@
+ 		.write_page	= rtl821x_write_page,
+ 		.read_mmd	= rtl822xb_read_mmd,
+ 		.write_mmd	= rtl822xb_write_mmd,
++		.led_brightness_set = rtl822xb_led_brightness_set,
++		.led_hw_is_supported = rtl822xb_led_hw_is_supported,
++		.led_hw_control_get = rtl822xb_led_hw_control_get,
++		.led_hw_control_set = rtl822xb_led_hw_control_set,
+ 	}, {
+ 		.match_phy_device = rtl8221b_vb_cg_match_phy_device,
+ 		.name		= "RTL8221B-VB-CG 2.5Gbps PHY",

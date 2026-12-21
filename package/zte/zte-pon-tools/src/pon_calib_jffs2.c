@@ -34,6 +34,8 @@
 #include <strings.h>
 #include <sys/stat.h>
 #ifdef __linux__
+#include <mtd/mtd-user.h>
+#include <sys/ioctl.h>
 #include <sys/sysmacros.h>
 #endif
 #include <sys/types.h>
@@ -50,6 +52,7 @@
 #define JFFS2_COMPR_ZLIB		0x06U
 
 #define MAX_JFFS2_PART_BYTES		(4U * 1024U * 1024U)
+#define MAX_JFFS2_STAGE_PART_BYTES	(16U * 1024U * 1024U)
 #define MAX_JFFS2_EXTRACT_BYTES		(256U * 1024U)
 #define MAX_CALIB_STAGE_FILE_BYTES	(64U * 1024U)
 #define MAX_JFFS2_DIRENTS		256U
@@ -608,7 +611,8 @@ static bool jffs2_half_has_split_orphans(const uint8_t *buf, size_t len)
 	return false;
 }
 
-static uint8_t *slurp_mtd_part_ro(const char *part_name, size_t *out_len)
+static uint8_t *slurp_mtd_part_ro(const char *part_name, size_t max_bytes,
+				 size_t *out_len)
 {
 	char dev_path[64], idx_name[32];
 	uint8_t *buf = NULL;
@@ -650,6 +654,8 @@ static uint8_t *slurp_mtd_part_ro(const char *part_name, size_t *out_len)
 	if (fd < 0)
 		return NULL;
 
+	if (max_bytes < cap)
+		cap = max_bytes;
 	buf = malloc(cap);
 	if (!buf) {
 		close(fd);
@@ -660,11 +666,11 @@ static uint8_t *slurp_mtd_part_ro(const char *part_name, size_t *out_len)
 		if (total == cap) {
 			uint8_t *nb;
 
-			if (cap >= MAX_JFFS2_PART_BYTES)
+			if (cap >= max_bytes)
 				break;
 			cap *= 2U;
-			if (cap > MAX_JFFS2_PART_BYTES)
-				cap = MAX_JFFS2_PART_BYTES;
+			if (cap > max_bytes)
+				cap = max_bytes;
 			nb = realloc(buf, cap);
 			if (!nb) {
 				free(buf);
@@ -739,13 +745,13 @@ int zte_stage_concat_jffs2_calib(const char *part_a, const char *part_b,
 	    strncmp(stage_dir, "/tmp/.zte-pon-calib-mnt-", 24) != 0)
 		return 0;
 
-	buf_a = slurp_mtd_part_ro(part_a, &len_a);
+	buf_a = slurp_mtd_part_ro(part_a, MAX_JFFS2_PART_BYTES, &len_a);
 	if (!buf_a || buf_all_ff(buf_a, len_a) || is_raw_mtk_eeprom(buf_a, len_a)) {
 		free(buf_a);
 		return 0;
 	}
 
-	buf_b = slurp_mtd_part_ro(part_b, &len_b);
+	buf_b = slurp_mtd_part_ro(part_b, MAX_JFFS2_PART_BYTES, &len_b);
 	if (!buf_b || buf_all_ff(buf_b, len_b) || is_raw_mtk_eeprom(buf_b, len_b)) {
 		free(buf_a);
 		free(buf_b);
@@ -902,4 +908,238 @@ void zte_cleanup_staged_dir(const char *stage_dir)
 	}
 	closedir(d);
 	(void)rmdir(stage_dir);
+}
+
+static bool jffs2_name_is_calib_hint(const char *nm)
+{
+	static const char * const keys[] = {
+		"bob", "gn25", "gn28", "un25", "ux33", "zx279511",
+		"config.txt", "a2_", "table_", "calib", "eeprom",
+	};
+	char low[64];
+	size_t i, k;
+
+	if (!nm || !*nm)
+		return false;
+	for (i = 0; nm[i] && i + 1U < sizeof(low); i++)
+		low[i] = (char)tolower((unsigned char)nm[i]);
+	low[i] = '\0';
+	for (k = 0; k < sizeof(keys) / sizeof(keys[0]); k++)
+		if (strstr(low, keys[k]))
+			return true;
+	return false;
+}
+
+/*
+ * Read-only check: does the first node of every non-erased erase block start
+ * with a valid JFFS2 header?  Such a partition can be kernel-mounted without
+ * the jffs2 scan warning about blocks that hold non-JFFS2 data (the OEM
+ * "usercfg" partition keeps old vendor blobs after its JFFS2 area, which made
+ * the kernel flood dmesg with "Magic bitmask 0x1985 not found").
+ */
+bool zte_mtd_jffs2_is_clean(const char *part_name)
+{
+	char dev_path[64], idx_name[32];
+	uint64_t part_size = 0U, eb;
+	uint32_t erasesize = 128U * 1024U;
+	int fd;
+	bool clean = true;
+
+	if (!part_name || !*part_name)
+		return false;
+	if (zte_find_mtd_dev(part_name, dev_path, sizeof(dev_path),
+			     idx_name, sizeof(idx_name)) != 0)
+		return false;
+	fd = open(dev_path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+#ifdef __linux__
+	{
+		struct mtd_info_user mi;
+
+		memset(&mi, 0, sizeof(mi));
+		if (ioctl(fd, MEMGETINFO, &mi) == 0 &&
+		    mi.size > 0U && mi.erasesize >= 4096U) {
+			part_size = (uint64_t)mi.size;
+			erasesize = (uint32_t)mi.erasesize;
+		}
+	}
+#endif
+	if (part_size == 0U) {
+		struct stat st;
+
+		if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0)
+			part_size = (uint64_t)st.st_size;
+	}
+	if (part_size < 12U || erasesize < 4096U ||
+	    erasesize > 4U * 1024U * 1024U) {
+		close(fd);
+		return false;
+	}
+
+	for (eb = 0U; eb + 12ULL <= part_size; eb += erasesize) {
+		uint8_t hdr[12];
+		uint16_t magic;
+		uint32_t totlen, hcrc;
+
+#ifdef __linux__
+		{
+			long long offs = (long long)eb;
+
+			if (ioctl(fd, MEMGETBADBLOCK, &offs) > 0)
+				continue;
+		}
+#endif
+		if (pread(fd, hdr, sizeof(hdr), (off_t)eb) !=
+		    (ssize_t)sizeof(hdr)) {
+			clean = false;
+			break;
+		}
+		if (hdr[0] == 0xffU && buf_all_ff(hdr, sizeof(hdr)))
+			continue;
+		magic = (uint16_t)(hdr[0] | ((uint16_t)hdr[1] << 8));
+		totlen = (uint32_t)hdr[4] | ((uint32_t)hdr[5] << 8) |
+			 ((uint32_t)hdr[6] << 16) | ((uint32_t)hdr[7] << 24);
+		hcrc = (uint32_t)hdr[8] | ((uint32_t)hdr[9] << 8) |
+		       ((uint32_t)hdr[10] << 16) | ((uint32_t)hdr[11] << 24);
+		if (magic == JFFS2_MAGIC_BITMASK && totlen >= 12U &&
+		    totlen <= erasesize && jffs2_crc32_calc(hdr, 8U) == hcrc)
+			continue;
+		clean = false;
+		break;
+	}
+	close(fd);
+	return clean;
+}
+
+/*
+ * Userspace fallback for dirty JFFS2 partitions: extract BOSA calibration
+ * files (by dirent name hint) into stage_dir so they stay available to the
+ * calibration lookup without kernel-mounting the whole partition.
+ */
+int zte_stage_jffs2_calib(const char *part_name, const char *stage_dir)
+{
+	size_t len = 0U, nrecs;
+	uint8_t *buf;
+	struct jffs2_dirent_rec recs[MAX_JFFS2_DIRENTS];
+	int staged_cnt = 0;
+
+	if (!part_name || !stage_dir ||
+	    strncmp(stage_dir, "/tmp/.zte-pon-calib-mnt-", 24) != 0)
+		return 0;
+	buf = slurp_mtd_part_ro(part_name, MAX_JFFS2_STAGE_PART_BYTES, &len);
+	if (!buf || buf_all_ff(buf, len) || is_raw_mtk_eeprom(buf, len)) {
+		free(buf);
+		return 0;
+	}
+	nrecs = collect_active_dirents(buf, len, recs);
+	if (nrecs == 0U) {
+		free(buf);
+		return 0;
+	}
+	if (mkdir(stage_dir, 0700) != 0 && errno != EEXIST) {
+		free(buf);
+		return 0;
+	}
+
+	for (size_t i = 0; i < nrecs; i++) {
+		char rel_dir[256] = "";
+		char out_path[384];
+		uint8_t *fdata;
+		size_t flen = 0U;
+
+		if (recs[i].ino == 0U || recs[i].type == 4U /* DT_DIR */ ||
+		    should_skip_calib_name(recs[i].name) ||
+		    !jffs2_name_is_calib_hint(recs[i].name))
+			continue;
+
+		if (recs[i].pino != 1U) {
+			const char *parts[4];
+			size_t depth = 0U;
+			uint32_t cur_pino = recs[i].pino;
+			bool ok = false;
+
+			while (cur_pino != 1U && depth < 4U) {
+				bool found = false;
+
+				for (size_t j = 0; j < nrecs; j++) {
+					if (recs[j].ino == cur_pino &&
+					    recs[j].type == 4U &&
+					    recs[j].pino != cur_pino) {
+						parts[depth++] = recs[j].name;
+						cur_pino = recs[j].pino;
+						found = true;
+						break;
+					}
+				}
+				if (!found)
+					break;
+			}
+			if (cur_pino == 1U && depth > 0U) {
+				size_t off = 0U;
+				ok = true;
+				for (size_t d = depth; d > 0U; d--) {
+					int w = snprintf(rel_dir + off,
+							 sizeof(rel_dir) - off,
+							 "%s%s",
+							 off ? "/" : "",
+							 parts[d - 1U]);
+					if (w < 0 || (size_t)w >= sizeof(rel_dir) - off) {
+						ok = false;
+						break;
+					}
+					off += (size_t)w;
+				}
+			}
+			if (!ok)
+				continue;
+		}
+
+		fdata = extract_ino_from_jffs2(buf, len, recs[i].ino,
+					       MAX_CALIB_STAGE_FILE_BYTES, &flen);
+		if (!fdata || flen == 0U) {
+			free(fdata);
+			continue;
+		}
+
+		if (rel_dir[0]) {
+			char sub_path[320];
+			char *slash;
+
+			if (snprintf(sub_path, sizeof(sub_path), "%s/%s",
+				     stage_dir, rel_dir) >= (int)sizeof(sub_path)) {
+				free(fdata);
+				continue;
+			}
+			for (slash = sub_path + strlen(stage_dir) + 1;
+			     (slash = strchr(slash, '/')) != NULL; slash++) {
+				*slash = '\0';
+				(void)mkdir(sub_path, 0700);
+				*slash = '/';
+			}
+			(void)mkdir(sub_path, 0700);
+			if (snprintf(out_path, sizeof(out_path), "%s/%s/%s",
+				     stage_dir, rel_dir, recs[i].name) >=
+			    (int)sizeof(out_path)) {
+				free(fdata);
+				continue;
+			}
+		} else {
+			if (snprintf(out_path, sizeof(out_path), "%s/%s",
+				     stage_dir, recs[i].name) >=
+			    (int)sizeof(out_path)) {
+				free(fdata);
+				continue;
+			}
+		}
+
+		if (write_staged_file(out_path, fdata, flen))
+			staged_cnt++;
+		free(fdata);
+	}
+
+	free(buf);
+	if (staged_cnt == 0)
+		zte_cleanup_staged_dir(stage_dir);
+	return staged_cnt;
 }

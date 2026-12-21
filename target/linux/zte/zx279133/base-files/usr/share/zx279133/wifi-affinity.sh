@@ -56,13 +56,11 @@ zte_wifi_tune_irqs() {
 		mt_hif_mask=8
 		ath_mask=8
 	else
+		# 2-core ZX279133 (1-HIF, 2-HIF MT7916, or QCN9224): isolate all
+		# Wi-Fi/WOE/PCIe-MSI IRQs onto CPU1 (0x2) away from NPU/IDM CPU0.
+		mt_pri_mask=2
 		mt_hif_mask=2
 		ath_mask=2
-		if [ "$has_mt_hif" = "1" ]; then
-			mt_pri_mask=1
-		else
-			mt_pri_mask=2
-		fi
 	fi
 
 	for dev in /sys/bus/pci/devices/*; do
@@ -113,7 +111,7 @@ zte_wifi_tune_irqs() {
 			zte_wifi_set_irq_mask "$irq" "$mask"
 			;;
 		*zx-woe-tx*)
-			[ "$ncpu" -ge 4 ] && mask=4 || mask=1
+			[ "$ncpu" -ge 4 ] && mask=4 || mask=2
 			zte_wifi_set_irq_mask "$irq" "$mask"
 			;;
 		*mt7915e-hif*|*mt7915e_hif*)
@@ -123,7 +121,8 @@ zte_wifi_tune_irqs() {
 			zte_wifi_set_irq_mask "$irq" "$mt_pri_mask"
 			;;
 		*zx-woe-rx*)
-			zte_wifi_set_irq_mask "$irq" 2
+			[ "$ncpu" -ge 4 ] && mask=8 || mask=2
+			zte_wifi_set_irq_mask "$irq" "$mask"
 			;;
 		*ath12k*)
 			zte_wifi_set_irq_mask "$irq" "$ath_mask"
@@ -132,6 +131,10 @@ zte_wifi_tune_irqs() {
 	done < /proc/interrupts
 
 	# Keep mt76-tx worker kthreads off NPU/PON CPU0 (and CPU0..1 on 4-core
-	# ZX279132) by co-locating them with the 5 GHz HIF core.
-	zte_wifi_pin_tx_kthreads "$mt_hif_mask"
+	# ZX279132) by co-locating them with the active 5 GHz / primary HIF core.
+	if [ "$ncpu" -ge 4 ] && [ "$has_mt_hif" = "0" ]; then
+		zte_wifi_pin_tx_kthreads "$mt_pri_mask"
+	else
+		zte_wifi_pin_tx_kthreads "$mt_hif_mask"
+	fi
 }

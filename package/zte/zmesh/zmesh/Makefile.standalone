@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Standalone POSIX C11 build for zmeshd + zmeshd-ir + zmesh-ctl
+#
+# Supports BOTH pruned OEM-only builds (zero zmesh-agent/zmesh-ext/zero-inject!) and full builds:
+#   Full build (default, all 7 modules):
+#     make -f Makefile.standalone all
+#   Pruned build (e.g. EasyMesh + TP-Link builtin, ZTE OEM dynamic .so, NO zmesh_ext/owrt_ubus/aimesh):
+#     make -f Makefile.standalone ZMESH_BUILTIN_MODS="easymesh tplink_tpds" ZMESH_DYN_MODS="zte_oem" all
+
+CC                 ?= clang
+CFLAGS             := -std=gnu11 -O2 -g -Wall -Wextra -Werror -Iinclude
+SAN_FLAGS          := -fsanitize=address,undefined
+BUILD_DIR          ?= /tmp/zmesh-controller-build
+
+ALL_MODS           := easymesh tplink_tpds zte_oem zml2 zmesh_ext owrt_ubus aimesh
+ZMESH_BUILTIN_MODS ?= $(ALL_MODS)
+ZMESH_DYN_MODS     ?= $(ALL_MODS)
+
+UNAME_S            := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+  SHLIB_EXT   := dylib
+  SHLIB_FLAGS := -dynamiclib -fPIC -undefined dynamic_lookup
+  DL_LIBS     :=
+  EXPORT_FLAG :=
+else
+  SHLIB_EXT   := so
+  SHLIB_FLAGS := -shared -fPIC
+  DL_LIBS     := -ldl
+  EXPORT_FLAG := -rdynamic
+endif
+
+COMMON_SRCS := \
+	src/common/zmesh_common.c \
+	src/common/zmesh_crypto.c \
+	src/common/zmesh_1905.c
+TRANS_SRCS  := \
+	src/translator/zmeshd_ir.c \
+	src/translator/zmeshd_ir_builtins.c
+DAEMON_SRCS := \
+	src/daemon/zmeshd_net.c \
+	src/daemon/zmeshd_main.c
+
+BUILTIN_FLAGS := -DZMESH_MOD_BUILTIN
+BUILTIN_SRCS  :=
+ifneq ($(filter easymesh,$(ZMESH_BUILTIN_MODS)),)
+  BUILTIN_FLAGS += -DZMESH_BUILTIN_MOD_EASYMESH
+  BUILTIN_SRCS  += src/modules/proto_easymesh.c
+endif
+ifneq ($(filter tplink_tpds,$(ZMESH_BUILTIN_MODS)),)
+  BUILTIN_FLAGS += -DZMESH_BUILTIN_MOD_TPLINK_TPDS
+  BUILTIN_SRCS  += src/modules/proto_tplink_tpds.c
+endif
+ifneq ($(filter zte_oem,$(ZMESH_BUILTIN_MODS)),)
+  BUILTIN_FLAGS += -DZMESH_BUILTIN_MOD_ZTE_OEM
+  BUILTIN_SRCS  += src/modules/proto_zte_oem.c
+endif
+ifneq ($(filter zml2,$(ZMESH_BUILTIN_MODS)),)
+  BUILTIN_FLAGS += -DZMESH_BUILTIN_MOD_ZML2
+  BUILTIN_SRCS  += src/modules/proto_zml2.c
+endif
+ifneq ($(filter zmesh_ext,$(ZMESH_BUILTIN_MODS)),)
+  BUILTIN_FLAGS += -DZMESH_BUILTIN_MOD_ZMESH_EXT
+  BUILTIN_SRCS  += src/modules/proto_zmesh_ext.c
+endif
+ifneq ($(filter owrt_ubus,$(ZMESH_BUILTIN_MODS)),)
+  BUILTIN_FLAGS += -DZMESH_BUILTIN_MOD_OWRT_UBUS
+  BUILTIN_SRCS  += src/modules/proto_owrt_ubus.c
+endif
+ifneq ($(filter aimesh,$(ZMESH_BUILTIN_MODS)),)
+  BUILTIN_FLAGS += -DZMESH_BUILTIN_MOD_AIMESH
+  BUILTIN_SRCS  += src/modules/proto_aimesh.c
+endif
+
+.PHONY: all bins plugins test clean
+
+all: bins plugins test
+
+bins:
+	@mkdir -p $(BUILD_DIR)/bin $(BUILD_DIR)/modules
+	$(CC) $(CFLAGS) $(BUILTIN_FLAGS) $(COMMON_SRCS) $(TRANS_SRCS) $(BUILTIN_SRCS) \
+		$(DAEMON_SRCS) $(EXPORT_FLAG) $(DL_LIBS) \
+		-o $(BUILD_DIR)/bin/zmeshd
+	$(CC) $(CFLAGS) src/common/zmesh_common.c src/cli/zmesh_ctl_main.c \
+		-o $(BUILD_DIR)/bin/zmesh-ctl
+	$(CC) $(CFLAGS) src/cli/zmesh_upgrade_main.c \
+		-o $(BUILD_DIR)/bin/zmesh-upgrade
+
+plugins:
+	@mkdir -p $(BUILD_DIR)/modules
+	@for m in $(ZMESH_DYN_MODS); do \
+		echo "  SHLIB mod_$$m.$(SHLIB_EXT)"; \
+		$(CC) $(CFLAGS) $(SHLIB_FLAGS) src/modules/proto_$$m.c \
+			-o $(BUILD_DIR)/modules/mod_$$m.$(SHLIB_EXT) || exit 1; \
+	done
+
+test: bins plugins
+	@mkdir -p $(BUILD_DIR)/tests
+	$(CC) $(CFLAGS) $(SAN_FLAGS) -DZMESH_MOD_BUILTIN \
+		-DZMESH_BUILTIN_MOD_EASYMESH -DZMESH_BUILTIN_MOD_TPLINK_TPDS \
+		$(COMMON_SRCS) $(TRANS_SRCS) \
+		src/modules/proto_easymesh.c src/modules/proto_tplink_tpds.c \
+		tests/test_zmesh_controller.c $(EXPORT_FLAG) $(DL_LIBS) \
+		-o $(BUILD_DIR)/tests/test_zmesh_pruned
+	$(BUILD_DIR)/tests/test_zmesh_pruned $(BUILD_DIR)/modules src/profiles
+	$(CC) $(CFLAGS) $(SAN_FLAGS) $(BUILTIN_FLAGS) \
+		$(COMMON_SRCS) $(TRANS_SRCS) $(BUILTIN_SRCS) \
+		tests/test_zmesh_controller.c $(EXPORT_FLAG) $(DL_LIBS) \
+		-o $(BUILD_DIR)/tests/test_zmesh_full
+	$(BUILD_DIR)/tests/test_zmesh_full $(BUILD_DIR)/modules src/profiles
+	$(CC) $(CFLAGS) $(SAN_FLAGS) -DZMESH_MOD_BUILTIN \
+		-DZMESH_BUILTIN_MOD_OWRT_UBUS \
+		$(COMMON_SRCS) $(TRANS_SRCS) \
+		src/modules/proto_owrt_ubus.c tests/test_owrt_ubus_twin.c -lpthread \
+		-o $(BUILD_DIR)/tests/test_owrt_ubus_twin
+	$(BUILD_DIR)/tests/test_owrt_ubus_twin
+	$(CC) $(CFLAGS) $(SAN_FLAGS) -DZMESH_MOD_BUILTIN \
+		-DZMESH_BUILTIN_MOD_OWRT_UBUS -DZMESH_BUILTIN_MOD_AIMESH \
+		$(COMMON_SRCS) $(TRANS_SRCS) \
+		src/modules/proto_owrt_ubus.c src/modules/proto_aimesh.c \
+		tests/test_aimesh_twin.c -lpthread \
+		-o $(BUILD_DIR)/tests/test_aimesh_twin
+	$(BUILD_DIR)/tests/test_aimesh_twin
+
+clean:
+	rm -rf $(BUILD_DIR)

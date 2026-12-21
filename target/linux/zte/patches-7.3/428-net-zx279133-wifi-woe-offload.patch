@@ -78,7 +78,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  					     __u16 vid)
 --- a/net/core/dev.c
 +++ b/net/core/dev.c
-@@ -6234,14 +6234,17 @@
+@@ -6237,14 +6237,17 @@
  #endif
  	skb_reset_mac_len(skb);
  
@@ -105,7 +105,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
 --- a/include/linux/zte_woe.h
 +++ b/include/linux/zte_woe.h
-@@ -0,0 +1,541 @@
+@@ -0,0 +1,556 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _LINUX_ZTE_WOE_H
 +#define _LINUX_ZTE_WOE_H
@@ -580,6 +580,21 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +int zte_woe_tm_red_relax(bool enable);
 +int zte_woe_reorder_init(bool enable, u32 max_active_baids);
 +
++struct zte_woe_tx_stall_snap {
++	u32 hw_didx;
++	u32 woe_dmad_wr;
++	u32 tx_ring_depth;
++	u32 cpu_dmad_rd;
++	u32 cpu_dmad_wr;
++	u32 in_flight_tokens;
++	u32 token_depth;
++	u64 tx_free_batches;
++	bool valid;
++};
++
++bool zte_woe_get_tx_stall_snapshot(u32 woe_id,
++				   struct zte_woe_tx_stall_snap *snap);
++
 +/* Direct-mapped coherent RX slab + lockless SPSC recycle pool */
 +int zte_woe_rx_slab_init(u32 woe_id, u32 num_slots);
 +void zte_woe_rx_slab_exit(u32 woe_id);
@@ -649,7 +664,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +#endif /* _LINUX_ZTE_WOE_H */
 --- a/drivers/net/ethernet/zte/zx279133-wifi.h
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.h
-@@ -0,0 +1,238 @@
+@@ -0,0 +1,264 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _ZX279133_WIFI_H
 +#define _ZX279133_WIFI_H
@@ -709,24 +724,31 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +#define ZX279133_WIFI_GLOBAL_F_WMM_QOS		BIT(28)
 +
 +struct zx279133_wifi_sta_entry {
++	struct hlist_node mac_node;
 +	u16 wcid;
 +	u16 sta_slot;
 +	u8 vport;
 +	u8 bss_idx;
 +	u8 band_idx;
 +	u8 mac[ETH_ALEN];
++	u8 zcam_mac[ETH_ALEN];
++	u8 zcam_vport;
++	u8 zcam_band_idx;
 +	u8 zblock;
 +	u8 zcell;
 +	u8 zaddr;
 +	u8 mul_zblock;
 +	u8 mul_zcell;
 +	u8 mul_zaddr;
++	u32 mul_zcam_mp;
 +	u8 dl_plcr_bucket;
++	u8 zcam_retries;
 +	bool dl_plcr_en;
 +	unsigned long last_hw_active;
 +	bool valid;
 +	bool zcam_valid;
 +	bool mul_zcam_valid;
++	bool tid_programmed;
 +	bool hw_programmed;
 +	bool dirty;
 +};
@@ -826,6 +848,23 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +int zx279133_np_wltbl_baid_update_locked(struct zx279133_eth *eth, u8 baid,
 +					 u16 wcid, u8 vport, u8 tid,
 +					 bool valid);
++static inline u16 zx279133_reorder_norm_win(u16 win_size)
++{
++	if (!win_size)
++		return 64U;
++	if (win_size <= 8U)
++		return 8U;
++	if (win_size <= 16U)
++		return 16U;
++	if (win_size <= 32U)
++		return 32U;
++	if (win_size <= 64U)
++		return 64U;
++	if (win_size <= 128U)
++		return 128U;
++	return 256U;
++}
++
 +int zx279133_np_reorder_init_locked(struct zx279133_eth *eth, bool enable,
 +				    u32 max_active_baids);
 +int zx279133_np_reorder_ba_cmd_locked(struct zx279133_eth *eth, u8 baid,
@@ -861,6 +900,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +					     u8 vport);
 +	bool (*sta_present)(const struct zx279133_eth *eth,
 +			    const struct net_device *dev, const u8 *mac);
++	bool (*sta_on_vport)(const struct zx279133_eth *eth,
++			     u16 vport, const u8 *mac);
 +	unsigned int (*sta_snapshot)(const struct zx279133_eth *eth,
 +				     struct zx279133_wifi_sta_snap *out,
 +				     unsigned int max_entries);
@@ -3407,7 +3448,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	struct zx279133_eth *eth;
 +	unsigned long flags;
 +	unsigned int b, cap;
-+	u16 eff_win = win_size ? win_size : 64U;
++	u16 eff_win = zx279133_reorder_norm_win(win_size);
 +	bool need_dual = eff_win >= 256U;
 +	bool need_work = false;
 +	int found = -1;
@@ -4060,7 +4101,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +}
 --- a/drivers/net/ethernet/zte/zx279133-woe.c
 +++ b/drivers/net/ethernet/zte/zx279133-woe.c
-@@ -0,0 +1,4201 @@
+@@ -0,0 +1,4257 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279132 / ZX279133 Hardware Wi-Fi Offload Engine (WOE) Backend
@@ -5121,7 +5162,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +			p->tx_irq_disabled = true;
 +		}
 +		atomic64_inc(&p->irq_storm_heals);
-+		queue_delayed_work(system_unbound_wq, &p->irq_heal_work,
++		queue_delayed_work(system_dfl_wq, &p->irq_heal_work,
 +				   msecs_to_jiffies(ZTE_WOE_IRQ_HEAL_MS));
 +	}
 +	spin_unlock_irqrestore(&p->tx_lock, flags);
@@ -5178,7 +5219,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +			p->rx_irq_disabled = true;
 +		}
 +		atomic64_inc(&p->irq_storm_heals);
-+		queue_delayed_work(system_unbound_wq, &p->irq_heal_work,
++		queue_delayed_work(system_dfl_wq, &p->irq_heal_work,
 +				   msecs_to_jiffies(ZTE_WOE_IRQ_HEAL_MS));
 +	}
 +	spin_unlock_irqrestore(&p->tx_lock, flags);
@@ -5321,7 +5362,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +				w->tx_133_irq_disabled = true;
 +			}
 +			atomic64_inc(&w->ports[0].irq_storm_heals);
-+			queue_delayed_work(system_unbound_wq,
++			queue_delayed_work(system_dfl_wq,
 +					   &w->irq_133_heal_work,
 +					   msecs_to_jiffies(ZTE_WOE_IRQ_HEAL_MS));
 +		}
@@ -5337,7 +5378,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 + *  - 0x504c only gates new event latches; latched bits in 0x5054 keep driving
 + *    level-high SPI 173 until cleared via active-low 0x5050 (0U clears all).
 + *  - On storm, mask 0x504c=0, clear 0x5050=0, disable_irq_nosync(irq), and
-+ *    schedule recovery on system_unbound_wq so the interrupted CPU never
++ *    schedule recovery on system_dfl_wq so the interrupted CPU never
 + *    livelocks or starves its own heal worker.
 + */
 +static irqreturn_t zx133_woe_rx_irq(int irq, void *dev_id)
@@ -5469,7 +5510,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +				w->rx_133_irq_disabled = true;
 +			}
 +			atomic64_inc(&w->ports[0].irq_storm_heals);
-+			queue_delayed_work(system_unbound_wq,
++			queue_delayed_work(system_dfl_wq,
 +					   &w->irq_133_heal_work,
 +					   msecs_to_jiffies(ZTE_WOE_IRQ_HEAL_MS));
 +		}
@@ -7950,6 +7991,62 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +}
 +EXPORT_SYMBOL_GPL(zte_woe_rx_slab_any_active);
 +
++bool zte_woe_get_tx_stall_snapshot(u32 woe_id,
++				   struct zte_woe_tx_stall_snap *snap)
++{
++	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
++	struct zte_woe_port_ctx *p;
++	const struct zte_woe_wifi_ops *ops;
++	void *priv;
++	unsigned long flags;
++	u32 hw_didx = U32_MAX, woe_wr = U32_MAX, cpu_rd = U32_MAX;
++
++	if (!snap)
++		return false;
++	memset(snap, 0, sizeof(*snap));
++	if (unlikely(!zte_woe_port_valid(w, woe_id)))
++		return false;
++	p = &w->ports[woe_id];
++	if (!READ_ONCE(p->initialized) || !READ_ONCE(p->enabled))
++		return false;
++
++	spin_lock_irqsave(&p->tx_lock, flags);
++	if (!p->initialized || !p->enabled || !p->tx_ring_depth ||
++	    !p->token_count) {
++		spin_unlock_irqrestore(&p->tx_lock, flags);
++		return false;
++	}
++	ops = p->wifi_ops;
++	priv = p->wifi_priv;
++	if (ops && ops->read_hw_didx)
++		hw_didx = ops->read_hw_didx(priv, woe_id);
++	if (zte_woe_is_132(w)) {
++		woe_wr = zte_woe_readl(p, ZX132_WOE_TX_DMAD_WR);
++		cpu_rd = zte_woe_readl(p, ZX132_WOE_TX_CPU_DMAD_RD);
++	} else {
++		u32 band = zte_woe_133_band(woe_id);
++		u32 ring = zte_woe_133_ring(woe_id);
++
++		woe_wr = readl(w->base + ZX133_WOE_TX_DMAD_RING_WR(ring));
++		cpu_rd = readl(w->base + ZX133_WOE_TX_CPU_DMAD_RD(band));
++	}
++	snap->hw_didx = hw_didx;
++	snap->woe_dmad_wr = woe_wr;
++	snap->tx_ring_depth = p->tx_ring_depth;
++	snap->cpu_dmad_rd = cpu_rd;
++	snap->cpu_dmad_wr = p->cpu_dmad_ready_wr;
++	snap->in_flight_tokens = bitmap_weight(p->token_in_flight,
++					       p->token_count);
++	snap->token_depth = p->token_count;
++	snap->tx_free_batches = (u64)atomic64_read(&p->tx_free_batches);
++	snap->valid = (hw_didx < p->tx_ring_depth &&
++		       woe_wr < p->tx_ring_depth &&
++		       cpu_rd < ZTE_WOE_CPU_RING_DEPTH);
++	spin_unlock_irqrestore(&p->tx_lock, flags);
++	return snap->valid;
++}
++EXPORT_SYMBOL_GPL(zte_woe_get_tx_stall_snapshot);
++
 +#ifdef CONFIG_DEBUG_FS
 +static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
 +{
@@ -9680,18 +9777,18 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +static inline u32 zx279133_reorder_win_code(u16 win_size)
 +{
-+	switch (win_size) {
-+	case 8:
++	switch (zx279133_reorder_norm_win(win_size)) {
++	case 8U:
 +		return 0U;
-+	case 16:
++	case 16U:
 +		return 1U;
-+	case 32:
++	case 32U:
 +		return 2U;
-+	case 64:
++	case 64U:
 +		return 3U;
-+	case 128:
++	case 128U:
 +		return 4U;
-+	case 256:
++	case 256U:
 +		return 5U;
 +	default:
 +		return 3U;

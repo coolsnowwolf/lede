@@ -664,6 +664,131 @@ static void pon_led_apply_one(struct zte_pond_ctx *ctx, const char *dir,
 	*cur_mode = want_mode;
 }
 
+static bool pon_line_matches_dev(const char *val, const char *pon_dev)
+{
+	size_t len = strlen(pon_dev);
+	const char *p = val;
+
+	while (*p) {
+		while (*p == ' ' || *p == '\t' || *p == '\'' || *p == '"')
+			p++;
+		if (!*p || *p == '\n' || *p == '\r' || *p == '#')
+			break;
+		if (strncmp(p, pon_dev, len) == 0 &&
+		    (p[len] == '\0' || p[len] == '.' || p[len] == ' ' ||
+		     p[len] == '\t' || p[len] == '\'' || p[len] == '"' ||
+		     p[len] == '\n' || p[len] == '\r'))
+			return true;
+		while (*p && *p != ' ' && *p != '\t' && *p != '\'' &&
+		       *p != '"' && *p != '\n' && *p != '\r')
+			p++;
+	}
+	return false;
+}
+
+/*
+ * Opt-in ("option led 'auto'"): only light PON/LOS LEDs while the ONU is
+ * referenced in /etc/config/network (interface or bridge device) or has
+ * reached O5 at least once since boot.
+ */
+static bool pon_netdev_in_use(const char *pon_dev)
+{
+	FILE *fp;
+	char line[256];
+	bool in_sec = false;
+	bool disabled = false;
+	bool matched = false;
+
+	if (!pon_dev || !pon_dev[0])
+		return false;
+	fp = fopen("/etc/config/network", "re");
+	if (!fp)
+		return false;
+
+	while (fgets(line, sizeof(line), fp)) {
+		char *p = line;
+
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (*p == '#' || *p == '\n' || *p == '\r')
+			continue;
+		if (strncmp(p, "config", 6U) == 0 &&
+		    (p[6] == ' ' || p[6] == '\t')) {
+			char *t = p + 6;
+
+			while (*t == ' ' || *t == '\t')
+				t++;
+			if (in_sec && matched && !disabled) {
+				fclose(fp);
+				return true;
+			}
+			in_sec = ((strncmp(t, "interface", 9U) == 0 &&
+				   (t[9] == '\0' || t[9] == ' ' || t[9] == '\t' ||
+				    t[9] == '\n' || t[9] == '\r')) ||
+				  (strncmp(t, "device", 6U) == 0 &&
+				   (t[6] == '\0' || t[6] == ' ' || t[6] == '\t' ||
+				    t[6] == '\n' || t[6] == '\r')));
+			matched = false;
+			disabled = false;
+			continue;
+		}
+		if (!in_sec)
+			continue;
+		if (strncmp(p, "option disabled", 15U) == 0) {
+			if (strstr(p, "'1'") || strstr(p, "\"1\""))
+				disabled = true;
+			continue;
+		}
+		if (strncmp(p, "option device", 13U) == 0 &&
+		    pon_line_matches_dev(p + 13, pon_dev))
+			matched = true;
+		else if (strncmp(p, "option ifname", 13U) == 0 &&
+			 pon_line_matches_dev(p + 13, pon_dev))
+			matched = true;
+		else if (strncmp(p, "list ifname", 11U) == 0 &&
+			 pon_line_matches_dev(p + 11, pon_dev))
+			matched = true;
+		else if (strncmp(p, "list device", 11U) == 0 &&
+			 pon_line_matches_dev(p + 11, pon_dev))
+			matched = true;
+		else if (strncmp(p, "list ports", 10U) == 0 &&
+			 pon_line_matches_dev(p + 10, pon_dev))
+			matched = true;
+		else if (strncmp(p, "option name", 11U) == 0 &&
+			 pon_line_matches_dev(p + 11, pon_dev))
+			matched = true;
+	}
+	if (in_sec && matched && !disabled) {
+		fclose(fp);
+		return true;
+	}
+	fclose(fp);
+	return false;
+}
+
+/*
+ * led_los: 0 = always/on (default), 1 = auto (only while ONU is in use), 2 = off.
+ */
+static bool pon_los_led_enabled(struct zte_pond_ctx *ctx)
+{
+	uint64_t now_ms;
+
+	if (ctx->cfg.led_los == 2U)
+		return false;
+	if (ctx->cfg.led_los == 0U)
+		return true;
+	if (!ctx->cfg.enabled)
+		return false;
+	if (ctx->pon_ever_up)
+		return true;
+	now_ms = zte_mono_ms();
+	if (now_ms < ctx->next_led_in_use_ms)
+		return ctx->led_in_use_cached;
+	ctx->next_led_in_use_ms = now_ms + 15000ULL;
+	ctx->led_in_use_cached = pon_netdev_in_use(ctx->cfg.netdev);
+	return ctx->led_in_use_cached;
+}
+
 static void pon_leds_apply(struct zte_pond_ctx *ctx, int8_t pon_mode,
 			   int8_t los_mode, int8_t net_mode)
 {
@@ -671,6 +796,11 @@ static void pon_leds_apply(struct zte_pond_ctx *ctx, int8_t pon_mode,
 
 	if (!ctx->led_pon_dir[0] && !ctx->led_los_dir[0] && !ctx->led_net_dir[0])
 		return;
+
+	if (!pon_los_led_enabled(ctx)) {
+		pon_mode = 0;
+		los_mode = 0;
+	}
 
 	want_change = (ctx->led_pon_dir[0] && pon_mode != ctx->led_pon_mode) ||
 		      (ctx->led_los_dir[0] && los_mode != ctx->led_los_mode) ||
@@ -819,6 +949,7 @@ static void sync_kernel_state(struct zte_pond_ctx *ctx)
 		if (mpcp_up) {
 			pon_mode = 2;
 			los_mode = 0;
+			ctx->pon_ever_up = true;
 		} else if (no_signal) {
 			pon_mode = 0;
 			los_mode = 1;
@@ -926,6 +1057,7 @@ static void sync_kernel_state(struct zte_pond_ctx *ctx)
 	if (info.onu_state == 5U) {
 		pon_mode = 2;
 		los_mode = 0;
+		ctx->pon_ever_up = true;
 	} else if (info.onu_state == 7U) {
 		pon_mode = 0;
 		los_mode = (info.rx_los || !info.ds_synced) ? 1 : 2;

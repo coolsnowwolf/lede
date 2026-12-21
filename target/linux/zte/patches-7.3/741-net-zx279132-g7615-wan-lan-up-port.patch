@@ -27,7 +27,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -34,7 +34,8 @@
+@@ -35,7 +35,8 @@
   *      zfp-tnl-rss @ 5724..5747) + 2,444-slot Golden Reserve (PC 5748..8191)
   *   - Zone E1 (PC  8192..10799, 2,608 slots): Common >= 8192 extension pool
   *     (zfp-rss @ 8192..8907, zfp-onu/pppoe @ 8908..8943, zfp-omci @ 8944..8955,
@@ -37,7 +37,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
   *   - Zone E2 (PC 10800..12207, 1,408 slots): Accel >= 8192 extension pool
   *     (zfp-sqm/acl/wifi/wmm/woe-punt @ 10800..10895, zfp-woe-mtk/qca high
   *      overlay @ 10896..11099, zfp-l2b-wifi/epon-eg/x2g5-in/usb/x2g5-stub/
-@@ -743,6 +744,7 @@
+@@ -744,6 +745,7 @@
  #define ZX279133_SMMU0_RDATA		0x48024
  #define ZX279133_SMMU0_CMD_WRITE	0x8c000000
  #define ZX279133_SMMU0_CMD_READ	0x0c000000
@@ -45,7 +45,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  #define ZX279133_SMMU0_CMD_MASK	GENMASK(31, 11)
  #define ZX279133_SMMU0_ADDR_MASK	GENMASK(27, 0)
  #define ZX279133_SMMU0_RAM_MASK	GENMASK(1, 0)
-@@ -755,12 +757,21 @@
+@@ -756,12 +758,21 @@
  #define ZX279133_MCODE_MAGIC		0xffffaaaa
  #define ZX279133_MCODE_INST_NUM	12288
  #define ZX279132_PPU_OEM_TAIL_START	16304U
@@ -72,7 +72,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  #define ZX279133_MCODE_TAG_PKT_TYPE	0xbdbdbdbd
  #define ZX279133_MCODE_TAG_DUP		0xcccccccc
  #define ZX279133_MCODE_TAG_SKIP		0xdddddddd
-@@ -1245,6 +1256,10 @@
+@@ -1246,6 +1257,10 @@
  	struct zx279133_lan_service lan_service;
  	bool is_zx279132;
  	bool has_pon_port;
@@ -83,7 +83,15 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	bool multi_port_mode;
  	bool has_hw_woe;
  	bool woe_ext_desc_32b;
-@@ -1506,6 +1521,8 @@
+@@ -1490,6 +1505,7 @@
+ 	bool epon_1g_cap_applied;
+ 	bool serdes_powered;
+ 	bool serdes_rearm_needed;
++	bool sfp_optional;
+ 	bool np_reset_prepared;
+ 	bool greg_prepared;
+ 	bool dma_prepared;
+@@ -1507,6 +1523,8 @@
  	bool se_age_done;
  	bool ppu_mcode_prepared;
  	bool ppu_prolog_active;
@@ -92,7 +100,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	bool ppu_usb_d22_loaded;
  	u32 ppu_firmware_crc32;
  	bool vid_key_active;
-@@ -1620,8 +1637,22 @@
+@@ -1629,8 +1647,22 @@
  static inline u32 zx279133_eram_post_qmg_block(const struct zx279133_eth *eth,
  					       u32 blk133)
  {
@@ -117,7 +125,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static inline u8 zx279133_pon_hw_port(const struct zx279133_eth *eth)
-@@ -1873,6 +1904,8 @@
+@@ -1882,6 +1914,8 @@
  			     u64 *packets, u64 *bytes);
  int zx279133_fast_age_read_clear(struct zx279133_eth *eth, u32 age,
  				 bool *used);
@@ -128,7 +136,42 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  int zx279133_flow_offload_reset(struct zx279133_eth *eth);
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -364,6 +364,8 @@
+@@ -246,18 +246,28 @@
+ 		eth->serdes_powered = false;
+ 	}
+ 
++	eth->sfp_optional =
++		of_property_read_bool(eth->dev->of_node, "zte,sfp-optional");
++
+ 	ret = phy_set_mode_ext(eth->serdes, PHY_MODE_ETHERNET,
+ 			       eth->host_interface);
+ 	if (ret)
+ 		goto err_route_off;
+ 
+ 	ret = phy_power_on(eth->serdes);
+-	if (ret)
+-		goto err_route_off;
+-	eth->serdes_powered = true;
+-	eth->serdes_interface = eth->host_interface;
+-	eth->serdes_rearm_needed = false;
+-	usleep_range(2000, 2500);
++	if (ret) {
++		if (!eth->sfp_optional || ret != -ETIMEDOUT)
++			goto err_route_off;
++		dev_warn(eth->dev,
++			 "optional SFP SerDes power-on failed (%d); XMAC1 link remains down\n",
++			 ret);
++		eth->serdes_powered = false;
++	} else {
++		eth->serdes_powered = true;
++		eth->serdes_interface = eth->host_interface;
++		eth->serdes_rearm_needed = false;
++		usleep_range(2000, 2500);
++	}
+ 	eth->hardware_prepared = true;
+ 	zx279133_wifi_hw_reprogram_locked(eth);
+ 	if (eth->multi_port_mode) {
+@@ -364,6 +374,8 @@
  			if (!zx279133_flow_offload_reset(eth) &&
  			    !zx279133_multi_sync_port_modes(eth, target))
  				zx279133_np_set_global_wan_port(eth, target);
@@ -137,7 +180,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		}
  		zx279133_program_spa_uc_macs(eth);
  		zx279133_tun_schedule_refresh(eth);
-@@ -1117,10 +1119,11 @@
+@@ -1117,10 +1129,11 @@
  	     event == NETDEV_GOING_DOWN || event == NETDEV_UNREGISTER))
  		zx279133_program_spa_uc_macs(eth);
  
@@ -154,7 +197,35 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	cur = rcu_dereference_protected(eth->tun_ctx,
 --- a/drivers/net/ethernet/zte/zx279133-netdev.c
 +++ b/drivers/net/ethernet/zte/zx279133-netdev.c
-@@ -286,6 +286,12 @@
+@@ -13,6 +13,7 @@
+ #include <linux/netdevice.h>
+ #include <linux/of_mdio.h>
+ #include <linux/phy.h>
++#include <linux/phy/phy.h>
+ #include <linux/phylink.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/rtnetlink.h>
+@@ -282,10 +283,32 @@
+ 		if (ret)
+ 			goto out_unlock;
+ 	} else {
++		if (eth->sfp_optional && !eth->serdes_powered && eth->serdes) {
++			ret = phy_set_mode_ext(eth->serdes, PHY_MODE_ETHERNET,
++					       eth->host_interface);
++			if (!ret)
++				ret = phy_power_on(eth->serdes);
++			if (!ret) {
++				eth->serdes_powered = true;
++				eth->serdes_interface = eth->host_interface;
++				eth->serdes_rearm_needed = false;
++				usleep_range(2000, 2500);
++			} else {
++				dev_warn(eth->dev,
++					 "SFP SerDes still unavailable (%d); XMAC1 link remains down\n",
++					 ret);
++			}
++		}
+ 		zx279133_program_spa_cpu_mac(eth, ndev->dev_addr);
  		ret = zx279133_program_wanid_cpu_mac(eth, ndev->dev_addr);
  		if (ret)
  			goto out_unlock;
@@ -707,7 +778,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  static_assert(ZFP_SQM_PC == ZFP_ZONE_E2A_START &&
  	      ZFP_SQM_PC + ZFP_SQM_WORDS == ZFP_ACL_PC &&
  	      ZFP_ACL_PC + ZFP_ACL_WORDS == ZFP_WIFI_TX_PC &&
-@@ -8747,8 +9035,45 @@
+@@ -8821,8 +9109,45 @@
  static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
  					u64 *img, u32 first)
  {
@@ -755,7 +826,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  	for (pc = 0; pc < first; pc++) {
  		u64 w = img[pc];
-@@ -8758,38 +9083,125 @@
+@@ -8832,38 +9157,125 @@
  			u64 mid = (w >> 16) & 0xffffULL;
  			u64 sdt = (mid >> 5) & 0x7fULL;
  			u64 b29 = (mid >> 4) & 1ULL;
@@ -907,7 +978,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		} else if ((w >> 48) == 0x0018 && (w & 0xfffULL) == 0x002ULL &&
  			   (w & BIT_ULL(25))) {
  			img[pc] = w & ~BIT_ULL(25);
-@@ -8818,87 +9230,231 @@
+@@ -8892,87 +9304,231 @@
  	}
  
  	dev_info(eth->dev,
@@ -1193,7 +1264,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static int zx279133_ppu_usb_d22_prepare(struct zx279133_eth *eth,
-@@ -8975,6 +9531,7 @@
+@@ -9049,6 +9605,7 @@
  	int ret;
  
  	WRITE_ONCE(eth->ppu_firmware_crc32, 0);
@@ -1201,7 +1272,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	eth->ppu_prolog_active = false;
  	eth->ppu_usb_d22_loaded = false;
  	WRITE_ONCE(eth->vid_key_active, false);
-@@ -9169,6 +9726,9 @@
+@@ -9243,6 +9800,9 @@
  			if (ret)
  				goto out_gate;
  		}
@@ -1211,7 +1282,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	}
  	p = fw->data + 8 * inst_num + 16;
  	end = fw->data + fw->size;
-@@ -9270,8 +9830,10 @@
+@@ -9344,8 +9904,10 @@
  	}
  
  out_gate:
@@ -1223,7 +1294,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	zx279133_pps_agclk_put(eth, agclk);
  	release_firmware(fw);
  	return ret;
-@@ -9316,6 +9878,7 @@
+@@ -9390,6 +9952,7 @@
  			(void)zx279133_ppu_scrub_idle_range(
  				eth, ZFP_FTTR_TX_PC, ZFP_FTTR_TX_WORDS);
  	}

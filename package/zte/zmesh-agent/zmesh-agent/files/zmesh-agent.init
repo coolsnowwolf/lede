@@ -1,0 +1,63 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# zmesh-agent — Mandatory-resident zero-touch Mesh Agent (EasyMesh R2 + ZMesh-Ext v1 + FTTR)
+# Always enabled at boot; automatically yields when local board runs as Mesh Controller
+# or active FTTR Master, and auto-recovers interrupted network adoption on crash/power-loss.
+
+START=86
+STOP=15
+USE_PROCD=1
+
+PROG=/usr/sbin/zmesh-agent
+PENDING_SENTINEL=/etc/zte-mesh-net-pending
+BACKUP_DIR=/etc/zmesh-adopt-backup
+
+recover_pending_net_adopt() {
+	[ -f "$PENDING_SENTINEL" ] || return 0
+	logger -t zmesh-agent -p daemon.warn "Found interrupted FTTR net adoption sentinel at boot; rolling back"
+	if [ -d "$BACKUP_DIR" ]; then
+		for f in network dhcp firewall wireless zmesh zte_mesh; do
+			[ -f "$BACKUP_DIR/$f" ] && cp -f "$BACKUP_DIR/$f" "/etc/config/$f"
+		done
+	fi
+	rm -f "$PENDING_SENTINEL"
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+	/etc/init.d/network reload >/dev/null 2>&1 || true
+}
+
+start_service() {
+	[ -x "$PROG" ] || return 0
+
+	# Crash-safe recovery if power was cut mid-adoption before 2PC confirm
+	recover_pending_net_adopt
+
+	# Mandatory-on by default for zero-touch automatic networking;
+	# yield if prplmesh is explicitly active or agent_disabled='1'.
+	local agent_disabled bridge backend fttr_opt
+	[ "$(uci -q get prplmesh.config.enabled 2>/dev/null || echo 0)" = "1" ] && return 0
+	agent_disabled=$(uci -q get zmesh.global.agent_disabled 2>/dev/null)
+	[ -n "$agent_disabled" ] || agent_disabled=$(uci -q get zte_mesh.global.agent_disabled 2>/dev/null)
+	[ "$agent_disabled" = "1" ] && return 0
+
+	bridge=$(uci -q get zmesh.global.bridge 2>/dev/null)
+	[ -n "$bridge" ] || bridge="br-lan"
+	backend=$(uci -q get zmesh.global.backend 2>/dev/null)
+	[ -n "$backend" ] || backend="zwrt"
+	fttr_opt="--fttr-adopt"
+	if [ "$(uci -q get zmesh.global.auto_adopt_fttr 2>/dev/null)" = "0" ] || \
+	   [ "$(uci -q get zte_mesh.global.auto_adopt_fttr 2>/dev/null)" = "0" ]; then
+		fttr_opt=""
+	fi
+
+	procd_open_instance
+	procd_set_param command "$PROG" --backend "$backend" --bridge "$bridge" -v
+	[ -n "$fttr_opt" ] && procd_append_param command "$fttr_opt"
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger "zte_mesh" "zmesh"
+}

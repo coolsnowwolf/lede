@@ -197,10 +197,18 @@ static int is_mtk_eeprom_magic(const uint8_t *buf, size_t len)
 {
 	if (len < 4)
 		return 0;
-	/* MT7916 = 0x7916 (16 79), MT7915 = 0x7915 (15 79), MT7981/7986 variants */
+	/* MT7916 = 0x7916, MT7915 = 0x7915, MT7981/7986, MT7993 = 0x7993 */
 	return (buf[1] == 0x79 &&
 		(buf[0] == 0x16 || buf[0] == 0x15 ||
-		 buf[0] == 0x81 || buf[0] == 0x86));
+		 buf[0] == 0x81 || buf[0] == 0x86 ||
+		 buf[0] == 0x93));
+}
+
+static size_t mtk_eeprom_export_len(const uint8_t *buf, size_t len)
+{
+	if (len >= 7680 && buf[1] == 0x79 && buf[0] == 0x93)
+		return 7680;
+	return 4096;
 }
 
 static uint8_t *slurp_fd_readonly(int fd, size_t *out_len)
@@ -658,7 +666,7 @@ static int parse_tagh0201_mac(const uint8_t *buf, size_t len, uint8_t mac_out[6]
 		    (val[0] | val[1] | val[2] | val[3] | val[4] | val[5]) != 0U) {
 			memcpy(mac_out, val, 6);
 			have_primary = 1;
-		} else if (tag == 32769U && vlen >= 6U &&
+		} else if ((tag == 32769U || tag == 257U) && !have_alt && vlen >= 6U &&
 			   (val[0] & 0x01U) == 0U &&
 			   (val[0] | val[1] | val[2] | val[3] | val[4] | val[5]) != 0U) {
 			memcpy(alt_mac, val, 6);
@@ -1132,9 +1140,11 @@ static int extract_from_part_buf(uint8_t *part_buf, size_t part_len,
 			}
 		}
 		if (ret == 0 && mt76_eeprom_path) {
-			if (write_atomic(mt76_eeprom_path, part_buf, 4096) == 0) {
-				printf("zte-wlan-caldata: extracted mt76 4K EEPROM from %s (id=0x%02x%02x) -> %s\n",
-				       src_desc, part_buf[1], part_buf[0], mt76_eeprom_path);
+			size_t exp_len = mtk_eeprom_export_len(part_buf, cal_len);
+
+			if (write_atomic(mt76_eeprom_path, part_buf, exp_len) == 0) {
+				printf("zte-wlan-caldata: extracted mt76 %zuB EEPROM from %s (id=0x%02x%02x) -> %s\n",
+				       exp_len, src_desc, part_buf[1], part_buf[0], mt76_eeprom_path);
 			} else {
 				ret = 1;
 			}
@@ -1147,6 +1157,12 @@ static int extract_from_part_buf(uint8_t *part_buf, size_t part_len,
 	if (!cal_buf && strcmp(jffs2_name, "MT7916_EEPROM.bin") != 0)
 		cal_buf = extract_jffs2_file(part_buf, part_len,
 					     "MT7916_EEPROM.bin", &cal_len);
+	if (!cal_buf && strcmp(jffs2_name, "MT7916_EEPROM_bak.bin") != 0)
+		cal_buf = extract_jffs2_file(part_buf, part_len,
+					     "MT7916_EEPROM_bak.bin", &cal_len);
+	if (!cal_buf && strcmp(jffs2_name, "caldata") != 0)
+		cal_buf = extract_jffs2_file(part_buf, part_len,
+					     "caldata", &cal_len);
 
 	if (!cal_buf || cal_len < 4096 || !is_mtk_eeprom_magic(cal_buf, cal_len)) {
 		free(cal_buf);
@@ -1165,9 +1181,11 @@ static int extract_from_part_buf(uint8_t *part_buf, size_t part_len,
 		}
 	}
 	if (ret == 0 && mt76_eeprom_path) {
-		if (write_atomic(mt76_eeprom_path, cal_buf, 4096) == 0) {
-			printf("zte-wlan-caldata: extracted mt76 4K EEPROM from JFFS2 %s in %s (id=0x%02x%02x) -> %s\n",
-			       jffs2_name, src_desc, cal_buf[1], cal_buf[0], mt76_eeprom_path);
+		size_t exp_len = mtk_eeprom_export_len(cal_buf, cal_len);
+
+		if (write_atomic(mt76_eeprom_path, cal_buf, exp_len) == 0) {
+			printf("zte-wlan-caldata: extracted mt76 %zuB EEPROM from JFFS2 %s in %s (id=0x%02x%02x) -> %s\n",
+			       exp_len, jffs2_name, src_desc, cal_buf[1], cal_buf[0], mt76_eeprom_path);
 		} else {
 			ret = 1;
 		}
@@ -1183,6 +1201,8 @@ int main(int argc, char **argv)
 		"wlan",
 		"wlan_ext",
 		"usercfg",
+		"caldata",
+		"parameter tags",
 	};
 	const char *in_path = NULL;
 	const char *param_path = NULL;

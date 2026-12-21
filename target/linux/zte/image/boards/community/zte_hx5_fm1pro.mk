@@ -38,8 +38,7 @@ define Device/zte_hx5_fm1pro
 	kmod-mt7916-firmware \
 	wpad-openssl \
 	zte-wlan-caldata \
-	zte-meshd \
-	luci-app-zte-mesh
+	$(ZTE_WIFI_MESH_PACKAGES)
   # The board reports "zte,hx5-fm1pro" (own compatible first, like
   # cmdc,hx5-9salite); platform.sh normalizes it onto the shared
   # zte,g7615 flash plan. Deliberately NOT claiming zte,g7615 here to

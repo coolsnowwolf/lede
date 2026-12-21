@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Hotplug sync for zte_iptv interfaces (rp_filter=0 + table 108 leak-guard/connected/static routes + daemon reload)
 
-[ "${ACTION:-}" = "ifup" ] || exit 0
+case "${ACTION:-}" in
+	ifup|ifdown) ;;
+	*) exit 0 ;;
+esac
 
 case "${INTERFACE:-}" in
 	zte_iptv_lan|zte_iptv_wan|zte_iptv_mcast) ;;
@@ -11,14 +14,29 @@ esac
 
 [ "$(uci -q get zte_iptv.main.enabled 2>/dev/null)" = "1" ] || exit 0
 
-for d in default "${DEVICE:-}" br-iptv; do
-	[ -n "$d" ] && [ -w "/proc/sys/net/ipv4/conf/$d/rp_filter" ] && \
-		echo 0 > "/proc/sys/net/ipv4/conf/$d/rp_filter" 2>/dev/null || true
-done
-
+STATE_DIR="/var/run/zte-iptv"
 MODE="$(uci -q get zte_iptv.main.mode 2>/dev/null || echo ipoe_wan_only)"
 BRIDGE_IPOE="$(uci -q get zte_iptv.main.bridge_router_ipoe 2>/dev/null || echo 0)"
 AUTH_TYPE="$(uci -q get zte_iptv.main.auth_type 2>/dev/null || echo none)"
+
+if [ "${ACTION:-}" = "ifdown" ]; then
+	if [ "$INTERFACE" = "zte_iptv_wan" ] && [ "$AUTH_TYPE" = "pppoe" ]; then
+		TABLE_ID="$(uci -q get zte_iptv.main.ip4table 2>/dev/null || echo 108)"
+		case "$TABLE_ID" in ''|*[!0-9]*) TABLE_ID=108 ;; esac
+		[ "$TABLE_ID" -ge 1 ] && [ "$TABLE_ID" -le 252 ] || TABLE_ID=108
+		PPP_DEV="${DEVICE:-pppoe-zte_iptv_wan}"
+		ip -4 route del default dev "$PPP_DEV" table "$TABLE_ID" 2>/dev/null || true
+		ip -4 route replace unreachable default metric 65535 table "$TABLE_ID" 2>/dev/null || true
+		rm -f "${STATE_DIR}/lease.env" 2>/dev/null || true
+	fi
+	exit 0
+fi
+
+WAN_SUBIF="$(uci -q get network.zte_iptv_wan_dev.name 2>/dev/null || true)"
+for d in default "${DEVICE:-}" "$WAN_SUBIF" br-iptv; do
+	[ -n "$d" ] && [ -w "/proc/sys/net/ipv4/conf/$d/rp_filter" ] && \
+		echo 0 > "/proc/sys/net/ipv4/conf/$d/rp_filter" 2>/dev/null || true
+done
 
 if [ "$MODE" = "ipoe_bridge" ]; then
 	BRIDGE_SNOOP="$(uci -q get zte_iptv.main.bridge_igmp_snooping 2>/dev/null || echo 0)"
@@ -89,6 +107,108 @@ if [ "$MODE" = "ipoe_route" ] || [ "$MODE" = "ipoe_wan_only" ] || [ "$BRIDGE_IPO
 		fi
 	fi
 
+	if [ "$INTERFACE" = "zte_iptv_wan" ] && [ "$AUTH_TYPE" = "pppoe" ] && [ -n "${DEVICE:-}" ]; then
+		PPP_LOCAL=""
+		PPP_PEER=""
+		PPP_DNS=""
+		PPP_LINE="$(ip -4 -o addr show dev "$DEVICE" 2>/dev/null | head -n 1 || true)"
+		if [ -n "$PPP_LINE" ]; then
+			PPP_LOCAL="$(printf '%s\n' "$PPP_LINE" | awk '{for(i=1;i<=NF;i++) if($i=="inet"){sub(/\/.*/,"",$(i+1)); print $(i+1); exit}}')"
+			PPP_PEER="$(printf '%s\n' "$PPP_LINE" | awk '{for(i=1;i<=NF;i++) if($i=="peer"){sub(/\/.*/,"",$(i+1)); print $(i+1); exit}}')"
+		fi
+		UBUS_WAN="$(ubus -S call network.interface.zte_iptv_wan status 2>/dev/null || true)"
+		if [ -n "$UBUS_WAN" ] && [ -r /usr/share/libubox/jshn.sh ]; then
+			PPP_DNS="$(
+				. /usr/share/libubox/jshn.sh
+				json_load "$UBUS_WAN" 2>/dev/null || exit 0
+				if json_is_a dns-server array && json_select dns-server 2>/dev/null; then
+					idx=1
+					out=""
+					while json_get_var d "$idx" 2>/dev/null && [ -n "$d" ]; do
+						case "$d" in
+							*:*) ;;
+							[0-9]*.[0-9]*.[0-9]*.[0-9]*) out="${out:+${out} }${d}" ;;
+						esac
+						idx=$((idx + 1))
+					done
+					printf '%s' "$out"
+				fi
+			)"
+			if [ -z "$PPP_LOCAL" ] || [ -z "$PPP_PEER" ]; then
+				U_PAIR="$(
+					. /usr/share/libubox/jshn.sh
+					json_load "$UBUS_WAN" 2>/dev/null || exit 0
+					if json_is_a ipv4-address array && json_select ipv4-address && json_select 1 2>/dev/null; then
+						json_get_var a address
+						json_get_var p ptp
+						printf '%s|%s' "${a:-}" "${p:-}"
+					fi
+				)"
+				U_LOCAL="${U_PAIR%%|*}"
+				U_PEER="${U_PAIR#*|}"
+				case "$U_LOCAL" in [0-9]*.[0-9]*.[0-9]*.[0-9]*) [ -n "$PPP_LOCAL" ] || PPP_LOCAL="$U_LOCAL" ;; esac
+				case "$U_PEER" in [0-9]*.[0-9]*.[0-9]*.[0-9]*) [ -n "$PPP_PEER" ] || PPP_PEER="$U_PEER" ;; esac
+			fi
+		fi
+
+		if [ -n "$PPP_PEER" ] && [ -n "$PPP_LOCAL" ]; then
+			ip -4 route replace "$PPP_PEER/32" dev "$DEVICE" scope link src "$PPP_LOCAL" table "$TABLE_ID" 2>/dev/null || true
+			ip -4 route replace default via "$PPP_PEER" dev "$DEVICE" src "$PPP_LOCAL" table "$TABLE_ID" 2>/dev/null || true
+		elif [ -n "$PPP_LOCAL" ]; then
+			ip -4 route replace default dev "$DEVICE" src "$PPP_LOCAL" table "$TABLE_ID" 2>/dev/null || true
+		fi
+
+		mkdir -p "$STATE_DIR" 2>/dev/null || true
+		TMP_LEASE="${STATE_DIR}/lease.env.tmp.$$"
+		{
+			printf 'proto=pppoe\n'
+			printf 'l3_device=%s\n' "$DEVICE"
+			printf 'ip=%s\n' "$PPP_LOCAL"
+			printf 'mask=32\n'
+			printf 'router=%s\n' "$PPP_PEER"
+			printf 'dns=%s\n' "$PPP_DNS"
+		} > "$TMP_LEASE" 2>/dev/null && mv -f "$TMP_LEASE" "${STATE_DIR}/lease.env" 2>/dev/null || rm -f "$TMP_LEASE" 2>/dev/null
+
+		if [ "$MODE" = "ipoe_route" ] && \
+		   [ "$(uci -q get zte_iptv.main.dhcp_enable 2>/dev/null || echo 1)" = "1" ] && \
+		   [ "$(uci -q get zte_iptv.main.pass_iptv_dns 2>/dev/null || echo 1)" = "1" ] && \
+		   [ -z "$(uci -q get zte_iptv.main.custom_dns 2>/dev/null || true)" ] && \
+		   [ -n "$PPP_DNS" ] && uci -q get dhcp.zte_iptv_lan >/dev/null 2>&1; then
+			DNS_CSV="$(printf '%s' "$PPP_DNS" | awk '{for(i=1;i<=NF;i++)printf "%s%s",(i>1?",":""),$i}')"
+			if [ -n "$DNS_CSV" ]; then
+				CUR_OPT6=""
+				OTHER_OPTS=""
+				NL="$(printf '\n_')"
+				NL="${NL%_}"
+				RAW_OPTS="$(uci -q -d "$NL" get dhcp.zte_iptv_lan.dhcp_option 2>/dev/null || true)"
+				if [ -n "$RAW_OPTS" ]; then
+					while IFS= read -r opt_line; do
+						[ -n "$opt_line" ] || continue
+						case "$opt_line" in
+							6,*) CUR_OPT6="$opt_line" ;;
+							*) OTHER_OPTS="${OTHER_OPTS:+${OTHER_OPTS}${NL}}${opt_line}" ;;
+						esac
+					done <<-EOF
+					$RAW_OPTS
+					EOF
+				fi
+				if [ "$CUR_OPT6" != "6,${DNS_CSV}" ]; then
+					uci -q delete dhcp.zte_iptv_lan.dhcp_option 2>/dev/null || true
+					if [ -n "$OTHER_OPTS" ]; then
+						while IFS= read -r opt_line; do
+							[ -n "$opt_line" ] && uci add_list "dhcp.zte_iptv_lan.dhcp_option=${opt_line}"
+						done <<-EOF
+						$OTHER_OPTS
+						EOF
+					fi
+					uci add_list "dhcp.zte_iptv_lan.dhcp_option=6,${DNS_CSV}"
+					uci commit dhcp 2>/dev/null || true
+					[ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+				fi
+			fi
+		fi
+	fi
+
 	if [ "$INTERFACE" = "zte_iptv_mcast" ] && [ -n "${DEVICE:-}" ]; then
 		MC_IP="$(uci -q get network.zte_iptv_mcast.ipaddr 2>/dev/null || true)"
 		MC_MASK="$(uci -q get network.zte_iptv_mcast.netmask 2>/dev/null || echo 255.255.255.252)"
@@ -102,7 +222,7 @@ if [ "$MODE" = "ipoe_route" ] || [ "$MODE" = "ipoe_wan_only" ] || [ "$BRIDGE_IPO
 		fi
 	fi
 
-	if [ "$INTERFACE" = "zte_iptv_mcast" ] || { [ "$INTERFACE" = "zte_iptv_wan" ] && [ "$AUTH_TYPE" = "static_unauth" ]; }; then
+	if [ "$INTERFACE" = "zte_iptv_mcast" ] || { [ "$INTERFACE" = "zte_iptv_wan" ] && { [ "$AUTH_TYPE" = "static_unauth" ] || [ "$AUTH_TYPE" = "pppoe" ]; }; }; then
 		if [ "$(uci -q get zte_omcproxy.main.enabled 2>/dev/null || echo 0)" = "1" ] && [ -x /etc/init.d/zte-iptv-omcproxy ]; then
 			/etc/init.d/zte-iptv-omcproxy reload >/dev/null 2>&1 || true
 		fi

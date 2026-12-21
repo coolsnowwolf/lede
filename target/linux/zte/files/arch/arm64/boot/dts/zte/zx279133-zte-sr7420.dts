@@ -1,0 +1,669 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * ZTE ZXSLC SR7420 (问天 BE7200 MAX)
+ *
+ *   - 1 GiB RAM, 256 MiB SPI-NAND with the vendor dual-slot layout
+ *   - RTL8372N switch (4x 2.5G PHY, XMAC0)
+ *   - 10G SFP+ on XMAC1 (PON SerDes + XPCS1)
+ *   - two QCN6224 Wi-Fi 7 cards on the SoC PCIe controllers, WSI-grouped
+ *     into one MLD
+ *   - console on ttyAMA0
+ */
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+#include <dt-bindings/thermal/thermal.h>
+
+#include "zx279133.dtsi"
+
+/ {
+	model = "ZTE ZXSLC SR7420";
+	compatible = "zte,zx279133-sr7420", "zte,zx279133";
+
+	aliases {
+		i2c0 = &i2c0;
+		serial0 = &uart0;
+		watchdog0 = &watchdog0;
+		watchdog1 = &watchdog1;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		/*
+		 * SR7420-only cmdline: the shared zx279133 config forces
+		 * CONFIG_CMDLINE, so the kernel patch below prefers this
+		 * property when present.  The rootfs lives at slot2+0x1000000
+		 * and is mapped as mtd7 by the partition below.
+		 */
+		zxic,bootargs = "earlycon console=ttyAMA0,115200n8 root=/dev/mtdblock7 rootfstype=squashfs ro rootwait clk_ignore_unused";
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x40000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* Two QCN6224 (qcn9274 hw2.0) cards each request a 28 MiB
+		 * HOST_DDR DMA region (plus MLO/pageable and 512 KiB MHI
+		 * segments).  The config default CONFIG_CMA_SIZE_MBYTES=32 is
+		 * consumed entirely by the first card.  A 128 MiB pool was
+		 * tested and left only 139 free pages after the first card,
+		 * so the second card's QMI target-memory allocation failed
+		 * (-EINVAL); reserve 256 MiB here.  G7715V5 uses the same DT
+		 * scheme with 96 MiB for its single card.
+		 */
+		linux_cma: linux-cma {
+			compatible = "shared-dma-pool";
+			reusable;
+			size = <0x0 0x10000000>;	/* 256 MiB */
+			alignment = <0x0 0x00200000>;	/* 2 MiB */
+			linux,cma-default;
+		};
+
+		se_hash_reserved: buffer@9e100000 {
+			reg = <0x0 0x9e100000 0x0 0x1000000>;
+			no-map;
+		};
+
+		ipsec_reserved: buffer@9d500000 {
+			reg = <0x0 0x9d500000 0x0 0x200000>;
+			no-map;
+		};
+
+		idm_reserved: buffer@9d700000 {
+			reg = <0x0 0x9d700000 0x0 0xa00000>;
+			no-map;
+		};
+
+		bmu_reserved: buffer@9f100000 {
+			reg = <0x0 0x9f100000 0x0 0x0f00000>;
+			no-map;
+		};
+
+		/*
+		 * WOE DDR ring/descriptor pool.  Kept at the same address as
+		 * G7715V5 so the ZFP WOE microcode and the QCA 32-byte
+		 * extended-descriptor backend share one layout.
+		 */
+		woe_ddr_reserved: buffer@93000000 {
+			reg = <0x0 0x93000000 0x0 0x02000000>;
+			no-map;
+		};
+	};
+
+	thermal-zones {
+		soc-thermal {
+			thermal-sensors = <&pvt>;
+
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+
+			trips {
+				cpu_alert: trip-point0 {
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_crit: trip-point1 {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				cpu-cooling {
+					trip = <&cpu_alert>;
+					cooling-device = <&{/cpus/cpu@0} THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+
+	soc {
+		/*
+		 * Factory product_vid=25 (0x19), U-Boot "vid=25-SR7420";
+		 * collected from the vendor boot log and the tags partition.
+		 * The vendor firmware does not expose a version string here.
+		 */
+		bdinfo@0 {
+			compatible = "zxic,zx279133-board", "zxic,zx-board";
+			board_info_id = <0x19>;
+			board_info_name = "SR7420";
+		};
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&ipsec {
+	memory-region = <&ipsec_reserved>;
+	status = "okay";
+};
+
+&usb3 {
+	status = "okay";
+};
+
+&pvt {
+	status = "okay";
+};
+
+&pon_serdes {
+	status = "okay";
+};
+
+&uni_serdes {
+	status = "okay";
+};
+
+&nppt {
+	memory-region = <&bmu_reserved>, <&se_hash_reserved>, <&idm_reserved>;
+	memory-region-names = "bmu", "se-hash", "idm";
+	/* The SFP+ cage may be empty/without a module; keep the shared LAN datapath. */
+	zte,sfp-optional;
+
+	/* QCN6224 offload path uses 32-byte QMG extended descriptors. */
+	zte,woe-ext-desc-32b;
+	/*
+	 * SR7420 layout: XMAC1 drives the 10G SFP+ cage (eth4) through the
+	 * PON SerDes at 0x16000000 and XPCS1 at 0x1b000000; the UNI SerDes
+	 * lanes belong to XMAC0 and the RTL8372N switch port.
+	 */
+	phys = <&pon_serdes>, <&uni_serdes 0>;
+	phy-names = "serdes", "lan-serdes";
+	pcs-handle = <&xpcs1>;
+	phy-mode = "10gbase-r";
+	managed = "in-band-status";
+	label = "eth4";
+	status = "okay";
+
+	lan_cpu: ethernet-lan-cpu {
+		compatible = "zte,zx279133-lan-conduit";
+	};
+
+	switch {
+		compatible = "zte,zx279133-rtl8372n";
+		zte,mdio-handle = <&rtl8372n_smi>;
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/*
+			 * Panel labels (rear, left to right): LAN3, LAN2, LAN1,
+			 * WAN.  The four 2.5G RJ45 ports are RTL8372N PHY 4..7;
+			 * PHY 7 is the panel WAN port.  The 10G SFP+ cage is
+			 * XMAC1 (eth4) and is a LAN port, it is not labelled WAN.
+			 */
+			port@4 {
+				reg = <4>;
+				label = "lan1";
+				phy-mode = "internal";
+			};
+
+			port@5 {
+				reg = <5>;
+				label = "lan2";
+				phy-mode = "internal";
+			};
+
+			port@6 {
+				reg = <6>;
+				label = "lan3";
+				phy-mode = "internal";
+			};
+
+			port@7 {
+				reg = <7>;
+				label = "wan";
+				phy-mode = "internal";
+			};
+
+			/* XMAC0 -> RTL8372N conduit. */
+			port@8 {
+				reg = <8>;
+				ethernet = <&lan_cpu>;
+				phy-mode = "10gbase-r";
+
+				fixed-link {
+					speed = <10000>;
+					full-duplex;
+				};
+			};
+		};
+	};
+};
+
+/*
+ * SFP power/enable pins, matching the factory sfp.ko initial state
+ * (ZTE global GPIO 31 = gpio1 15 = TX_DISABLE low, 32 = gpio2 0 = SFP
+ * power enable high).  Without these hogs the module stays powered off
+ * when no sff,sfp node drives the lines.
+ */
+&gpio1 {
+	sfp-tx-hog {
+		gpio-hog;
+		gpios = <15 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "sfp-tx-disable";
+	};
+};
+
+&gpio2 {
+	sfp-pwr-hog {
+		gpio-hog;
+		gpios = <0 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "sfp-pwr-en";
+	};
+};
+
+/*
+ * 前面板状态 LED（原厂 ledkey 平台数据里的 "RED"/"WHITE"）：
+ *   RED   = ZTE 全局 GPIO 27 = gpio1 11 = p4-8
+ *   WHITE = ZTE 全局 GPIO 17 = gpio1  1 = p1-1
+ * 两者都是低电平点亮。原厂 zte_gpio_init() 把 RED 设为输出低（开机亮）、
+ * WHITE 设为输出高（灭），随后 cspd 在系统就绪后切到 WHITE 常亮。
+ * ZWRT 之前没有任何节点 claim 这两根线，所以前面板状态灯一直不亮。
+ */
+/ {
+	leds {
+		compatible = "gpio-leds";
+
+		led-red {
+			label = "sr7420:red:status";
+			function = LED_FUNCTION_STATUS;
+			color = <LED_COLOR_ID_RED>;
+			gpios = <&gpio1 11 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-white {
+			label = "sr7420:white:status";
+			function = LED_FUNCTION_STATUS;
+			color = <LED_COLOR_ID_WHITE>;
+			gpios = <&gpio1 1 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "default-on";
+		};
+	};
+};
+
+/*
+ * 前面板物理按键（原厂 ledkey 平台表 pdt_key_config / pdt_key_name）：
+ *   reset = ZTE 全局 GPIO 0  = gpio0 0   (id 2, "reset")
+ *   wps   = ZTE 全局 GPIO 13 = gpio0 13  (id 1, "wps")
+ * ZTE 全局 GPIO 号 = bank * 16 + bit（原厂 zte_gpio_get/set_value 按
+ * gpio >> 4 选 bank、gpio & 0xf 选 bit），因此全局 0/13 就是 gpio0 的
+ * line 0/13。原厂 GetKeyGpio() 对 zte_gpio_get_value() 取反（读到 0 才
+ * 返回按下），所以两颗按键均为低电平有效；gpio-keys 默认按双沿触发，
+ * 按下和松开都会上报。原厂 ledkey 的定时扫描同样同时检测按下/松开，
+ * 长按行为由用户态处理（procd 的 /etc/rc.button/reset 等）。
+ */
+/ {
+	keys {
+		compatible = "gpio-keys";
+
+		button-reset {
+			label = "reset";
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+
+		button-wps {
+			label = "wps";
+			gpios = <&gpio0 13 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WPS_BUTTON>;
+			debounce-interval = <60>;
+		};
+	};
+};
+
+/* SFP+ cage EEPROM on i2c1 (14f04000): module ID at 0x50, DDM at 0x51.
+ * MOD_DEF0 is ZTE global GPIO 37 = gpio2 5, active-low when inserted.
+ */
+&i2c1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c1_pins>;
+	status = "okay";
+
+	sfp_eeprom: eeprom@50 {
+		compatible = "atmel,24c02";
+		reg = <0x50>;
+		pagesize = <8>;
+	};
+};
+
+/*
+ * i2c1 (p0-8/p0-9) shares pads with PWM1.  SR7420 does not route PWM1 to the
+ * CPU rail (the stock firmware also leaves pwm@14f10000 disabled and its
+ * pwm-regulator never probes), so keep PWM off and leave the CPU rail at the
+ * bootloader voltage.  Keep the upstream OPP table for frequency scaling;
+ * without cpu-supply cpufreq-dt only changes the CPU PLL and never touches a
+ * regulator.
+ */
+&pwm {
+	status = "disabled";
+};
+
+/ {
+	cpus {
+		cpu@0 {
+			/delete-property/ cpu-supply;
+			#cooling-cells = <2>;
+		};
+
+		cpu@1 {
+			/delete-property/ cpu-supply;
+			#cooling-cells = <2>;
+		};
+	};
+};
+
+/*
+ * Keep the upstream OPP table and its voltage values; cpufreq-dt only scales
+ * the CPU PLL because there is no cpu-supply.  The non-vendor 1.4 GHz entry
+ * is removed: on this board's fixed ~0.88 V rail it is not stable (1.4 GHz
+ * test panicked, while 1.3 GHz is stable under load).
+ */
+&cpu_opp_table {
+	/delete-node/ opp-1400000000;
+};
+
+/delete-node/ &cpu_regulator;
+
+&mdio1 {
+	status = "okay";
+
+	/* RTL8372N SMI lives on the second MDIO controller (14f02000) on
+	 * SR7420; the SR1010 board wires it to mdio0 instead. */
+	rtl8372n_smi: switch-controller@1d {
+		compatible = "realtek,rtl8372n";
+		reg = <0x1d>;
+	};
+
+};
+
+&i2c0 {
+	status = "okay";
+
+	/*
+	 * PY32F030 RGB LED MCU.  The factory firmware bit-bangs I2C over
+	 * p0-6/p0-7 (ZTE global GPIO 7/8) and writes 8-byte frames:
+	 *   [LedMode][R][G][B][brightness][speed][0][0]
+	 * (see target/linux/zte/patches-7.3/437-leds-zx279133-ledboard.patch)
+	 */
+	led_mcu: led-controller@38 {
+		compatible = "zte,zx279133-ledboard";
+		reg = <0x38>;
+	};
+};
+
+&xpcs0 {
+	status = "okay";
+};
+
+&xpcs1 {
+	status = "okay";
+};
+
+&watchdog1 {
+	status = "okay";
+};
+
+/*
+ * Two QCA QCN6224 Wi-Fi 7 cards (PCI 17cb:1109, QCN9274 hw2.0) on the two
+ * SoC PCIe controllers.  Enable the controllers and their MSI parents for
+ * ath12k; PERST# and the shared PHY reset are handled by the PCIe driver.
+ */
+&msi0 {
+	status = "okay";
+};
+
+&msi1 {
+	status = "okay";
+};
+
+&woe {
+	memory-region = <&woe_ddr_reserved>;
+	status = "okay";
+};
+
+/* Layout borrowed from the G7715V5 board (same SoC + same 17cb:1109 card):
+ * Gen3, PCIE ref clock, pin mux and a wifi child node per controller.
+ */
+&pcie0 {
+	bus-range = <0x00 0xff>;
+	max-link-speed = <3>;
+	clocks = <&topcrm ZX279133_TOPCRM_CLK_PCIE_PCLK>,
+		 <&topcrm ZX279133_TOPCRM_CLK_PCIE_CCI_ACLK>,
+		 <&topcrm ZX279133_TOPCRM_CLK_PCIE_REF>;
+	clock-names = "pclk", "cci_aclk", "ref";
+	assigned-clocks = <&topcrm ZX279133_TOPCRM_CLK_PCIE_40M>,
+			  <&topcrm ZX279133_TOPCRM_CLK_PCIE_REF>;
+	assigned-clock-parents = <0>, <&topcrm ZX279133_TOPCRM_CLK_PCIE_40M>;
+	assigned-clock-rates = <40000000>;
+	/* DDR + 64 KiB inbound iATU window for WOE ring head/tail indices. */
+	dma-ranges = <0x42000000 0x0 0x80000000 0x0 0x80000000 0x0 0x40000000>,
+		     <0x02000000 0x0 0x19200000 0x0 0x19200000 0x0 0x10000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pcie0_pins>;
+	zte,pcie-retrain;
+	status = "okay";
+
+	pcie@0,0 {
+		device_type = "pci";
+		reg = <0 0 0 0 0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		bus-range = <0x01 0xff>;
+		ranges;
+
+		wifi@0,0 {
+			compatible = "pci17cb,1109";
+			reg = <0x10000 0 0 0 0>;
+			/* Vendor: 0000:01:00.0 is the 5GHz card (bdwlan.b02). */
+			qcom,ath12k-board-id = <2>;
+			/* Single-MAC AMSS image: only one WMI control endpoint
+			 * exists, so tell ath12k not to open the MAC1 one.
+			 */
+			qcom,ath12k-single-mac;
+			/* Vendor uses a single-MAC AMSS image with WSI grouping
+			 * so both cards form one MLD (mld-phy0).  The WSI graph
+			 * below makes ath12k_core_get_wsi_info() collect both
+			 * wifi nodes into the same hw group (num_devices=2).
+			 */
+			qcom,wsi-controller;
+			zte,woe-offload;
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					wifi0_wsi_tx: endpoint {
+						remote-endpoint = <&wifi1_wsi_rx>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					wifi0_wsi_rx: endpoint {
+						remote-endpoint = <&wifi1_wsi_tx>;
+					};
+				};
+			};
+		};
+	};
+};
+
+&pcie1 {
+	bus-range = <0x00 0xff>;
+	/* Both QCN6224 cards run at Gen3. */
+	max-link-speed = <3>;
+	clocks = <&topcrm ZX279133_TOPCRM_CLK_PCIE_PCLK>,
+		 <&topcrm ZX279133_TOPCRM_CLK_PCIE_CCI_ACLK>,
+		 <&topcrm ZX279133_TOPCRM_CLK_PCIE_REF>;
+	clock-names = "pclk", "cci_aclk", "ref";
+	assigned-clocks = <&topcrm ZX279133_TOPCRM_CLK_PCIE_40M>,
+			  <&topcrm ZX279133_TOPCRM_CLK_PCIE_REF>;
+	assigned-clock-parents = <0>, <&topcrm ZX279133_TOPCRM_CLK_PCIE_40M>;
+	assigned-clock-rates = <40000000>;
+	/* DDR + 64 KiB inbound iATU window for WOE ring head/tail indices. */
+	dma-ranges = <0x42000000 0x0 0x80000000 0x0 0x80000000 0x0 0x40000000>,
+		     <0x02000000 0x0 0x19200000 0x0 0x19200000 0x0 0x10000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pcie1_pins>;
+	zte,pcie-retrain;
+	status = "okay";
+
+	pcie@0,0 {
+		device_type = "pci";
+		reg = <0 0 0 0 0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		bus-range = <0x01 0xff>;
+		ranges;
+
+		wifi@0,0 {
+			compatible = "pci17cb,1109";
+			reg = <0x10000 0 0 0 0>;
+			/* Vendor: 0001:01:00.0 is the 2.4GHz card (bdwlan.b01). */
+			qcom,ath12k-board-id = <1>;
+			qcom,ath12k-2ghz-cca-threshold = <(-30)>;
+			qcom,ath12k-single-mac;
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					wifi1_wsi_tx: endpoint {
+						remote-endpoint = <&wifi0_wsi_rx>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					wifi1_wsi_rx: endpoint {
+						remote-endpoint = <&wifi0_wsi_tx>;
+					};
+				};
+			};
+		};
+	};
+};
+
+&spifc {
+	spi-max-frequency = <50000000>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <50000000>;
+		spi-rx-bus-width = <4>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			/* Offsets follow the factory /sys/class/mtd layout. */
+			partition@0 {
+				label = "bootloader";
+				reg = <0x000000 0x100000>;
+				read-only;
+			};
+
+			partition@100000 {
+				label = "tags";
+				reg = <0x100000 0x100000>;
+				read-only;
+			};
+
+			partition@200000 {
+				label = "wifi";
+				reg = <0x200000 0x200000>;
+				read-only;
+			};
+
+			partition@400000 {
+				label = "usercfg";
+				reg = <0x400000 0x200000>;
+				read-only;
+			};
+
+			partition@600000 {
+				label = "defcfg";
+				reg = <0x600000 0x200000>;
+				read-only;
+			};
+
+			/* Slot A: factory kernel1 + rootfs1 (61 MiB used). */
+			partition@800000 {
+				label = "firmware-slot1";
+				reg = <0x800000 0x5000000>;
+			};
+
+			/* Slot B: factory kernel2/rootfs2. */
+			partition@5800000 {
+				label = "firmware-slot2";
+				reg = <0x5800000 0x5000000>;
+			};
+
+			/*
+			 * The squashfs rootfs inside slot2.  It deliberately
+			 * overlaps firmware-slot2: mtd7 starts right after the
+			 * padded kernel FIT (slot base + 0x1000000) and ends at
+			 * the fixed vendor header block, so the kernel can mount
+			 * it read-only without touching the slot layout.
+			 */
+			partition@6800000 {
+				label = "rootfs";
+				reg = <0x6800000 0x33e0000>;
+				read-only;
+			};
+
+			partition@b500000 {
+				label = "DPIPlugin";
+				reg = <0xb500000 0x300000>;
+				read-only;
+			};
+
+			partition@ba00000 {
+				label = "status";
+				reg = <0xba00000 0x500000>;
+				read-only;
+			};
+
+			/* OpenWrt overlay lives below Plugin/.owrt. */
+			partition@c000000 {
+				label = "Plugin";
+				reg = <0xc000000 0x4000000>;
+			};
+
+			/*
+			 * U-Boot environment (0x80000..0x100000, also part of the
+			 * "bootloader" partition above).  Kept last in the table so
+			 * the factory mtd numbering stays unchanged; writable so
+			 * fw_setenv can clear the U-Boot boot-attempt counter.
+			 */
+			partition@80000 {
+				label = "u-boot-env";
+				reg = <0x80000 0x20000>;
+			};
+		};
+	};
+};

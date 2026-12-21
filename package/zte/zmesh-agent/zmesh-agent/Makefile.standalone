@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Standalone POSIX C11 build, ASAN/UBSAN digital-twin test matrix & static
+# AArch64 musl cross-compilation for zmesh-agent (EasyMesh R2 + WSC + ZMesh-Ext v1).
+#
+# Build knobs:
+#   ZMESH_MOD_QWRT=1 (default) — include unified `qwrt` layer (QCOM QSDK12 + MTK mtwifi/DBDC + AN7581)
+#   ZMESH_MOD_QWRT=0           — build pure 0-preset-backend base
+#   ZMESH_NO_WSC=1             — strip WSC M1-M2 DH-1536/AES-CBC
+
+CC                  ?= clang
+ifdef ZMESH_MOD_QWRT_QCOM
+  ZMESH_MOD_QWRT    ?= $(ZMESH_MOD_QWRT_QCOM)
+else
+  ZMESH_MOD_QWRT    ?= 1
+endif
+BASE_CFLAGS         := -std=gnu11 -O2 -g -Wall -Wextra -Werror -DZMESH_STATIC_ONLY \
+                       -Wframe-larger-than=1536 -Iinclude
+CFLAGS              := $(BASE_CFLAGS)
+ifeq ($(ZMESH_NO_WSC),1)
+  CFLAGS            += -DZMESH_NO_WSC
+endif
+ifeq ($(ZMESH_MOD_QWRT),1)
+  CFLAGS            += -DZMESH_AGENT_MOD_QWRT
+endif
+
+SAN_FLAGS           := -fsanitize=address,undefined
+BUILD_DIR           ?= /tmp/zmesh-agent-build
+
+CROSS_PREFIX        ?= /Volumes/Repositories/zte/sr1010-build/immortalwrt-dev/staging_dir/toolchain-aarch64_cortex-a53_gcc-14.3.0_musl/bin/aarch64-openwrt-linux-musl-
+TARGET_CC           := $(CROSS_PREFIX)gcc
+TARGET_STRIP        := $(CROSS_PREFIX)strip
+TARGET_SIZE         := $(CROSS_PREFIX)size
+TARGET_READELF      := $(CROSS_PREFIX)readelf
+TARGET_NM           := $(CROSS_PREFIX)nm
+TARGET_CFLAGS       := -std=gnu11 -Os -static -Wall -Wextra -Werror -DZMESH_STATIC_ONLY \
+                       -Wframe-larger-than=1536 -fstack-usage \
+                       -ffunction-sections -fdata-sections \
+                       -Wl,--gc-sections -Wl,-z,max-page-size=65536 -Iinclude
+
+BASE_SRCS := \
+	src/common/zmesh_common.c \
+	src/common/zmesh_crypto.c \
+	src/common/zmesh_1905.c \
+	src/agent/zmesh_agent_core.c \
+	src/agent/zmesh_agent_modules.c \
+	src/agent/zmesh_agent_net.c \
+	src/agent/zmesh_fttr_adopt.c
+
+QWRT_SRCS := \
+	$(BASE_SRCS) \
+	src/backends/backend_qwrt.c
+
+ZWRT_SRCS := \
+	$(BASE_SRCS) \
+	src/backends/backend_zwrt.c
+
+ifeq ($(ZMESH_MOD_QWRT),1)
+  ACTIVE_SRCS := $(QWRT_SRCS)
+else
+  ACTIVE_SRCS := $(BASE_SRCS)
+endif
+
+.PHONY: all bin test cross-aarch64 clean
+
+all: bin test
+
+bin:
+	@mkdir -p $(BUILD_DIR)/bin
+	$(CC) $(CFLAGS) $(ACTIVE_SRCS) src/agent/zmesh_agent_main.c \
+		-o $(BUILD_DIR)/bin/zmesh-agent
+
+test:
+	@mkdir -p $(BUILD_DIR)/tests
+	# 1-2. Pure 0-preset-backend base contract (default WSC & pruned -DZMESH_NO_WSC)
+	$(CC) $(BASE_CFLAGS) $(SAN_FLAGS) $(BASE_SRCS) tests/test_zmesh_agent.c \
+		-o $(BUILD_DIR)/tests/test_zmesh_agent
+	$(BUILD_DIR)/tests/test_zmesh_agent
+	$(CC) $(BASE_CFLAGS) -DZMESH_NO_WSC $(SAN_FLAGS) $(BASE_SRCS) tests/test_zmesh_agent.c \
+		-o $(BUILD_DIR)/tests/test_zmesh_agent_nowsc
+	$(BUILD_DIR)/tests/test_zmesh_agent_nowsc
+	# 3. Unified qwrt (QCOM QSDK 12.5 tri-band digital-twin & FG-QWRT-001..016 suite)
+	$(CC) $(BASE_CFLAGS) -DZMESH_AGENT_MOD_QWRT $(SAN_FLAGS) \
+		$(QWRT_SRCS) tests/test_qwrt_qcom.c \
+		-o $(BUILD_DIR)/tests/test_qwrt_qcom
+	$(BUILD_DIR)/tests/test_qwrt_qcom
+	# 4. Unified qwrt QMesh absorption + MTK DBDC + AN7581 + brforward 4-SoC + AF_UNIX suite
+	$(CC) $(BASE_CFLAGS) -DZMESH_AGENT_MOD_QWRT $(SAN_FLAGS) \
+		$(QWRT_SRCS) tests/test_qwrt_unified.c \
+		-o $(BUILD_DIR)/tests/test_qwrt_unified
+	$(BUILD_DIR)/tests/test_qwrt_unified
+	# 5-6. End-to-end L2 0x893A & UDP 'ZM19' controller-agent interop (WSC & NO_WSC)
+	$(CC) $(BASE_CFLAGS) -DZMESH_AGENT_MOD_QWRT $(SAN_FLAGS) \
+		$(QWRT_SRCS) tests/test_qwrt_e2e.c \
+		-o $(BUILD_DIR)/tests/test_qwrt_e2e
+	$(BUILD_DIR)/tests/test_qwrt_e2e
+	$(CC) $(BASE_CFLAGS) -DZMESH_AGENT_MOD_QWRT -DZMESH_NO_WSC $(SAN_FLAGS) \
+		$(QWRT_SRCS) tests/test_qwrt_e2e.c \
+		-o $(BUILD_DIR)/tests/test_qwrt_e2e_nowsc
+	$(BUILD_DIR)/tests/test_qwrt_e2e_nowsc
+	# 7. ZWRT OpenWrt 25.12 backend + FTTR Scheme A 3-layer counter-proof suite
+	$(CC) $(BASE_CFLAGS) -DZMESH_AGENT_MOD_ZWRT $(SAN_FLAGS) \
+		$(ZWRT_SRCS) tests/test_zwrt_fttr.c \
+		-o $(BUILD_DIR)/tests/test_zwrt_fttr
+	$(BUILD_DIR)/tests/test_zwrt_fttr
+
+cross-aarch64:
+	@mkdir -p $(BUILD_DIR)/aarch64/su_full $(BUILD_DIR)/aarch64/su_nowsc
+	@for f in $(QWRT_SRCS) src/agent/zmesh_agent_main.c; do \
+		b=$$(basename "$$f" .c); \
+		STAGING_DIR=/Volumes/Repositories/zte/sr1010-build/immortalwrt-dev/staging_dir \
+			$(TARGET_CC) $(TARGET_CFLAGS) -DZMESH_AGENT_MOD_QWRT \
+			-c "$$f" -o "$(BUILD_DIR)/aarch64/su_full/$${b}.o" || exit 1; \
+		STAGING_DIR=/Volumes/Repositories/zte/sr1010-build/immortalwrt-dev/staging_dir \
+			$(TARGET_CC) $(TARGET_CFLAGS) -DZMESH_AGENT_MOD_QWRT -DZMESH_NO_WSC \
+			-c "$$f" -o "$(BUILD_DIR)/aarch64/su_nowsc/$${b}.o" || exit 1; \
+	done
+	STAGING_DIR=/Volumes/Repositories/zte/sr1010-build/immortalwrt-dev/staging_dir \
+		$(TARGET_CC) $(TARGET_CFLAGS) $(BUILD_DIR)/aarch64/su_full/*.o \
+		-o $(BUILD_DIR)/aarch64/zmesh-agent.unstripped
+	cp $(BUILD_DIR)/aarch64/zmesh-agent.unstripped $(BUILD_DIR)/aarch64/zmesh-agent
+	$(TARGET_STRIP) --strip-all $(BUILD_DIR)/aarch64/zmesh-agent
+	gzip -9 -c $(BUILD_DIR)/aarch64/zmesh-agent > $(BUILD_DIR)/aarch64/zmesh-agent.gz
+	STAGING_DIR=/Volumes/Repositories/zte/sr1010-build/immortalwrt-dev/staging_dir \
+		$(TARGET_CC) $(TARGET_CFLAGS) $(BUILD_DIR)/aarch64/su_nowsc/*.o \
+		-o $(BUILD_DIR)/aarch64/zmesh-agent-nowsc.unstripped
+	cp $(BUILD_DIR)/aarch64/zmesh-agent-nowsc.unstripped $(BUILD_DIR)/aarch64/zmesh-agent-nowsc
+	$(TARGET_STRIP) --strip-all $(BUILD_DIR)/aarch64/zmesh-agent-nowsc
+	gzip -9 -c $(BUILD_DIR)/aarch64/zmesh-agent-nowsc > $(BUILD_DIR)/aarch64/zmesh-agent-nowsc.gz
+	$(TARGET_SIZE) $(BUILD_DIR)/aarch64/zmesh-agent $(BUILD_DIR)/aarch64/zmesh-agent-nowsc
+	ls -lh $(BUILD_DIR)/aarch64/zmesh-agent $(BUILD_DIR)/aarch64/zmesh-agent.gz \
+		$(BUILD_DIR)/aarch64/zmesh-agent-nowsc $(BUILD_DIR)/aarch64/zmesh-agent-nowsc.gz
+
+clean:
+	rm -rf $(BUILD_DIR)

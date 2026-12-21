@@ -1,0 +1,275 @@
+#!/bin/sh
+# shellcheck disable=SC3043 # OpenWrt ash supports local
+# Automatic wired EasyMesh Agent adoption for reset / unconfigured OpenWrt nodes.
+# Triggers ONLY when:
+#   1) Device is in factory/pending state (auto_adopt != 0, auto_adopt_state not in adopted/disabled,
+#      and not actively configured as a non-Agent controller), AND
+#   2) Upstream IEEE 1905.1 (ethertype 0x893a) frames from another node are detected on a wired port.
+# Never modifies network/DHCP/wireless in standalone / non-sub-mesh mode when no upstream Mesh Controller exists.
+
+set -eu
+
+MODE="${1:-check}"
+LOCK_DIR="/tmp/prplmesh-auto-adopt.lock"
+LOG_TAG="prplmesh-auto-adopt"
+
+log() {
+	logger -t "$LOG_TAG" "$*" 2>/dev/null || true
+	echo "[$LOG_TAG] $*"
+}
+
+cleanup() {
+	rmdir "$LOCK_DIR" 2>/dev/null || true
+}
+
+acquire_lock() {
+	if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+		exit 0
+	fi
+	trap cleanup EXIT INT TERM
+}
+
+find_brlan_device_idx() {
+	local i=0 name
+	while uci -q get "network.@device[$i]" >/dev/null 2>&1; do
+		name="$(uci -q get "network.@device[$i].name" 2>/dev/null || true)"
+		if [ "$name" = "br-lan" ]; then
+			echo "$i"
+			return 0
+		fi
+		i=$((i + 1))
+	done
+	echo "0"
+}
+
+is_dsa_conduit() {
+	local ifn="$1" d
+	for d in /sys/class/net/*/lower_"$ifn"; do
+		[ -e "$d" ] && return 0
+	done
+	return 1
+}
+
+list_wired_ifaces() {
+	local dev_idx wan_dev ports p d seen=" "
+	dev_idx="$(find_brlan_device_idx)"
+	wan_dev="$(uci -q get network.wan.device 2>/dev/null || true)"
+
+	# 1. Prioritize configured WAN physical port (works for both eth* and DSA 'wan')
+	if [ -n "$wan_dev" ] && [ -d "/sys/class/net/$wan_dev" ] && ! is_dsa_conduit "$wan_dev"; then
+		echo "$wan_dev"
+		seen="$seen$wan_dev "
+	fi
+
+	# 2. Add existing br-lan wired ports (works for both eth* and DSA lan1..lanN)
+	ports="$(uci -q get "network.@device[$dev_idx].ports" 2>/dev/null || true)"
+	for p in $ports; do
+		case "$p" in
+		wlan*|phy*|ra*|ath*) continue ;;
+		esac
+		[ -d "/sys/class/net/$p" ] || continue
+		is_dsa_conduit "$p" && continue
+		case "$seen" in
+		*" $p "*) continue ;;
+		esac
+		echo "$p"
+		seen="$seen$p "
+	done
+
+	# 3. Fallback: scan remaining non-conduit eth* / lan* / wan* physical netdevs
+	for d in /sys/class/net/eth* /sys/class/net/lan* /sys/class/net/wan*; do
+		[ -e "$d" ] || continue
+		p="$(basename "$d")"
+		is_dsa_conduit "$p" && continue
+		case "$seen" in
+		*" $p "*) continue ;;
+		esac
+		echo "$p"
+		seen="$seen$p "
+	done
+}
+
+detect_upstream_1905() {
+	local ifn mac pid secs hit_file
+	command -v tcpdump >/dev/null 2>&1 || return 1
+
+	hit_file="$(mktemp /tmp/prplmesh-adopt-1905.XXXXXX)"
+	# shellcheck disable=SC2064 # intentionally expand hit_file now for subshell cleanup
+	trap "rm -f '$hit_file'" EXIT INT TERM
+
+	for ifn in $(list_wired_ifaces); do
+		[ -r "/sys/class/net/$ifn/carrier" ] || continue
+		[ "$(cat "/sys/class/net/$ifn/carrier" 2>/dev/null || echo 0)" = "1" ] || continue
+		mac="$(cat "/sys/class/net/$ifn/address" 2>/dev/null || echo 00:00:00:00:00:00)"
+
+		: > "$hit_file"
+		tcpdump -ni "$ifn" -c 1 -nn -e "ether proto 0x893a and not ether src $mac" >"$hit_file" 2>/dev/null &
+		pid=$!
+
+		secs=0
+		while [ "$secs" -lt 5 ]; do
+			if ! kill -0 "$pid" 2>/dev/null; then
+				break
+			fi
+			sleep 1
+			secs=$((secs + 1))
+		done
+
+		if kill -0 "$pid" 2>/dev/null; then
+			kill "$pid" 2>/dev/null || true
+			wait "$pid" 2>/dev/null || true
+		else
+			wait "$pid" 2>/dev/null || true
+			if [ -s "$hit_file" ]; then
+				rm -f "$hit_file"
+				echo "$ifn"
+				return 0
+			fi
+		fi
+	done
+
+	rm -f "$hit_file"
+	return 1
+}
+
+adopt_wired_agent() {
+	local hit_iface="${1:-}"
+	local dev_idx orig_ports orig_wan wired_ports first_port lan_mac p
+
+	dev_idx="$(find_brlan_device_idx)"
+	orig_ports="$(uci -q get "network.@device[$dev_idx].ports" 2>/dev/null || true)"
+	orig_wan="$(uci -q get network.wan.device 2>/dev/null || true)"
+	wired_ports="$(list_wired_ifaces)"
+
+	first_port=""
+	for p in $wired_ports; do
+		first_port="$p"
+		break
+	done
+
+	lan_mac="$(cat /sys/class/net/br-lan/address 2>/dev/null || true)"
+	if [ -z "$lan_mac" ] && [ -n "$first_port" ]; then
+		lan_mac="$(cat "/sys/class/net/$first_port/address" 2>/dev/null || true)"
+	fi
+
+	log "Adopting wired EasyMesh Agent (upstream_iface=${hit_iface:-manual}, al_mac=${lan_mac:-auto})"
+
+	# Preserve original standalone LAN/WAN layout once so 'prplmesh-ctl standalone' can restore it.
+	if [ -z "$(uci -q get prplmesh.config.orig_lan_ports 2>/dev/null || true)" ] && [ -n "$orig_ports" ]; then
+		uci set "prplmesh.config.orig_lan_ports=$orig_ports"
+		if [ -n "$orig_wan" ]; then
+			uci set "prplmesh.config.orig_wan_dev=$orig_wan"
+		fi
+	fi
+
+	# 1. Bridge all wired ports into br-lan and pin AL-MAC so Controller enrollment never drifts across reboots.
+	uci -q delete "network.@device[$dev_idx].ports" || true
+	if [ -n "$hit_iface" ] && [ -d "/sys/class/net/$hit_iface" ]; then
+		uci add_list "network.@device[$dev_idx].ports=$hit_iface"
+	fi
+	for p in $wired_ports; do
+		[ "$p" = "$hit_iface" ] && continue
+		uci add_list "network.@device[$dev_idx].ports=$p"
+	done
+	if [ -n "$lan_mac" ]; then
+		uci set "network.@device[$dev_idx].macaddr=$lan_mac"
+	fi
+
+	# 2. Switch br-lan to DHCP client and remove standalone WAN routing so upstream Controller manages LAN.
+	uci set network.lan.proto='dhcp'
+	uci -q delete network.lan.ipaddr || true
+	uci -q delete network.lan.netmask || true
+	uci -q delete network.lan.ip6assign || true
+	uci -q delete network.wan || true
+	uci -q delete network.wan6 || true
+	uci commit network
+
+	# 3. Disable local DHCPv4/DHCPv6/RA to prevent polluting upstream network.
+	if uci -q get dhcp.lan >/dev/null 2>&1; then
+		uci set dhcp.lan.ignore='1'
+		uci set dhcp.lan.dhcpv4='disabled'
+		uci set dhcp.lan.dhcpv6='disabled'
+		uci set dhcp.lan.ra='disabled'
+		uci commit dhcp
+	fi
+
+	# 4. Ensure SSH stays reachable on the DHCP-assigned LAN address and link-local IPv6.
+	if uci -q get dropbear.@dropbear[0] >/dev/null 2>&1; then
+		uci -q delete dropbear.@dropbear[0].Interface || true
+		uci commit dropbear
+	fi
+
+	# 5. Persist adopted state and configure prplMesh wired Agent.
+	uci set prplmesh.config.auto_adopt='1'
+	uci set prplmesh.config.auto_adopt_state='adopted'
+	uci commit prplmesh
+
+	/usr/sbin/prplmesh-ctl agent wired --no-restart
+
+	# 6. Apply network, DHCP, SSH, wireless, and prplMesh cleanly.
+	/etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+	/etc/init.d/odhcpd reload >/dev/null 2>&1 || true
+	/etc/init.d/dropbear restart >/dev/null 2>&1 || true
+	/etc/init.d/network reload >/dev/null 2>&1 || true
+	sleep 4
+	wifi reload >/dev/null 2>&1 || true
+	sleep 3
+	/etc/init.d/prplmesh enable >/dev/null 2>&1 || true
+	/etc/init.d/prplmesh restart </dev/null >/dev/null 2>&1 || true
+
+	log "Wired EasyMesh Agent adoption complete."
+}
+
+case "$MODE" in
+force)
+	acquire_lock
+	hit="$(detect_upstream_1905 || true)"
+	adopt_wired_agent "$hit"
+	exit 0
+	;;
+boot|hotplug|check)
+	acquire_lock
+
+	# Guard 1: explicit opt-out
+	if [ "$(uci -q get prplmesh.config.auto_adopt 2>/dev/null || echo 1)" = "0" ]; then
+		exit 0
+	fi
+
+	# Guard 2: already adopted (normal sub-mesh reboot) or explicitly disabled (standalone/controller)
+	state="$(uci -q get prplmesh.config.auto_adopt_state 2>/dev/null || echo pending)"
+	case "$state" in
+	adopted|disabled)
+		exit 0
+		;;
+	esac
+
+	# Guard 3: actively enabled in non-Agent role (e.g. Controller)
+	if [ "$(uci -q get prplmesh.config.enabled 2>/dev/null || echo 0)" = "1" ] && \
+	   [ "$(uci -q get prplmesh.config.management_mode 2>/dev/null || true)" != "Multi-AP-Agent" ]; then
+		exit 0
+	fi
+
+	# Guard 4: yield to active ZMesh Controller (zmeshd), FTTR Master (fttr0), or FTTR slave
+	if [ "$(uci -q get zmesh.global.enabled 2>/dev/null || echo 0)" = "1" ] || \
+	   [ -S /var/run/zmesh/zmeshd.sock ] || \
+	   [ "$(cat /sys/class/net/fttr0/carrier 2>/dev/null || echo 0)" = "1" ] || \
+	   [ "$(uci -q get zmesh.global.fttr_slave 2>/dev/null || echo 0)" = "1" ] || \
+	   [ "$(uci -q get zte_mesh.global.fttr_slave 2>/dev/null || echo 0)" = "1" ]; then
+		exit 0
+	fi
+
+	# Give Ethernet PHYs a brief moment to complete link negotiation on cold boot.
+	[ "$MODE" = "boot" ] && sleep 3
+
+	if hit="$(detect_upstream_1905)"; then
+		log "Detected upstream IEEE 1905.1 Controller on $hit; switching to wired EasyMesh Agent."
+		adopt_wired_agent "$hit"
+	else
+		log "No upstream IEEE 1905.1 Controller detected; keeping standalone configuration untouched."
+	fi
+	;;
+*)
+	echo "Usage: $0 {boot|hotplug|check|force}"
+	exit 1
+	;;
+esac

@@ -212,6 +212,8 @@ bool zte_bosa_calib_status_ok(const char *status);
 bool zte_bosa_is_calibrated(int bus);
 int zte_find_pon_i2c_bus(void);
 int zte_find_gpon_i2c_bus(void);
+bool zte_has_aux_bob_epon(void);
+bool zte_mode_uses_aux_bob(int mode);
 int zte_detect_active_pon_mode(const char *pon_cfg_path);
 int zte_find_active_pon_i2c_bus(int mode_hint);
 bool zte_read_bosa_ddm_raw(int bus_override, uint8_t a2_60[10], int *bus_out);
@@ -248,6 +250,8 @@ int zte_load_factory_info(struct zte_factory_info *out, bool force_refresh);
 int zte_find_mtd_dev(const char *part_name, char *dev_out, size_t dev_sz,
 		     char *idx_out, size_t idx_sz);
 bool zte_mtd_has_jffs2(const char *mtd_dev);
+bool zte_mtd_jffs2_is_clean(const char *part_name);
+int zte_stage_jffs2_calib(const char *part_name, const char *stage_dir);
 uint8_t *zte_extract_jffs2_buf(const uint8_t *buf, size_t len,
 			       const char *target_name, size_t *out_size);
 int zte_stage_concat_jffs2_calib(const char *part_a, const char *part_b,
@@ -284,6 +288,7 @@ enum zte_mcast_gem {
 struct zte_uci_cfg {
 	bool enabled;
 	bool enabled_set;
+	uint8_t led_los; /* 0 = always/on (default), 1 = auto, 2 = off */
 	uint8_t pon_mode;
 	char mode_str[24];
 	char netdev[16];
@@ -589,6 +594,9 @@ struct zte_pond_ctx {
 	uint64_t next_led_poll_ms;
 	uint64_t next_led_own_check_ms;
 	uint64_t next_peers_sync_ms;
+	bool pon_ever_up;
+	bool led_in_use_cached;
+	uint64_t next_led_in_use_ms;
 
 	/* Event ring */
 	struct zte_pond_event events[ZTE_MAX_EVENTS];

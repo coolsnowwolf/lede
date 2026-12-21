@@ -14,7 +14,8 @@ define Device/skyworth_sk-d847n
 	kmod-mt7915e \
 	kmod-mt7916-firmware \
 	wpad-openssl \
-	zte-wlan-caldata
+	zte-wlan-caldata \
+	$(ZTE_WIFI_MESH_PACKAGES)
   SUPPORTED_DEVICES := skyworth,sk-d847n
 endef
 TARGET_DEVICES += skyworth_sk-d847n

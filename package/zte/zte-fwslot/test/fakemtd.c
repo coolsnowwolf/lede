@@ -9,6 +9,8 @@
  *   FAKE_WRITE_FAIL   "N:0xofs" blocks that refuse to be written
  *   FAKE_ERASE_FAIL   "N:0xofs" blocks that refuse to be erased
  *
+ * /tmp/sysinfo/board_name and /proc/device-tree/chosen/versioninfo are mapped
+ * too, so the board detection and the versioninfo slot fallback can be tested.
  * MEMSETBADBLOCK is remembered in $FAKE_ROOT/badlist so that later runs of the
  * tool see the block as bad, like a real bad block table.
  */
@@ -45,7 +47,9 @@ static const char *root(void)
 static const char *map(const char *path, char *buf, size_t n)
 {
 	static const char *const prefix[] = { "/dev/mtd", "/sys/class/mtd",
-					      "/sys/firmware/zx279133" };
+					      "/sys/firmware/zx279133",
+					      "/proc/device-tree/chosen",
+					      "/tmp/sysinfo" };
 
 	for (unsigned i = 0; i < sizeof(prefix) / sizeof(prefix[0]); i++) {
 		if (!strncmp(path, prefix[i], strlen(prefix[i]))) {

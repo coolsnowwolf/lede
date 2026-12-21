@@ -1,0 +1,462 @@
+#!/bin/sh
+# shellcheck disable=SC3043 # OpenWrt ash supports local
+# Helper for configuring and managing prplMesh on stock OpenWrt (mac80211)
+set -eu
+
+PRPLMESH_DIR="/usr/libexec/prplmesh"
+export PRPLMESH_DIR
+
+usage() {
+	cat <<'EOF'
+Usage:
+  prplmesh-ctl controller <ssid> <key> [sae-mixed|psk2|sae]
+      Configure this router as EasyMesh Controller + local Agent across all
+      detected radios (maps wlan<N> ifnames, configures Multi-AP & WPS, and
+      drops unused 6 GHz bss_profile when no 6 GHz radio is present).
+
+  prplmesh-ctl agent [wired|wireless] [--no-restart]
+      Configure this router as a standalone EasyMesh Agent (disables local LAN
+      DHCP server to avoid gateway conflict; 'wireless' adds a 4-addr bSTA on
+      the preferred backhaul radio).
+
+  prplmesh-ctl adopt-wired
+      Bridge all wired Ethernet ports into br-lan (DHCP client + pinned AL-MAC),
+      disable local DHCP/RA, and switch into persisted wired EasyMesh Agent mode.
+
+  prplmesh-ctl standalone
+      Restore standalone router mode (original or board.json LAN/WAN ports,
+      192.168.1.1/24, local DHCP enabled, prplMesh disabled, auto-adopt locked off).
+
+  prplmesh-ctl auto-adopt [status|check|enable|disable]
+      Inspect or control automatic wired EasyMesh Agent adoption on reset/boot.
+
+  prplmesh-ctl status
+      Show running prplMesh daemons, hostapd control sockets, and bml_conn_map topology.
+
+  prplmesh-ctl wps
+      Trigger Multi-AP WPS PBC pairing on prplMesh / hostapd / wpa_supplicant.
+
+  prplmesh-ctl stop
+      Disable and stop prplMesh daemons.
+EOF
+}
+
+MANDATORY_IFACES=""
+
+list_radios() {
+	uci show wireless 2>/dev/null \
+		| sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'
+}
+
+find_radio_ap_section() {
+	local rsec="$1" sec dev mode
+	if uci -q get "wireless.default_${rsec}" >/dev/null 2>&1; then
+		echo "default_${rsec}"
+		return 0
+	fi
+	for sec in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p'); do
+		dev="$(uci -q get "wireless.${sec}.device" 2>/dev/null || true)"
+		mode="$(uci -q get "wireless.${sec}.mode" 2>/dev/null || echo ap)"
+		if [ "$dev" = "$rsec" ] && [ "$mode" = "ap" ]; then
+			echo "$sec"
+			return 0
+		fi
+	done
+	return 1
+}
+
+ensure_wlan_ifnames() {
+	local multi_ap_val="$1" idx=0 rsec vsec ifn list="" stale
+	for stale in $(uci show prplmesh 2>/dev/null | sed -n 's/^prplmesh\.\([^.=]*\)=wifi-device$/\1/p'); do
+		uci -q get "wireless.${stale}" >/dev/null 2>&1 || uci -q delete "prplmesh.${stale}" || true
+	done
+	for rsec in $(list_radios); do
+		ifn="wlan$idx"
+		uci -q set "wireless.${rsec}.disabled=0" || true
+
+		vsec="$(find_radio_ap_section "$rsec" || true)"
+		if [ -n "$vsec" ]; then
+			uci set "wireless.${vsec}.ifname=$ifn"
+			uci set "wireless.${vsec}.wds=1"
+			uci set "wireless.${vsec}.multi_ap=$multi_ap_val"
+			uci set "wireless.${vsec}.wps_pushbutton=1"
+			uci set "wireless.${vsec}.disabled=0"
+		fi
+
+		if ! uci -q get "prplmesh.${rsec}" >/dev/null 2>&1; then
+			uci set "prplmesh.${rsec}=wifi-device"
+			uci set "prplmesh.${rsec}.hostap_iface=$ifn"
+			uci set "prplmesh.${rsec}.wireless_section=${vsec:-default_${rsec}}"
+			uci set "prplmesh.${rsec}.wireless_device=$rsec"
+			uci set "prplmesh.${rsec}.hostap_iface_steer_vaps=$ifn"
+			uci set "prplmesh.${rsec}.dcs_enable=0"
+		else
+			uci set "prplmesh.${rsec}.hostap_iface=$ifn"
+			[ -n "$vsec" ] && uci set "prplmesh.${rsec}.wireless_section=$vsec"
+		fi
+
+		list="${list:+$list,}$ifn"
+		idx=$((idx + 1))
+	done
+	MANDATORY_IFACES="${list:-wlan0}"
+}
+
+has_6g_radio() {
+	uci show wireless 2>/dev/null | grep -q "\.band='6g'"
+}
+
+clear_bsta_sections() {
+	local rsec
+	for rsec in $(list_radios); do
+		uci -q delete "wireless.bsta_${rsec}" || true
+		uci -q delete "prplmesh.${rsec}.sta_iface" || true
+	done
+}
+
+pick_backhaul_radio() {
+	local rsec band fallback=""
+	for rsec in $(list_radios); do
+		band="$(uci -q get "wireless.${rsec}.band" 2>/dev/null || true)"
+		if [ "$band" = "5g" ]; then
+			echo "$rsec"
+			return 0
+		fi
+		[ -z "$fallback" ] && fallback="$rsec"
+	done
+	if uci -q get wireless.radio1 >/dev/null 2>&1; then
+		echo "radio1"
+		return 0
+	fi
+	echo "${fallback:-radio0}"
+}
+
+find_brlan_device_idx() {
+	local i=0 name
+	while uci -q get "network.@device[$i]" >/dev/null 2>&1; do
+		name="$(uci -q get "network.@device[$i].name" 2>/dev/null || true)"
+		if [ "$name" = "br-lan" ]; then
+			echo "$i"
+			return 0
+		fi
+		i=$((i + 1))
+	done
+	echo "0"
+}
+
+is_dsa_conduit() {
+	local ifn="$1" d
+	for d in /sys/class/net/*/lower_"$ifn"; do
+		[ -e "$d" ] && return 0
+	done
+	return 1
+}
+
+detect_standalone_ports() {
+	local lan_ports="" wan_dev="" d p
+	lan_ports="$(uci -q get prplmesh.config.orig_lan_ports 2>/dev/null || true)"
+	wan_dev="$(uci -q get prplmesh.config.orig_wan_dev 2>/dev/null || true)"
+
+	if [ -z "$lan_ports" ] && [ -r /etc/board.json ] && command -v jsonfilter >/dev/null 2>&1; then
+		lan_ports="$(jsonfilter -i /etc/board.json -e '@.network.lan.ports[*]' 2>/dev/null | tr '\n' ' ' || true)"
+		if [ -z "$(echo "$lan_ports" | tr -d '[:space:]')" ]; then
+			lan_ports="$(jsonfilter -i /etc/board.json -e '@.network.lan.device' 2>/dev/null || true)"
+		fi
+		wan_dev="$(jsonfilter -i /etc/board.json -e '@.network.wan.device' 2>/dev/null || true)"
+	fi
+
+	if [ -z "$(echo "$lan_ports" | tr -d '[:space:]')" ]; then
+		for d in /sys/class/net/lan*; do
+			[ -e "$d" ] || continue
+			p="$(basename "$d")"
+			is_dsa_conduit "$p" && continue
+			lan_ports="${lan_ports:+$lan_ports }$p"
+		done
+		for d in /sys/class/net/wan*; do
+			[ -e "$d" ] || continue
+			p="$(basename "$d")"
+			is_dsa_conduit "$p" && continue
+			wan_dev="$p"
+			break
+		done
+	fi
+
+	if [ -z "$(echo "$lan_ports" | tr -d '[:space:]')" ]; then
+		for d in /sys/class/net/eth*; do
+			[ -e "$d" ] || continue
+			p="$(basename "$d")"
+			is_dsa_conduit "$p" && continue
+			if [ -z "$lan_ports" ]; then
+				lan_ports="$p"
+			elif [ -z "$wan_dev" ]; then
+				wan_dev="$p"
+			fi
+		done
+	fi
+
+	STANDALONE_LAN_PORTS="$lan_ports"
+	STANDALONE_WAN_DEV="$wan_dev"
+}
+
+cmd="${1:-}"
+case "$cmd" in
+controller)
+	ssid="${2:-}"
+	key="${3:-}"
+	enc="${4:-sae-mixed}"
+	if [ -z "$ssid" ] || [ "${#key}" -lt 8 ]; then
+		echo "Error: controller requires <ssid> and <key> (>= 8 chars)" >&2
+		usage >&2
+		exit 1
+	fi
+
+	ensure_wlan_ifnames "3"
+	clear_bsta_sections
+
+	for rsec in $(list_radios); do
+		vsec="$(find_radio_ap_section "$rsec" || true)"
+		[ -n "$vsec" ] || continue
+		band="$(uci -q get "wireless.${rsec}.band" 2>/dev/null || true)"
+		uci set "wireless.${vsec}.ssid=$ssid"
+		uci set "wireless.${vsec}.key=$key"
+		if [ "$band" = "6g" ]; then
+			uci set "wireless.${vsec}.encryption=sae"
+		else
+			uci set "wireless.${vsec}.encryption=$enc"
+		fi
+	done
+
+	uci set prplmesh.config.enabled='1'
+	uci set prplmesh.config.management_mode='Multi-AP-Controller-and-Agent'
+	uci set prplmesh.config.operating_mode='Gateway'
+	uci set prplmesh.config.master='1'
+	uci set prplmesh.config.gateway='1'
+	uci set prplmesh.config.onboarding='0'
+	uci set prplmesh.config.wired_backhaul='1'
+	uci set prplmesh.config.backhaul_wire_iface='br-lan'
+	uci set prplmesh.config.backhaul_wire_discovery_mode='Auto'
+	uci set prplmesh.config.auto_adopt_state='disabled'
+	uci set prplmesh.config.ssid="$ssid"
+	uci set prplmesh.config.mode_enabled='WPA2-Personal'
+	uci set prplmesh.config.key_passphrase="$key"
+	uci set prplmesh.config.mandatory_interfaces="$MANDATORY_IFACES"
+	uci set prplmesh.config.use_explicit_bss_profiles='1'
+
+	uci set prplmesh.main_24_5='bss_profile'
+	uci set prplmesh.main_24_5.ssid="$ssid"
+	uci set prplmesh.main_24_5.key="$key"
+	uci set prplmesh.main_24_5.encryption="$enc"
+	uci set prplmesh.main_24_5.bands='2g 5g'
+	uci set prplmesh.main_24_5.fronthaul='1'
+	uci set prplmesh.main_24_5.backhaul='1'
+
+	if has_6g_radio; then
+		uci set prplmesh.main_6='bss_profile'
+		uci set prplmesh.main_6.ssid="$ssid"
+		uci set prplmesh.main_6.key="$key"
+		uci set prplmesh.main_6.encryption='sae'
+		uci set prplmesh.main_6.bands='6g'
+		uci set prplmesh.main_6.fronthaul='1'
+		uci set prplmesh.main_6.backhaul='1'
+	else
+		uci -q delete prplmesh.main_6 || true
+	fi
+
+	uci commit wireless
+	uci commit prplmesh
+	wifi reload
+	sleep 3
+	/etc/init.d/prplmesh enable
+	/etc/init.d/prplmesh restart
+	echo "[OK] Configured as EasyMesh Controller+Agent (SSID=$ssid, enc=$enc, ifaces=$MANDATORY_IFACES)."
+	;;
+
+agent)
+	bh_mode="${2:-wired}"
+	no_restart="${3:-}"
+	ensure_wlan_ifnames "2"
+
+	if ! has_6g_radio; then
+		uci -q delete prplmesh.main_6 || true
+	fi
+
+	uci set prplmesh.config.enabled='1'
+	uci set prplmesh.config.management_mode='Multi-AP-Agent'
+	uci set prplmesh.config.operating_mode='WDS-Repeater'
+	uci set prplmesh.config.master='0'
+	uci set prplmesh.config.gateway='0'
+	uci set prplmesh.config.onboarding='1'
+	uci set prplmesh.config.backhaul_wire_iface='br-lan'
+	uci set prplmesh.config.backhaul_wire_discovery_mode='Auto'
+	uci set prplmesh.config.mandatory_interfaces="$MANDATORY_IFACES"
+	uci set prplmesh.config.use_explicit_bss_profiles='0'
+	[ -n "$(uci -q get prplmesh.config.ssid)" ] || uci set prplmesh.config.ssid='prplMesh-Agent'
+	[ -n "$(uci -q get prplmesh.config.mode_enabled)" ] || uci set prplmesh.config.mode_enabled='WPA2-Personal'
+	[ -n "$(uci -q get prplmesh.config.key_passphrase)" ] || uci set prplmesh.config.key_passphrase='12345678'
+
+	clear_bsta_sections
+	if [ "$bh_mode" = "wireless" ]; then
+		bh_radio="$(pick_backhaul_radio)"
+		bh_ap_if="$(uci -q get "prplmesh.${bh_radio}.hostap_iface" 2>/dev/null || echo wlan0)"
+		bh_sta_if="${bh_ap_if}-sta"
+
+		uci set prplmesh.config.wired_backhaul='0'
+		uci set "wireless.bsta_${bh_radio}=wifi-iface"
+		uci set "wireless.bsta_${bh_radio}.device=$bh_radio"
+		uci set "wireless.bsta_${bh_radio}.network=lan"
+		uci set "wireless.bsta_${bh_radio}.mode=sta"
+		uci set "wireless.bsta_${bh_radio}.ifname=$bh_sta_if"
+		uci set "wireless.bsta_${bh_radio}.wds=1"
+		uci set "wireless.bsta_${bh_radio}.multi_ap=1"
+		uci set "wireless.bsta_${bh_radio}.encryption=wps"
+		uci set "wireless.bsta_${bh_radio}.disabled=0"
+		uci set "prplmesh.${bh_radio}.sta_iface=$bh_sta_if"
+	else
+		uci set prplmesh.config.wired_backhaul='1'
+	fi
+
+	# Prevent LAN DHCP collision against upstream EasyMesh Controller
+	if uci -q get dhcp.lan >/dev/null 2>&1; then
+		uci set dhcp.lan.ignore='1'
+		uci commit dhcp
+		/etc/init.d/dnsmasq reload || true
+	fi
+
+	uci set prplmesh.config.auto_adopt_state='adopted'
+	uci commit wireless
+	uci commit prplmesh
+	if [ "$no_restart" != "--no-restart" ]; then
+		wifi reload
+		sleep 3
+		/etc/init.d/prplmesh enable
+		/etc/init.d/prplmesh restart </dev/null >/dev/null 2>&1
+	fi
+	echo "[OK] Configured as EasyMesh Agent (backhaul=$bh_mode, local LAN DHCP disabled)."
+	;;
+
+adopt-wired)
+	/usr/sbin/prplmesh-auto-adopt force
+	;;
+
+standalone)
+	dev_idx="$(find_brlan_device_idx)"
+	detect_standalone_ports
+
+	uci set prplmesh.config.enabled='0'
+	uci set prplmesh.config.auto_adopt_state='disabled'
+	uci -q delete prplmesh.config.orig_lan_ports || true
+	uci -q delete prplmesh.config.orig_wan_dev || true
+	uci commit prplmesh
+	/etc/init.d/prplmesh stop || true
+	/etc/init.d/prplmesh disable || true
+
+	if [ -n "$STANDALONE_LAN_PORTS" ]; then
+		uci -q delete "network.@device[$dev_idx].ports" || true
+		for p in $STANDALONE_LAN_PORTS; do
+			uci add_list "network.@device[$dev_idx].ports=$p"
+		done
+	fi
+	uci -q delete "network.@device[$dev_idx].macaddr" || true
+	uci set network.lan.proto='static'
+	uci set network.lan.ipaddr='192.168.1.1'
+	uci set network.lan.netmask='255.255.255.0'
+	uci set network.lan.ip6assign='60'
+
+	if [ -n "$STANDALONE_WAN_DEV" ]; then
+		uci set network.wan='interface'
+		uci set "network.wan.device=$STANDALONE_WAN_DEV"
+		uci set network.wan.proto='dhcp'
+		uci set network.wan6='interface'
+		uci set "network.wan6.device=$STANDALONE_WAN_DEV"
+		uci set network.wan6.proto='dhcpv6'
+	fi
+	uci commit network
+
+	if uci -q get dhcp.lan >/dev/null 2>&1; then
+		uci -q delete dhcp.lan.ignore || true
+		uci set dhcp.lan.dhcpv4='server'
+		uci set dhcp.lan.dhcpv6='server'
+		uci set dhcp.lan.ra='server'
+		uci commit dhcp
+	fi
+	/etc/init.d/dnsmasq reload || true
+	/etc/init.d/odhcpd reload || true
+	/etc/init.d/network reload || true
+	echo "[OK] Restored standalone router mode (192.168.1.1/24, lan='${STANDALONE_LAN_PORTS:-unchanged}', wan='${STANDALONE_WAN_DEV:-none}', auto-adopt disabled)."
+	;;
+
+auto-adopt)
+	sub="${2:-status}"
+	case "$sub" in
+	status)
+		echo "auto_adopt=$(uci -q get prplmesh.config.auto_adopt || echo 1)"
+		echo "auto_adopt_state=$(uci -q get prplmesh.config.auto_adopt_state || echo pending)"
+		echo "management_mode=$(uci -q get prplmesh.config.management_mode || echo unset)"
+		echo "enabled=$(uci -q get prplmesh.config.enabled || echo 0)"
+		;;
+	check)
+		/usr/sbin/prplmesh-auto-adopt check
+		;;
+	enable)
+		uci set prplmesh.config.auto_adopt='1'
+		uci set prplmesh.config.auto_adopt_state='pending'
+		uci commit prplmesh
+		echo "[OK] Auto-adopt enabled (state=pending)."
+		;;
+	disable)
+		uci set prplmesh.config.auto_adopt='0'
+		uci set prplmesh.config.auto_adopt_state='disabled'
+		uci commit prplmesh
+		echo "[OK] Auto-adopt disabled."
+		;;
+	*)
+		echo "Usage: prplmesh-ctl auto-adopt {status|check|enable|disable}"
+		exit 1
+		;;
+	esac
+	;;
+
+wps)
+	"$PRPLMESH_DIR/bin/beerocks_cli" -c "wps_pbc" || true
+	for s in /var/run/hostapd/*; do
+		[ -S "$s" ] || continue
+		ifn="$(basename "$s")"
+		[ "$ifn" = "global" ] && continue
+		ubus call "hostapd.$ifn" wps_start 2>/dev/null || true
+	done
+	for s in /var/run/wpa_supplicant/*; do
+		[ -S "$s" ] || continue
+		ifn="$(basename "$s")"
+		[ "$ifn" = "global" ] && continue
+		ubus call "wpa_supplicant.$ifn" wps_start '{"multi_ap":true}' 2>/dev/null || true
+	done
+	echo "[OK] Triggered Multi-AP WPS PBC session."
+	;;
+
+status)
+	echo "=== Processes ==="
+	# shellcheck disable=SC2009 # busybox ps w is standard on OpenWrt
+	ps w | grep -E "ieee1905_transport|beerocks_" | grep -v grep || echo "(not running)"
+	echo "=== Control Sockets ==="
+	ls -la /var/run/hostapd/ /var/run/wpa_supplicant/ 2>/dev/null || true
+	echo "=== prplMesh Topology (bml_conn_map) ==="
+	if [ "$(uci -q get prplmesh.config.master)" = "1" ] && pidof beerocks_controller >/dev/null 2>&1; then
+		"$PRPLMESH_DIR/bin/beerocks_cli" -c "bml_conn_map" || true
+	else
+		echo "(Agent-only mode: controller not running locally; inspect topology on Controller)"
+	fi
+	;;
+
+stop)
+	uci set prplmesh.config.enabled='0'
+	uci set prplmesh.config.auto_adopt_state='disabled'
+	uci commit prplmesh
+	/etc/init.d/prplmesh stop || true
+	/etc/init.d/prplmesh disable || true
+	echo "[OK] prplMesh stopped (auto-adopt locked off)."
+	;;
+
+*)
+	usage
+	exit 1
+	;;
+esac

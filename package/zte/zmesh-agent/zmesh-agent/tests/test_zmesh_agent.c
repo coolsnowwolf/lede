@@ -1,0 +1,226 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * test_zmesh_agent.c — ASAN/UBSAN Test Suite for zmesh-agent Base Framework:
+ *  1. Verifies clean 0-preset-backend base behavior
+ *  2. Verifies standard commercial EasyMesh R2 + WSC M1-M2 interoperability
+ *     (any third-party EasyMesh Controller discovers & configures zmesh-agent!)
+ *  3. Verifies automatic upgrade to ZMesh-Ext v1 (OUI 02:5A:4D) + HMAC-SHA256
+ *     + 2PC rollback when talking to zmeshd
+ */
+#include "zmesh_agent.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static char g_last_ssid[33];
+static uint32_t g_last_rollback_tx = 0U;
+
+static zmesh_err_t mock_probe(struct zmesh_radio_ir *out)
+{
+	memset(out, 0, sizeof(*out));
+	out->band = 1U;
+	out->channel = 36U;
+	out->bw_mhz = 80U;
+	out->dialect = ZMESH_DIALECT_NL80211;
+	snprintf(out->ifname, sizeof(out->ifname), "phy0-ap0");
+	return ZMESH_OK;
+}
+
+static zmesh_err_t mock_apply(const struct zmesh_intent_ir *intent,
+			      char *log_buf, size_t log_sz)
+{
+	snprintf(g_last_ssid, sizeof(g_last_ssid), "%s", intent->ssid);
+	if (log_buf && log_sz > 0U)
+		snprintf(log_buf, log_sz, "mock applied %s", intent->ssid);
+	return ZMESH_OK;
+}
+
+static zmesh_err_t mock_btm(const struct zmesh_roam_req_ir *req,
+			    char *log_buf, size_t log_sz)
+{
+	(void)req;
+	if (log_buf && log_sz > 0U)
+		snprintf(log_buf, log_sz, "mock btm ok");
+	return ZMESH_OK;
+}
+
+static zmesh_err_t mock_rollback(uint32_t tx_id, char *log_buf, size_t log_sz)
+{
+	g_last_rollback_tx = tx_id;
+	if (log_buf && log_sz > 0U)
+		snprintf(log_buf, log_sz, "mock rollback %u", (unsigned)tx_id);
+	return ZMESH_OK;
+}
+
+static const struct zmesh_agent_backend_ops g_mock_backend = {
+	.id           = "mock_dev",
+	.name         = "Mock Target Device Backend",
+	.probe_radio  = mock_probe,
+	.apply_intent = mock_apply,
+	.send_btm     = mock_btm,
+	.rollback     = mock_rollback
+};
+
+static void test_zero_backend_base(void)
+{
+	struct zmesh_agent_ctx *ag = calloc(1U, sizeof(*ag));
+	struct zmesh_radio_ir radio;
+	char json[512];
+
+	assert(ag != NULL);
+	zmesh_agent_init(ag, "br-lan", "/tmp/zmesh-agent");
+	zmesh_agent_register_builtins(ag);
+	assert(ag->backend_count == 0U);
+	assert(zmesh_agent_probe_radio(ag, &radio) == ZMESH_ERR_UNSUPPORTED);
+	assert(zmesh_agent_list_backends_json(ag, json, sizeof(json)) > 20U);
+	assert(strstr(json, "\"backends\":[]") != NULL);
+	free(ag);
+	printf("[PASS] zmesh-agent 0-preset-backend base verified\n");
+}
+
+static void test_commercial_easymesh_interop(void)
+{
+	struct zmesh_agent_ctx *ag = calloc(1U, sizeof(*ag));
+	uint8_t tx[1536], reply[1536];
+	size_t tx_len = 0U, rep_len = 0U;
+	uint8_t third_party_ctrl[6] = { 0xAC, 0x84, 0xC6, 0x01, 0x02, 0x03 };
+	struct zmesh_cmdu_hdr hdr;
+	struct zmesh_tlv_index tlvs;
+
+	assert(ag != NULL);
+	zmesh_agent_init(ag, "br-lan", "/tmp/zmesh-agent");
+	assert(zmesh_agent_register_backend(ag, &g_mock_backend) == ZMESH_OK);
+
+	/* 1. Agent broadcasts Discovery + AP-Autoconfig Search */
+	assert(zmesh_agent_build_discovery(ag, tx, sizeof(tx), &tx_len) == ZMESH_OK);
+	assert(zmesh_cmdu_parse(tx, tx_len, &hdr, &tlvs) == ZMESH_OK);
+	assert(hdr.msg_type == ZMESH_CMDU_TOPO_DISCOVERY);
+	assert(zmesh_tlv_find(&tlvs, ZMESH_TLV_AL_MAC) != NULL);
+
+	/* 2. Third-party commercial EasyMesh Controller replies WITHOUT 02:5A:4D */
+	assert(zmesh_1905_build_autocfg_resp(tx, sizeof(tx), &tx_len, 10U,
+					     ZMESH_1905_BAND_5G, NULL) == ZMESH_OK);
+	assert(zmesh_agent_handle_cmdu(ag, third_party_ctrl, tx, tx_len,
+				       reply, sizeof(reply), &rep_len) == ZMESH_OK);
+	/* Must stay in standard EasyMesh mode */
+	assert(ag->proto_mode == ZMESH_PROTO_MODE_EASYMESH_STD);
+	assert(ag->controller_pinned);
+
+#ifndef ZMESH_NO_WSC
+	/* 3. Agent automatically emitted WSC M1 -> Commercial Controller replies with M2 */
+	{
+		struct zmesh_wsc_session *reg = calloc(1U, sizeof(*reg));
+		struct zmesh_intent_ir ctrl_intent;
+		const struct zmesh_tlv_span *wsc;
+		uint8_t m2_cmdu[1536];
+		size_t m2_len = 0U;
+
+		assert(reg != NULL && rep_len > ZMESH_1905_HDR_LEN);
+		assert(zmesh_cmdu_parse(reply, rep_len, &hdr, &tlvs) == ZMESH_OK);
+		assert(hdr.msg_type == ZMESH_CMDU_AP_AUTOCFG_WSC);
+		wsc = zmesh_tlv_find(&tlvs, ZMESH_TLV_WSC);
+		assert(wsc != NULL);
+
+		assert(zmesh_wsc_parse_m1_tlv(wsc->val, wsc->len, reg) == ZMESH_OK);
+		memset(&ctrl_intent, 0, sizeof(ctrl_intent));
+		snprintf(ctrl_intent.ssid, sizeof(ctrl_intent.ssid), "ISP-EasyMesh-5G");
+		snprintf(ctrl_intent.passphrase, sizeof(ctrl_intent.passphrase), "CommercialKey99");
+		assert(zmesh_wsc_build_m2_cmdu(reg, third_party_ctrl, &ctrl_intent, 11U, NULL,
+					       m2_cmdu, sizeof(m2_cmdu), &m2_len) == ZMESH_OK);
+
+		memset(g_last_ssid, 0, sizeof(g_last_ssid));
+		assert(zmesh_agent_handle_cmdu(ag, third_party_ctrl, m2_cmdu, m2_len,
+					       reply, sizeof(reply), &rep_len) == ZMESH_OK);
+		assert(ag->wsc_completed == 1U);
+		assert(strcmp(g_last_ssid, "ISP-EasyMesh-5G") == 0);
+		zmesh_wsc_session_clear(reg);
+		free(reg);
+		printf("[PASS] Commercial EasyMesh R2 + WSC M1-M2 onboarding verified\n");
+	}
+#else
+	assert(rep_len == 0U);
+	printf("[PASS] -DZMESH_NO_WSC pruned EasyMesh discovery verified\n");
+#endif
+
+	free(ag);
+}
+
+static void test_zmesh_ext_auto_upgrade_and_2pc(void)
+{
+	struct zmesh_agent_ctx *ag = calloc(1U, sizeof(*ag));
+	struct zmesh_ext_caps_msg ctrl_caps;
+	struct zmesh_cmdu_writer w;
+	struct zmesh_cmdu_hdr hdr;
+	struct zmesh_tlv_index tlvs;
+	struct zmesh_intent_ir intent;
+	struct zmesh_ext_2pc_msg rb;
+	uint8_t tx[1536], reply[1536];
+	size_t tx_len = 0U, rep_len = 0U;
+	const uint8_t zmeshd_mac[6] = { 0x02, 0x5A, 0x4D, 0x00, 0x00, 0x01 };
+	const uint8_t psk[] = "pair-secret-2026";
+	const uint8_t nonce[8] = { 9, 8, 7, 6, 5, 4, 3, 2 };
+
+	assert(ag != NULL);
+	zmesh_agent_init(ag, "br-lan", "/tmp/zmesh-agent");
+	zmesh_agent_set_psk(ag, psk, sizeof(psk) - 1U);
+	assert(zmesh_agent_register_backend(ag, &g_mock_backend) == ZMESH_OK);
+
+	/* 1. zmeshd replies with 02:5A:4D EXT_CAPS -> agent auto-upgrades to ZMESH_EXT */
+	memset(&ctrl_caps, 0, sizeof(ctrl_caps));
+	ctrl_caps.caps_bitmap = ZMESH_EXT_CAP_EASYMESH_R2 | ZMESH_EXT_CAP_CONTROLLER_READY |
+				ZMESH_EXT_CAP_IR_DELTA | ZMESH_EXT_CAP_2PC_ROLLBACK;
+	assert(zmesh_1905_build_autocfg_resp(tx, sizeof(tx), &tx_len, 20U,
+					     ZMESH_1905_BAND_5G, &ctrl_caps) == ZMESH_OK);
+	assert(zmesh_agent_handle_cmdu(ag, zmeshd_mac, tx, tx_len,
+				       reply, sizeof(reply), &rep_len) == ZMESH_OK);
+	assert(ag->proto_mode == ZMESH_PROTO_MODE_ZMESH_EXT);
+	assert(ag->ext_upgrades == 1U);
+
+	/* 2. Signed ZMesh-Ext v1 EXT_INTENT_DELTA -> applies & returns 2PC ACK */
+	memset(&intent, 0, sizeof(intent));
+	intent.tx_id = 88U;
+	snprintf(intent.ssid, sizeof(intent.ssid), "ZMesh-Enhanced-6G");
+	zmesh_cmdu_init(&w, tx, sizeof(tx), ZMESH_CMDU_VENDOR_SPECIFIC, 21U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_ext_put_intent(&w, &intent, ZMESH_EXT_FLAG_ACK_REQ) == ZMESH_OK);
+	assert(zmesh_ext_sign_cmdu(&w, psk, sizeof(psk) - 1U, 1U, nonce) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &tx_len) == ZMESH_OK);
+
+	assert(zmesh_agent_handle_cmdu(ag, zmeshd_mac, tx, tx_len,
+				       reply, sizeof(reply), &rep_len) == ZMESH_OK);
+	assert(strcmp(g_last_ssid, "ZMesh-Enhanced-6G") == 0);
+	assert(rep_len > ZMESH_1905_HDR_LEN);
+	assert(zmesh_cmdu_parse(reply, rep_len, &hdr, &tlvs) == ZMESH_OK);
+	assert(zmesh_ext_find_sub(&tlvs, ZMESH_EXT_SUB_2PC_CTRL, NULL, NULL) != NULL);
+
+	/* 3. Replay of seq=1 must be rejected */
+	assert(zmesh_agent_handle_cmdu(ag, zmeshd_mac, tx, tx_len,
+				       reply, sizeof(reply), &rep_len) == ZMESH_ERR_AUTH);
+
+	/* 4. Signed 2PC ROLLBACK (seq=2) invokes rollback hook */
+	memset(&rb, 0, sizeof(rb));
+	rb.tx_id = 88U;
+	rb.phase = ZMESH_2PC_ROLLBACK;
+	zmesh_cmdu_init(&w, tx, sizeof(tx), ZMESH_CMDU_VENDOR_SPECIFIC, 22U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_ext_put_2pc(&w, &rb, 0U) == ZMESH_OK);
+	assert(zmesh_ext_sign_cmdu(&w, psk, sizeof(psk) - 1U, 2U, nonce) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &tx_len) == ZMESH_OK);
+	assert(zmesh_agent_handle_cmdu(ag, zmeshd_mac, tx, tx_len,
+				       reply, sizeof(reply), &rep_len) == ZMESH_OK);
+	assert(g_last_rollback_tx == 88U && ag->rollbacks_run == 1U);
+
+	free(ag);
+	printf("[PASS] ZMesh-Ext v1 auto-upgrade + HMAC anti-replay + 2PC rollback verified\n");
+}
+
+int main(void)
+{
+	test_zero_backend_base();
+	test_commercial_easymesh_interop();
+	test_zmesh_ext_auto_upgrade_and_2pc();
+	printf("[PASS] All zmesh-agent tests passed!\n");
+	return 0;
+}

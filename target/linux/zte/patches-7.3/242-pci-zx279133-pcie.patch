@@ -39,7 +39,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  # pci_root.c driver but don't support standard ECAM config access.
 --- a/drivers/pci/controller/dwc/pcie-zx279133.c
 +++ b/drivers/pci/controller/dwc/pcie-zx279133.c
-@@ -0,0 +1,1403 @@
+@@ -0,0 +1,1418 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * PCIe Root Complex and MSI controller driver for ZTE ZX279133 / ZX279132 SoCs
@@ -187,6 +187,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	u32			spimode_mask;
 +	bool			is_zx279132;
 +	bool			hw_powered;
++	bool			pcie_retrain;
 +	struct zx279133_msi	*msi;
 +	struct list_head	node;
 +};
@@ -618,23 +619,21 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		}
 +	}
 +
-+	if (!pcie->is_zx279132) {
-+		if (pcie->phy_rst) {
-+			ret = reset_control_deassert(pcie->phy_rst);
-+			if (ret) {
-+				clk_disable_unprepare(pcie->ref_clk);
-+				clk_disable_unprepare(pcie->cci_aclk);
-+				clk_disable_unprepare(pcie->pclk);
-+				return ret;
-+			}
++	if (pcie->phy_rst) {
++		ret = reset_control_deassert(pcie->phy_rst);
++		if (ret) {
++			clk_disable_unprepare(pcie->ref_clk);
++			clk_disable_unprepare(pcie->cci_aclk);
++			clk_disable_unprepare(pcie->pclk);
++			return ret;
++		}
++		usleep_range(5000, 6000);
++	} else if (pcie->top_base) {
++		val = readl(pcie->top_base + ZX_TOP_RESET_CTRL);
++		if (!(val & ZX_TOP_PCIE_PHY_RSTN)) {
++			writel(val | ZX_TOP_PCIE_PHY_RSTN,
++			       pcie->top_base + ZX_TOP_RESET_CTRL);
 +			usleep_range(5000, 6000);
-+		} else if (pcie->top_base) {
-+			val = readl(pcie->top_base + ZX_TOP_RESET_CTRL);
-+			if (!(val & ZX_TOP_PCIE_PHY_RSTN)) {
-+				writel(val | ZX_TOP_PCIE_PHY_RSTN,
-+				       pcie->top_base + ZX_TOP_RESET_CTRL);
-+				usleep_range(5000, 6000);
-+			}
 +		}
 +	}
 +
@@ -688,38 +687,29 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	int ret = -ETIMEDOUT;
 +
 +	/*
-+	 * Follow OEM g7615-cmcc / hx5-fm1pro cold-boot ordering:
-+	 *   1. Release all three RC reset/PERST# lines (SYSCTRL +
-+	 *      0x40/0x48/0x4c BIT(0): 0 -> 20 ms -> 1 -> 20 ms) FIRST so
-+	 *      controllers exit cold POR reset before SYSCTRL AXI/CCI setup.
-+	 *   2. Program PCIe AXI bridge attributes (SYSCTRL + 0x50/0x54 = 0xaa)
-+	 *      and conditionally enable CCI-400 coherency (SYSCTRL + 0x78/0x7c
-+	 *      |= 0x00200020) only if not already set by stage-1 U-Boot.
-+	 *      Never write TOPCRM + 0x10 nakedly outside CCF (neither OEM
-+	 *      kernel touches it).
-+	 *   3. Pulse shared PCIe PHY reset (TOPCRM + 0x60 BIT(6)) with an
-+	 *      OEM-grade 100 ms cold-boot low hold before SerDes calibration.
-+	 *
 +	 * Access-order redline: NEVER read/write PCIe CSR (0x15200000/2000/
-+	 * 4000) or DBI before BOTH SYSCTRL + 0x40/0x48/0x4c BIT(0) and
-+	 * TOPCRM + 0x60 BIT(6) have been released and the shared PHY PLL
++	 * 4000) or DBI before BOTH TOPCRM + 0x60 BIT(6) and SYSCTRL +
++	 * 0x40/0x48/0x4c BIT(0) have been released and the shared PHY PLL
 +	 * has locked; premature CSR/DBI accesses stall the AXI bus on cold
 +	 * boot.
 +	 */
 +	for (attempt = 1; attempt <= 3; attempt++) {
 +		/*
-+		 * Match OEM ZX279132 (g7615-cmcc @ 0x47be60..0x47c028 and
-+		 * hx5-fm1pro @ 0x536ca4..0x536e6c) cold-boot sequence strictly:
-+		 *   1. AXI bridge (SYSCTRL + 0x50/0x54 = 0xaa) and CCI-400
-+		 *      coherency (SYSCTRL + 0x78/0x7c |= 0x00200020), skipping
-+		 *      redundant writes when already set (and never touching
-+		 *      shared TOPCRM + 0x10).
-+		 *   2. Shared PHY reset pulse FIRST (TOPCRM + 0x60 BIT(6):
-+		 *      20 ms low -> 20 ms high).
-+		 *   3. All three RC reset/PERST# lines SECOND (SYSCTRL +
-+		 *      0x40/0x48/0x4c BIT(0): 20 ms low -> 20 ms high) AFTER
-+		 *      PHY reset is deasserted so RCs never see a PHY/pipe_pclk
-+		 *      reset glitch without a subsequent RC reset.
++		 * ZX279132 cold/warm-boot initialization sequence:
++		 *   1. Ensure AXI bridge (SYSCTRL + 0x50/0x54 = 0xaa) and
++		 *      CCI-400 coherency (SYSCTRL + 0x78/0x7c |= 0x00200020)
++		 *      are programmed, skipping redundant writes when already
++		 *      set by stage-1 SPL/U-Boot (never touching TOPCRM + 0x10).
++		 *   2. TOPCRM + 0x60 BIT(6) is already deasserted cleanly by
++		 *      zx279133_pcie_enable_clks_and_release_reset(). Avoid
++		 *      asserting BIT(6) low on attempt 1 (pulling the shared
++		 *      PCIe/CCI reset low while pcie_cci_aclk and SYSCTRL
++		 *      CCI-400 coherency are already active intermittently
++		 *      deadlocks all A53 cores during the 20 ms hold until
++		 *      WDT0 reset); reserve the full reset pulse for retries.
++		 *   3. Pulse all three RC reset/PERST# lines (SYSCTRL +
++		 *      0x40/0x48/0x4c BIT(0): 20 ms low -> 20 ms high) before
++		 *      internal PHY0/1/2 reset and SerDes calibration.
 +		 */
 +		if (pcie->sys_base) {
 +			if (readl(pcie->sys_base + ZX132_SYS_AXI_CFG0) !=
@@ -744,7 +734,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +			}
 +		}
 +
-+		zx279133_pcie_phy_reset_pulse(pcie, 20, 20);
++		if (attempt > 1)
++			zx279133_pcie_phy_reset_pulse(pcie, 20, 20);
 +
 +		if (pcie->sys_base) {
 +			writel(readl(pcie->sys_base + ZX_SYS_PCIE0_PERST) &
@@ -1026,6 +1017,17 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	if (!zx279133_pcie_link_up(pci)) {
 +		zx279133_pcie_config_dbi_lanes(pcie);
 +
++		/*
++		 * Opt-in PERST# re-assert before LTSSM enable for boards whose
++		 * shared SerDes cold-init released PERST# early (zte,pcie-retrain).
++		 */
++		if (pcie->pcie_retrain) {
++			val = readl(pcie->sys_base + pcie->perst_off);
++			writel(val & ~ZX_SYS_PERST_RELEASE,
++			       pcie->sys_base + pcie->perst_off);
++			udelay(1000);
++		}
++
 +		/* Toggle then enable hardware LTSSM (CSR + 0x1008 BIT(11)) */
 +		val = readl(pcie->csr_base + ZX_PCIE_CSR_APP_CTRL);
 +		if (val & ZX_PCIE_CSR_LTSSM_EN) {
@@ -1208,6 +1210,16 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +				break;
 +			msleep(10);
 +		}
++	} else if (port->pcie_retrain && !zx279133_pcie_link_up(&port->pci)) {
++		unsigned int retry;
++
++		for (retry = 0; retry < 3; retry++) {
++			zx279133_pcie_stop_link(&port->pci);
++			msleep(10);
++			zx279133_pcie_start_link(&port->pci);
++			if (!dw_pcie_wait_for_link(&port->pci))
++				break;
++		}
 +	}
 +
 +	if (!zx279133_pcie_link_up(&port->pci))
@@ -1379,6 +1391,9 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +			pci->num_lanes = 1;
 +	}
 +
++	pcie->pcie_retrain =
++		of_property_read_bool(dev->of_node, "zte,pcie-retrain");
++
 +	/* Power up clocks & release PHY reset BEFORE dw_pcie_host_init() touches DBI */
 +	ret = zx279133_pcie_enable_clks_and_release_reset(pcie);
 +	if (ret)
@@ -1443,3 +1458,62 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	return 0;
 +}
 +device_initcall(zx279133_pcie_init);
+--- a/drivers/pci/quirks.c
++++ b/drivers/pci/quirks.c
+@@ -30,6 +30,7 @@
+ #include <linux/ktime.h>
+ #include <linux/mm.h>
+ #include <linux/nvme.h>
++#include <linux/of.h>
+ #include <linux/platform_data/x86/apple.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/sizes.h>
+@@ -1361,6 +1362,48 @@
+ DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_INTEL, 0x2e21, quirk_p45_bw_notifications);
+ 
+ /*
++ * The MT7916 can assert the root port's legacy INTx while its driver is
++ * initializing, even with PCI_COMMAND_INTX_DISABLE set.  On ZX279133 boards
++ * that opt in via "zte,mt7916-disable-intx" on the PCIe host node, suppress
++ * the shared native PME/AER/bw notification services and disable endpoint
++ * INTx so a stray INTx cannot take out the shared root-port IRQ.
++ */
++static void quirk_mt7916_disable_intx(struct pci_dev *dev)
++{
++	struct pci_dev *root = dev->bus->self;
++	struct pci_host_bridge *host;
++	struct device_node *np;
++	u16 command;
++
++	if (!root || root->vendor != 0x1cf2 || root->device != 0x2205)
++		return;
++
++	host = pci_find_host_bridge(root->bus);
++	if (!host)
++		return;
++
++	np = dev_of_node(&host->dev);
++	if (!np && host->dev.parent)
++		np = dev_of_node(host->dev.parent);
++	if (!np || !of_property_read_bool(np, "zte,mt7916-disable-intx"))
++		return;
++
++	root->no_bw_notif = 1;
++	host->native_aer = 0;
++	host->native_pme = 0;
++
++	if (pci_read_config_word(dev, PCI_COMMAND, &command) != PCIBIOS_SUCCESSFUL)
++		return;
++	if (command & PCI_COMMAND_INTX_DISABLE)
++		return;
++
++	pci_write_config_word(dev, PCI_COMMAND,
++			      command | PCI_COMMAND_INTX_DISABLE);
++}
++DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_MEDIATEK, 0x7906,
++			 quirk_mt7916_disable_intx);
++
++/*
+  * Common misconfiguration of the MediaGX/Geode PCI master that will reduce
+  * PCI bandwidth from 70MB/s to 25MB/s.  See the GXM/GXLV/GX1 datasheets
+  * found at http://www.national.com/analog for info on what these bits do.

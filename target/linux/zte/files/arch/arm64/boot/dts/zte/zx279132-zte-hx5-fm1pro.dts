@@ -103,14 +103,18 @@
 	};
 
 	/*
-	 * Active-low front-panel LEDs extracted from HX5-FM1Pro OEM GPIO
-	 * descriptors (1:1 linear mapping on 16+16+16+16+8 gpio0..gpio4).
-	 * led-wlan is hardware-verified; lan2..4 remain disabled as candidates.
+	 * Active-low front-panel LEDs (and below, keys) mapped 1:1 from the
+	 * OEM 4.19 kernel's vid-155 GPIO table (slot 155 -> g7612_gpio_map_tbl_si,
+	 * 202 entries; identical to the U-Boot 0x80f08 table).  All LED entries
+	 * are dir=1/used=1 there; the active-low polarity matches the kernel
+	 * init values (power init=0 = on, the rest init=1 = off).
 	 * Keep unhyphenated "lan1".."lan4" and "power"/"pon"/"los"/"net"
 	 * function names so 01_leds and zte-pond bind them automatically.
 	 */
 	leds {
 		compatible = "gpio-leds";
+		pinctrl-names = "default";
+		pinctrl-0 = <&lanled_gpio_pins>;
 
 		led_power: led-power {
 			gpios = <&gpio3 2 GPIO_ACTIVE_LOW>;
@@ -144,37 +148,27 @@
 		};
 
 		/*
-		 * GPIO 69/70/71 (pads 69/70/71, p4-5..7) are the lan2/3/4 LEDs
-		 * per the snapshot DTS; an earlier reading of the U-Boot
-		 * vid=155 table took them for WiFi rail enables and hogged
-		 * them high, which kept the LEDs lit. They stay disabled until
-		 * confirmed; the WiFi 1v8/1v0 rails and PERST# are hogged
-		 * below (pads 35/48/25; see the gpio hog comment).
-		 */
-		/* Candidate pads (per snapshot r38708 DTS): not yet individually
-		 * lit/verified on hardware -- kept disabled until confirmed.
+		 * LAN2..4 LEDs: GPIO 69/70/71 (gpio4.5..7). An earlier misreading
+		 * of the U-Boot vid=155 slot took these for WiFi rail enables and
+		 * hogged them high; the OEM kernel table marks them LED_LAN2/3/4
+		 * (dir=1, init=1 = off for active-low), so expose them as LEDs.
 		 */
 		led-lan2 {
 			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
 			color = <LED_COLOR_ID_GREEN>;
 			function = "lan2";
-			status = "disabled";
 		};
 
-		/* Candidate: pad 70, not yet individually verified on hardware. */
 		led-lan3 {
 			gpios = <&gpio4 6 GPIO_ACTIVE_LOW>;
 			color = <LED_COLOR_ID_GREEN>;
 			function = "lan3";
-			status = "disabled";
 		};
 
-		/* Candidate: pad 71, not yet individually verified on hardware. */
 		led-lan4 {
 			gpios = <&gpio4 7 GPIO_ACTIVE_LOW>;
 			color = <LED_COLOR_ID_GREEN>;
 			function = "lan4";
-			status = "disabled";
 		};
 
 		led-usb {
@@ -203,8 +197,20 @@
 			color = <LED_COLOR_ID_GREEN>;
 			function = "phone";
 		};
+
+		/* LED_OLT_G = gpio 6 (gpio0.6), idx 154 in the kernel table. */
+		led-olt {
+			gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = "olt";
+		};
 	};
 
+	/*
+	 * Keys from the same OEM kernel table: KEY_RESTORE (idx 17) =
+	 * gpio 26 (gpio1.10), WPS key (idx 31) = gpio 20 (gpio1.4),
+	 * WLAN_SW (idx 16) = gpio 1 (gpio0.1); all dir=0 active-low.
+	 */
 	keys {
 		compatible = "gpio-keys";
 
@@ -273,6 +279,15 @@
 	txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
 	/* HX5-FM1Pro uses active-high OPSD (matches extracted firmware DTS). */
 	opsd-gpios = <&gpio2 1 GPIO_ACTIVE_HIGH>;
+	/*
+	 * PON APD / PON_POWER_ON = gpio 3 (gpio0.3). The OEM 4.19 kernel's
+	 * per-vid table sets init=1 on it, but ZWRT does not run that table;
+	 * claim it lazily via the PON driver (patch 738) instead of an early
+	 * gpio-hog, which hangs cold boot when fiber is already plugged in.
+	 * Driver raises it only after 3 s of LOS with dark primary BoB RX.
+	 */
+	xgpon-apd-gpios = <&gpio0 3 GPIO_ACTIVE_HIGH>;
+	zte,pri-i2c = <&i2c0>;
 };
 
 /*
@@ -388,15 +403,28 @@
 
 /*
  * WiFi rail enables + PERST#, hogged high at gpiochip registration time
- * (well before the PCIe driver probes). Verified pads per the snapshot
- * r38708 HX5 DTS and live pinctrl readback (an earlier vid=155 U-Boot-table
- * reading of 69/70/71 was wrong -- those are the lan2/3/4 LEDs):
- *   wifi-1v8 = pad 35 (gpio2.3)
- *   wifi-1v0 = pad 48 (gpio3.0)   <-- without it both MT endpoints stay dead
- *   PERST#   = pad 25 (gpio1.9, active low; hog output-high = released)
- * The snapshot DTS also lists wifi-3v3 on pad 54 (gpio3.6 / p3-11); that
- * pad is SPIFC SIO0, so the rail is pulsed by the SPIFC driver instead of
- * a hog -- see the &spifc node above.
+ * (well before the PCIe driver probes).
+ *
+ * Pins verified against the OEM 4.19 kernel's own per-vid GPIO table
+ * (336-byte slots at 0xffffff8008aea710 + vid * 0x150; slot 155 has 202
+ * entries at 0xffffff8008b09130) and live pinctrl/GPIO readback plus A/B
+ * tests on this board. The kernel's vid-155 table matches the table
+ * U-Boot keeps at 0x80f08, except that the kernel sets init=1 on the three
+ * WiFi rails (idx 119/120/121) so they come up in its early GPIO init.
+ * U-Boot's own vid-155 slot points at a different table (0x7fc18, shared
+ * with G7610) that lists WIFI_1V as gpio 37 and LED_WLAN as gpio 38; it
+ * does not match this board.
+ *   wifi-1v8 = gpio 35 (gpio2.3)  idx 120, kernel init=1
+ *   wifi-1v0 = gpio 48 (gpio3.0)  idx 119, kernel init=1; A/B on hardware:
+ *                                   removing only this hog, or moving it to
+ *                                   gpio 37 (gpio2.5, the LAN1/2.5G LED),
+ *                                   leaves both PCIe endpoints absent
+ *                                   (Device not found).
+ *   PERST#   = gpio 25 (gpio1.9, active low; hog output-high = released)
+ *                                  idx 66 WLAN_RESET, init=1
+ * The same kernel table has wifi-3v3 on gpio 54 (gpio3.6 / p3-11), idx 121
+ * init=1. gpio 54 is shared with SPIFC SIO0, so the rail is pulsed by the
+ * SPIFC driver instead of a hog -- see the &spifc node above.
  */
 &gpio1 {
 	wifi-perst-hog {
@@ -422,5 +450,23 @@
 		gpios = <0 0>;
 		output-high;
 		line-name = "wifi-1v0-enable";
+	};
+};
+
+/*
+ * LAN2..4 LEDs (gpio4.5..7 = gpio 69..71) only obey the GPIO output when
+ * the LAN-LED function-select bits 10..13 of pinctrl+0x10 are set.  The
+ * bootloader leaves bits 12/13 clear, which keeps LAN3/LAN4 in hardware
+ * link-LED mode (they follow the copper link and ignore the gpio-leds
+ * brightness).  The OEM bspdriver's mux_config_lanled() sets the same
+ * 0x3c00 mask (read-modify-write of base+0x10) before driving them.
+ * Under this driver's pin map those bits are the mux fields of
+ * p4-8..p4-11 (pins 64..67), whose GPIO value is 1; selecting the gpio
+ * function on them issues exactly that 0x3c00 update.
+ */
+&pinctrl {
+	lanled_gpio_pins: lanled-gpio-pins {
+		function = "gpio";
+		pins = "p4-8", "p4-9", "p4-10", "p4-11";
 	};
 };

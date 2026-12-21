@@ -1,0 +1,568 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Device Tree for China Mobile FXM6000 (Fanxing / CMCC FTTR Wi-Fi 6 master
+ * gateway, ZX279133 + 256 MiB parallel Denali NAND)
+ *
+ * Verified board facts (OEM U-Boot V6F4.AA1.02 printenv / mtd list, OEM
+ * backup bdinfo and DTB, and measurements on the running RAM image):
+ *  - SoC:      ZTE ZXIC ZX279133 (dual Cortex-A53), ttyAMA0 @ 115200
+ *  - RAM:      512 MiB DDR @ 0x80000000
+ *  - Flash:    256 MiB parallel NAND on &nand (Denali, 128 KiB eraseblock,
+ *              2 KiB page, 64 B OOB, 4-bit ECC / 512 B step, 30 B OOB free).
+ *              OEM mtdparts layout preserved 1:1, but for the persistent
+ *              zxboot-ubi scheme: boot / others / parameter tags / usercfg /
+ *              middleware / wlan / GN25L95_datas stay read-only;
+ *              kernel0 is reclaimed as ubiconcat0 (32 MiB @0x200000, stock
+ *              zxboot skips UBI and boots kernel1), kernel1 is the pure-FIT
+ *              slot (32 MiB @0x2200000), and phoneapp0/1 + osgi0/1 +
+ *              plugin_data merge into ubiconcat1 (153.375 MiB @0x5c00000).
+ *              The mtd-concat "ubi" master exposes 185.375 MiB shared dynamic
+ *              rootfs + rootfs_data. The trailing 10 MiB after 0x0f600000 is
+ *              outside the OEM table and stays unallocated.
+ *                0x00000000..0x00200000  boot            2 MiB (RO)
+ *                0x00200000..0x02200000  ubiconcat0       32 MiB (kernel0)
+ *                0x02200000..0x04200000  kernel1          32 MiB (pure FIT)
+ *                0x04200000..0x04800000  others          6 MiB (RO)
+ *                0x04800000..0x04c00000  parameter tags  4 MiB (RO)
+ *                0x04c00000..0x05400000  usercfg         8 MiB (RO)
+ *                0x05400000..0x05800000  middleware      4 MiB (RO)
+ *                0x05800000..0x05c00000  wlan            4 MiB (RO)
+ *                0x05c00000..0x0f560000  ubiconcat1    153.375 MiB
+ *                                         (phoneapp0/1, osgi0/1, plugin_data)
+ *                0x0f560000..0x0f600000  GN25L95_datas 640 KiB (RO)
+ *  - Boot:     OEM `zxboot`, bootargs carry "0x200000 0x0 0x83 0x83" and
+ *              UpModeInfo=0x00000040 (kernel0 slot is the active OEM slot).
+ *  - 2.5G lan1: Motorcomm YT8821C 2.5GBASE-T PHY (C45 PHY ID 0x4f51ea10,
+ *              confirmed by OEM bdinfo user_outerphy_desc=<5 5>, OEM
+ *              g_outerphy table and by bit-banging MDIO1 on the running RAM
+ *              image: after pulsing gpio1.6 low, MDIO1 address 5 returns
+ *              0x4f51 / 0xea10). It sits on MDIO1 (0x14f02000, pins
+ *              p2-0/p2-1) at address 5, reset GPIO gpio1.6 (p1-7),
+ *              active-low (OEM bdinfo zx279201-reset-gpio=<&gpio1 6 1>).
+ *              Its MAC is the ZX279201 companion switch XMAC3 in 2500BASE-X
+ *              mode, reached over SSP0 CS0 in spi-cpha + split-write mode
+ *              with an XMAC0 10GBASE-R return conduit (OEM chip ID 201d).
+ *  - 1G ports: 3x internal GE PHYs 0xb..0xd on MDIO0 -> lan2..lan4.
+ *  - FTTR downlink: same ZX279201 companion mini-OLT + UX3326 BoB as the
+ *              G7615V2 family (OEM olt_bob_type=0x0f). The BoB I2C bus is on
+ *              pins p0-8/p0-9 (implemented as i2c-gpio so zte-fttrd binds
+ *              exactly as on G7615V2); UX3326 reset is ZX279201 GPIO6
+ *              active-low; fttr0 is exposed by zte,companion-miniolt +
+ *              zte,companion-fttr on &nppt.
+ *  - Wi-Fi:    MediaTek MT7916 Wi-Fi 6 DBDC on PCIe0/1 with a 32 MiB WOE
+ *              window @ 0x93000000.
+ *  - USB:      1x USB 3.0 (SuperSpeed) port. The OEM DTB brings up both
+ *              ZX279133 xHCI controllers (usb3@15008000 and
+ *              usb3@15010000, both status="okay"); enable both explicitly
+ *              so the socket gets its USB 3.0 SuperSpeed root hubs and the
+ *              usbport LED trigger keeps both port@1 sources.
+ *  - LEDs:     12 individual active-low GPIO LEDs (NOT the G7615AV5 16-bit
+ *              shift register) plus the 2.5G socket lamp on the YT8821C:
+ *              power=gpio1.4, pon=gpio3.15, los=gpio2.2, net=gpio1.12,
+ *              wlan=gpio4.1, wps=gpio1.0 (p1-1, released from SSP0),
+ *              usb=gpio2.6, phone=gpio1.5, fttr=gpio1.11,
+ *              lan2..lan4=gpio4.3..gpio4.5 (OEM led_lan1..3, led-id 1..3 ->
+ *              logical LAN2..LAN4; the physical RJ45 order 4..1 does not
+ *              change the OEM GPIO-to-port mapping).
+ *              LAN1 is NOT on gpio4.2 (OEM led_lan0): as on the RTL8221B
+ *              boards (D849N-CU), the 2.5G socket lamp is wired to the
+ *              PHY's LED0 pin and driven in hardware. OEM yt8821_phy.ko
+ *              programs LED0_CFG (EXT 0xA00C) = 0x1E00 (link-up solid on
+ *              either duplex + TX/RX activity blink); the `leds` child
+ *              under &yt8821 makes the patched motorcomm driver do the same
+ *              and exposes "...:green:lan1" for netdev-trigger offload.
+ *  - Keys:     3 active-low GPIO keys per OEM DTB `keys` node: restore=
+ *              gpio0.0 (p0-0), wps=gpio1.7 (p1-8), ledctl=gpio2.3 (p2-6).
+ *              OEM services them through its private "zxic,gpio-keys"
+ *              driver (verification only); ZWRT uses standard gpio-keys so
+ *              procd's /etc/rc.button/reset and WPS hotplug work.
+ * Deliberately NOT described (unmeasured, do not guess GPIOs):
+ *  - BOSA txp-gpios / pad-cfg, VoIP SLIC.
+ */
+/dts-v1/;
+
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+#include "zx279133-xgpon-onu.dtsi"
+
+/ {
+	model = "CMCC FXM6000";
+	compatible = "cmcc,fxm6000", "zte,zx279133";
+
+	aliases {
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
+
+	/*
+	 * Front-panel LEDs: discrete active-low GPIOs per OEM DTB zxic,zx-leds,
+	 * except LAN1 which is the YT8821C PHY LED0 (leds child under &yt8821).
+	 * gpio4.2 (OEM led_lan0) drives nothing on this board and is left
+	 * unclaimed.
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led_power: led-power {
+			function = LED_FUNCTION_POWER;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio1 4 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+
+		led-pon {
+			function = "pon";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio3 15 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-los {
+			function = "los";
+			color = <LED_COLOR_ID_RED>;
+			gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-net {
+			function = "net";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio1 12 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-wlan {
+			function = LED_FUNCTION_WLAN;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 1 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "phy0tpt";
+			default-state = "off";
+		};
+
+		led-wps {
+			function = LED_FUNCTION_WPS;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-usb {
+			function = LED_FUNCTION_USB;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio2 6 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb2_port1>, <&usb3_port1>;
+			default-state = "off";
+		};
+
+		led-phone {
+			function = "phone";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio1 5 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-fttr {
+			function = "fttr";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio1 11 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		/* OEM led_lan1..3 (led-id 1..3) = logical LAN2..LAN4. */
+		led-lan2 {
+			function = "lan2";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan3 {
+			function = "lan3";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 4 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan4 {
+			function = "lan4";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+	};
+
+	/* Front-panel keys per OEM DTB `keys` node (idle-high, active-low). */
+	keys {
+		compatible = "gpio-keys";
+
+		button-reset {
+			label = "reset";
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+
+		button-wps {
+			label = "wps";
+			gpios = <&gpio1 7 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WPS_BUTTON>;
+			debounce-interval = <60>;
+		};
+
+		button-led {
+			label = "ledctl";
+			gpios = <&gpio2 3 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_STOP>;
+			debounce-interval = <60>;
+		};
+	};
+
+	/*
+	 * Virtual 185.375 MiB UBI spanning the reclaimed OEM kernel0 slot and
+	 * the merged phoneapp/osgi/plugin region (same zxboot-ubi scheme as
+	 * STAR SG350H / CMDC HX5-9saLite / Skyworth SK-D840N).
+	 */
+	ubi-concat {
+		compatible = "mtd-concat";
+		devices = <&ubiconcat0 &ubiconcat1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x00000000 0x0b960000>;
+			};
+		};
+	};
+
+	reserved-memory {
+		/*
+		 * Dedicated 32 MiB Wi-Fi WOE offload window (MT7916).
+		 */
+		woe_ddr_reserved: buffer@93000000 {
+			reg = <0x0 0x93000000 0x0 0x02000000>;
+			no-map;
+		};
+
+		/*
+		 * EL3 Secure Monitor / PSCI resident region, kept conservatively
+		 * at the ZX279133 reference address (the provided U-Boot
+		 * bootargs do not carry a patch= parameter).
+		 */
+		secmon_reserved: buffer@9ff70000 {
+			reg = <0x0 0x9ff70000 0x0 0x00090000>;
+			no-map;
+		};
+	};
+
+	/*
+	 * Downstream FTTR mini-OLT UX3326 BoB I2C bus on p0-8 (SCL, gpio0.9) /
+	 * p0-9 (SDA, gpio0.10). Node name intentionally omits "pon" so upstream
+	 * zte_find_pon_i2c_bus() never confuses UX3326 with the upstream BOSA.
+	 */
+	fttr_i2c: i2c-fttr-bob {
+		compatible = "i2c-gpio";
+		sda-gpios = <&gpio0 10 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&gpio0 9 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <2>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&fttr_i2c_pins>;
+	};
+
+	soc {
+		/*
+		 * OEM bdinfo values read from the default OEM DTB (vid
+		 * 0x01080440), kept vendor-neutral for optical BOSA detection.
+		 */
+		bdinfo@0 {
+			compatible = "zxic,zx279133-board", "zxic,zx-board";
+			board_info_id = <0x1080440>;
+			board_info_name = "ZXHN_FTTR_133_HX6_FM1", "V6.0";
+			outerphy_desc_name = "", "phy_YT8821", "";
+		};
+	};
+};
+
+/*
+ * Single front-panel USB 3.0 (SuperSpeed) socket. Both ZX279133 xHCI
+ * controllers are populated in the OEM DTB (usb3@15008000 / usb3@15010000
+ * are both "okay"): controller 0 (&usb2, 0x15008000) and controller 1
+ * (&usb3, 0x15010000, also enabled by zx279133-xgpon-onu.dtsi) are listed
+ * here explicitly so the board keeps both SuperSpeed root hubs and the
+ * usbport-trigger port sources (&usb2_port1 / &usb3_port1).
+ */
+&usb2 {
+	status = "okay";
+};
+
+&usb3 {
+	status = "okay";
+};
+
+/* Release p0-8/p0-9 from PWM so fttr_i2c can use them (p0-13 = PWM0). */
+&pwm_pins {
+	pins = "p0-13";
+};
+
+&pinctrl {
+	fttr_i2c_pins: fttr-i2c-pins {
+		pins = "p0-8", "p0-9";
+		function = "gpio";
+	};
+};
+
+/*
+ * OEM FTTR/I2C pin plan uses only four SSP0 lines (p1-0, p1-2..p1-4);
+ * release p1-1 (gpio1.0) for the same strict pinmux safe layout as G7615V2.
+ */
+&ssp0_pins {
+	pins = "p1-0", "p1-2", "p1-3", "p1-4";
+};
+
+/*
+ * 2.5G user port (lan1) behind the ZX279201 companion switch at SSP0 CS0.
+ * XMAC0 is the 10GBASE-R CPU conduit; XMAC3 is 2500BASE-X to the YT8821C;
+ * the companion also provides the FTTR downstream mini-OLT (fttr0).
+ */
+&ssp0 {
+	status = "okay";
+
+	zx279201: ethernet-switch@0 {
+		compatible = "zte,zx279201";
+		reg = <0>;
+		spi-max-frequency = <500000>;
+		spi-cpha;
+		zte,split-write;
+		zte,frame-gap-us = <12>;
+		zte,miniolt-enable;
+		phy-handle = <&yt8821>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		zte,fttr-i2c = <&fttr_i2c>;
+		ux3326-reset-gpios = <&zx279201 6 GPIO_ACTIVE_LOW>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* XMAC0: CPU-facing 10GBASE-R conduit to SoC XMAC0. */
+			port@0 {
+				reg = <0>;
+				phy-mode = "10gbase-r";
+				fixed-link {
+					speed = <10000>;
+					full-duplex;
+				};
+			};
+
+			/* XMAC2: downstream FTTR mini-OLT channel (handled by fttr0). */
+			port@2 {
+				reg = <2>;
+				phy-mode = "10gbase-r";
+				status = "disabled";
+			};
+
+			/* XMAC3: 2.5G YT8821C user port (lan1). */
+			zx201_lan: port@3 {
+				reg = <3>;
+				label = "lan1";
+				phy-mode = "2500base-x";
+				phy-handle = <&yt8821>;
+			};
+		};
+	};
+};
+
+/*
+ * MDIO0 keeps the SoC-internal GE PHYs (0xb..0xd -> lan2..lan4); the 2.5G
+ * PHY is NOT here on FXM6000 (unlike G7615V2).
+ */
+&mdio0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&mdio0_pins>;
+	status = "okay";
+};
+
+/*
+ * 2.5G PHY bus: Motorcomm YT8821C (C45 ID 0x4f51ea10) at address 5 on MDIO1
+ * (p2-0/p2-1). Reset is gpio1.6 (p1-7), active-low, 50 ms low pulse with
+ * 300 ms recovery before the C45 probe.
+ */
+&mdio1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&mdio1_pins>;
+	reset-gpios = <&gpio1 6 GPIO_ACTIVE_LOW>;
+	reset-delay-us = <50000>;
+	reset-post-delay-us = <300000>;
+	status = "okay";
+
+	yt8821: ethernet-phy@5 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <0x5>;
+
+		/* 2.5G RJ45 socket lamp sits on the PHY's LED0 pin. */
+		leds {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			led@0 {
+				reg = <0>;
+				color = <LED_COLOR_ID_GREEN>;
+				function = "lan1";
+			};
+		};
+	};
+};
+
+/*
+ * Shared SoC XMAC0/XPCS0/uni_serdes 10GBASE-R trunk to ZX279201: UNI57 (lan1
+ * 2.5G) and UNI56 (fttr0 downstream mini-OLT).
+ */
+&nppt {
+	label = "eth0";
+	zte,companion-port;
+	zte,companion-lan = <&zx201_lan>;
+	zte,companion-miniolt;
+	zte,companion-fttr;
+	phy-mode = "10gbase-r";
+
+	fixed-link {
+		speed = <10000>;
+		full-duplex;
+	};
+};
+
+&direct_ge_ports {
+	port@1 {
+		label = "lan2";
+	};
+
+	port@2 {
+		label = "lan3";
+	};
+
+	port@3 {
+		label = "lan4";
+	};
+};
+
+/*
+ * Parallel Denali NAND: persistent zxboot-ubi layout. boot, others, parameter
+ * tags, usercfg, middleware, wlan and GN25L95_datas stay read-only so factory
+ * MAC/SN, optical/Wi-Fi calibration and OEM metadata are never touched. The
+ * inherited bbt-use-ram keeps the on-flash BBT out of NAND.
+ */
+&nand {
+	status = "okay";
+
+	nand@0 {
+		reg = <0>;
+		/* Omit nand-ecc-strength so Denali auto-matches 4-bit/8-bit ECC. */
+		nand-ecc-step-size = <512>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "boot";
+				reg = <0x00000000 0x00200000>;
+				read-only;
+			};
+
+			/*
+			 * Reclaimed OEM kernel0 (32 MiB). Stock zxboot scans
+			 * kernel0 for 0x99999999 magic, skips UBI ("UBI#"),
+			 * and boots kernel1 @ 0x02200000.
+			 */
+			ubiconcat0: partition@200000 {
+				label = "ubiconcat0";
+				reg = <0x00200000 0x02000000>;
+			};
+
+			partition@2200000 {
+				label = "kernel1";
+				reg = <0x02200000 0x02000000>;
+			};
+
+			/* UpModeInfo/BootImageNum and ZXICVID (0x01080481). */
+			partition@4200000 {
+				label = "others";
+				reg = <0x04200000 0x00600000>;
+				read-only;
+			};
+
+			partition@4800000 {
+				label = "parameter tags";
+				reg = <0x04800000 0x00400000>;
+				read-only;
+			};
+
+			partition@4c00000 {
+				label = "usercfg";
+				reg = <0x04c00000 0x00800000>;
+				read-only;
+			};
+
+			partition@5400000 {
+				label = "middleware";
+				reg = <0x05400000 0x00400000>;
+				read-only;
+			};
+
+			partition@5800000 {
+				label = "wlan";
+				reg = <0x05800000 0x00400000>;
+				read-only;
+			};
+
+			/*
+			 * Merged OEM phoneapp0/1 (4M) + osgi0/1 (90M) +
+			 * plugin_data (59.375M) = 153.375 MiB contiguous span.
+			 */
+			ubiconcat1: partition@5c00000 {
+				label = "ubiconcat1";
+				reg = <0x05c00000 0x09960000>;
+			};
+
+			/* JFFS2 BOSA optical calibration batch data. */
+			partition@f560000 {
+				label = "GN25L95_datas";
+				reg = <0x0f560000 0x000a0000>;
+				read-only;
+			};
+		};
+	};
+};
+
+&msi0 {
+	status = "okay";
+};
+
+&pcie0 {
+	status = "okay";
+};
+
+&msi1 {
+	status = "okay";
+};
+
+&pcie1 {
+	status = "okay";
+};
+
+&woe {
+	memory-region = <&woe_ddr_reserved>;
+	status = "okay";
+};

@@ -1,0 +1,166 @@
+From: Fall <fallfx@outlook.com>
+Subject: [PATCH] bwl: fall back to OpenWrt hostapd ubus config_set on reload
+
+Stock OpenWrt hostapd does not implement the prplOS-specific control socket
+UPDATE command, and hostapd instances spawned by OpenWrt's hostapd.uc run
+with config_fname == NULL. When updating /tmp/run/hostapd-phy*.conf after
+WSC M2 onboarding, fall back to invoking `ubus call hostapd config_set` and
+syncing the `.prev` file so updated BSS settings take effect immediately.
+
+--- a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
++++ b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
+@@ -13,8 +13,10 @@
+ #include <bcl/son/son_assoc_frame_utils.h>
+ #include <bcl/son/son_wireless_utils.h>
+ #include <bwl/key_value_parser.h>
++#include <cctype>
+ #include <cmath>
+ #include <easylogging++.h>
++#include <fstream>
+ #include <hostapd/configuration.h>
+ #include <linux/nl80211.h>
+ #include <netlink/genl/ctrl.h>
+@@ -23,7 +25,9 @@
+ #include <netlink/msg.h>
+ #include <netlink/netlink.h>
+ #include <sstream>
++#include <sys/wait.h>
+ #include <type_traits>
++#include <unistd.h>
+ 
+ //////////////////////////////////////////////////////////////////////////////
+ ////////////////////////// Local Module Definitions //////////////////////////
+@@ -121,11 +125,14 @@
+ 
+ /// @brief figures out hostapd config file name by the
+ //  interface name and loads its content
+-static prplmesh::hostapd::Configuration load_hostapd_config(const std::string &radio_iface_name)
++static prplmesh::hostapd::Configuration
++load_hostapd_config(const std::string &radio_iface_name, std::string *matched_path = nullptr)
+ {
+     std::vector<std::string> hostapd_cfg_names = {
+         "/tmp/run/hostapd-phy0.conf", "/tmp/run/hostapd-phy1.conf", "/var/run/hostapd-phy0.conf",
+         "/var/run/hostapd-phy1.conf", "/var/run/hostapd-phy2.conf", "/var/run/hostapd-phy3.conf",
++        "/var/run/hostapd-phy0.0.conf", "/var/run/hostapd-phy1.0.conf",
++        "/var/run/hostapd-phy2.0.conf", "/var/run/hostapd-phy3.0.conf",
+         "/nvram/hostapd0.conf",       "/nvram/hostapd1.conf",       "/nvram/hostapd2.conf",
+         "/nvram/hostapd3.conf",       "/nvram/hostapd4.conf",       "/nvram/hostapd5.conf",
+         "/nvram/hostapd6.conf",       "/nvram/hostapd7.conf"};
+@@ -155,6 +162,10 @@
+             continue;
+         }
+ 
++        if (matched_path) {
++            *matched_path = try_fname;
++        }
++
+         // all is good, return the conf
+         return hostapd_conf;
+     }
+@@ -164,6 +175,68 @@
+ }
+ 
+ /**
++ * @brief Fallback reload for stock OpenWrt hostapd.uc where ctrl_iface lacks
++ * the prplOS-specific "UPDATE " command and iface->config_fname is NULL.
++ */
++static bool apply_hostapd_ubus_config_set(const std::string &cfg_path)
++{
++    const std::string tag("hostapd-phy");
++    auto pos = cfg_path.find(tag);
++    if (pos == std::string::npos) {
++        LOG(ERROR) << "Cannot extract phy name from hostapd config path: " << cfg_path;
++        return false;
++    }
++    pos += tag.size();
++    std::string digits;
++    while (pos < cfg_path.size() && std::isdigit(static_cast<unsigned char>(cfg_path[pos]))) {
++        digits.push_back(cfg_path[pos++]);
++    }
++    if (digits.empty()) {
++        LOG(ERROR) << "Invalid phy index in hostapd config path: " << cfg_path;
++        return false;
++    }
++
++    const std::string phy       = "phy" + digits;
++    const std::string prev_path = cfg_path + ".prev";
++    const std::string payload   = "{\"phy\":\"" + phy + "\",\"config\":\"" + cfg_path +
++                                "\",\"prev_config\":\"" + prev_path + "\"}";
++
++    pid_t pid = fork();
++    if (pid < 0) {
++        LOG(ERROR) << "fork() failed while invoking ubus hostapd config_set";
++        return false;
++    }
++    if (pid == 0) {
++        execlp("ubus", "ubus", "call", "hostapd", "config_set", payload.c_str(),
++               static_cast<char *>(nullptr));
++        _exit(127);
++    }
++
++    int status = 0;
++    while (waitpid(pid, &status, 0) < 0) {
++        if (errno != EINTR) {
++            LOG(ERROR) << "waitpid() failed for ubus hostapd config_set";
++            return false;
++        }
++    }
++    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
++        LOG(ERROR) << "ubus call hostapd config_set failed for " << phy << " (status=" << status
++                   << ")";
++        return false;
++    }
++
++    std::ifstream src(cfg_path, std::ios::binary);
++    std::ofstream dst(prev_path, std::ios::binary | std::ios::trunc);
++    if (src && dst) {
++        dst << src.rdbuf();
++    }
++
++    LOG(INFO) << "Applied hostapd config via ubus config_set for " << phy << " (" << cfg_path
++              << ")";
++    return true;
++}
++
++/**
+ * @brief Assign hostapd parameters based on authentication and
+ * encryption configuration.
+ *
+@@ -573,7 +646,8 @@
+     }
+ 
+     // Load hostapd config for the radio
+-    prplmesh::hostapd::Configuration conf = load_hostapd_config(m_radio_info.iface_name);
++    std::string cfg_path;
++    prplmesh::hostapd::Configuration conf = load_hostapd_config(m_radio_info.iface_name, &cfg_path);
+     if (!conf) {
+         LOG(ERROR) << "Unable to load hostapd config for interface " << m_radio_info.iface_name;
+         return false;
+@@ -634,7 +708,7 @@
+ 
+     // make hostapd reload its configuration file:
+     const std::string cmd{"UPDATE "};
+-    if (!wpa_ctrl_send_msg(cmd)) {
++    if (!wpa_ctrl_send_msg(cmd) && !apply_hostapd_ubus_config_set(cfg_path)) {
+         LOG(ERROR) << "'" << cmd << "' command to hostapd failed";
+         return false;
+     }
+@@ -890,7 +964,8 @@
+     const std::string &bridge_ifname)
+ {
+     // Load hostapd config for the radio
+-    prplmesh::hostapd::Configuration conf = load_hostapd_config(m_radio_info.iface_name);
++    std::string cfg_path;
++    prplmesh::hostapd::Configuration conf = load_hostapd_config(m_radio_info.iface_name, &cfg_path);
+     if (!conf) {
+         LOG(ERROR) << "Autoconfiguration: no hostapd config to apply configuration!";
+         return false;
+@@ -1048,7 +1123,7 @@
+         }
+ 
+         const std::string cmd("UPDATE ");
+-        if (!wpa_ctrl_send_msg(cmd)) {
++        if (!wpa_ctrl_send_msg(cmd) && !apply_hostapd_ubus_config_set(cfg_path)) {
+             LOG(ERROR) << "Autoconfiguration: \"" << cmd << "\" command to hostapd has failed";
+             return false;
+         }

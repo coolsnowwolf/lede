@@ -115,8 +115,7 @@ define Device/zte_g7615
 	kmod-mt7916-firmware \
 	wpad-openssl \
 	zte-wlan-caldata \
-	zte-meshd \
-	luci-app-zte-mesh
+	$(ZTE_WIFI_MESH_PACKAGES)
   # Keep zte,g7615-cmcc and zte,hx5-fm1pro OUT of SUPPORTED_DEVICES: third-party
   # stock-partition builds (CI_UBIPART=kernel2 under OEM U-Boot 2016.01) use
   # those board_names and would soft-brick if allowed to direct-sysupgrade a

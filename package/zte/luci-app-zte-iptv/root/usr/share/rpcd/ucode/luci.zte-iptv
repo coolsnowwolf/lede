@@ -412,7 +412,7 @@ function emit_status() {
 
 	// IPoE status & Option 60
 	let opt60_prev = '', opt60_act = '';
-	let ipoe_up = false, ipoe_pending = false, ipoe_dev = '', ipoe_ip = '', ipoe_mask = '', ipoe_gw = '';
+	let ipoe_up = false, ipoe_pending = false, ipoe_proto = '', ipoe_dev = '', ipoe_ip = '', ipoe_mask = '', ipoe_gw = '', ipoe_mac = '';
 	let ipoe_dns = [];
 	let ipoe_uptime = 0, ipoe_lease = 0, opt121_cnt = 0, tbl_route_cnt = 0;
 
@@ -456,10 +456,12 @@ function emit_status() {
 			opt60_act = opt60_prev;
 
 		if (iptv_wan_if) {
+			ipoe_proto = '' + (iptv_wan_if.proto ?? '');
 			const ust = call_netifd_wan_status();
 			if (ust) {
 				ipoe_up = !!ust.up;
 				ipoe_pending = !!ust.pending;
+				if (ust.proto) ipoe_proto = '' + ust.proto;
 				ipoe_dev = ust.l3_device || ust.device || '';
 				ipoe_uptime = to_int(ust.uptime, 0);
 				if (type(ust['ipv4-address']) == 'array' && length(ust['ipv4-address']) > 0) {
@@ -467,9 +469,36 @@ function emit_status() {
 					if (type(a0) == 'object') {
 						ipoe_ip = '' + (a0.address ?? '');
 						ipoe_mask = '' + (a0.mask ?? '');
+						if (!length(ipoe_gw) && a0.ptp)
+							ipoe_gw = '' + a0.ptp;
+					}
+				}
+				if (type(ust['dns-server']) == 'array' && length(ust['dns-server']) > 0) {
+					for (let d in ust['dns-server']) {
+						if (type(d) == 'string' && index(d, ':') < 0)
+							push(ipoe_dns, d);
+					}
+				}
+				if (!length(ipoe_gw) && type(ust.route) == 'array') {
+					for (let rt in ust.route) {
+						if (type(rt) == 'object' && rt.target == '0.0.0.0' && rt.mask == 0 && rt.nexthop && rt.nexthop != '0.0.0.0') {
+							ipoe_gw = '' + rt.nexthop;
+							break;
+						}
 					}
 				}
 			}
+		}
+
+		const mac_dev = (mode == 'ipoe_bridge') ? 'br-iptv' : `${wan_dev}.${vlan_id}`;
+		const cfg_mac = (mode == 'ipoe_bridge') ?
+			c.get('network', 'zte_iptv_br', 'macaddr') :
+			c.get('network', 'zte_iptv_wan_dev', 'macaddr');
+		if (cfg_mac)
+			ipoe_mac = '' + cfg_mac;
+		else {
+			const sys_mac = read_trim(`/sys/class/net/${mac_dev}/address`);
+			if (length(sys_mac)) ipoe_mac = sys_mac;
 		}
 
 		if (auth_type == 'static_unauth' && mode != 'ipoe_bridge') {
@@ -484,11 +513,12 @@ function emit_status() {
 				ipoe_up = true;
 		} else if (stat(`${STATE_DIR}/lease.env`)) {
 			const kv = read_kv_file(`${STATE_DIR}/lease.env`);
+			if (!length(ipoe_proto) && kv.proto) ipoe_proto = kv.proto;
 			if (!length(ipoe_dev) && kv.l3_device) ipoe_dev = kv.l3_device;
 			if (!length(ipoe_ip) && kv.ip) ipoe_ip = kv.ip;
 			if (!length(ipoe_mask) && kv.mask) ipoe_mask = kv.mask;
-			if (kv.router) ipoe_gw = split(trim(kv.router), /[ \t]+/)[0] || '';
-			if (kv.dns) ipoe_dns = to_tokens(kv.dns);
+			if (!length(ipoe_gw) && kv.router) ipoe_gw = split(trim(kv.router), /[ \t]+/)[0] || '';
+			if (!length(ipoe_dns) && kv.dns) ipoe_dns = to_tokens(kv.dns);
 			if (kv.lease) ipoe_lease = to_int(kv.lease, 0);
 			if (length(ipoe_ip)) ipoe_up = true;
 		}
@@ -595,7 +625,9 @@ function emit_status() {
 		ipoe: {
 			up: ipoe_up,
 			pending: ipoe_pending,
+			proto: ipoe_proto,
 			device: ipoe_dev,
+			macaddr: ipoe_mac,
 			ipaddr: ipoe_ip,
 			mask: ipoe_mask,
 			gateway: ipoe_gw,

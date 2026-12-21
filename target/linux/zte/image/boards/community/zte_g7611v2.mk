@@ -13,9 +13,8 @@ define Device/zte_g7611v2
 	wpad-openssl \
 	zte-wlan-caldata \
 	zte-fttrd \
-	zte-meshd \
 	luci-app-zte-fttr \
-	luci-app-zte-mesh
+	$(ZTE_WIFI_MESH_PACKAGES)
   SUPPORTED_DEVICES := zte,g7611v2 zte,zxhn-g7611v2
   IMAGES :=
 endef

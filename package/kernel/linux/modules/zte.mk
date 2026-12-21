@@ -68,6 +68,21 @@ endef
 
 $(eval $(call KernelPackage,leds-zx279133-sr))
 
+define KernelPackage/leds-zx279133-ledboard
+  SUBMENU:=$(LEDS_MENU)
+  TITLE:=ZTE ZX279133 SR7420 front-panel RGB LED MCU
+  DEPENDS:=@TARGET_zte +kmod-i2c-core
+  KCONFIG:=CONFIG_LEDS_ZX279133_LEDBOARD=m
+  FILES:=$(LINUX_DIR)/drivers/leds/leds-zx279133-ledboard.ko
+  AUTOLOAD:=$(call AutoLoad,45,leds-zx279133-ledboard,1)
+endef
+
+define KernelPackage/leds-zx279133-ledboard/description
+ I2C front-panel RGB LED MCU driver for the ZTE ZXSLC SR7420.
+endef
+
+$(eval $(call KernelPackage,leds-zx279133-ledboard))
+
 define KernelPackage/zte-fnoffload
   SUBMENU:=Network Devices
   TITLE:=ZTE ZX279133 NPPT flowtable hardware offload

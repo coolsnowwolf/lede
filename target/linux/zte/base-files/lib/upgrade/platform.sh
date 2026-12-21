@@ -196,9 +196,9 @@ zte_sr1010_max_do_upgrade() {
 
 zte_onu_check_kernel_slot() {
 	local img="$1"
-	local img_size magic flag0 flag1 fit_total_sz fit_sz aligned_fit
+	local img_size magic flag0 flag1 flag_dcmg150 fit_total_sz fit_sz aligned_fit
 	local fit_ofs fit_magic rootfs_ofs total_sz rootfs_sz
-	local mtd_idx erasesz part_sz max_sz
+	local mtd_idx erasesz part_sz max_sz board
 
 	[ -f "$img" ] || {
 		v "ZTE ONU kernel-slot file not found: $img"
@@ -228,10 +228,22 @@ zte_onu_check_kernel_slot() {
 	rootfs_sz="$(zte_le32 "$img" 27)" || return 1
 	flag1="$(zte_le32 "$img" 67)" || return 1
 
-	[ "$flag0" -eq 1 ] && [ "$flag1" -eq 1 ] || {
-		v "invalid ZTE ONU kernel-slot header flags ($flag0/$flag1)"
+	[ "$flag0" -eq 1 ] || {
+		v "invalid ZTE ONU kernel-slot primary header flag ($flag0)"
 		return 1
 	}
+
+	board="$(zte_board_name)"
+	if [ "$board" = "cmdc,dcmg150" ]; then
+		flag_dcmg150="$(zte_le32 "$img" 83)" || return 1
+		if [ "$flag_dcmg150" -ne 1 ] || [ "$flag1" -ne 0 ]; then
+			v "invalid DCMG150 kernel-slot header flags (0x10c=$flag1 0x14c=$flag_dcmg150)"
+			return 1
+		fi
+	elif [ "$flag1" -ne 1 ]; then
+		v "invalid ZTE ONU kernel-slot header flags ($flag0/$flag1)"
+		return 1
+	fi
 
 	[ "$fit_ofs" -eq 480 ] || {
 		v "invalid ZTE ONU FIT header offset ($fit_ofs)"
@@ -1324,6 +1336,12 @@ platform_check_image() {
 		zte,zx279133-sr1010)
 			zte-fwslot check "$1"
 			;;
+		zte,zx279133-sr7420)
+			zte-fwslot check "$1" || return 1
+			if ! zte-fwslot slot >/dev/null 2>&1; then
+				v "warning: the running firmware slot cannot be determined; sysupgrade will assume slot 1 when flashing"
+			fi
+			;;
 		zte,zx279133-sr1010-max)
 			zte_sr1010_max_check_image "$1"
 			;;
@@ -1389,6 +1407,32 @@ platform_do_upgrade() {
 				return 1
 			}
 			zte_plugin_reset_overlay
+			;;
+		zte,zx279133-sr7420)
+			# One vendor-format file, consumed by both the vendor
+			# fw_flashing (from slot A) and sysupgrade (here).  The
+			# running slot is rewritten in place; zte-fwslot erases
+			# the version header block first, so a failure or power
+			# cut leaves slot B invalid and cspboot boots A.
+			zte-fwslot check "$1" || {
+				v "SR7420 image verification failed; flash untouched"
+				return 1
+			}
+			v "Flashing the SR7420 running firmware slot..."
+			if zte-fwslot slot >/dev/null 2>&1; then
+				zte-fwslot flash-current "$1" || {
+					v "SR7420 slot write failed; if the write had started, the slot header was invalidated and the other firmware slot boots instead"
+					return 1
+				}
+			else
+				v "Running slot unknown; assuming slot 1 (B), the slot our firmware is installed in"
+				zte-fwslot -s 1 flash-current "$1" || {
+					v "SR7420 slot write failed; if the write had started, the slot header was invalidated and the other firmware slot boots instead"
+					return 1
+				}
+			fi
+			v "The new image is on trial: the preinit guard falls back to the other slot on the next reset unless the boot is confirmed after the system is up."
+			sync
 			;;
 		zte,zx279133-sr1010-max)
 			zte_sr1010_max_do_upgrade "$1"

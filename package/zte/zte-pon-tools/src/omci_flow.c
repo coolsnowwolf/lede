@@ -287,6 +287,16 @@ bool zte_pon_mc_flow_in_use(const struct zte_pond_ctx *ctx,
 		return true;
 
 	/*
+	 * Admit untagged/unspec multicast/broadcast GEMs (0x0ffd / 0x0ffe)
+	 * strictly when attached to a ZWRT-FTTR mini-OLT so carrier ISP OLTs
+	 * retain full IPTV storm filtering.
+	 */
+	if ((f->uni_vid == ZTE_PON_VLAN_UNTAGGED ||
+	     f->uni_vid == ZTE_PON_VLAN_UNSPEC) &&
+	    strncmp(ctx->olt_equipment_id, "ZWRT-FTTR", 9) == 0)
+		return true;
+
+	/*
 	 * An unspecified MVLAN keeps the wire VID: any VLAN sub-interface that
 	 * no unicast flow feeds belongs to this GEM.  If IPTV shares a VID
 	 * with a unicast flow (e.g. IPTV PPPoE + multicast on VLAN 42), admit

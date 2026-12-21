@@ -185,6 +185,7 @@ enum fttr_onu_state {
 struct fttr_uni_port {
 	bool link_up;
 	uint32_t speed_mbps;
+	uint32_t max_speed_mbps;
 	uint16_t vlan_id;
 };
 

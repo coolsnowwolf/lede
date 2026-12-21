@@ -668,7 +668,7 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 						memset(&pinfo, 0, sizeof(pinfo));
 						if (ioctl(pfd, ZTE_PON_IOC_GET_INFO, &pinfo) == 0)
 							keep_tx = pinfo.initialized &&
-								  pinfo.pon_mode == ZTE_PON_MODE_GPON &&
+								  zte_mode_uses_aux_bob((int)pinfo.pon_mode) &&
 								  pinfo.tx_enabled;
 						close(pfd);
 					}
@@ -854,7 +854,7 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 					memset(&pinfo, 0, sizeof(pinfo));
 					if (ioctl(pfd, ZTE_PON_IOC_GET_INFO, &pinfo) == 0)
 						keep_tx = pinfo.initialized &&
-							  pinfo.pon_mode == ZTE_PON_MODE_GPON &&
+							  zte_mode_uses_aux_bob((int)pinfo.pon_mode) &&
 							  pinfo.tx_enabled;
 					close(pfd);
 				}

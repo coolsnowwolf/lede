@@ -1,0 +1,576 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Device Tree for CMDC DCMG150 (ZXIC ZX279133)
+ *
+ * Hardware blocks, by source board (all verified against DCMG150 U-Boot):
+ *  - 2.5G follows G7615AV5 exactly: a C45 PHY (Motorcomm YT8821, PHY ID
+ *    0x4f51ea19) at MDIO1 PHY5 hangs off the ZX279201A companion switch's
+ *    RJ45 XMAC3/SerDes3 in 2500BASE-X; the switch reaches the SoC over SSP0
+ *    and its innerport XMAC0 uses 10GBASE-R.  The earlier "direct XMAC0/
+ *    XPCS0" assumption (from HX5-9saLite) was wrong: OEM DCMG150 boot logs
+ *    show `zx279201 outerphy_name:[phy_YT8821] / outerphy_mode:[5] /
+ *    outerphy_address:[5]` then `201 mac 1 link up ... 2.5G full-duplex`,
+ *    i.e. the companion switch owns the 2.5G port.  U-Boot's "mdio_8226_id
+ *    is 1" means the PHY sits on MDIO1 at address 5 (outerphy_mode 5), not
+ *    that it is directly attached to the SoC XMAC.
+ *  - SoC Combo PON, 3x 1G internal GE PHYs, 16-bit serial shift-register
+ *    front-panel LEDs, MT7916 DBDC Wi-Fi 6 and the 32 MiB WOE carveout
+ *    follow ZTE G7615AV5 (both are GPON/XGPON combo + Wi-Fi 6 designs).
+ *  - Flash controller and partition map are DCMG150-specific (supplied by
+ *    the board owner): 256 MiB parallel Denali NAND, Toshiba TC58BVG1S3HTA00,
+ *    128 KiB eraseblock / 2 KiB page / 64 B OOB, ECC step 512.
+ *
+ * Flash: 256 MiB parallel Denali NAND (boot-mode 1, &nand), stock OEM map:
+ *   0x00000000-0x00200000  boot               2 MiB
+ *   0x00200000-0x02200000  kernel0           32 MiB
+ *   0x02200000-0x04200000  kernel1           32 MiB
+ *   0x04200000-0x04800000  others             6 MiB
+ *   0x04800000-0x04c00000  parameter tags     4 MiB
+ *   0x04c00000-0x05400000  usercfg            8 MiB
+ *   0x05400000-0x05800000  middleware         4 MiB
+ *   0x05800000-0x05c00000  wlan               4 MiB
+ *   0x05c00000-0x05e00000  phoneapp0          2 MiB
+ *   0x05e00000-0x06000000  phoneapp1          2 MiB
+ *   0x06000000-0x08d00000  osgi0             45 MiB
+ *   0x08d00000-0x0ba00000  osgi1             45 MiB
+ *   0x0ba00000-0x0e500000  plugin_data       43 MiB
+ *   0x0e500000-0x0f500000  security_plugin   16 MiB
+ *   0x0f500000-0x0f600000  GN25L95_datas      1 MiB
+ *   0x0f600000-0x10000000  (unlisted)        10 MiB
+ * The OEM "whole" entry is the full-chip alias, not a usable MTD partition.
+ *
+ * ZWRT layout (stock zxboot-compatible, same family as SG350H/HX5-9saLite):
+ *  - kernel1 @ 0x02200000 (32 MiB): zxboot 0x99999999 pure-FIT slot,
+ *    rootfs_size=0, written by zte-onu-kernel-slot;
+ *  - ubiconcat0 @ 0x00200000 (32 MiB, reclaimed OEM kernel0);
+ *  - ubiconcat1 @ 0x04c00000 (153 MiB, usercfg..plugin_data);
+ *  - concatenated "ubi" = 185 MiB (0xb900000), linux,ubi hosting
+ *    ubi0:rootfs + ubi0:rootfs_data via sysupgrade-tar;
+ *  - boot/others/parameter tags/security_plugin/GN25L95_datas kept
+ *    read-only and at their stock sizes/offsets (others keeps its full
+ *    6 MiB, including the stock PerformanceTest profile string);
+ *  - caldata @ 0x0f600000 (256 KiB, writable) stores the MT7916 EEPROM in
+ *    the stock-unlisted trailing region, outside UBI/kernel and outside
+ *    every OEM partition, so sysupgrade -n cannot destroy it and an OEM
+ *    firmware reflash sees all of its own partitions unchanged;
+ *  - the remaining trailing ~9.75 MiB above caldata is left untouched.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/input/input.h>
+
+#include "zx279133-xgpon-onu.dtsi"
+
+/ {
+	model = "CMDC DCMG150";
+	compatible = "cmdc,dcmg150", "zte,zx279133";
+
+	reserved-memory {
+		/* 32 MiB WOE offload window @ 0x93000000, inherited from G7615AV5. */
+		woe_ddr_reserved: buffer@93000000 {
+			reg = <0x0 0x93000000 0x0 0x02000000>;
+			no-map;
+		};
+
+		/* EL3 Secure Monitor / PSCI resident region. */
+		secmon_reserved: buffer@9ff70000 {
+			reg = <0x0 0x9ff70000 0x0 0x00090000>;
+			no-map;
+		};
+	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		button-reset {
+			label = "reset";
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+	};
+
+	/*
+	 * 16-bit serial shift-register front-panel LEDs (stock DCMG150 uses
+	 * "zte,zx279133-led-sr", data/clock/latch on gpio1.7/10/11).
+	 *
+	 * NOTE: gpio1.7 (LED data) is physically shared with the GPON TX-ENABLE
+	 * line used by ZWRT.  Both consumers cannot own the same pin: enabling
+	 * this node makes the LED driver claim gpio1.7 and gpon-txp then fails
+	 * with -EBUSY, which (verified on every firmware after 505c296) leaves
+	 * the GPON laser dark.  Restoring light takes priority, so this node is
+	 * disabled and gpio1.7 is handed back to gpon-txp-gpios below -- the
+	 * exact configuration that produced light on 505c296 (O5, TX +2.49 dBm).
+	 * The panel LEDs (wlan/pon/los/net/fttr) stay off as a consequence.
+	 */
+	panel_leds: panel-leds {
+		compatible = "zte,zx279133-led-sr";
+		status = "disabled";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		data-gpios = <&gpio1 7 GPIO_ACTIVE_HIGH>;
+		clock-gpios = <&gpio1 10 GPIO_ACTIVE_HIGH>;
+		latch-gpios = <&gpio1 11 GPIO_ACTIVE_HIGH>;
+		num-leds = <16>;
+
+		led@0 {
+			reg = <0>;
+			label = "green:usb";
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb2_port1>, <&usb3_port1>;
+		};
+
+		led@1 {
+			reg = <1>;
+			label = "green:wps";
+		};
+
+		led@2 {
+			reg = <2>;
+			label = "green:wlan";
+			linux,default-trigger = "phy0tpt";
+		};
+
+		led@3 {
+			reg = <3>;
+			label = "green:lan4";
+		};
+
+		led@4 {
+			reg = <4>;
+			label = "green:phone";
+		};
+
+		led@5 {
+			reg = <5>;
+			label = "green:lan3";
+		};
+
+		led@8 {
+			reg = <8>;
+			label = "green:pon";
+		};
+
+		led@9 {
+			reg = <9>;
+			label = "red:los";
+		};
+
+		led@10 {
+			reg = <10>;
+			label = "green:net";
+		};
+
+		led@11 {
+			reg = <11>;
+			label = "green:fttr";
+		};
+
+		led@12 {
+			reg = <12>;
+			label = "green:lan1";
+		};
+
+		led@13 {
+			reg = <13>;
+			label = "green:lan2";
+		};
+	};
+
+	/*
+	 * Downstream FTTR mini-OLT BOSA management bus (UX3326C at 7-bit 0x60,
+	 * OEM 8-bit 0xc0) on GPIO pads p0-8/p0-9 (gpio0.9 = SCL, gpio0.10 =
+	 * SDA) -- the exact same pads G7615AV5 uses for its fttr_i2c.  UX3326C
+	 * is the ZX279201 companion mini-OLT's downstream laser, NOT a second
+	 * GPON uplink BOSA: the GPON uplink BOSA is only ZX279511 at 0x51 on
+	 * the primary &pon_i2c (gpio0.7/gpio0.8).
+	 *
+	 * This node intentionally keeps the `pon_gpon_i2c` label and is still
+	 * referenced from &pon_port via zte,gpon-i2c.  That is required so the
+	 * kernel PON driver sets has_aux_gpon_bob (keeps the gpon-mux uplink
+	 * light path and I2C Soft TX_DIS) and so zte_find_gpon_i2c_bus() still
+	 * routes GPON calibration to the ZX279511.ini path.  It is ALSO exposed to
+	 * zx279201 via zte,fttr-i2c below, so zte-fttrd can drive UX3326C as
+	 * the FTTR downlink.  UX3326C register programming is owned by
+	 * zte-fttrd (bob_ux3326.bin); GPON calibration no longer writes it.
+	 */
+	pon_gpon_i2c: i2c-gpon-bob {
+		compatible = "i2c-gpio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		scl-gpios = <&gpio0 9 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		sda-gpios = <&gpio0 10 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <10>;
+	};
+
+	/*
+	 * Hardware metadata. The SOFT VID is no longer unknown: U-Boot reads
+	 * 0x02080002 from others+0x400000 and reports "the phy_id is 0x2080002".
+	 * outerphy_desc_mode 0x05 is the vendor's outer-PHY type code for the
+	 * YT8821 at MDIO1 PHY5 (mdio_8226_id=1); the actual 2.5G datapath is the
+	 * G7615AV5-style companion switch described above.
+	 */
+	soc {
+		bdinfo@0 {
+			compatible = "zxic,zx279133-board", "zxic,zx-board";
+			board_info_id = <0x2080002>;
+			board_info_name = "DCMG150", "V1.0";
+			outerphy_desc_mode = <0x0 0x05 0x0>;
+			outerphy_desc_name = "", "phy_RTL8226", "";
+		};
+	};
+
+	/*
+	 * Concatenate reclaimed OEM kernel0 (32 MiB) and the contiguous
+	 * usercfg..plugin_data span (153 MiB) into one 185 MiB shared UBI.
+	 * Boot-mode gating: 1 = parallel Denali NAND (&nand), 3 = SPI-NAND.
+	 */
+	ubi-concat {
+		compatible = "mtd-concat";
+		zte,boot-mode-mask = <0x3>;
+		zte,boot-mode-match = <0x1>;
+		devices = <&ubiconcat0 &ubiconcat1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x00000000 0x0b900000>;
+			};
+		};
+	};
+};
+
+/* PON TX burst-enable / GPIO pad drive from G7615AV5. */
+&pinctrl {
+	zte,pad-cfg = <0x6c 0x228a2890 0x7c 0x228924a2>;
+};
+
+/*
+ * SSP0 reaches the ZX279201A companion switch on CS0.  Keep the strict
+ * four-line pinmux (p1-0/p1-2/p1-3/p1-4) exactly as on G7615AV5 and release
+ * p1-1 so it is never claimed by the SSP controller.
+ */
+&ssp0_pins {
+	pins = "p1-0", "p1-2", "p1-3", "p1-4";
+};
+
+/*
+ * ZX279201A companion switch (same SSP0/SPI management link as G7615AV5).
+ * The SoC XMAC0/XPCS0/uni_serdes link becomes a 10GBASE-R conduit to the
+ * switch innerport; the 2.5G user port is the switch's RJ45 XMAC3 with the
+ * YT8821 at MDIO1 PHY5.  The innerport (port@0), FTTR mini-OLT channel
+ * (port@2, managed by zte-fttrd) and RJ45 (port@3) are populated.
+ */
+&ssp0 {
+	status = "okay";
+
+	zx279201: ethernet-switch@0 {
+		compatible = "zte,zx279201";
+		reg = <0>;
+		spi-max-frequency = <500000>;
+		spi-cpha;
+		zte,split-write;
+		zte,frame-gap-us = <12>;
+		phy-handle = <&yt8821>;
+		gpio-controller;
+		#gpio-cells = <2>;
+
+		/* Downstream FTTR mini-OLT (same wiring as G7615AV5): UX3326C
+		 * BOSA on the gpio0.9/0.10 bus, reset by ZX279201 GPIO6 (the
+		 * SoC gpio1.10 olt_bob_rst belongs to the upstream GPON path).
+		 * zte-fttrd owns the GPON OLT SerDes + UX3326 calibration. */
+		zte,miniolt-enable;
+		zte,fttr-i2c = <&pon_gpon_i2c>;
+		ux3326-reset-gpios = <&zx279201 6 GPIO_ACTIVE_LOW>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* XMAC0: CPU-facing 10GBASE-R conduit to the SoC. */
+			port@0 {
+				reg = <0>;
+				phy-mode = "10gbase-r";
+				fixed-link {
+					speed = <10000>;
+					full-duplex;
+				};
+			};
+
+			/* XMAC2: FTTR downstream mini-OLT internal PON channel
+			 * (fttr0 UNI56 + mini-olt OMCI); enabled by zte-fttrd. */
+			port@2 {
+				reg = <2>;
+				phy-mode = "10gbase-r";
+				status = "disabled";
+			};
+
+			/* XMAC3: 2.5G RJ45 user port (lan1), YT8821 @ MDIO1 PHY5. */
+			zx201_lan: port@3 {
+				reg = <3>;
+				label = "lan1";
+				phy-mode = "2500base-x";
+				phy-handle = <&yt8821>;
+			};
+		};
+	};
+};
+
+/*
+ * The stock DCMG150 DTB has regulator@cpu (vcc0v8_a53) status="disabled" --
+ * this board does not use PWM CPU voltage scaling.  All three inherited
+ * PWM pads are claimed by the dual-BoB optical path:
+ *   p0-13 (gpio0.14) -> sw_gpio, auxiliary GPON BOSA optical MUX
+ *   p0-8  (gpio0.9)  -> GPON BOSA I2C1 SCL
+ *   p0-9  (gpio0.10) -> GPON BOSA I2C1 SDA
+ * Keeping the PWM driver bound to these pads makes the strict pinmux reject
+ * the PON MUX / I2C GPIO requests (-EINVAL), which was the original cause of
+ * "driver not ready".  Follow the shipping G7715V5 combo-PON board and
+ * disable PWM outright: with no PWM consumer probing, pwm_pins is never
+ * applied and every pad is free for the optical front end.  The inherited
+ * cpu_regulator node keeps a valid (now disabled) pwms phandle so the CPU
+ * OPP/cpu-supply references in the shared dtsi remain resolvable.
+ */
+&pwm {
+	status = "disabled";
+};
+
+/*
+ * 2.5G PHY: Motorcomm YT8821 (C45, PHY ID 0x4f51ea19) at MDIO1 address 5.
+ * It is owned by the ZX279201 companion switch's RJ45 XMAC3 (port@3 above),
+ * NOT by the SoC XMAC0/XPCS0.  &mdio0 stays enabled by the shared dtsi for
+ * the three internal 1G PHYs (0xb/0xc/0xd); the PHY does not answer on MDIO0.
+ * zxboot releases the PHY before kernel handoff, so no reset-gpios is set
+ * (gpio0.7/0.8 are the PON management I2C pads).
+ */
+&mdio1 {
+	status = "okay";
+
+	yt8821: ethernet-phy@5 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <0x5>;
+	};
+};
+
+/*
+ * With the companion switch present, the SoC XMAC0 becomes the 10GBASE-R
+ * conduit (eth0) to the switch innerport and carries 0x0703 tagging; the
+ * user-facing 2.5G netdev (lan1) is registered from zx201_lan/port@3.  This
+ * matches G7615AV5.  zxboot releases the PHY before kernel handoff, so no
+ * reset-gpios is declared (gpio0.7/0.8 are the PON management I2C pads).
+ */
+&nppt {
+	label = "eth0";
+	zte,companion-port;
+	zte,companion-lan = <&zx201_lan>;
+	zte,companion-miniolt;
+	zte,companion-fttr;
+	phy-mode = "10gbase-r";
+
+	fixed-link {
+		speed = <10000>;
+		full-duplex;
+	};
+};
+
+&direct_ge_ports {
+	port@1 {
+		label = "lan2";
+	};
+
+	port@2 {
+		label = "lan3";
+	};
+
+	port@3 {
+		label = "lan4";
+	};
+};
+
+/*
+ * Upstream PON ONU. DCMG150 is deployed on a pure 1490/1310 nm GPON OLT,
+ * so the ONU must run the GPON (2.488G/1.244G) SerDes profile. Without the
+ * A0 hint the driver picks the generic "oem-gpon" sequence whose 500 ms PLL
+ * wait is too short for this board: RX optical power is present (~-11.8 dBm)
+ * but the CDR never locks (LOS=1 CDR=0, ONU stuck in O1, TX dark).
+ *
+ * zte,gpon-serdes-a0 selects the "dt-gpon-a0" sequence used by the sibling
+ * G7715V5 combo-PON board: it writes the OEM GPON profile with register 40
+ * set to 0x55555555 (the stock value) and waits 2 s for PLL/CDR lock. The
+ * value is the stock profile default, not a BOSA-specific magic number.
+ * keep-txp-gpio-mux / defer-tx-until-configured keep the laser off until SN
+ * and calibration are ready, matching the G7715V5 GPON bring-up.
+ */
+&pon_port {
+	txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+	zte,keep-txp-gpio-mux;
+	zte,defer-tx-until-configured;
+	zte,gpon-serdes-a0 = <0x55555555>;
+
+	/*
+	 * Optical path MUX (sw_gpio = gpio0.14 from the stock DCMG150
+	 * zxic,pon-plat node).  Hardware-measured polarity: on a stock unit
+	 * registered O5 with GTC frames incrementing, sw_gpio reads physical
+	 * LOW (0x10d10014 = 0x2041, bit14 clear); the same ZWRT board in XGPON
+	 * mode drives it LOW and shows Rx power, while driving it HIGH in GPON
+	 * mode left the ZX279511 A2 Rx-power bytes (0x60..0x69) all zero and
+	 * PLOAM rx stuck at 0.  The PON driver asserts gpon_mux (true) for
+	 * GPON, so declare GPIO_ACTIVE_LOW to make that assert a physical low
+	 * and match the stock, light-receiving state.  This MUX commit was
+	 * mistakenly dropped in an earlier history rewrite; restoring it is
+	 * required for the GPON optical path (the LUT fix was developed and
+	 * verified on top of it).  Requesting this property keeps
+	 * has_aux_gpon_bob=true and makes the driver call
+	 * zx279133_pon_select_aux_mux() on every mode change.
+	 *
+	 * gpon-txp is the GPON TX power GPIO (active-low, TX-ENABLE semantics:
+	 * the driver asserts it only in GPON mode with TX on).  gpio1.7 is the
+	 * same physical pin as the panel-LED data line, so panel_leds is kept
+	 * disabled above and this line is restored here.  This is the exact TX
+	 * configuration that worked on 505c296 (O5, TX +2.49 dBm): every later
+	 * firmware that dropped this property lost GPON light even with the
+	 * correct MUX polarity, because the A2h 0x51:0x6e Soft TX_DIS fallback
+	 * targets bus1, where the GPON BOSA is not reachable on this board.
+	 * The auxiliary bus is still bound via zte,gpon-i2c so has_aux_gpon_bob
+	 * and the ZX279511.ini calibration routing are preserved.
+	 *
+	 * The two BOSAs sit on separate I2C buses on this board (stock DTB:
+	 * i2c0 p0-6/p0-7 = primary UX3361 XG-PON, i2c1 p0-8/p0-9 = auxiliary
+	 * ZX279511 GPON).  zte,pri-i2c reaches ZX279511 0x51 on bus0 for the
+	 * 686-byte calibration; zte,gpon-i2c is retained on the aux bus so
+	 * dual_bob_auto keeps routing the ZX279511.ini path.
+	 */
+	gpon-mux-gpios = <&gpio0 14 GPIO_ACTIVE_LOW>;
+	gpon-txp-gpios = <&gpio1 7 GPIO_ACTIVE_LOW>;
+	zte,pri-i2c = <&pon_i2c>;
+	zte,gpon-i2c = <&pon_gpon_i2c>;
+
+	/*
+	 * The stock DCMG150 GPON path programs `set gpon polar ben 1`, which
+	 * maps to PON ASIC global register 0x1d7 / 0x980ec BIT(0) = 1.  The
+	 * generic dual-BoB branch clears that bit for G7615AV5-style combo
+	 * optics; opt in to the stock polarity here so GPON GTC sync can be
+	 * acquired against a pure GPON OLT.
+	 */
+	zte,gpon-ben-polarity-high;
+
+	/*
+	 * DCMG150 is a combo-PON ONU deployed against both a pure 1490/1310 nm
+	 * GPON OLT and XG-PON. Keep the explicit capability list so LuCI keeps
+	 * the GPON option regardless of capability-detection heuristics.
+	 */
+	zte,supported-pon-modes = "xgpon", "gpon", "10gepon_asym";
+};
+
+/*
+ * Parallel Denali NAND. Stock zxboot scans kernel0 for 0x99999999 magic and
+ * boots kernel1 @ 0x02200000 regardless of BootImageNum, so kernel0 can be
+ * reclaimed into UBI while kernel1 keeps the zxboot pure-FIT slot.
+ */
+&nand {
+	zte,boot-mode-mask = <0x3>;
+	zte,boot-mode-match = <0x1>;
+	status = "okay";
+
+	nand@0 {
+		reg = <0>;
+		/* Omit nand-ecc-strength so Denali auto-matches 4-bit/8-bit ECC. */
+		nand-ecc-step-size = <512>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "boot";
+				reg = <0x00000000 0x00200000>;
+				read-only;
+			};
+
+			ubiconcat0: partition@200000 {
+				label = "ubiconcat0";
+				reg = <0x00200000 0x02000000>;
+			};
+
+			partition@2200000 {
+				label = "kernel1";
+				reg = <0x02200000 0x02000000>;
+			};
+
+			partition@4200000 {
+				label = "others";
+				reg = <0x04200000 0x00600000>;
+				read-only;
+			};
+
+			partition@4800000 {
+				label = "parameter tags";
+				reg = <0x04800000 0x00400000>;
+				read-only;
+			};
+
+			/* usercfg + middleware + wlan + phoneapp0/1 + osgi0/1
+			 * + plugin_data = 153 MiB of reclaimable vendor data. */
+			ubiconcat1: partition@4c00000 {
+				label = "ubiconcat1";
+				reg = <0x04c00000 0x09900000>;
+			};
+
+			partition@e500000 {
+				label = "security_plugin";
+				reg = <0x0e500000 0x01000000>;
+				read-only;
+			};
+
+			/* JFFS2 BOSA calibration batch: GN25L95_datas/ZX279511.ini
+			 * (686 entries) and GN28L95_datas/UX3326.ini (40 used by
+			 * the stock GPON path) live here; keep read-only. */
+			partition@f500000 {
+				label = "GN25L95_datas";
+				reg = <0x0f500000 0x00100000>;
+				read-only;
+			};
+
+			/* Stock-unlisted trailing region.  Holds the MT7916 EEPROM
+			 * outside UBI/kernel and outside every OEM partition, so
+			 * sysupgrade -n cannot destroy it and an OEM reflash sees
+			 * all stock partitions unchanged. */
+			partition@f600000 {
+				label = "caldata";
+				reg = <0x0f600000 0x00040000>;
+			};
+		};
+	};
+};
+
+&msi0 {
+	status = "okay";
+};
+
+&pcie0 {
+	status = "okay";
+};
+
+&msi1 {
+	status = "okay";
+};
+
+&pcie1 {
+	status = "okay";
+};
+
+&usb2 {
+	status = "okay";
+};
+
+&woe {
+	memory-region = <&woe_ddr_reserved>;
+	status = "okay";
+};
