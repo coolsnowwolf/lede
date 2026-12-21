@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import re
 import subprocess
+import sys
 import tempfile
 
 
@@ -95,6 +96,12 @@ def restore(asset, toolchain, cross, enabled, env):
         with archive.open("rb") as src:
             if "sha256:" + hashlib.file_digest(src, "sha256").hexdigest() != asset["digest"]:
                 raise ValueError("toolchain archive checksum mismatch")
+        install_archive(archive, toolchain, cross, enabled)
+
+
+def install_archive(archive, toolchain, cross, enabled):
+    with tempfile.TemporaryDirectory(dir=STAGING) as directory:
+        tmp = Path(directory)
         subprocess.run(["tar", "--zstd", "--no-same-owner", "-xf", archive, "-C", tmp,
                         "host", toolchain], check=True)
         tools_stamp = tmp / "host/stamp" / (".tools_compile_" + enabled.replace(" ", ""))
@@ -127,8 +134,21 @@ def main():
     target = f"{board}-{subtarget}"
     name, _ = cache_names(settings)
     print(f"Looking for {name}", flush=True)
+    if sys.argv[1:] == ["--actions-cache"]:
+        archive = Path("firmware") / name
+        try:
+            install_archive(archive, toolchain, cross, enabled)
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            archive.unlink(missing_ok=True)
+            print(f"::warning::Cannot use cached toolchain: {error}")
+            return
+        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+            print("hit=true", file=out)
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+            print(f"Reused host tools and toolchain from Actions cache `{name}`.", file=summary)
+        return
     hit = False
-    message = f"No matching toolchain for {target}. Building from source."
+    message = f"No matching release toolchain for {target}."
     try:
         match = release_asset(target, name, settings, gh_env)
         if match:

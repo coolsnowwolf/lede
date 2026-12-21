@@ -1,5 +1,9 @@
 name: Prepare LEDE build
 description: Reuse matching host tools and cross compiler from a previous firmware release
+inputs:
+  cache-toolchain:
+    description: Save the toolchain in Actions cache before the firmware build
+    default: 'false'
 runs:
   using: composite
   steps:
@@ -10,11 +14,25 @@ runs:
         GH_TOKEN: ${{ github.token }}
       run: python3 "$GITHUB_ACTION_PATH/restore.py"
 
+    - name: Restore toolchain archive from Actions cache
+      if: inputs.cache-toolchain == 'true' && steps.cache.outputs.hit != 'true'
+      id: archive
+      uses: actions/cache/restore@v6
+      with:
+        path: firmware/${{ steps.cache.outputs.asset }}
+        key: ${{ steps.cache.outputs.asset }}
+
+    - name: Validate cached tools and cross compiler
+      if: steps.archive.outputs.cache-hit == 'true'
+      id: validated
+      shell: bash
+      run: python3 "$GITHUB_ACTION_PATH/restore.py" --actions-cache
+
     - name: Download sources
       shell: bash
       env:
         CURL_OPTIONS: --speed-limit 1024 --speed-time 60
-        CACHE_HIT: ${{ steps.cache.outputs.hit }}
+        CACHE_HIT: ${{ steps.cache.outputs.hit == 'true' || steps.validated.outputs.hit == 'true' }}
       run: |
         goals=()
         if [[ "$CACHE_HIT" != true ]]; then
@@ -26,7 +44,8 @@ runs:
         done
 
     - name: Build and stage the toolchain for release
-      if: steps.cache.outputs.hit != 'true'
+      if: steps.cache.outputs.hit != 'true' && steps.validated.outputs.hit != 'true'
+      id: build
       shell: bash
       env:
         TOOLCHAIN: ${{ steps.cache.outputs.toolchain }}
@@ -41,8 +60,16 @@ runs:
         if tar -I 'zstd -T0 -3' -cf "$tmp" -C staging_dir host "$TOOLCHAIN" &&
            [[ $(stat -c %s "$tmp") -lt 2147483648 ]]; then
           mv "$tmp" "firmware/$ASSET"
+          echo "staged=true" >> "$GITHUB_OUTPUT"
           echo "Staged \`$ASSET\` for the firmware release." >> "$GITHUB_STEP_SUMMARY"
         else
           rm -f "$tmp"
           echo "::warning::Could not stage the toolchain within the release asset size limit"
         fi
+
+    - name: Save toolchain before building firmware
+      if: inputs.cache-toolchain == 'true' && steps.build.outputs.staged == 'true' && steps.archive.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: firmware/${{ steps.cache.outputs.asset }}
+        key: ${{ steps.cache.outputs.asset }}
