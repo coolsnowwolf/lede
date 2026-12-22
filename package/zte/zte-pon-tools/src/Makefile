@@ -7,7 +7,7 @@ override CFLAGS += -std=c11 -D_GNU_SOURCE -g -fno-omit-frame-pointer \
 	-Wall -Wextra -ffunction-sections -fdata-sections
 override LDFLAGS += -Wl,--gc-sections
 
-POND_OBJS := uci_cfg.o omci_mib.o omci_flow.o epon_oam.o pon_peers.o main.o
+POND_OBJS := uci_cfg.o omci_mib.o omci_flow.o epon_oam.o pon_peers.o fttr_event.o main.o
 PONCTL_OBJS := uci_cfg.o pon_peers.o ponctl.o
 PONCAL_OBJS := uci_cfg.o pon_calibrate.o pon_calib_bin.o pon_calib_jffs2.o
 
@@ -22,7 +22,7 @@ zte-ponctl: $(PONCTL_OBJS)
 zte-pon-calibrate: $(PONCAL_OBJS)
 	$(LD_CC) $(LDFLAGS) -o $@ $(PONCAL_OBJS) -lztecore -lz -lm
 
-%.o: %.c zte_pond.h
+%.o: %.c zte_pond.h fttr_event.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c -o $@ $<
 
 clean:

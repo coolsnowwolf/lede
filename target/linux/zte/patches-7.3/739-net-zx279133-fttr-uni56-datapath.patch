@@ -58,7 +58,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  #define ZX279133_MAX_L2BR_DIAGS		8
  
  enum zx279133_l2br_reject_reason {
-@@ -1246,8 +1251,39 @@
+@@ -1246,8 +1251,40 @@
  	bool woe_ext_desc_32b;
  	bool zx201_tagging;
  	bool companion_miniolt;
@@ -68,6 +68,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	bool fttr_client_isolate;
 +	atomic64_t fttr_isolate_tx_drops;
 +	atomic64_t fttr_isolate_rx_drops;
++	atomic64_t fttr_zcam_fail;	/* SDT 0x0c rows not programmed */
 +	bool fttr_stopping;
 +	bool zfp_fttr_active;
 +	u8 miniolt_hash_table_id;
@@ -98,7 +99,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	u8 primary_xmac_index;
  	u8 primary_hw_port;
  	struct zx279133_phys_port phys_ports[ZX279133_MAX_PHYS_PORTS];
-@@ -1433,6 +1469,14 @@
+@@ -1433,6 +1470,14 @@
  		u64 key;
  		unsigned long stamp;
  	} tun_sta_cache[2][16];
@@ -113,7 +114,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	u32 rx_hash_loads;
  	u8 rx_rss_map[2]; /* WAN, LAN: each bit selects one Linux RX queue. */
  	u8 saved_rx_rss_map[2];
-@@ -1599,8 +1643,11 @@
+@@ -1599,8 +1644,11 @@
  	words[1] = 0x0000ffffU;
  	words[2] = 0xffffffffU;
  	words[3] = 0x00003fffU;
@@ -126,7 +127,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static inline bool zx279133_is_pon_hw_port(const struct zx279133_eth *eth,
-@@ -1628,19 +1675,25 @@
+@@ -1628,19 +1676,25 @@
  	}
  
  	primary_first = eth->ndev && !strcmp(eth->ndev->name, "lan1");
@@ -155,7 +156,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			hwp = (step < ARRAY_SIZE(eth->phys_ports)) ?
  			      eth->phys_ports[step].hw_port :
  			      eth->primary_hw_port;
-@@ -1898,7 +1951,13 @@
+@@ -1898,7 +1952,13 @@
  void zx279133_xmac_stats_work(struct work_struct *work);
  
  bool zx279133_wan_mac_admitted(struct zx279133_eth *eth, const u8 *mac);
@@ -169,7 +170,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  int zx279133_hardware_prepare(struct zx279133_eth *eth);
  int zx279133_vlan_config_sync(struct zx279133_eth *eth,
  			      const unsigned long *vids);
-@@ -1910,6 +1969,31 @@
+@@ -1910,6 +1970,31 @@
  void zx279133_miniolt_update_carrier(struct zx279133_eth *eth);
  int zx279133_miniolt_register(struct zx279133_eth *eth);
  int zx279133_companion_lan_register(struct zx279133_eth *eth);
@@ -1468,13 +1469,13 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		if (eth->wifi_slots[i].used &&
 --- a/drivers/net/ethernet/zte/zx279133-fttr.c
 +++ b/drivers/net/ethernet/zte/zx279133-fttr.c
-@@ -0,0 +1,1520 @@
+@@ -0,0 +1,1566 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 <-> ZX279201 companion FTTR downlink datapath (fttr0 / UNI 56):
 + *  - 0x0702 4-byte GEM tagging ([DA][SA][0x0702][be16(gemport_id)])
 + *  - Bounded (512-entry, 300s aged) RCU software MAC->GEM FDB + deferred
-+ *    process-context 8-word ZCAM SDT 0x0c hardware unicast forwarding sync
++ *    process-context 4-word ZCAM SDT 0x0c hardware unicast forwarding sync
 + *    strictly following rtnl_lock -> np->access -> datapath_lock (#183)
 + *  - Zero global hardware flow flush on slave ONU offline / LOS (#136)
 + *  - Controlled inter-ONU hairpin forwarding with skb_iif + 20-bit magic guard
@@ -1502,9 +1503,15 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +#include "zx279133.h"
 +
-+#define ZX279133_FTTR_ZCAM_WORDS	8U
++/*
++ * SDT 0x0c is created with tf 0x45 (zx279133 SE hash table, Width-1:
++ * 4 words, as_rsp=1, no age), so its rows are 16 bytes, not 32.
++ */
++#define ZX279133_FTTR_ZCAM_WORDS	4U
 +#define ZX279133_FTTR_FDB_MAX		512U
 +#define ZX279133_FTTR_FDB_AGE		(300 * HZ)
++/* A row that could not be programmed is tried again by a learn after this */
++#define ZX279133_FTTR_ZCAM_RETRY	(10 * HZ)
 +#define ZX279133_FTTR_CB_MAGIC_MASK	0xfffff000U
 +#define ZX279133_FTTR_CB_MAGIC		0x702f5000U
 +
@@ -1529,7 +1536,9 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	u16 hw_gemport;
 +	u8 onu_id;
 +	bool hw_dirty;
++	bool hw_failed;		/* SDT 0x0c row not programmed, retry after hw_retry */
 +	unsigned long updated;
++	unsigned long hw_retry;
 +	struct zx279133_fttr_zcam_row zrow;
 +};
 +
@@ -1619,12 +1628,13 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	if (victim->zrow.words) {
 +		struct zx279133_fttr_zcam_row *old;
 +
++		/* no copy, no eviction: dropping the row would leak it */
 +		old = kmemdup(&victim->zrow, sizeof(*old), GFP_ATOMIC);
-+		if (old) {
-+			list_add_tail(&old->gc_node, &eth->fttr_zcam_gc);
-+			if (queued_gc)
-+				*queued_gc = true;
-+		}
++		if (!old)
++			return false;
++		list_add_tail(&old->gc_node, &eth->fttr_zcam_gc);
++		if (queued_gc)
++			*queued_gc = true;
 +		victim->zrow.words = 0;
 +	}
 +	hlist_del_rcu(&victim->hnode);
@@ -1671,10 +1681,10 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +					  const u8 *mac, u16 vid, u16 gemport)
 +{
 +	struct zte_nppt *np = eth->flow_offload;
-+	u8 key[8], rsp[16] = {}, hash_key[16] = {};
-+	u8 *header;
++	u8 key[8], hash_key[16] = {};
++	u8 *bytes, *header;
 +	u32 actual[16];
-+	u32 r56, r57;
++	u32 r56;
 +	unsigned int i;
 +	int ret;
 +
@@ -1692,18 +1702,23 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	memcpy(hash_key, key, sizeof(key));
 +
 +	/*
-+	 * 16-byte SDT 0x0c (tf=0x45, as_rsp=1) response -> PPU r56..r59:
++	 * 4-word (16-byte) Width-1 SDT 0x0c (tf=0x45, as_rsp=1, age=0) row:
 +	 *  - SE hardware sets r56[31]=1 on ZCAM MISS (OEM PC 2727..2729 & 2815);
 +	 *    a valid ZCAM HIT response MUST keep r56[31]=0.
-+	 *  - r56 (rsp[12..15] LE): qid[24:22] | hw_port[21:16] | 0x0702[15:0]
-+	 *  - r57 (rsp[8..11]  LE): gemport[15:0]
++	 *  - bytes[15]     header: BIT(7) | (1 << 5) | miniolt_hash_table_id
++	 *  - bytes[7..14]  8-byte key: mac[5..0], vid_lo, vid_hi
++	 *  - bytes[3..6]   r56 LE: qid[24:22] | hw_port[21:16] | 0x0702[15:0]
++	 *  - bytes[1..2]   r57[31:16] LE: gemport[11:0] (read by OEM PC 2824
++	 *    0x040001cc000001c9 ST_PKT16 [h1+14] <- r57[31:16])
++	 *  - bytes[0]      r57[15:8]: (UNI 56 << 2) -> r57[15:10] = 56, so
++	 *    r57[27:10] = (egress_gem[11:0] << 6) | 56
++	 * The 8-word layout used before put the valid header at byte 31 and
++	 * left byte 15 of the 16-byte row zero, so the lookup could not hit
++	 * and unicast to a slave went out on the broadcast GEM 0x0ffe.
 +	 */
 +	r56 = (((u32)(ZX279133_FTTR_SSCH_QID & 0x7U)) << 22) |
 +	      (((u32)(eth->primary_hw_port & 0x3fU)) << 16) |
 +	      (u32)ZX279133_ZX201_FTTR_TPID;
-+	r57 = (u32)gemport;
-+	put_unaligned_le32(r57, rsp + 8);
-+	put_unaligned_le32(r56, rsp + 12);
 +
 +	ret = zte_nppt_zcam_alloc(np, hash_key, eth->miniolt_hash_table_id,
 +				  &row->block, &row->cell, &row->addr);
@@ -1718,8 +1733,11 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	}
 +
 +	memset(row->installed, 0, sizeof(row->installed));
-+	header = (u8 *)(row->installed + ZX279133_FTTR_ZCAM_WORDS) - 1;
-+	memcpy(header - sizeof(key) - sizeof(rsp), rsp, sizeof(rsp));
++	bytes = (u8 *)row->installed;
++	header = bytes + ZX279133_FTTR_ZCAM_WORDS * sizeof(u32) - 1U;
++	bytes[0] = (u8)((ZX279133_ZX201_FTTR_UNI_PORT & 0x3fU) << 2);
++	put_unaligned_le16(gemport & 0x0fffU, &bytes[1]);
++	put_unaligned_le32(r56, &bytes[3]);
 +	memcpy(header - sizeof(key), key, sizeof(key));
 +	*header = BIT(7) | ((ZX279133_FTTR_ZCAM_WORDS / 4U) << 5) |
 +		  (eth->miniolt_hash_table_id & 0x1fU);
@@ -1772,13 +1790,22 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +			spin_lock_bh(&eth->fttr_fdb_lock);
 +			hlist_for_each_entry(e, &eth->fttr_fdb_ht[bkt], hnode) {
-+				if (e->hw_dirty) {
-+					ether_addr_copy(mac, e->addr);
-+					vid = e->vid;
-+					gem = e->gemport;
-+					need_prog = true;
-+					break;
++				if (!e->hw_dirty)
++					continue;
++				/*
++				 * zfp-fttr looks SDT 0x0c up with VID 0 only;
++				 * a row with another VID can never hit and
++				 * would just use a ZCAM slot.
++				 */
++				if (e->vid != 0) {
++					e->hw_dirty = false;
++					continue;
 +				}
++				ether_addr_copy(mac, e->addr);
++				vid = e->vid;
++				gem = e->gemport;
++				need_prog = true;
++				break;
 +			}
 +			spin_unlock_bh(&eth->fttr_fdb_lock);
 +
@@ -1791,24 +1818,38 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +			hlist_for_each_entry(e, &eth->fttr_fdb_ht[bkt], hnode) {
 +				if (e->vid == vid &&
 +				    ether_addr_equal(e->addr, mac)) {
++					/*
++					 * Keep the old row if it cannot be
++					 * queued for clearing: the new one is
++					 * cleared below and this is retried.
++					 */
 +					if (e->zrow.words) {
 +						struct zx279133_fttr_zcam_row *old;
 +
 +						old = kmemdup(&e->zrow,
 +							      sizeof(*old),
 +							      GFP_ATOMIC);
-+						if (old)
++						if (old) {
 +							list_add_tail(&old->gc_node,
 +								      &eth->fttr_zcam_gc);
-+						e->zrow.words = 0;
++							e->zrow.words = 0;
++						} else {
++							ret = -ENOMEM;
++						}
 +					}
 +					if (!ret) {
 +						e->zrow = new_row;
 +						e->hw_gemport = gem;
 +						e->hw_dirty = (e->gemport != gem);
++						WRITE_ONCE(e->hw_failed, false);
 +						new_row.words = 0;
 +					} else {
++						/* retried by the next learn after hw_retry */
 +						e->hw_dirty = false;
++						WRITE_ONCE(e->hw_retry, jiffies +
++							   ZX279133_FTTR_ZCAM_RETRY);
++						WRITE_ONCE(e->hw_failed, true);
++						atomic64_inc(&eth->fttr_zcam_fail);
 +					}
 +					break;
 +				}
@@ -1940,7 +1981,10 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	}
 +	hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[h], hnode) {
 +		if (e->vid == vid && ether_addr_equal(e->addr, sa)) {
-+			if (READ_ONCE(e->gemport) == gemport) {
++			if (READ_ONCE(e->gemport) == gemport &&
++			    likely(!READ_ONCE(e->hw_failed) ||
++				   time_before(jiffies,
++					       READ_ONCE(e->hw_retry)))) {
 +				WRITE_ONCE(e->updated, jiffies);
 +				rcu_read_unlock();
 +				return;
@@ -1972,6 +2016,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +			e->gemport = gemport;
 +			e->onu_id = (u8)((gemport - 0x0100U) & 0x1fU);
 +			WRITE_ONCE(e->updated, jiffies);
++			/* one retry per interval while the ZCAM is full */
++			WRITE_ONCE(e->hw_retry, jiffies + ZX279133_FTTR_ZCAM_RETRY);
 +			e->hw_dirty = true;
 +			if (old_onu != e->onu_id) {
 +				zx279133_fttr_refresh_onu_mask_locked(eth);
@@ -2835,7 +2881,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	rcu_read_unlock();
 +
 +	seq_printf(s,
-+		   "enabled=%u zfp_fttr=%u uni=%u sdt=0x0c(sel=%u) in_pc=%u tx_pc=%u..%u learned=%u zcam=%u hairpin=%u isolate=%u onu_mask=0x%08x\n",
++		   "enabled=%u zfp_fttr=%u uni=%u sdt=0x0c(sel=%u) in_pc=%u tx_pc=%u..%u learned=%u zcam=%u hairpin=%u isolate=%u onu_mask=0x%08x zcam_fail=%llu\n",
 +		   READ_ONCE(eth->fttr_enabled) ? 1U : 0U,
 +		   READ_ONCE(eth->zfp_fttr_active) ? 1U : 0U,
 +		   ZX279133_ZX201_FTTR_UNI_PORT, eth->miniolt_hash_table_id,
@@ -2844,7 +2890,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		   sw_cnt, hw_cnt, READ_ONCE(eth->fttr_hairpin_en) ? 1U : 0U,
 +		   READ_ONCE(eth->fttr_client_isolate) ? 1U : 0U,
 +		   READ_ONCE(eth->fttr_onu_reg_mask) |
-+		   READ_ONCE(eth->fttr_onu_fdb_mask));
++		   READ_ONCE(eth->fttr_onu_fdb_mask),
++		   (unsigned long long)atomic64_read(&eth->fttr_zcam_fail));
 +	return 0;
 +}
 +DEFINE_SHOW_ATTRIBUTE(zx279133_fttr_debugfs);
@@ -3057,6 +3104,72 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  int zx279133_native_vlan_mode_get(struct zx279133_eth *eth, u16 vid, u8 port,
+@@ -1279,3 +1291,65 @@
+ 	eth->usch_epon_layout = is_epon;
+ 	return 0;
+ }
++
++int zx279133_native_usch_secsch_set(struct zx279133_eth *eth, u32 mount_word,
++				    u8 sp_mask, const u32 weight[4])
++{
++	u8 m0, m1, m2, m3;
++	bool is_epon;
++	unsigned int tcont, s;
++	int ret;
++
++	/* FG-SQM6-25: Non-PON boards (e.g. SR1010) must return -EOPNOTSUPP with 0 MMIO. */
++	if (!eth || !eth->has_pon_port || !eth->usch_prepared)
++		return -EOPNOTSUPP;
++	if (!weight || sp_mask > 0x0fU)
++		return -EINVAL;
++	if (!mount_word)
++		mount_word = 0x000000ffU;
++
++	m0 = mount_word & 0xffU;
++	m1 = (mount_word >> 8) & 0xffU;
++	m2 = (mount_word >> 16) & 0xffU;
++	m3 = (mount_word >> 24) & 0xffU;
++	/* Every Q0..Q7 must mount onto exactly one stage-2 secsch 0..3 or TX stalls. */
++	if ((m0 & m1) || ((m0 | m1) & m2) || ((m0 | m1 | m2) & m3) ||
++	    ((m0 | m1 | m2 | m3) != 0xffU))
++		return -EINVAL;
++	for (s = 0; s < 4U; s++) {
++		u8 m = (mount_word >> (s * 8U)) & 0xffU;
++
++		if (m && (!weight[s] || weight[s] > GENMASK(17, 0)))
++			return -ERANGE;
++	}
++
++	is_epon = zx279133_usch_is_epon(eth);
++	for (tcont = 0; tcont <= USCH_SQM_TCONT_LAST; tcont++) {
++		bool data = zx279133_usch_tcont_is_data(is_epon, tcont);
++		u32 sp = data ? (u32)sp_mask : 0U;
++
++		ret = zx279133_native_usch_ind_io(eth, 7, tcont, &sp, true);
++		if (ret)
++			return ret;
++		for (s = 0; s < 4U; s++) {
++			u32 w = (data && ((mount_word >> (s * 8U)) & 0xffU)) ?
++				weight[s] : 0x100U;
++
++			ret = zx279133_native_usch_ind_io(eth, 8,
++							  tcont * 4U + s,
++							  &w, true);
++			if (ret)
++				return ret;
++		}
++	}
++
++	mutex_lock(&eth->np_ind_lock);
++	for (tcont = 0; tcont <= USCH_SQM_TCONT_LAST; tcont++) {
++		bool data = zx279133_usch_tcont_is_data(is_epon, tcont);
++		u32 mw = data ? mount_word : 0x000000ffU;
++
++		writel(mw, eth->base + ZX279133_USCH_QUESCH_MOUNT(tcont));
++	}
++	mutex_unlock(&eth->np_ind_lock);
++	return 0;
++}
 --- a/drivers/net/ethernet/zte/zx279133-native.h
 +++ b/drivers/net/ethernet/zte/zx279133-native.h
 @@ -71,6 +71,8 @@
@@ -3068,9 +3181,123 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  int zx279133_native_usch_global_get(struct zx279133_eth *eth,
  				    struct zte_nppt_ssch_global *config);
+@@ -87,6 +89,8 @@
+ int zx279133_native_usch_exact_set(struct zx279133_eth *eth, u8 queue,
+ 				   const struct zte_nppt_ssch_shaper *shaper);
+ void zx279133_native_usch_disable(struct zx279133_eth *eth, u8 queue);
++int zx279133_native_usch_secsch_set(struct zx279133_eth *eth, u32 mount_word,
++				    u8 sp_mask, const u32 weight[4]);
+ 
+ int zx279133_native_red_buffer_get(struct zx279133_eth *eth, u16 queue,
+ 				   struct zte_nppt_red_buffer *config);
 --- a/drivers/net/ethernet/zte/zx279133-qos.c
 +++ b/drivers/net/ethernet/zte/zx279133-qos.c
-@@ -947,6 +947,48 @@
+@@ -54,9 +54,8 @@
+ 			if (eth->qos.scheduler[p].applied) {
+ 				if (!sp)
+ 					sp = &eth->qos.scheduler[p];
+-				if (eth->qos.scheduler[p].strict_queue < 8U)
+-					reserved_qmask |=
+-						BIT(eth->qos.scheduler[p].strict_queue);
++				reserved_qmask |=
++					eth->qos.scheduler[p].strict_mask;
+ 			}
+ 			for (q = 0; q < 8U; q++) {
+ 				if (eth->qos.policy[p][q].status.configured)
+@@ -759,22 +758,31 @@
+ 	return 0;
+ }
+ 
++static u8 zx279133_qos_mask_to_legacy_sq(u8 strict_mask)
++{
++	if (!strict_mask)
++		return ZTE_NPPT_SHAPER_PORT;
++	if (hweight8(strict_mask) == 1U)
++		return (u8)__ffs(strict_mask);
++	return 0xffU;
++}
++
+ static bool zx279133_qos_scheduler_matches(const u8 mode[8],
+ 					   const u32 weight[8],
+-					   u8 strict_queue,
++					   u8 strict_mask,
+ 					   const u32 requested_weight[8])
+ {
+ 	unsigned int q;
+ 
+ 	for (q = 0; q < 8; q++)
+-		if (mode[q] != (q == strict_queue) ||
++		if (mode[q] != !!(strict_mask & BIT(q)) ||
+ 		    weight[q] != requested_weight[q])
+ 			return false;
+ 	return true;
+ }
+ 
+ static int zx279133_qos_scheduler_write(struct zx279133_eth *eth, u8 port,
+-					u8 strict_queue, const u32 weight[8])
++					u8 strict_mask, const u32 weight[8])
+ {
+ 	u8 actual_mode[8], dwrr = 0, strict = 1;
+ 	u32 actual_weight[8];
+@@ -795,10 +803,12 @@
+ 		if (ret)
+ 			return ret;
+ 	}
+-	if (strict_queue < 8) {
++	for (q = 0; q < 8; q++) {
++		if (!(strict_mask & BIT(q)))
++			continue;
+ 		ret = (port == ZX279133_QOS_PORT_PON) ?
+-		      zx279133_native_usch_mode_set(eth, strict_queue, strict) :
+-		      zx279133_native_ssch_mode_set(eth, port, strict_queue, strict);
++		      zx279133_native_usch_mode_set(eth, q, strict) :
++		      zx279133_native_ssch_mode_set(eth, port, q, strict);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -806,12 +816,12 @@
+ 	if (ret)
+ 		return ret;
+ 	return zx279133_qos_scheduler_matches(actual_mode, actual_weight,
+-					      strict_queue, weight) ? 0 : -EIO;
++					      strict_mask, weight) ? 0 : -EIO;
+ }
+ 
+ static int zx279133_qos_scheduler_apply(struct zx279133_eth *eth,
+ 					struct zx279133_scheduler_policy *policy,
+-					u8 port, u8 strict_queue,
++					u8 port, u8 strict_mask,
+ 					const u32 weight[8])
+ {
+ 	u8 before_mode[8];
+@@ -823,13 +833,13 @@
+ 		return ret;
+ 	if (policy->applied &&
+ 	    !zx279133_qos_scheduler_matches(before_mode, before_weight,
+-					    policy->strict_queue, policy->weight)) {
++					    policy->strict_mask, policy->weight)) {
+ 		policy->uncertain = true;
+ 		return -ESTALE;
+ 	}
+ 	if (!zx279133_qos_scheduler_matches(before_mode, before_weight,
+-					    strict_queue, weight)) {
+-		ret = zx279133_qos_scheduler_write(eth, port, strict_queue, weight);
++					    strict_mask, weight)) {
++		ret = zx279133_qos_scheduler_write(eth, port, strict_mask, weight);
+ 		if (ret) {
+ 			int restore = zx279133_qos_scheduler_restore(
+ 				eth, port, before_mode, before_weight);
+@@ -855,7 +865,8 @@
+ 	policy->configured = true;
+ 	policy->applied = true;
+ 	policy->uncertain = false;
+-	policy->strict_queue = strict_queue;
++	policy->strict_mask = strict_mask;
++	policy->strict_queue = zx279133_qos_mask_to_legacy_sq(strict_mask);
+ 	memcpy(policy->weight, weight, sizeof(policy->weight));
+ 	return 0;
+ }
+@@ -947,6 +958,48 @@
  	}
  }
  
@@ -3119,13 +3346,294 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  int zx279133_qos_clear(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
  		       u64 owner)
  {
+@@ -987,9 +1040,9 @@
+ 	return 0;
+ }
+ 
+-int zx279133_qos_scheduler_set(struct zx279133_eth *eth,
+-			       struct net_device *dev, u8 strict_queue,
+-			       const u32 weight[8], u64 owner)
++int zx279133_qos_scheduler_set_mask(struct zx279133_eth *eth,
++				    struct net_device *dev, u8 strict_mask,
++				    const u32 weight[8], u64 owner)
+ {
+ 	struct zx279133_scheduler_policy *policy;
+ 	unsigned int q;
+@@ -999,7 +1052,7 @@
+ 	lockdep_assert_held(&eth->datapath_lock);
+ 	if (slot < 0)
+ 		return slot;
+-	if (!weight || !owner || strict_queue > ZTE_NPPT_SHAPER_PORT)
++	if (!weight || !owner)
+ 		return -EINVAL;
+ 	if (!READ_ONCE(experimental_sqm) &&
+ 	    owner != ZTE_NPPT_SHAPER_CONTROL_OWNER)
+@@ -1027,7 +1080,8 @@
+ 		policy->configured = true;
+ 		policy->applied = false;
+ 		policy->uncertain = false;
+-		policy->strict_queue = strict_queue;
++		policy->strict_mask = strict_mask;
++		policy->strict_queue = zx279133_qos_mask_to_legacy_sq(strict_mask);
+ 		memcpy(policy->weight, weight, sizeof(policy->weight));
+ 		policy->owner = owner;
+ 		return 0;
+@@ -1035,7 +1089,7 @@
+ 
+ 	ret = zx279133_qos_scheduler_apply(eth, policy,
+ 					   zx279133_qos_ports[slot],
+-					   strict_queue, weight);
++					   strict_mask, weight);
+ 	if (policy->configured && policy->uncertain)
+ 		policy->owner = owner;
+ 	if (!ret) {
+@@ -1046,6 +1100,17 @@
+ 	return ret;
+ }
+ 
++int zx279133_qos_scheduler_set(struct zx279133_eth *eth,
++			       struct net_device *dev, u8 strict_queue,
++			       const u32 weight[8], u64 owner)
++{
++	if (strict_queue > ZTE_NPPT_SHAPER_PORT)
++		return -EINVAL;
++	return zx279133_qos_scheduler_set_mask(
++		eth, dev, strict_queue < 8U ? (u8)BIT(strict_queue) : 0U,
++		weight, owner);
++}
++
+ int zx279133_qos_scheduler_clear(struct zx279133_eth *eth,
+ 				 struct net_device *dev, u64 owner)
+ {
+@@ -1121,6 +1186,7 @@
+ 	unsigned int p, q;
+ 
+ 	lockdep_assert_held(&eth->datapath_lock);
++	(void)zx279133_flow_offload_wan_dl_sync(eth, false);
+ 	WRITE_ONCE(qos_live_default_qmask, 0xffU);
+ 	for (p = 0; p < ARRAY_SIZE(eth->qos.scheduler); p++) {
+ 		scheduler = &eth->qos.scheduler[p];
+@@ -1157,6 +1223,12 @@
+ 			policy->status.applied = false;
+ 		}
+ 	}
++	if (eth->qos.secsch_applied && eth->hardware_prepared) {
++		static const u32 def_w[4] = { 0x100U, 0x100U, 0x100U, 0x100U };
++
++		(void)zx279133_native_usch_secsch_set(eth, 0x000000ffU, 0U, def_w);
++	}
++	eth->qos.secsch_applied = false;
+ 	if (eth->hardware_prepared)
+ 		zx279133_qos_sync_pon_mode(eth);
+ }
+@@ -1177,13 +1249,24 @@
+ 			continue;
+ 		ret = zx279133_qos_scheduler_apply(eth, scheduler,
+ 						   zx279133_qos_ports[p],
+-						   scheduler->strict_queue,
++						   scheduler->strict_mask,
+ 						   scheduler->weight);
+ 		if (ret) {
+ 			zx279133_qos_stop(eth);
+ 			return ret;
+ 		}
+ 	}
++	if (eth->qos.secsch_configured && !eth->qos.secsch_applied &&
++	    eth->has_pon_port && eth->usch_prepared) {
++		ret = zx279133_native_usch_secsch_set(eth, eth->qos.secsch_mount,
++						      eth->qos.secsch_sp_mask,
++						      eth->qos.secsch_weight);
++		if (ret) {
++			zx279133_qos_stop(eth);
++			return ret;
++		}
++		eth->qos.secsch_applied = true;
++	}
+ 	for (p = 0; p < ARRAY_SIZE(eth->qos.policy); p++)
+ 		for (q = 0; q <= ZTE_NPPT_SHAPER_PORT; q++) {
+ 			policy = &eth->qos.policy[p][q];
+@@ -1197,6 +1280,7 @@
+ 				return ret;
+ 			}
+ 		}
++	(void)zx279133_flow_offload_wan_dl_sync(eth, true);
+ 	(void)zx279133_qos_recalc_qmask_locked(eth);
+ 	return 0;
+ }
+@@ -1235,7 +1319,11 @@
+ 			st->flags |= ZTE_NPU_QOS_F_QUEUE_SPLIT;
+ 	}
+ 	st->seddr_mb = 0U;
+-	st->plcr_buckets = eth->ppu_sqm_ext_active ? 2028U : 32U;
++	static_assert(sizeof(struct zte_npu_qos_shaper_entry) == 64);
++	static_assert(sizeof(struct zte_npu_qos_sched_entry) == 64);
++	static_assert(sizeof(struct zte_npu_qos_op_req) == 80);
++
++	st->plcr_buckets = eth->ppu_sqm_ext_active ? 2027U : 32U;
+ 	st->shaper_count = 0;
+ 	st->sched_count = 0;
+ 
+@@ -1281,12 +1369,35 @@
+ 				sizeof(dst->ifname));
+ 			dst->port = zx279133_qos_ports[p];
+ 			dst->strict_queue = sp->strict_queue;
++			dst->strict_mask = sp->strict_mask;
++			if (zx279133_qos_ports[p] == ZX279133_QOS_PORT_PON &&
++			    eth->qos.secsch_applied) {
++				dst->secsch_en = 1U;
++				dst->secsch_sp_mask = eth->qos.secsch_sp_mask;
++			}
+ 			dst->applied = sp->applied ? 1U : 0U;
+ 			dst->uncertain = sp->uncertain ? 1U : 0U;
+ 			dst->owner = sp->owner;
+ 			memcpy(dst->weights, sp->weight, sizeof(dst->weights));
+ 		}
+ 	}
++	if (READ_ONCE(eth->sqm_wan_dl_pipe_active) &&
++	    st->shaper_count < ZTE_NPU_QOS_MAX_SHAPERS) {
++		struct zte_npu_qos_shaper_entry *dst =
++			&st->shapers[st->shaper_count++];
++
++		memset(dst, 0, sizeof(*dst));
++		strscpy(dst->ifname, "wan_dl", sizeof(dst->ifname));
++		dst->port = 0xffU;
++		dst->queue = ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE;
++		dst->applied = READ_ONCE(eth->ppu_sqm_ext_active) ? 1U : 0U;
++		dst->ecn_mark = READ_ONCE(eth->sqm_wan_dl_ecn_mark) ? 1U : 0U;
++		dst->rate_kbps = (u32)div_u64(READ_ONCE(eth->sqm_wan_dl_pir_bps),
++					      1000ULL);
++		dst->nominal_kbps = (u32)div_u64(READ_ONCE(eth->sqm_wan_dl_cir_bps),
++						 1000ULL);
++		dst->owner = ZTE_NPPT_SHAPER_CONTROL_OWNER;
++	}
+ }
+ 
+ int zx279133_qos_ctl_op(struct zx279133_eth *eth,
+@@ -1301,6 +1412,60 @@
+ 	if (!eth || !req)
+ 		return -EINVAL;
+ 
++	if (req->op == ZTE_NPU_QOS_OP_SECSCH_SET) {
++		u32 mount_w = req->cap_raw ?: 0x000000ffU;
++		u32 def_w[4] = { 0x100U, 0x100U, 0x100U, 0x100U };
++		const u32 *w = (mount_w == 0x000000ffU && !req->strict_mask) ?
++			       def_w : req->weights;
++		u8 m0 = mount_w & 0xffU;
++		u8 m1 = (mount_w >> 8) & 0xffU;
++		u8 m2 = (mount_w >> 16) & 0xffU;
++		u8 m3 = (mount_w >> 24) & 0xffU;
++		unsigned int s;
++
++		if (!eth->has_pon_port || !eth->usch_prepared)
++			return -EOPNOTSUPP;
++		if (req->strict_mask > 0x0fU ||
++		    (m0 & m1) || ((m0 | m1) & m2) || ((m0 | m1 | m2) & m3) ||
++		    ((m0 | m1 | m2 | m3) != 0xffU))
++			return -EINVAL;
++		for (s = 0; s < 4U; s++) {
++			if (((mount_w >> (s * 8U)) & 0xffU) &&
++			    (!w[s] || w[s] > GENMASK(17, 0)))
++				return -ERANGE;
++		}
++		mutex_lock(&eth->datapath_lock);
++		if (!eth->hardware_prepared) {
++			mutex_unlock(&eth->datapath_lock);
++			return -ENETDOWN;
++		}
++		if (READ_ONCE(experimental_sqm)) {
++			ret = zx279133_native_usch_secsch_set(
++				eth, mount_w, req->strict_mask, w);
++			if (!ret) {
++				eth->qos.secsch_configured =
++					(mount_w != 0x000000ffU ||
++					 req->strict_mask != 0U);
++				eth->qos.secsch_applied = eth->qos.secsch_configured;
++				eth->qos.secsch_mount = mount_w;
++				eth->qos.secsch_sp_mask = req->strict_mask;
++				memcpy(eth->qos.secsch_weight, w,
++				       sizeof(eth->qos.secsch_weight));
++			}
++		} else {
++			eth->qos.secsch_configured =
++				(mount_w != 0x000000ffU || req->strict_mask != 0U);
++			eth->qos.secsch_applied = false;
++			eth->qos.secsch_mount = mount_w;
++			eth->qos.secsch_sp_mask = req->strict_mask;
++			memcpy(eth->qos.secsch_weight, w,
++			       sizeof(eth->qos.secsch_weight));
++			ret = 0;
++		}
++		mutex_unlock(&eth->datapath_lock);
++		return ret;
++	}
++
+ 	nlen = strnlen(req->ifname, sizeof(req->ifname));
+ 	if (!nlen || nlen >= sizeof(name))
+ 		return -EINVAL;
+@@ -1332,13 +1497,19 @@
+ 					 ZTE_NPPT_SHAPER_CONTROL_OWNER);
+ 		break;
+ 	case ZTE_NPU_QOS_OP_SET_SCHED:
+-		if (req->strict_queue > ZTE_NPPT_SHAPER_PORT) {
+-			ret = -EINVAL;
+-			break;
++		if (req->pipe_flags & ZTE_NPU_QOS_PIPE_F_USE_STRICT_MASK) {
++			ret = zx279133_qos_scheduler_set_mask(
++				eth, ndev, req->strict_mask, req->weights,
++				ZTE_NPPT_SHAPER_CONTROL_OWNER);
++		} else {
++			if (req->strict_queue > ZTE_NPPT_SHAPER_PORT) {
++				ret = -EINVAL;
++				break;
++			}
++			ret = zx279133_qos_scheduler_set(
++				eth, ndev, req->strict_queue, req->weights,
++				ZTE_NPPT_SHAPER_CONTROL_OWNER);
+ 		}
+-		ret = zx279133_qos_scheduler_set(eth, ndev, req->strict_queue,
+-						 req->weights,
+-						 ZTE_NPPT_SHAPER_CONTROL_OWNER);
+ 		break;
+ 	case ZTE_NPU_QOS_OP_CLEAR_SCHED:
+ 		ret = zx279133_qos_scheduler_clear(eth, ndev,
 --- a/drivers/net/ethernet/zte/zx279133-qos.h
 +++ b/drivers/net/ethernet/zte/zx279133-qos.h
-@@ -79,6 +79,7 @@
+@@ -34,7 +34,8 @@
+ 	bool applied;
+ 	bool uncertain;
+ 	u64 owner;
+-	u8 strict_queue;	/* 0..7, or ZTE_NPPT_SHAPER_PORT for all-DWRR */
++	u8 strict_queue;	/* 0..7, ZTE_NPPT_SHAPER_PORT for all-DWRR, 0xff for multi-bit */
++	u8 strict_mask;		/* 8-bit SP/DWRR bitmap (BIT(q)=1 -> SP) */
+ 	u8 original_mode[8];
+ 	u32 original_weight[8];
+ 	u32 weight[8];
+@@ -51,6 +52,15 @@
+ struct zx279133_qos {
+ 	struct zx279133_shaper_policy policy[ZX279133_QOS_PORTS][9];
+ 	struct zx279133_scheduler_policy scheduler[ZX279133_QOS_PORTS];
++	bool secsch_configured;
++	bool secsch_applied;
++	u8 secsch_sp_mask;
++	u32 secsch_mount;
++	u32 secsch_weight[4];
++	bool wan_dl_configured;
++	bool wan_dl_ecn;
++	u64 wan_dl_cir_bps;
++	u64 wan_dl_pir_bps;
+ 	struct mutex telem_lock;
+ 	wait_queue_head_t telem_wq;
+ 	atomic_t telem_readers;
+@@ -79,8 +89,12 @@
  				  struct zte_npu_qos_telemetry *out);
  int zx279133_qos_set(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
  		     u64 owner, const struct zte_nppt_shaper_request *request);
 +void zx279133_qos_companion_pace(struct zx279133_eth *eth);
  int zx279133_qos_clear(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
  		       u64 owner);
++int zx279133_qos_scheduler_set_mask(struct zx279133_eth *eth,
++				    struct net_device *dev, u8 strict_mask,
++				    const u32 weight[8], u64 owner);
  int zx279133_qos_scheduler_set(struct zx279133_eth *eth,
+ 			       struct net_device *dev, u8 strict_queue,
+ 			       const u32 weight[8], u64 owner);

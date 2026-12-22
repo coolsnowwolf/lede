@@ -317,11 +317,187 @@ static void test_zmesh_ext_auto_upgrade_and_2pc(void)
 	printf("[PASS] ZMesh-Ext v1 auto-upgrade + HMAC anti-replay + 2PC + 0x09 ROAM_FLUSH + #393 controller-pinning verified\n");
 }
 
+/* Feed one plain CMDU of the given type; returns what the agent answered */
+static zmesh_err_t feed_cmdu(struct zmesh_agent_ctx *ag, const uint8_t src[6], uint16_t type)
+{
+	static uint16_t mid = 500U;
+	uint8_t tx[256], reply[1536];
+	size_t tx_len = 0U, rep_len = 0U;
+	struct zmesh_cmdu_writer w;
+	struct zmesh_roam_req_ir roam;
+
+	mid++;
+	if (type == ZMESH_CMDU_AP_AUTOCFG_RESP) {
+		assert(zmesh_1905_build_autocfg_resp(tx, sizeof(tx), &tx_len, mid,
+						     ZMESH_1905_BAND_5G, NULL) == ZMESH_OK);
+	} else if (type == ZMESH_CMDU_AP_AUTOCFG_RENEW) {
+		assert(zmesh_1905_build_autocfg_renew(tx, sizeof(tx), &tx_len, mid, src,
+						      ZMESH_1905_BAND_5G) == ZMESH_OK);
+	} else if (type == ZMESH_CMDU_TOPO_DISCOVERY) {
+		assert(zmesh_1905_build_discovery(tx, sizeof(tx), &tx_len, mid,
+						  src, src, NULL) == ZMESH_OK);
+	} else if (type == ZMESH_CMDU_CLIENT_STEER_REQ) {
+		memset(&roam, 0, sizeof(roam));
+		assert(zmesh_1905_build_client_steer(tx, sizeof(tx), &tx_len, mid,
+						     &roam) == ZMESH_OK);
+	} else {
+		zmesh_cmdu_init(&w, tx, sizeof(tx), type, mid, ZMESH_1905_FLAG_LAST_FRAG);
+		assert(zmesh_cmdu_finish(&w, &tx_len) == ZMESH_OK);
+	}
+	return zmesh_agent_handle_cmdu(ag, src, tx, tx_len, reply, sizeof(reply), &rep_len);
+}
+
+static void assert_only_pinned(struct zmesh_agent_ctx *ag, const uint8_t pinned[6],
+			       const uint8_t other[6])
+{
+	static const uint16_t types[] = {
+		ZMESH_CMDU_AP_AUTOCFG_RESP, ZMESH_CMDU_AP_AUTOCFG_RENEW,
+		ZMESH_CMDU_CLIENT_STEER_REQ, ZMESH_CMDU_CLIENT_ASSOC_CTRL,
+	};
+	size_t i;
+
+	for (i = 0U; i < sizeof(types) / sizeof(types[0]); ++i) {
+		assert(feed_cmdu(ag, other, types[i]) == ZMESH_ERR_AUTH);
+		assert(memcmp(ag->controller_mac, pinned, 6U) == 0);
+	}
+}
+
+static void test_controller_pin_timeout(void)
+{
+	struct zmesh_agent_ctx *ag = calloc(1U, sizeof(*ag));
+	const uint8_t ctrl_a[6] = { 0x02, 0x00, 0x5E, 0x00, 0x00, 0x0A };
+	const uint8_t ctrl_b[6] = { 0x02, 0x00, 0x5E, 0x00, 0x00, 0x0B };
+	const uint8_t psk[] = "pair-secret-2026";
+	const uint64_t T = ZMESH_AGENT_CTRL_PIN_TIMEOUT_MS;
+	uint64_t seen;
+
+	assert(ag != NULL);
+	zmesh_agent_init(ag, "br-lan", "/tmp/zmesh-agent");
+	assert(zmesh_agent_register_backend(ag, &g_mock_backend) == ZMESH_OK);
+
+	/* Nothing pinned: the timeout has nothing to act on */
+	zmesh_agent_tick(ag, zmesh_mono_ms() + 10ULL * T);
+	assert(!ag->controller_pinned && !ag->controller_pin_stale);
+
+	/* Pin A; B is rejected, also right before the timeout */
+	assert(feed_cmdu(ag, ctrl_a, ZMESH_CMDU_AP_AUTOCFG_RESP) == ZMESH_OK);
+	assert(ag->controller_pinned && memcmp(ag->controller_mac, ctrl_a, 6U) == 0);
+	assert_only_pinned(ag, ctrl_a, ctrl_b);
+	seen = ag->controller_seen_ms;
+	zmesh_agent_tick(ag, seen + T - 1ULL);
+	assert(!ag->controller_pin_stale);
+	assert_only_pinned(ag, ctrl_a, ctrl_b);
+
+	/* Frames from B do not keep the pin of A alive */
+	(void)feed_cmdu(ag, ctrl_b, ZMESH_CMDU_TOPO_DISCOVERY);
+	assert(ag->controller_seen_ms == seen);
+
+	/* A silent past the timeout, then back with a discovery: live again */
+	zmesh_agent_tick(ag, seen + T);
+	assert(ag->controller_pin_stale);
+	assert(feed_cmdu(ag, ctrl_a, ZMESH_CMDU_TOPO_DISCOVERY) == ZMESH_OK);
+	assert(!ag->controller_pin_stale);
+	assert_only_pinned(ag, ctrl_a, ctrl_b);
+
+	/* Stale: A can still steer; B cannot steer until it has taken the pin over */
+	zmesh_agent_tick(ag, ag->controller_seen_ms + T);
+	assert(feed_cmdu(ag, ctrl_b, ZMESH_CMDU_CLIENT_STEER_REQ) == ZMESH_ERR_AUTH);
+	assert(feed_cmdu(ag, ctrl_b, ZMESH_CMDU_CLIENT_ASSOC_CTRL) == ZMESH_ERR_AUTH);
+	assert(ag->controller_pin_stale);
+	assert(feed_cmdu(ag, ctrl_a, ZMESH_CMDU_CLIENT_STEER_REQ) == ZMESH_OK);
+	assert(!ag->controller_pin_stale);
+
+	/* Takeover by Response; now A is the one rejected */
+	zmesh_agent_tick(ag, ag->controller_seen_ms + T);
+	assert(feed_cmdu(ag, ctrl_b, ZMESH_CMDU_AP_AUTOCFG_RESP) == ZMESH_OK);
+	assert(memcmp(ag->controller_mac, ctrl_b, 6U) == 0 && !ag->controller_pin_stale);
+	assert(feed_cmdu(ag, ctrl_b, ZMESH_CMDU_CLIENT_STEER_REQ) == ZMESH_OK);
+	assert_only_pinned(ag, ctrl_b, ctrl_a);
+
+	/* Takeover by Renew after an explicit release (role reset) */
+	zmesh_agent_expire_controller_pin(ag);
+	assert(feed_cmdu(ag, ctrl_a, ZMESH_CMDU_AP_AUTOCFG_RENEW) == ZMESH_OK);
+	assert(memcmp(ag->controller_mac, ctrl_a, 6U) == 0);
+	assert_only_pinned(ag, ctrl_a, ctrl_b);
+
+	/* With a pairing key an unsigned vendor frame does not keep the pin alive */
+	zmesh_agent_set_psk(ag, psk, sizeof(psk) - 1U);
+	zmesh_agent_tick(ag, ag->controller_seen_ms + T);
+	assert(ag->controller_pin_stale);
+	assert(feed_cmdu(ag, ctrl_a, ZMESH_CMDU_VENDOR_SPECIFIC) != ZMESH_OK);
+	assert(ag->controller_pin_stale);
+
+	free(ag);
+	printf("[PASS] Controller pin: live pin rejects others, silent controller can be replaced\n");
+}
+
+/*
+ * Search goes on until a config arrived from the pinned controller. A
+ * replacement that sent its only Renew while the old pin was live would never
+ * be asked otherwise, nor the controller of an agent that rejoins after an
+ * unbind.
+ */
+static void test_needs_search(void)
+{
+	struct zmesh_agent_ctx *ag = calloc(1U, sizeof(*ag));
+	const uint8_t ctrl_a[6] = { 0x02, 0x00, 0x5E, 0x00, 0x00, 0x0A };
+	const uint8_t ctrl_b[6] = { 0x02, 0x00, 0x5E, 0x00, 0x00, 0x0B };
+	const uint64_t T = ZMESH_AGENT_CTRL_PIN_TIMEOUT_MS;
+	struct zmesh_intent_ir in;
+	char log_buf[128];
+
+	assert(ag != NULL);
+	memset(&in, 0, sizeof(in));
+	(void)snprintf(in.ssid, sizeof(in.ssid), "Mesh-Test");
+	(void)snprintf(in.passphrase, sizeof(in.passphrase), "mesh-test-key");
+	in.akm_mask = ZMESH_AKM_PSK2;
+	assert(!zmesh_agent_needs_search(NULL));
+	zmesh_agent_init(ag, "br-lan", "/tmp/zmesh-agent");
+	assert(zmesh_agent_register_backend(ag, &g_mock_backend) == ZMESH_OK);
+
+	assert(zmesh_agent_needs_search(ag));
+	assert(feed_cmdu(ag, ctrl_a, ZMESH_CMDU_AP_AUTOCFG_RESP) == ZMESH_OK);
+	assert(zmesh_agent_needs_search(ag));
+	assert(zmesh_agent_apply_intent(ag, &in, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(!zmesh_agent_needs_search(ag));
+
+	/* The Renew of B comes too early; A stays silent */
+	assert(feed_cmdu(ag, ctrl_b, ZMESH_CMDU_AP_AUTOCFG_RENEW) == ZMESH_ERR_AUTH);
+	assert(!zmesh_agent_needs_search(ag));
+	zmesh_agent_tick(ag, ag->controller_seen_ms + T);
+	assert(zmesh_agent_needs_search(ag));
+
+	/* A back before anybody answered: nothing to ask for */
+	assert(feed_cmdu(ag, ctrl_a, ZMESH_CMDU_TOPO_DISCOVERY) == ZMESH_OK);
+	assert(!zmesh_agent_needs_search(ag));
+
+	/* B answers the Search: until its config is applied, go on asking */
+	zmesh_agent_tick(ag, ag->controller_seen_ms + T);
+	assert(feed_cmdu(ag, ctrl_b, ZMESH_CMDU_AP_AUTOCFG_RESP) == ZMESH_OK);
+	assert(!ag->controller_pin_stale && zmesh_agent_needs_search(ag));
+	assert_only_pinned(ag, ctrl_b, ctrl_a);
+	assert(zmesh_agent_apply_intent(ag, &in, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(!zmesh_agent_needs_search(ag));
+
+	/* Yield (unbind) and rejoin: also when B is heard before it answers */
+	zmesh_agent_release_controller(ag);
+	assert(ag->controller_pin_stale && zmesh_agent_needs_search(ag));
+	assert(feed_cmdu(ag, ctrl_b, ZMESH_CMDU_TOPO_DISCOVERY) == ZMESH_OK);
+	assert(!ag->controller_pin_stale && zmesh_agent_needs_search(ag));
+	assert(zmesh_agent_apply_intent(ag, &in, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(!zmesh_agent_needs_search(ag));
+
+	free(ag);
+	printf("[PASS] Search until the pinned controller has sent a config\n");
+}
+
 int main(void)
 {
 	test_zero_backend_base();
 	test_commercial_easymesh_interop();
 	test_zmesh_ext_auto_upgrade_and_2pc();
+	test_controller_pin_timeout();
+	test_needs_search();
 	printf("[PASS] All zmesh-agent tests passed!\n");
 	return 0;
 }

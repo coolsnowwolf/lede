@@ -595,7 +595,13 @@ size_t zmeshd_ir_dump_json(const struct zmeshd_ir_ctx *ctx, char *buf, size_t bu
 	if (!ctx || !buf || buf_sz == 0U)
 		return 0U;
 	buf[0] = '\0';
-	pos = append_str(buf, buf_sz, pos, "{\"abi_version\":1,\"modules\":[");
+	{
+		char head[48];
+
+		(void)snprintf(head, sizeof(head), "{\"abi_version\":%u,\"modules\":[",
+			       (unsigned)ZMESH_MOD_ABI_VERSION);
+		pos = append_str(buf, buf_sz, pos, head);
+	}
 
 	for (i = 0U; i < ctx->module_count; ++i) {
 		const struct zmeshd_ir_mod_entry *e = &ctx->modules[i];

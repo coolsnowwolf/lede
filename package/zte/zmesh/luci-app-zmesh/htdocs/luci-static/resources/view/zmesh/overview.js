@@ -786,7 +786,7 @@ return view.extend({
 			]) : '',
 
 			(!isFttrSlave && isFttrDisabled) ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
-				E('span', {}, _('FTTR automatic adoption is paused after manual unbind. Re-enable it to allow this device to rejoin an upstream ZWRT FTTR Master.')),
+				E('span', {}, _('FTTR automatic adoption is paused after a manual unbind or after Mesh was switched off here. Re-enable it to allow this device to rejoin an upstream ZWRT FTTR Master.')),
 				E('button', { 'type': 'button', 'class': 'zmesh-btn zmesh-btn-primary', 'click': rejoinClick }, _('Re-enable FTTR Auto-Adoption'))
 			]) : '',
 

@@ -417,6 +417,18 @@ static void test_e2e_live_l2_and_udp_dual_mode(void)
 		assert(ac && ac->len >= 1U && ac->val[0] == 3U); /* 3 BSSes with STAs */
 	}
 
+#ifndef ZMESH_NO_WSC
+	/* 3b. The first controller falls silent: only then may zmeshd take over its pin */
+	{
+		assert(zmesh_1905_build_autocfg_resp(g_ctrl_cmdu, sizeof(g_ctrl_cmdu), &clen,
+						     29U, ZMESH_1905_BAND_5G, NULL) == ZMESH_OK);
+		assert(zmesh_agent_handle_cmdu(ag, zmeshd_mac, g_ctrl_cmdu, clen,
+					       NULL, 0U, NULL) == ZMESH_ERR_AUTH);
+		assert(memcmp(ag->controller_mac, std_ctrl_mac, 6U) == 0);
+		zmesh_agent_tick(ag, zmesh_mono_ms() + ZMESH_AGENT_CTRL_PIN_TIMEOUT_MS + 1000ULL);
+	}
+#endif
+
 	/* 4. Live UDP "ZM19" ZMesh-Ext v1 upgrade + co-bundled EXT_2PC_CTRL(PREPARE) + EXT_INTENT_DELTA */
 	{
 		struct zmesh_ext_caps_msg zcaps;
@@ -436,6 +448,7 @@ static void test_e2e_live_l2_and_udp_dual_mode(void)
 		ctrl_send_udp(udp_sv[1], zmeshd_mac, g_ctrl_cmdu, clen);
 		assert(agent_pump_udp_once(ag, net));
 		assert(ag->proto_mode == ZMESH_PROTO_MODE_ZMESH_EXT);
+		assert(memcmp(ag->controller_mac, zmeshd_mac, 6U) == 0);
 
 		memset(&prep, 0, sizeof(prep));
 		prep.tx_id        = 501U;

@@ -9,6 +9,8 @@
 #include <sys/types.h>
 #include <linux/zte_pon.h>
 
+#include "fttr_event.h"
+
 #ifndef ZTE_PON_IOC_GET_DIAG_SNAP
 #define ZTE_PON_DIAG_SNAP_VERSION	1U
 #define ZTE_PON_DIAG_SCALAR_COUNT	176U
@@ -449,6 +451,17 @@ struct zte_oam_ctc_port {
 	uint8_t group_num_max;
 };
 
+/* Time for the Reboot response to leave before the link goes down */
+#define ZTE_OLT_REBOOT_DELAY_MS		500ULL
+/* An OLT which keeps asking must not keep the line down */
+#define ZTE_OLT_REBOOT_MAX		3U
+#define ZTE_OLT_REBOOT_WINDOW_MS	(10ULL * 60ULL * 1000ULL)
+
+struct zte_olt_reboot_guard {
+	uint64_t since_ms;	/* first Reboot of the current window */
+	unsigned int count;
+};
+
 struct zte_pond_ctx {
 	struct zte_factory_info fac;
 	struct zte_uci_cfg cfg;
@@ -513,6 +526,8 @@ struct zte_pond_ctx {
 	char olt_version[18];
 	int auth_status; /* -1=unreported, 0=init, 1=ok, 2=loid_err, 3=pwd_err, 4=conflict */
 	bool auth_status_dirty;
+	/* Last FTTR link event reported (fttr_event.c) */
+	struct zte_fttr_event_state fttr_evt;
 
 	/* ME 332 Enhanced Security Control */
 	enum zte_enh_row_mode esc_active_mode;
@@ -596,6 +611,9 @@ struct zte_pond_ctx {
 	uint64_t next_led_poll_ms;
 	uint64_t next_led_own_check_ms;
 	uint64_t next_peers_sync_ms;
+	/* OMCI Reboot of the ONU-G, answered but not carried out yet */
+	uint64_t olt_reboot_due_ms;	/* 0 = none */
+	struct zte_olt_reboot_guard olt_reboot_guard;
 	bool pon_ever_up;
 	bool led_in_use_cached;
 	uint64_t next_led_in_use_ms;
@@ -642,6 +660,7 @@ const struct zte_omci_table *zte_omci_get_table(const struct zte_pond_ctx *ctx,
 int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 			size_t rx_len, uint8_t *tx, size_t tx_cap,
 			size_t *tx_len_out);
+bool zte_olt_reboot_allowed(struct zte_olt_reboot_guard *g, uint64_t now_ms);
 size_t zte_omci_pop_avc_pdu(struct zte_pond_ctx *ctx, uint8_t dev_id,
 			    uint8_t *tx, size_t tx_cap);
 size_t zte_omci_pop_test_result_pdu(struct zte_pond_ctx *ctx,

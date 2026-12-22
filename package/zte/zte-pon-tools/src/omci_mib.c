@@ -1944,6 +1944,19 @@ static size_t resp_result_only(struct zte_pond_ctx *ctx, uint16_t tci,
 #define OLT_TIME_MAX_BACKWARD_S	(24LL * 3600LL)
 #define OLT_TIME_MAX_FORWARD_S	(5LL * 365LL * 24LL * 3600LL)
 
+/* true when this Reboot may take the link down; counts the allowed ones */
+bool zte_olt_reboot_allowed(struct zte_olt_reboot_guard *g, uint64_t now_ms)
+{
+	if (g->count == 0U || now_ms - g->since_ms >= ZTE_OLT_REBOOT_WINDOW_MS) {
+		g->since_ms = now_ms;
+		g->count = 0U;
+	}
+	if (g->count >= ZTE_OLT_REBOOT_MAX)
+		return false;
+	g->count++;
+	return true;
+}
+
 static bool olt_time_parse(const uint8_t *p, size_t len, bool utc, time_t *out)
 {
 	struct tm tm = { 0 }, want;
@@ -2640,8 +2653,24 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 		return 0;
 	}
 
+	case OMCI_ACT_REBOOT:
+		/*
+		 * Huawei OLTs send this right after O5 when the last session
+		 * did not end cleanly, then wait about 70 s for the ONU to go
+		 * away before they deactivate it. Answer now, main.c registers
+		 * the ONU again once the response is out.
+		 */
+		if (class_id == 256U && entity_id == 0U &&
+		    ctx->olt_reboot_due_ms == 0U)
+			ctx->olt_reboot_due_ms = zte_mono_ms() +
+						 ZTE_OLT_REBOOT_DELAY_MS;
+		*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
+					       class_id, entity_id,
+					       OMCI_RES_SUCCESS, tx, tx_cap);
+		return 0;
+
 	default:
-		/* Benign Software Image / Reboot acks */
+		/* Benign Software Image acks */
 		*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
 					       class_id, entity_id,
 					       OMCI_RES_SUCCESS, tx, tx_cap);

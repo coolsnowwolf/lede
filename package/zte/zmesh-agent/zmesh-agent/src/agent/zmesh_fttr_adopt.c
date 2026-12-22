@@ -451,13 +451,16 @@ bool zmesh_fttr_should_yield(const struct zmesh_fttr_adopt_ctx *fc,
 		return true;
 	}
 	/*
-	 * Standalone disabled zmesh yields, EXCEPT adopted FTTR slaves where
-	 * execute_atomic_fttr_adoption() sets zmesh.global.enabled=0 + fttr_slave=1
-	 * so zmeshd stays stopped while zmesh-agent continues running.
+	 * A controller switched off (enabled=0) yields. enabled=0 is also the
+	 * normal state of an agent, where it only keeps zmeshd stopped: a unit
+	 * waiting for its controller (role=agent) and an adopted FTTR slave
+	 * (fttr_slave=1, set by execute_atomic_fttr_adoption()) keep running.
 	 */
 	if (!is_slave &&
 	    read_uci_option(fc, "/etc/config/zmesh", "enabled", en, sizeof(en)) &&
-	    strcmp(en, "0") == 0) {
+	    strcmp(en, "0") == 0 &&
+	    !(read_uci_option(fc, "/etc/config/zmesh", "role", role, sizeof(role)) &&
+	      strcmp(role, "agent") == 0)) {
 		if (reason_out && reason_sz > 0U)
 			(void)snprintf(reason_out, reason_sz, "local zmesh enabled=0");
 		return true;
@@ -1204,7 +1207,9 @@ void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 				fprintf(stderr, "zmesh-agent[fttr]: %s\n", fc->last_reason);
 			return;
 		}
-		if (ag->controller_pinned && has_valid_bridge_ipv4(fc)) {
+		/* A stale pin is from before this adoption: not proof of a path */
+		if (ag->controller_pinned && !ag->controller_pin_stale &&
+		    has_valid_bridge_ipv4(fc)) {
 			(void)unlink(pend);
 			fc->state = ZMESH_FTTR_ST_ADOPTED;
 			(void)snprintf(fc->last_reason, sizeof(fc->last_reason),

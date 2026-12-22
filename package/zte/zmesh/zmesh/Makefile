@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zmesh
 PKG_VERSION:=1.1.0
-PKG_RELEASE:=7
+PKG_RELEASE:=8
 PKG_LICENSE:=GPL-2.0-only
 PKG_FILE_DEPENDS:=$(CURDIR)/include $(CURDIR)/src $(CURDIR)/files
 
@@ -27,9 +27,18 @@ define Package/zmesh/Default
   URL:=https://github.com/fxfall/zmesh
 endef
 
+# zmeshd hands struct zmesh_mod_host_api to the modules in libzmeshd_ir.so and
+# in zmesh-mod-*, and those builtin in the library are not version checked at
+# run time. The struct grows between releases, so only packages of the same
+# release may be installed together: zmeshd and the modules require this very
+# zmeshd-ir, and zmeshd-ir refuses the older zmeshd that did not say so yet
+# (apk only, opkg has no versioned conflict here).
+ZMESH_REL:=$(PKG_VERSION)-r$(PKG_RELEASE)
+
 define Package/zmeshd-ir
   $(call Package/zmesh/Default)
   TITLE:=ZMesh Modular IR Protocol Translator (libzmeshd_ir + profiles)
+  EXTRA_DEPENDS:=$(if $(CONFIG_USE_APK),!zmeshd (<$(ZMESH_REL)))
 endef
 
 define Package/zmeshd-ir/description
@@ -89,6 +98,7 @@ define Package/zmeshd
   $(call Package/zmesh/Default)
   TITLE:=ZMesh Controller Daemon (zmeshd)
   DEPENDS:=+ip-bridge +zmeshd-ir
+  EXTRA_DEPENDS:=zmeshd-ir (=$(ZMESH_REL))
 endef
 
 define Package/zmeshd/description
@@ -111,6 +121,7 @@ define Package/zmesh-mod-$(1)
   $$(call Package/zmesh/Default)
   TITLE:=zmeshd-ir Dynamic Module: $(2)
   DEPENDS:=+zmeshd-ir
+  EXTRA_DEPENDS:=zmeshd-ir (=$$(ZMESH_REL))
 endef
 
 define Package/zmesh-mod-$(1)/install

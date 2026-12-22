@@ -287,6 +287,18 @@ zmesh_err_t zmesh_wsc_build_m2_cmdu(struct zmesh_wsc_session *sess,
 				    uint16_t mid,
 				    const struct zmesh_ext_caps_msg *opt_ext,
 				    uint8_t *buf, size_t cap, size_t *out_len);
+/*
+ * TLV stream (no CMDU header, EOM included) for an M2 CMDU carrying one
+ * WSC TLV per entry of intents[0..n), all with RF Bands rf_bands: the
+ * agent learns intents[i] as SSID index i of that band. Long streams go
+ * out through a fragmenting sender; each WSC TLV is at most 768 bytes.
+ * manufacturer: WSC Manufacturer of every M2, NULL or "" for "ZWRT".
+ */
+zmesh_err_t zmesh_wsc_build_m2_tlvs(struct zmesh_wsc_session *sess,
+				    const uint8_t ruid[6],
+				    const struct zmesh_intent_ir *intents, size_t n,
+				    uint8_t rf_bands, const char *manufacturer,
+				    uint8_t *buf, size_t cap, size_t *out_len);
 zmesh_err_t zmesh_wsc_parse_m2_tlv(struct zmesh_wsc_session *sess,
 				   const uint8_t *wsc_val, size_t wsc_len,
 				   struct zmesh_intent_ir *intent_out);

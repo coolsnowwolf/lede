@@ -277,7 +277,7 @@ static int cmp_conn_desc(const void *a, const void *b)
 
 int cmd_connections_json(void)
 {
-	const uint32_t fcap_cap = 256U;
+	const uint32_t fcap_cap = 512U;
 	struct zte_npu_flows_req freq;
 	struct zte_npu_flow_record *frec = calloc(ZTE_NPU_CTL_MAX_FLOWS_BATCH, sizeof(*frec));
 	struct zte_npu_sqm_snap_req *snap = calloc(1, sizeof(*snap));

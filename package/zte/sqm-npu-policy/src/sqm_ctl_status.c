@@ -1,10 +1,45 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "sqm_ctl_internal.h"
 
+static void read_proc_sqm_v6_ext(uint64_t *quic_sni_out,
+				 uint64_t pcq_kbps_out[4])
+{
+	char rel[384], line[768];
+	FILE *fp;
+
+	*quic_sni_out = 0ULL;
+	memset(pcq_kbps_out, 0, sizeof(uint64_t) * 4U);
+	fp = fopen(zc_rel_path("/proc/net/nf_flowtable_sqm", rel, sizeof(rel)), "r");
+	if (!fp)
+		return;
+	for (int ln = 0; ln < 4 && fgets(line, sizeof(line), fp); ln++) {
+		char *save = NULL;
+		for (char *tok = strtok_r(line, " \t\r\n", &save);
+		     tok;
+		     tok = strtok_r(NULL, " \t\r\n", &save)) {
+			char *eq = strchr(tok, '=');
+			if (!eq)
+				continue;
+			*eq++ = '\0';
+			if (!strcmp(tok, "dpi_quic_sni"))
+				*quic_sni_out = strtoull(eq, NULL, 10);
+			else if (!strcmp(tok, "pcq_up_cir_kbps"))
+				pcq_kbps_out[0] = strtoull(eq, NULL, 10);
+			else if (!strcmp(tok, "pcq_up_pir_kbps"))
+				pcq_kbps_out[1] = strtoull(eq, NULL, 10);
+			else if (!strcmp(tok, "pcq_down_cir_kbps"))
+				pcq_kbps_out[2] = strtoull(eq, NULL, 10);
+			else if (!strcmp(tok, "pcq_down_pir_kbps"))
+				pcq_kbps_out[3] = strtoull(eq, NULL, 10);
+		}
+	}
+	fclose(fp);
+}
+
 int cmd_status_json(void)
 {
 	const uint32_t wl_cap = 128U;
-	const uint32_t fcap_cap = 256U;
+	const uint32_t fcap_cap = 512U;
 	const uint32_t cli_cap = 128U;
 	const uint32_t port_cap = 256U;
 	struct zte_npu_qos_status *qst = calloc(1, sizeof(*qst));
@@ -52,20 +87,35 @@ int cmd_status_json(void)
 
 	struct zc_uci_doc uci_doc;
 	uint32_t weights[8], uci_weights[8];
-	bool strict_q0 = false;
+	bool strict_q0 = false, ecn_ce_mark = true, pon_secsch_en = false;
+	uint8_t strict_mask = 0U, hw_secsch_en = 0U;
+	uint16_t hw_secsch_sp = 0U;
+	uint32_t ecn_cir_pct = 85U;
+	char dl_pipe_mode[16] = "plcr";
+	uint64_t quic_sni_cnt = 0ULL, pcq_kbps[4] = { 0 };
 	bool queue_split = (qst->flags & ZTE_NPU_QOS_F_QUEUE_SPLIT) != 0U;
 	bool en_oaf_db = true, en_custom_oaf = true;
 	bool profile_balanced = false;
 	uint32_t uci_ds_bt_pct = 65U, uci_ds_bulk_pct = 85U;
 	struct zc_oaf_db_info dbi;
 	(void)zc_oaf_inspect_db(ZTE_OAF_DB_DEFAULT_PATH, &dbi);
+	read_proc_sqm_v6_ext(&quic_sni_cnt, pcq_kbps);
 	memcpy(weights, g_default_weights, sizeof(weights));
 	bool have_uci = (zc_uci_load(SQM_UCI_PATH, &uci_doc) == 0);
 	if (have_uci) {
 		const struct zc_uci_sec *wan_sec = zc_uci_find_named(&uci_doc, "wan", "wan");
 		if (wan_sec) {
+			const char *dp = zc_uci_get(wan_sec, "dl_pipe_mode", "plcr");
+			const char *sm = zc_uci_get(wan_sec, "strict_mask", NULL);
 			(void)parse_weights_str(zc_uci_get(wan_sec, "wan_weights", NULL), weights);
 			strict_q0 = zc_uci_get_bool(wan_sec, "strict_q0", false);
+			strict_mask = (sm && *sm) ? (uint8_t)(strtoul(sm, NULL, 0) & 0xffUL) :
+				      (strict_q0 ? 1U : 0U);
+			ecn_ce_mark = zc_uci_get_bool(wan_sec, "ecn_ce_mark", true);
+			ecn_cir_pct = zc_uci_get_u32(wan_sec, "ecn_cir_pct", 85U);
+			pon_secsch_en = zc_uci_get_bool(wan_sec, "pon_secsch_enable", false);
+			if (dp && !strcmp(dp, "ssch"))
+				snprintf(dl_pipe_mode, sizeof(dl_pipe_mode), "ssch");
 			sqm_resolve_oaf_mode(wan_sec, &en_oaf_db, &en_custom_oaf);
 			profile_balanced = sqm_uci_profile_is_balanced(wan_sec);
 			uci_ds_bt_pct = zc_uci_get_u32(wan_sec, "ds_bt_percent", 65U);
@@ -105,6 +155,7 @@ int cmd_status_json(void)
 		for (int q = 0; q < 8; q++)
 			weights[q] = 4096U;
 		strict_q0 = false;
+		strict_mask = 0U;
 	} else if (qst->sched_count > 0) {
 		const struct zte_npu_qos_sched_entry *sc = &qst->scheds[0];
 		for (uint32_t i = 0; i < qst->sched_count && i < ZTE_NPU_QOS_MAX_SCHEDS; i++) {
@@ -118,7 +169,11 @@ int cmd_status_json(void)
 			if (sc->weights[q] > 0)
 				weights[q] = sc->weights[q];
 		}
-		strict_q0 = (sc->strict_queue == 0U);
+		strict_mask = sc->strict_mask ? sc->strict_mask :
+			      ((sc->strict_queue == 0U) ? 1U : 0U);
+		strict_q0 = (strict_mask & 1U) != 0U;
+		hw_secsch_en = sc->secsch_en;
+		hw_secsch_sp = sc->secsch_sp_mask;
 	}
 
 	uint32_t custom_lines = count_custom_oaf_lines(ZTE_CUSTOM_OAF_DEFAULT_PATH);
@@ -231,6 +286,12 @@ int cmd_status_json(void)
 		      "\"oaf_db_icons\":%s,\"oaf_db_icon_bytes\":%u,"
 		      "\"oaf_db_apps\":%u,\"oaf_db_domains\":%u,\"oaf_db_sigs\":%u,"
 		      "\"oaf_db_enabled\":%s,\"custom_oaf_enabled\":%s,"
+		      "\"strict_mask\":%u,\"dl_pipe_mode\":\"%s\","
+		      "\"ecn_ce_mark\":%s,\"ecn_cir_pct\":%u,"
+		      "\"pon_secsch_enable\":%s,\"hw_secsch_active\":%s,"
+		      "\"hw_secsch_sp_mask\":%u,"
+		      "\"pcq_up_cir_kbps\":%llu,\"pcq_up_pir_kbps\":%llu,"
+		      "\"pcq_down_cir_kbps\":%llu,\"pcq_down_pir_kbps\":%llu,"
 		      "\"uci_weights\":[%u,%u,%u,%u,%u,%u,%u,%u]},",
 		      (int)snap->active_probes,
 		      (unsigned int)(snap->probes_max ? snap->probes_max : 512U),
@@ -260,6 +321,17 @@ int cmd_status_json(void)
 		      (unsigned int)dbi.sigs,
 		      en_oaf_db ? "true" : "false",
 		      en_custom_oaf ? "true" : "false",
+		      (unsigned int)strict_mask,
+		      dl_pipe_mode,
+		      ecn_ce_mark ? "true" : "false",
+		      (unsigned int)ecn_cir_pct,
+		      pon_secsch_en ? "true" : "false",
+		      hw_secsch_en ? "true" : "false",
+		      (unsigned int)hw_secsch_sp,
+		      (unsigned long long)pcq_kbps[0],
+		      (unsigned long long)pcq_kbps[1],
+		      (unsigned long long)pcq_kbps[2],
+		      (unsigned long long)pcq_kbps[3],
 		      (unsigned int)uci_weights[0], (unsigned int)uci_weights[1],
 		      (unsigned int)uci_weights[2], (unsigned int)uci_weights[3],
 		      (unsigned int)uci_weights[4], (unsigned int)uci_weights[5],
@@ -273,6 +345,7 @@ int cmd_status_json(void)
 			      g_counter_keys[i],
 			      (unsigned long long)snap->counters[i]);
 	}
+	zc_buf_printf(&jb, ",\"dpi_quic_sni\":%llu", (unsigned long long)quic_sni_cnt);
 	zc_buf_puts(&jb, "},\"autorate\":{\"running\":");
 	zc_buf_puts(&jb, ar_run ? "true" : "false");
 	zc_buf_puts(&jb, ",\"state\":");
@@ -306,7 +379,9 @@ int cmd_status_json(void)
 			zc_buf_puts(&jb, ",");
 		zc_buf_puts(&jb, "{\"iface\":");
 		zc_buf_json_str(&jb, sh->ifname);
-		if (sh->queue >= 8U)
+		if (sh->queue == ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE)
+			zc_buf_puts(&jb, ",\"queue\":\"wan_dl_pipe\"");
+		else if (sh->queue >= 8U)
 			zc_buf_puts(&jb, ",\"queue\":\"port\"");
 		else
 			zc_buf_printf(&jb, ",\"queue\":%u", (unsigned int)sh->queue);
@@ -734,7 +809,7 @@ int cmd_mac_snap_json(int argc, char **argv)
 	struct zte_npu_sqm_mac_rule_rec *rules = calloc(ZTE_NPU_SQM_MAX_MPOL_BATCH, sizeof(*rules));
 	struct zte_npu_sqm_audit_rec *audits = calloc(ZTE_NPU_SQM_MAX_AUDIT_BATCH, sizeof(*audits));
 	struct zte_npu_sqm_snap_req *fsnap = calloc(1, sizeof(*fsnap));
-	struct zte_npu_sqm_flow_cap_entry *fcaps = calloc(256U, sizeof(*fcaps));
+	struct zte_npu_sqm_flow_cap_entry *fcaps = calloc(512U, sizeof(*fcaps));
 	struct sqm_hist_table *htbl = calloc(1, sizeof(*htbl));
 	struct sqm_hist_meta *hmeta = calloc(1, sizeof(*hmeta));
 	struct lease_entry *leases = calloc(128, sizeof(*leases));
@@ -758,7 +833,7 @@ int cmd_mac_snap_json(int argc, char **argv)
 	mreq.audits_ptr = (uint64_t)(uintptr_t)audits;
 
 	fsnap->version = ZTE_NPU_CTL_VERSION;
-	fsnap->max_flow_caps = 256U;
+	fsnap->max_flow_caps = 512U;
 	fsnap->flow_caps_ptr = (uint64_t)(uintptr_t)fcaps;
 	(void)zc_npu_ctl_call(ZTE_NPU_CTL_IOC_SQM_SNAP, fsnap, false);
 
@@ -973,7 +1048,7 @@ int cmd_mac_snap_json(int argc, char **argv)
 	}
 	zc_buf_puts(&jb, "],\"app_limits\":");
 	append_app_limits_json(&jb, &app_cat, have_uci ? &doc : NULL,
-			       fcaps, fsnap->out_flow_caps <= 256U ? fsnap->out_flow_caps : 256U);
+			       fcaps, fsnap->out_flow_caps <= 512U ? fsnap->out_flow_caps : 512U);
 	zc_buf_puts(&jb, ",\"audit\":[");
 	uint32_t acnt = mreq.out_audits <= ZTE_NPU_SQM_MAX_AUDIT_BATCH ?
 			mreq.out_audits : ZTE_NPU_SQM_MAX_AUDIT_BATCH;

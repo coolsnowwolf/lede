@@ -31,7 +31,73 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 
 --- a/include/uapi/linux/zte_npu_ctl.h
 +++ b/include/uapi/linux/zte_npu_ctl.h
-@@ -413,6 +413,97 @@
+@@ -92,14 +92,18 @@
+ 					 ZTE_NPU_QOS_F_4IN6_PPPOE_ENABLED | \
+ 					 ZTE_NPU_QOS_F_QUEUE_SPLIT)
+ 
++#define ZTE_NPU_QOS_QUEUE_PORT		8U
++#define ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE	9U
++
+ struct zte_npu_qos_shaper_entry {
+ 	char  ifname[16];
+ 	__u8  port;
+-	__u8  queue;		/* 0..7, or 8 for aggregate port */
++	__u8  queue;		/* 0..7, 8 for aggregate port, 9 for PLCR 4095 WAN-DL pipe */
+ 	__u8  applied;
+ 	__u8  uncertain;
+ 	__u8  bdp_red;
+-	__u8  reserved[3];
++	__u8  ecn_mark;
++	__u8  reserved[2];
+ 	__u32 rate_kbps;
+ 	__u32 nominal_kbps;
+ 	__u32 fill_time;
+@@ -112,10 +116,12 @@
+ struct zte_npu_qos_sched_entry {
+ 	char  ifname[16];
+ 	__u8  port;
+-	__u8  strict_queue;	/* 0..7, or 8 for all-DWRR */
++	__u8  strict_queue;	/* 0..7, 8 for all-DWRR, 0xff for multi-bit strict_mask */
+ 	__u8  applied;
+ 	__u8  uncertain;
+-	__u32 reserved;
++	__u8  strict_mask;	/* 8-bit SP/DWRR bitmap (BIT(q)=1 -> SP) */
++	__u8  secsch_en;	/* 1 when PON stage-2 SECSCH (0x28340) is active */
++	__u16 secsch_sp_mask;
+ 	__u64 owner;
+ 	__u32 weights[8];
+ };
+@@ -136,6 +142,13 @@
+ #define ZTE_NPU_QOS_OP_SET_SCHED	3U
+ #define ZTE_NPU_QOS_OP_CLEAR_SCHED	4U
+ #define ZTE_NPU_QOS_OP_SET_FLAGS	5U
++#define ZTE_NPU_QOS_OP_WAN_DL_PIPE_SET	6U
++#define ZTE_NPU_QOS_OP_SECSCH_SET	7U
++
++#define ZTE_NPU_QOS_PIPE_F_ECN_MARK		(1U << 0)
++#define ZTE_NPU_QOS_PIPE_F_USE_STRICT_MASK	(1U << 1)
++#define ZTE_NPU_QOS_PIPE_F_ALL_MASK		(ZTE_NPU_QOS_PIPE_F_ECN_MARK | \
++						 ZTE_NPU_QOS_PIPE_F_USE_STRICT_MASK)
+ 
+ struct zte_npu_qos_op_req {
+ 	__u32 version;
+@@ -143,12 +156,13 @@
+ 	char  ifname[16];
+ 	__u8  queue;
+ 	__u8  strict_queue;
+-	__u16 reserved;
++	__u8  strict_mask;
++	__u8  pipe_flags;
+ 	__u32 rate_kbps;
+ 	__u32 cap_raw;
+ 	__u32 flags_mask;
+ 	__u32 flags_val;
+-	__u32 reserved2;
++	__u32 cir_kbps;
+ 	__u32 weights[8];
+ };
+ 
+@@ -413,6 +427,97 @@
  
  #define ZTE_NPU_CTL_IOC_TUN_OP		_IOWR(ZTE_NPU_CTL_IOC_MAGIC, 0x0a, struct zte_npu_tun_op_req)
  
@@ -10103,7 +10169,34 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  #include <linux/mm.h>
  #include <linux/slab.h>
  #include <linux/string.h>
-@@ -35,6 +37,7 @@
+@@ -19,13 +21,19 @@
+ #include "zx279133-native.h"
+ #include "zx279133-meter.h"
+ 
+-#define METER_FAST_BUCKETS	32U
+-#define METER_MAC_CLIENTS	32U
+-#define METER_BASE_BUCKETS	(METER_FAST_BUCKETS + 2U * METER_MAC_CLIENTS)
+-#define METER_EXT_FLOW_BASE	2100U
+-#define METER_EXT_BUCKETS	(ZTE_NPPT_PLCR_FLOWS - METER_EXT_FLOW_BASE) /* 1996 */
+-#define METER_BUCKETS		(METER_BASE_BUCKETS + METER_EXT_BUCKETS)    /* 2092 */
+-#define METER_FLOW_BASE		192U
++#define METER_FAST_BUCKETS		32U
++#define METER_MAC_CLIENTS		32U
++#define METER_BASE_BUCKETS		(METER_FAST_BUCKETS + 2U * METER_MAC_CLIENTS)
++#define METER_EXT_FLOW_BASE		2100U
++#define METER_EXT_BUCKETS		(ZTE_NPPT_PLCR_FLOWS - METER_EXT_FLOW_BASE) /* 1996 */
++#define METER_BUCKETS			(METER_BASE_BUCKETS + METER_EXT_BUCKETS)    /* 2092 */
++#define METER_LEAF_EXT_END		(METER_BUCKETS - 1U) /* PLCR 2100..4094; 4095 reserved for WAN-DL */
++#define METER_FLOW_BASE			192U
++/* 128-profile 4-zone quota (FG-SQM6-05): 12 Wi-Fi U-01 + 64 log PCQ + 36 exact + 16 spare */
++#define METER_WIFI_RESERVED_PROFILES	12U
++#define METER_EXACT_QUOTA		36U
++#define METER_LOG_TIER_QUOTA		64U
++#define METER_DEFAULT_UNIT_BPS		44041U
+ 
+ struct meter_profile {
+ 	struct zte_nppt_plcr_profile config;
+@@ -35,6 +43,7 @@
  };
  
  struct zte_nppt_meter {
@@ -10111,7 +10204,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	u32 saved[4];
  	const void *scope;
  	u32 action_index;
-@@ -43,6 +46,7 @@
+@@ -43,6 +52,7 @@
  	u16 bucket;
  	u8 profile;
  	bool used;
@@ -10119,7 +10212,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	bool binding_restored;
  	bool uncertain;
  };
-@@ -50,12 +54,31 @@
+@@ -50,12 +60,32 @@
  struct zx279133_meter_pool {
  	struct meter_profile profiles[ZTE_NPPT_PLCR_PROFILES];
  	struct zte_nppt_meter buckets[METER_BUCKETS];
@@ -10131,6 +10224,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	u16 cursor_fast;
 +	u16 cursor_ext;
  	bool inventoried;
++	bool wan_dl_active;
  };
  
 +static u32 meter_shared_hash(const void *scope, u32 action_index)
@@ -10151,7 +10245,51 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  static u16 meter_flow_id(unsigned int bucket)
  {
  	if (bucket < METER_FAST_BUCKETS)
-@@ -157,6 +180,7 @@
+@@ -89,24 +119,28 @@
+ 	return false;
+ }
+ 
+-static void meter_quantize_profile(struct zte_nppt_plcr_profile *p,
+-				   u32 active_profiles)
++static u32 meter_quantize_word(u32 v, unsigned int keep_bits, u32 floor_v)
+ {
+-	if (active_profiles < 48U || p->cir <= 32U)
+-		return;
+-	{
+-		unsigned int msb = fls(p->cir);
+-		unsigned int shift = msb > 5 ? msb - 5 : 0;
++	unsigned int msb, shift;
+ 
+-		p->cir = (p->cir >> shift) << shift;
+-		if (!p->cir)
+-			p->cir = 1;
+-	}
+-	if (p->cbs > 64U) {
+-		unsigned int cmsb = fls(p->cbs);
+-		unsigned int cshift = cmsb > 4 ? cmsb - 4 : 0;
++	if (v <= floor_v)
++		return v;
++	msb = fls(v);
++	shift = msb > keep_bits ? msb - keep_bits : 0;
++	v = (v >> shift) << shift;
++	return v ? v : 1U;
++}
+ 
+-		p->cbs = (p->cbs >> cshift) << cshift;
++static void meter_quantize_profile(struct zte_nppt_plcr_profile *p,
++				   u32 active_profiles, bool force_log_tier)
++{
++	if (!force_log_tier && active_profiles < METER_EXACT_QUOTA)
++		return;
++	p->cir = meter_quantize_word(p->cir, force_log_tier ? 4U : 5U, 32U);
++	p->cbs = meter_quantize_word(p->cbs, force_log_tier ? 3U : 4U, 64U);
++	if (p->eir) {
++		p->eir = meter_quantize_word(p->eir, force_log_tier ? 4U : 5U, 32U);
++		p->ebs = meter_quantize_word(p->ebs, force_log_tier ? 3U : 4U, 64U);
+ 	}
+ }
+ 
+@@ -157,6 +191,7 @@
  		return 0;
  	}
  	profile = &p->profiles[m->profile];
@@ -10159,7 +10297,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	m->uncertain = true;
  	if (!m->binding_restored) {
  		ret = meter_binding_restore(eth, meter_flow_id(m->bucket), m->saved);
-@@ -187,8 +211,11 @@
+@@ -187,8 +222,11 @@
  			    struct zte_nppt_meter *m)
  {
  	if (p && m && m->bucket < METER_BUCKETS && m == &p->buckets[m->bucket] &&
@@ -10172,8 +10310,12 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static int meter_reap(struct zx279133_meter_pool *p, struct zx279133_eth *eth)
-@@ -221,25 +248,32 @@
- 	for (i = 0; i < METER_BUCKETS; i++)
+@@ -218,28 +256,35 @@
+ 	ret = meter_reap(p, eth);
+ 	if (ret)
+ 		return ret;
+-	for (i = 0; i < METER_BUCKETS; i++)
++	for (i = 0; i < METER_LEAF_EXT_END; i++)
  		if (p->buckets[i].used)
  			return -EBUSY;
 -	p->inventoried = false;
@@ -10209,7 +10351,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	}
  	p->inventoried = true;
  	return 0;
-@@ -251,21 +285,37 @@
+@@ -251,21 +296,37 @@
  				      struct zte_nppt_meter **out_m)
  {
  	struct zte_nppt_plcr_binding binding;
@@ -10254,7 +10396,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	}
  	return 0;
  }
-@@ -296,6 +346,8 @@
+@@ -296,6 +357,8 @@
  		*pool = kvzalloc(sizeof(**pool), GFP_KERNEL);
  		if (!*pool)
  			return -ENOMEM;
@@ -10263,38 +10405,141 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	}
  	p = *pool;
  
-@@ -308,19 +360,21 @@
+@@ -307,64 +370,87 @@
+ 		if (ret)
  			return ret;
  	}
- 	if (scope && action_index) {
+-	if (scope && action_index) {
 -		unsigned int limit = allow_extended ? METER_BUCKETS : end;
- 		struct zte_nppt_plcr_profile q_wanted = *wanted_in;
-+		struct zte_nppt_meter *shared;
-+		u32 shash = meter_shared_hash(scope, action_index);
+-		struct zte_nppt_plcr_profile q_wanted = *wanted_in;
++	{
++		bool force_log = (action_index & 0xffff0000U) == 0x53540000U;
++		u32 ext_used = bitmap_weight(p->external_profiles,
++					     ZTE_NPPT_PLCR_PROFILES);
++		u32 wifi_rsv = ext_used >= METER_WIFI_RESERVED_PROFILES ?
++			       0U : (METER_WIFI_RESERVED_PROFILES - ext_used);
  
- 		meter_quantize_profile(&q_wanted, 48U);
+-		meter_quantize_profile(&q_wanted, 48U);
 -		for (i = first; i < limit; i++) {
--			struct zte_nppt_meter *shared;
-+		hash_for_each_possible(p->shared_ht, shared, shared_node,
-+				       shash) {
-+			bool in_range = (shared->bucket >= first &&
-+					 shared->bucket < end) ||
-+					(allow_extended &&
-+					 shared->bucket >= METER_BASE_BUCKETS &&
-+					 shared->bucket < METER_BUCKETS);
++		if (scope && action_index) {
++			struct zte_nppt_plcr_profile q_wanted = *wanted_in;
+ 			struct zte_nppt_meter *shared;
++			u32 shash = meter_shared_hash(scope, action_index);
  
 -			if (i == end && allow_extended) {
 -				i = METER_BASE_BUCKETS - 1;
 -				continue;
--			}
++			meter_quantize_profile(&q_wanted, METER_EXACT_QUOTA, force_log);
++			hash_for_each_possible(p->shared_ht, shared, shared_node,
++					       shash) {
++				bool in_range = (shared->bucket >= first &&
++						 shared->bucket < end) ||
++						(allow_extended &&
++						 shared->bucket >= METER_BASE_BUCKETS &&
++						 shared->bucket < METER_LEAF_EXT_END);
++
++				if (!in_range || !shared->used ||
++				    shared->orphan_refs >= shared->refs ||
++				    shared->scope != scope ||
++				    shared->action_index != action_index)
++					continue;
++				profile = &p->profiles[shared->profile];
++				if (profile->dirty || shared->binding_restored ||
++				    shared->uncertain ||
++				    (!meter_profile_equal(&profile->config, wanted_in) &&
++				     !meter_profile_equal(&profile->config, &q_wanted)))
++					return -EBUSY;
++				shared->refs++;
++				*out = shared;
++				return 0;
+ 			}
 -			shared = &p->buckets[i];
 -			if (!shared->used || shared->orphan_refs >= shared->refs ||
-+			if (!in_range || !shared->used ||
-+			    shared->orphan_refs >= shared->refs ||
- 			    shared->scope != scope ||
- 			    shared->action_index != action_index)
- 				continue;
-@@ -416,6 +470,11 @@
+-			    shared->scope != scope ||
+-			    shared->action_index != action_index)
+-				continue;
+-			profile = &p->profiles[shared->profile];
+-			if (profile->dirty || shared->binding_restored ||
+-			    shared->uncertain ||
+-			    (!meter_profile_equal(&profile->config, wanted_in) &&
+-			     !meter_profile_equal(&profile->config, &q_wanted)))
+-				return -EBUSY;
+-			shared->refs++;
+-			*out = shared;
+-			return 0;
+ 		}
+-	}
+ 
+-	wanted = *wanted_in;
+-	meter_quantize_profile(&wanted, p->active_profiles);
++		wanted = *wanted_in;
++		meter_quantize_profile(&wanted, p->active_profiles, force_log);
+ 
+-	ret = zx279133_meter_alloc_range(p, eth, first, end, &m);
+-	if (ret)
+-		return ret;
+-	if (!m && allow_extended) {
+-		ret = zx279133_meter_alloc_range(p, eth, METER_BASE_BUCKETS,
+-						 METER_BUCKETS, &m);
+-		if (ret)
+-			return ret;
+-	}
+-	if (!m)
+-		return -ENOSPC;
+-
+-	for (i = 0; i < ZTE_NPPT_PLCR_PROFILES; i++)
+-		if (p->profiles[i].refs && !p->profiles[i].dirty &&
+-		    meter_profile_equal(&p->profiles[i].config, &wanted)) {
+-			id = i;
+-			break;
++		/*
++		 * FG-SQM6-22: When ZFP_SQM_PIPE is active (allow_extended), allocate
++		 * from PLCR 2100..4094 FIRST so fast[19] BIT(7)==1 routes every SQM
++		 * leaf meter through ZFP_SQM_PIPE (cascade PLCR 4095 + Yellow->ECN CE).
++		 */
++		if (allow_extended) {
++			ret = zx279133_meter_alloc_range(p, eth, METER_BASE_BUCKETS,
++							 METER_LEAF_EXT_END, &m);
++			if (ret)
++				return ret;
+ 		}
+-	if (id == ZTE_NPPT_PLCR_PROFILES)
++		if (!m && (!allow_extended || (!wanted.eir && !wanted.cm_flag))) {
++			ret = zx279133_meter_alloc_range(p, eth, first, end, &m);
++			if (ret)
++				return ret;
++		}
++		if (!m)
++			return -ENOSPC;
++
+ 		for (i = 0; i < ZTE_NPPT_PLCR_PROFILES; i++)
+-			if (!p->profiles[i].refs && !test_bit(i, p->external_profiles)) {
++			if (p->profiles[i].refs && !p->profiles[i].dirty &&
++			    meter_profile_equal(&p->profiles[i].config, &wanted)) {
+ 				id = i;
+ 				break;
+ 			}
+-	if (id == ZTE_NPPT_PLCR_PROFILES)
+-		return -ENOSPC;
++		if (id == ZTE_NPPT_PLCR_PROFILES) {
++			if (first < METER_LEAF_EXT_END &&
++			    p->active_profiles + ext_used + wifi_rsv >=
++			    ZTE_NPPT_PLCR_PROFILES)
++				return -ENOSPC;
++			for (i = 0; i < ZTE_NPPT_PLCR_PROFILES; i++)
++				if (!p->profiles[i].refs &&
++				    !test_bit(i, p->external_profiles)) {
++					id = i;
++					break;
++				}
++		}
++		if (id == ZTE_NPPT_PLCR_PROFILES)
++			return -ENOSPC;
++	}
+ 
+ 	profile = &p->profiles[id];
+ 	ret = zx279133_native_binding_words(eth, meter_flow_id(m->bucket),
+@@ -416,6 +502,11 @@
  		ret = -EIO;
  		goto rollback;
  	}
@@ -10306,6 +10551,113 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	*out = m;
  	return 0;
  rollback:
+@@ -485,10 +576,105 @@
+ u32 zx279133_meter_flow_capacity(struct zx279133_eth *eth)
+ {
+ 	if (eth && READ_ONCE(eth->ppu_sqm_ext_active))
+-		return METER_FAST_BUCKETS + METER_EXT_BUCKETS;
++		return METER_FAST_BUCKETS + (METER_EXT_BUCKETS - 1U);
+ 	return METER_FAST_BUCKETS;
+ }
+ 
++int zx279133_meter_wan_dl_pipe_set(struct zx279133_meter_pool **pool,
++				   struct zx279133_eth *eth,
++				   u64 cir_bps, u64 pir_bps, bool ecn_mark)
++{
++	struct zte_nppt_plcr_profile wanted, actual;
++	struct zx279133_meter_pool *p;
++	struct zte_nppt_meter *m;
++	u64 cir_tok, eir_tok = 0, cbs, ebs = 0;
++	int ret;
++
++	if (!pool || !eth)
++		return -EINVAL;
++	if (!pir_bps) {
++		WRITE_ONCE(eth->sqm_wan_dl_pipe_active, false);
++		WRITE_ONCE(eth->sqm_wan_dl_ecn_mark, false);
++		WRITE_ONCE(eth->sqm_wan_dl_cir_bps, 0);
++		WRITE_ONCE(eth->sqm_wan_dl_pir_bps, 0);
++		p = *pool;
++		if (p && p->wan_dl_active &&
++		    p->buckets[METER_LEAF_EXT_END].used) {
++			ret = zx279133_meter_put(p, eth,
++						 &p->buckets[METER_LEAF_EXT_END]);
++			if (ret)
++				return ret;
++		}
++		if (p)
++			p->wan_dl_active = false;
++		return 0;
++	}
++
++	if (!cir_bps || cir_bps > pir_bps)
++		cir_bps = ecn_mark ? div_u64(pir_bps * 90ULL, 100ULL) : pir_bps;
++	cir_tok = max_t(u64, div_u64(cir_bps, METER_DEFAULT_UNIT_BPS), 1ULL);
++	if (pir_bps > cir_bps) {
++		u64 pir_tok = max_t(u64, div_u64(pir_bps, METER_DEFAULT_UNIT_BPS),
++				    cir_tok + 1ULL);
++
++		eir_tok = pir_tok - cir_tok;
++	}
++	if (cir_tok > 0x3ffffULL || eir_tok > 0x3ffffULL)
++		return -ERANGE;
++	cbs = min_t(u64, max_t(u64, cir_tok * (64ULL * 26ULL), 16384ULL),
++		    0x7ffffffULL);
++	if (eir_tok)
++		ebs = min_t(u64, max_t(u64, eir_tok * (64ULL * 26ULL), 16384ULL),
++			    0x7ffffffULL);
++	wanted = (struct zte_nppt_plcr_profile) {
++		.cir = (u32)cir_tok,
++		.cbs = (u32)cbs,
++		.eir = (u32)eir_tok,
++		.ebs = (u32)ebs,
++		.cd_mode = 2,
++		.cf_flag = eir_tok ? 1 : 0,
++		.cm_flag = 1,
++	};
++
++	p = *pool;
++	if (p && p->wan_dl_active && p->buckets[METER_LEAF_EXT_END].used) {
++		m = &p->buckets[METER_LEAF_EXT_END];
++		if (p->profiles[m->profile].refs == 1) {
++			ret = zx279133_native_plcr_profile_set(eth, m->profile,
++							       &wanted);
++			if (ret)
++				return ret;
++			ret = zx279133_native_plcr_profile_get(eth, m->profile,
++							       &actual);
++			if (ret)
++				return ret;
++			if (!meter_profile_equal(&actual, &wanted))
++				return -EIO;
++			p->profiles[m->profile].config = wanted;
++			WRITE_ONCE(eth->sqm_wan_dl_cir_bps, cir_bps);
++			WRITE_ONCE(eth->sqm_wan_dl_pir_bps, pir_bps);
++			WRITE_ONCE(eth->sqm_wan_dl_ecn_mark, ecn_mark);
++			WRITE_ONCE(eth->sqm_wan_dl_pipe_active, true);
++			return 0;
++		}
++		ret = zx279133_meter_put(p, eth, m);
++		if (ret)
++			return ret;
++		p->wan_dl_active = false;
++	}
++
++	ret = meter_get(pool, eth, &wanted, NULL, 0,
++			METER_LEAF_EXT_END, METER_BUCKETS, false, &m);
++	if (ret)
++		return ret;
++	(*pool)->wan_dl_active = true;
++	WRITE_ONCE(eth->sqm_wan_dl_cir_bps, cir_bps);
++	WRITE_ONCE(eth->sqm_wan_dl_pir_bps, pir_bps);
++	WRITE_ONCE(eth->sqm_wan_dl_ecn_mark, ecn_mark);
++	WRITE_ONCE(eth->sqm_wan_dl_pipe_active, true);
++	return 0;
++}
++
+ u16 zte_nppt_meter_bucket(const struct zte_nppt_meter *m)
+ {
+ 	return m->bucket;
 --- a/drivers/net/ethernet/zte/zx279133-policy.h
 +++ b/drivers/net/ethernet/zte/zx279133-policy.h
 @@ -79,7 +79,7 @@
@@ -10317,6 +10669,78 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
   * formats (Switch IPv4, Direct/PON IPv4, PPPoE full SDT14, 1/2-Pass IPv6):
   *   - Legacy bucket 0..31 (PLCR 192..223): fast[19] BIT(7)=0, [6:2]=bucket
   *   - Extended bucket >= 96 (PLCR 2100..4095, off11 = plcr_id - 2048):
+@@ -156,4 +156,71 @@
+ 		ZX279133_MAC_CBS_MAX_RAW : (u32)cbs;
+ 	return 0;
+ }
++
++#define ZX279133_FAST23_SQM_CASCADE_4095	0x20U
++#define ZX279133_FAST23_SQM_PRE_YELLOW		0x40U
++#define ZX279133_FAST23_SQM_YELLOW_ECN		0x80U
++#define ZX279133_FAST29_SQM_ACK_BOOST		0x08U
++#define ZX279133_WAN_DL_PIPE_FLOW_ID		4095U
++#define ZX279133_WAN_DL_PIPE_BUCKET		(32U + 64U + (4095U - 2100U))
++
++static inline int zx279133_trtcm_police_tokens(u64 cir_bytes_ps, u64 pir_bytes_ps,
++					       u32 cbs_override, u32 ebs_override,
++					       bool color_aware, bool coupled,
++					       u32 unit_bps, u32 burst_unit,
++					       struct zte_nppt_plcr_profile *p)
++{
++	u64 cir_tok, eir_tok = 0, cbs, ebs = 0;
++
++	if (!unit_bps || !burst_unit || !cir_bytes_ps ||
++	    cir_bytes_ps > (~0ULL >> 3) || pir_bytes_ps > (~0ULL >> 3) ||
++	    (pir_bytes_ps && pir_bytes_ps < cir_bytes_ps))
++		return -EINVAL;
++
++	cir_tok = max_t(u64, div_u64(cir_bytes_ps * 8ULL, unit_bps), 1ULL);
++	if (pir_bytes_ps > cir_bytes_ps) {
++		u64 pir_tok = max_t(u64, div_u64(pir_bytes_ps * 8ULL, unit_bps),
++				    cir_tok + 1ULL);
++
++		eir_tok = pir_tok - cir_tok;
++	}
++	if (cir_tok > 0x3ffffULL || eir_tok > 0x3ffffULL)
++		return -ERANGE;
++
++	if (cbs_override) {
++		if (cbs_override % burst_unit ||
++		    cbs_override / burst_unit > ZX279133_MAC_CBS_MAX_RAW)
++			return -ERANGE;
++		cbs = cbs_override / burst_unit;
++	} else {
++		cbs = min_t(u64, max_t(u64, cir_tok * ZX279133_MAC_CBS_PER_CIR,
++				       16384ULL),
++			    ZX279133_MAC_CBS_MAX_RAW);
++	}
++
++	if (eir_tok) {
++		if (ebs_override) {
++			if (ebs_override % burst_unit ||
++			    ebs_override / burst_unit > ZX279133_MAC_CBS_MAX_RAW)
++				return -ERANGE;
++			ebs = ebs_override / burst_unit;
++		} else {
++			ebs = min_t(u64,
++				    max_t(u64, eir_tok * ZX279133_MAC_CBS_PER_CIR,
++					  16384ULL),
++				    ZX279133_MAC_CBS_MAX_RAW);
++		}
++	}
++
++	*p = (struct zte_nppt_plcr_profile) {
++		.cir = (u32)cir_tok,
++		.cbs = (u32)cbs,
++		.eir = (u32)eir_tok,
++		.ebs = (u32)ebs,
++		.cd_mode = 2,
++		.cf_flag = (coupled && eir_tok) ? 1 : 0,
++		.cm_flag = color_aware ? 1 : 0,
++	};
++	return 0;
++}
+ #endif
 --- a/drivers/net/ethernet/zte/zx279133-woe.c
 +++ b/drivers/net/ethernet/zte/zx279133-woe.c
 @@ -483,7 +483,7 @@

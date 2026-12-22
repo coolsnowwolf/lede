@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=sqm-npu-policy
-PKG_RELEASE:=36
+PKG_RELEASE:=37
 PKG_FILE_DEPENDS:=$(CURDIR)/files $(CURDIR)/src
 PKG_LICENSE:=GPL-2.0-only
 
@@ -11,14 +11,14 @@ include $(INCLUDE_DIR)/package.mk
 define Package/sqm-npu-policy
   SECTION:=net
   CATEGORY:=Network
-  TITLE:=ZX279133/ZX279132 unified NPU SQM v5, external OAF & C11 autorate
+  TITLE:=ZX279133/ZX279132 unified NPU SQM v6.1, L4S ECN, H-QoS & C11 autorate
   DEPENDS:=@TARGET_zte_zx279133 +zte-core +npu-qos +nftables
 endef
 
 define Package/sqm-npu-policy/description
- Unified ZX279133/ZX279132 NPU hardware SQM v5 backend with dedicated C11
- control plane (/usr/sbin/sqm-npu-ctl) and memory-isolated realtime latency
- autorate / policy-guard daemon (/usr/sbin/sqm-npu-autorate).
+ Unified ZX279133/ZX279132 NPU hardware SQM v6.1 backend with zero-loss L4S
+ PLCR Yellow -> ECN CE, two-stage Color-Aware H-QoS, inline QUIC SNI, C11
+ control plane (/usr/sbin/sqm-npu-ctl) and autorate daemon (/usr/sbin/sqm-npu-autorate).
 endef
 
 define Package/sqm-npu-policy/conffiles

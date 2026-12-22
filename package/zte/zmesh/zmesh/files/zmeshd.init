@@ -21,6 +21,8 @@ generate_json_config() {
 	local roam_hysteresis roam_cooldown roam_auto_steer roam_force fast_roam_offload
 	local wps_gate_1905 fttr_auto_enroll
 	local ssid_5g psk_5g enc_5g ssid_5gh psk_5gh enc_5gh
+	local essid_suffix hidden wifi5_compat beacon_interval zte_acd
+	local guest_enabled guest_ssid guest_key iot_enabled iot_ssid iot_key acl_mode
 
 	config_get role global role 'controller'
 	config_get bridge global bridge 'br-lan'
@@ -59,6 +61,49 @@ generate_json_config() {
 	config_get_bool fast_roam_offload global fast_roam_offload 1
 	config_get_bool wps_gate_1905 global wps_gate_1905 1
 	config_get_bool fttr_auto_enroll global fttr_auto_enroll 1
+
+	# Fronthaul handed to stock agents; zmeshd fills empty split-band
+	# 5G/6G credentials the way files/sync-local-wifi.uc does
+	config_get essid_suffix global essid_suffix '-5G'
+	config_get_bool hidden global hidden 0
+	config_get_bool wifi5_compat global wifi5_compat 0
+	# Stock ZTE agents: M2 Manufacturer = theirs, so they run ACD queries
+	config_get_bool zte_acd global zte_acd 0
+	config_get beacon_interval global beacon_interval '100'
+	case "$beacon_interval" in ''|*[!0-9]*) beacon_interval=100 ;; esac
+	config_get_bool guest_enabled global guest_enabled 0
+	config_get guest_ssid global guest_ssid ''
+	config_get guest_key global guest_key ''
+	[ -n "$guest_key" ] || config_get guest_key global guest_passphrase ''
+	[ "$guest_enabled" -eq 1 ] || guest_ssid=""
+	config_get_bool iot_enabled global iot_enabled 0
+	config_get iot_ssid global iot_ssid ''
+	config_get iot_key global iot_key ''
+	[ -n "$iot_key" ] || config_get iot_key global iot_passphrase ''
+	[ "$iot_enabled" -eq 1 ] || iot_ssid=""
+	config_get acl_mode global acl_mode 'disabled'
+
+	local acl_macs_json="" acl_mac_count=0
+	_zmesh_append_acl() {
+		local _m="$1"
+		case "$_m" in
+			""|*[!0-9A-Fa-f:-]*) return 0 ;;
+		esac
+		acl_mac_count=$((acl_mac_count + 1))
+		if [ -n "$acl_macs_json" ]; then
+			acl_macs_json="${acl_macs_json}, \"$_m\""
+		else
+			acl_macs_json="\"$_m\""
+		fi
+	}
+	config_list_foreach global acl_mac _zmesh_append_acl
+	# A stock ZTE agent holds 64 entries for both bands together
+	case "$zte_acd:$acl_mode" in
+	1:allow|1:deny)
+		[ "$acl_mac_count" -le 32 ] || \
+			logger -t zmeshd "acl_mac has $acl_mac_count entries: stock ZTE mesh agents get the first 32 per band, the rest are not applied on them"
+		;;
+	esac
 
 	local trusted_ports_json=""
 	local _tp_seen=" "
@@ -119,6 +164,17 @@ generate_json_config() {
   "fast_roam_offload": $fast_roam_offload,
   "wps_gate_1905": $wps_gate_1905,
   "trusted_ports": [$trusted_ports_json],
+  "essid_suffix": "$(json_escape "$essid_suffix")",
+  "hidden": $hidden,
+  "wifi5_compat": $wifi5_compat,
+  "zte_acd": $zte_acd,
+  "beacon_interval": $beacon_interval,
+  "guest_ssid": "$(json_escape "$guest_ssid")",
+  "guest_key": "$(json_escape "$guest_key")",
+  "iot_ssid": "$(json_escape "$iot_ssid")",
+  "iot_key": "$(json_escape "$iot_key")",
+  "acl_mode": "$(json_escape "$acl_mode")",
+  "acl_macs": [$acl_macs_json],
   "mod_dir": "$(json_escape "$mod_dir")",
   "profile_dir": "$(json_escape "$profile_dir")",
   "hook_dir": "$(json_escape "$hook_dir")"

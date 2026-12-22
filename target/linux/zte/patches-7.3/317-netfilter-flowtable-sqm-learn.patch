@@ -9155,7 +9155,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	mp = rcu_dereference(vlan_dev_priv(dev)->egress_priority_map[skprio & 0xF]);
 --- a/net/netfilter/nf_flow_table_audit.c
 +++ b/net/netfilter/nf_flow_table_audit.c
-@@ -0,0 +1,2536 @@
+@@ -0,0 +1,2601 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZWRT NPU-Coordinated Zero-Polling L7 Behavior Audit Engine
@@ -10176,21 +10176,24 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	u16 end;
 +};
 +
++struct nf_audit_aes_pcpu {
++	struct aes_enckey hp_aes;
++	struct aes_gcm_key gcm_key;
++};
++static DEFINE_PER_CPU(struct nf_audit_aes_pcpu, nf_audit_aes_scratch);
++
 +/*
 + * Decrypt a QUIC v1/v2 Initial packet and reassemble CRYPTO frames starting at
 + * base_crypto_off into out_crypto[0 .. *contig_out).
 + * Caller MUST hold local_bh_disable().
 + */
-+static bool nf_audit_decrypt_quic_initial(struct nf_audit_net *an,
-+					  const struct sk_buff *skb,
-+					  unsigned int payload_off,
-+					  unsigned int avail,
-+					  u16 base_crypto_off,
-+					  u8 *out_crypto,
-+					  unsigned int *contig_out,
-+					  bool *is_v2_out)
++static noinline bool nf_audit_decrypt_quic_initial_raw(
++	const struct sk_buff *skb, unsigned int payload_off,
++	unsigned int avail, u16 base_crypto_off, u8 *out_crypto,
++	unsigned int *contig_out, bool *is_v2_out)
 +{
 +	struct nf_audit_pcpu_scratch *scr;
++	struct nf_audit_aes_pcpu *ascr;
 +	struct nf_audit_cslice slices[8];
 +	unsigned int n_slices = 0U, contig = 0U;
 +	u8 *pkt;
@@ -10200,18 +10203,14 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	u8 dcid_len, scid_len;
 +	u64 token_len = 0, rem_len = 0;
 +	u8 key_raw[16], iv_raw[12], hp_raw[16], mask[16], nonce[12];
-+	struct aes_enckey hp_aes;
-+	struct aes_gcm_key gcm_key;
 +	int err;
 +
 +	*contig_out = 0U;
 +	if (!nf_audit_is_quic_initial_hdr(skb, payload_off, avail, &is_v2))
 +		return false;
 +
-+	if (!nf_audit_quic_take_budget(an))
-+		return false;
-+
 +	scr = this_cpu_ptr(&nf_audit_scratch);
++	ascr = this_cpu_ptr(&nf_audit_aes_scratch);
 +	pkt = scr->pkt;
 +	copy_len = min_t(unsigned int, avail, NF_AUDIT_PKT_SCRATCH_LEN);
 +	if (skb_copy_bits(skb, (int)payload_off, pkt, (int)copy_len) < 0)
@@ -10239,9 +10238,9 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	nf_audit_quic_derive_keys(pkt + 6U, dcid_len, is_v2,
 +				  key_raw, iv_raw, hp_raw);
 +
-+	if (aes_prepareenckey(&hp_aes, hp_raw, AES_KEYSIZE_128))
++	if (aes_prepareenckey(&ascr->hp_aes, hp_raw, AES_KEYSIZE_128))
 +		goto out_zero;
-+	aes_encrypt(&hp_aes, mask, pkt + pn_offset + 4U);
++	aes_encrypt(&ascr->hp_aes, mask, pkt + pn_offset + 4U);
 +
 +	pkt[0] ^= (mask[0] & 0x0fU);
 +	pn_len = (pkt[0] & 0x03U) + 1U;
@@ -10257,15 +10256,15 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	nonce[11] ^= (u8)pn_val;
 +
 +	pt_len = (unsigned int)rem_len - pn_len - 16U;
-+	err = aes_gcm_preparekey(&gcm_key, key_raw, AES_KEYSIZE_128, 16U);
++	err = aes_gcm_preparekey(&ascr->gcm_key, key_raw, AES_KEYSIZE_128, 16U);
 +	if (!err)
 +		err = aes_gcm_decrypt(pkt + pn_offset + pn_len,
 +				      pkt + pn_offset + pn_len,
 +				      pt_len,
 +				      pkt + pn_offset + pn_len + pt_len,
 +				      pkt, pn_offset + pn_len,
-+				      nonce, &gcm_key);
-+	memzero_explicit(&gcm_key, sizeof(gcm_key));
++				      nonce, &ascr->gcm_key);
++	memzero_explicit(&ascr->gcm_key, sizeof(ascr->gcm_key));
 +	if (err)
 +		goto out_zero;
 +
@@ -10360,12 +10359,78 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	*contig_out = contig;
 +
 +out_zero:
-+	memzero_explicit(&hp_aes, sizeof(hp_aes));
++	memzero_explicit(&ascr->hp_aes, sizeof(ascr->hp_aes));
 +	memzero_explicit(key_raw, sizeof(key_raw));
 +	memzero_explicit(iv_raw, sizeof(iv_raw));
 +	memzero_explicit(hp_raw, sizeof(hp_raw));
 +	return *contig_out > 0U;
 +}
++
++static bool nf_audit_decrypt_quic_initial(struct nf_audit_net *an,
++					  const struct sk_buff *skb,
++					  unsigned int payload_off,
++					  unsigned int avail,
++					  u16 base_crypto_off,
++					  u8 *out_crypto,
++					  unsigned int *contig_out,
++					  bool *is_v2_out)
++{
++	*contig_out = 0U;
++	if (!nf_audit_is_quic_initial_hdr(skb, payload_off, avail, NULL))
++		return false;
++	if (!nf_audit_quic_take_budget(an))
++		return false;
++	return nf_audit_decrypt_quic_initial_raw(skb, payload_off, avail,
++						 base_crypto_off, out_crypto,
++						 contig_out, is_v2_out);
++}
++
++#ifdef CONFIG_NF_FLOW_TABLE_SQM
++static DEFINE_PER_CPU(struct nf_audit_tls_parsed, nf_sqm_quic_tp);
++static unsigned long nf_sqm_quic_budget_jiffies;
++static atomic_t nf_sqm_quic_budget_tokens = ATOMIC_INIT(2000);
++
++noinline unsigned int nf_flow_quic_extract_sni(const struct sk_buff *skb,
++					       unsigned int payload_off,
++					       unsigned int avail,
++					       char *host_out,
++					       unsigned int host_sz)
++{
++	struct nf_audit_pcpu_scratch *scr;
++	struct nf_audit_tls_parsed *tp;
++	unsigned int contig = 0U, hlen = 0U;
++	unsigned long now, prev;
++	bool is_v2 = false;
++
++	if (unlikely(!skb || !host_out || host_sz < 2U || avail < 64U))
++		return 0U;
++	if (!READ_ONCE(nf_audit_crypto_ready) || !nf_audit_selftest_ok)
++		return 0U;
++	if (!nf_audit_is_quic_initial_hdr(skb, payload_off, avail, &is_v2))
++		return 0U;
++
++	now = jiffies;
++	prev = READ_ONCE(nf_sqm_quic_budget_jiffies);
++	if (time_after_eq(now, prev + HZ) &&
++	    cmpxchg(&nf_sqm_quic_budget_jiffies, prev, now) == prev)
++		atomic_set(&nf_sqm_quic_budget_tokens, 2000);
++	if (atomic_dec_if_positive(&nf_sqm_quic_budget_tokens) < 0)
++		return 0U;
++
++	local_bh_disable();
++	scr = this_cpu_ptr(&nf_audit_scratch);
++	tp = this_cpu_ptr(&nf_sqm_quic_tp);
++	if (nf_audit_decrypt_quic_initial_raw(skb, payload_off, avail, 0U,
++					      scr->crypto, &contig, &is_v2) &&
++	    nf_audit_parse_client_hello(scr->crypto, contig, tp) &&
++	    tp->has_sni && tp->host[0]) {
++		hlen = strscpy(host_out, tp->host, host_sz) > 0 ?
++		       (unsigned int)strlen(host_out) : 0U;
++	}
++	local_bh_enable();
++	return hlen;
++}
++#endif
 +
 +/* --- 32-Slot 4-Way Set-Associative Bookmark Pool --- */
 +

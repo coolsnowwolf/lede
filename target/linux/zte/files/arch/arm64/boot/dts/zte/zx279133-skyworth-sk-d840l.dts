@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Device Tree for Skyworth SK-D840L (China Telecom non-Wi-Fi 10G PON ONU,
+ * board id TDY0A V1.0 / vid=5, ZX279133 "133s")
+ *
+ * Derived from the unit's own stock DTB (dumped from /sys/firmware/fdt,
+ * 49152 bytes, Linux 4.19.136, U-Boot V1.0.1 2024-05-29) and cross-checked
+ * against the sibling board zx279133-skyworth-d849n-cu.dts. The live unit
+ * reports U-Boot `vid is [5]` and its active stock board node is
+ * `vid: 5, name: TDY0A` (the stock DTB also carries a dormant vid=2/TDY09
+ * node); its `leds` and `keys` tables match the TDY09 sibling.
+ *
+ *  - SoC:      ZTE ZXIC ZX279133 (dual Cortex-A53), 512 MiB DDR @ 0x80000000
+ *  - Flash:    256 MiB SPI-NAND Winbond (JEDEC ef aa 22, 128 KiB eraseblock)
+ *              on &spifc (stock `spi-max-frequency = <0x632EA00>` = 104 MHz;
+ *              this board runs the tree-wide conservative 50 MHz).
+ *              Stock layout (from /proc/mtd):
+ *                whole 256M @0x0, boot 2M @0x0, kernel0 6M @0x200000,
+ *                kernel1 6M @0x800000, usercfg 10M @0xe00000,
+ *                others 1M @0x1800000, wlan 4M @0x1900000,
+ *                parameter tags 3M @0x1d00000, rootfs0 46M @0x2000000,
+ *                rootfs1 46M @0x4e00000, awifi 4M @0x7c00000,
+ *                framework0 16M @0x8000000, framework1 16M @0x9000000,
+ *                apps 96M @0xa000000 (UBI).
+ *              This DTS collapses kernel0+kernel1+usercfg into one 22 MiB
+ *              "kernel" slot and rootfs0..apps into one 224 MiB "ubi" slot,
+ *              keeping others / wlan / parameter tags at their stock offsets
+ *              (region code, MAC, sismac and optical calibration live there).
+ *  - Ethernet: 1x 2.5GbE Realtek RTL8226/RTL8221B, C45 @ MDIO1 PHY 5
+ *              (stock `uni-phy = <0xa 0xb 0xc 0xd 0x5 0x1c 0x2>`, and
+ *              `mdio_8226_id = <0x1>` in the stock pon_plat node)
+ *              -> NPPT on 2500base-x / uni_serdes / xpcs0 -> lan1
+ *              3x 1GbE internal GE PHYs 0xb..0xd @ MDIO0 -> SMAC1..3 -> lan2..4
+ *  - Optical:  UX3361 10G BOSA on &pon_i2c (I2C0 pads p0-6/p0-7 =
+ *              gpio0.7/0.8); the stock `optical_info_vendor = "GN28L97"` is
+ *              only a label, while the UX3361/GN28L95 calibration table is
+ *              auto-loaded read-only from the `wlan` / `parameter tags`
+ *              partitions by zte-pon-calibrate. opsd = gpio2.1 ACTIVE HIGH
+ *              (stock `opsd-gpio = <0x15 0x1 0x0>`, i.e. flag 0 - the
+ *              opposite of the SK-D849N CU). NO txp property in the stock
+ *              DTB: p2-2 is only muxed as `pon_ben` and p2-3 as `pon_txsd`,
+ *              so txp-gpios is deliberately omitted; hardware PON init and
+ *              laser enable work without it.
+ *  - USB:      Dual xHCI (&usb2 @ 0x15008000 and &usb3 @ 0x15010000)
+ *  - Wi-Fi / VOIP: `wifi=nowifi` (no Wi-Fi radio); FXS/VOIP is present on the
+ *              stock firmware (voice VLAN 45) but has no driver port here.
+ */
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+#include "zx279133-xgpon-onu.dtsi"
+
+/ {
+	model = "Skyworth SK-D840L";
+	compatible = "skyworth,sk-d840l", "zte,zx279133";
+
+	aliases {
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
+
+	reserved-memory {
+		/*
+		 * EL3 Secure Monitor / PSCI resident region, kept for parity with the
+		 * other ZX279133 targets in this tree.
+		 * NOTE: this unit's stock cmdline (`console=ttyAMA0,115200n8
+		 * root=/dev/mtdblock8 rootfstype=squashfs ... UpModeInfo=0x00010010
+		 * regioncode=0xd4`) does NOT contain `patch=9ff70000`, and the stock DTB
+		 * has no such node, so nothing here proves the region is actually live.
+		 * 0.56 MiB at the very top of DRAM - harmless if unused.
+		 */
+		secmon_reserved: buffer@9ff70000 {
+			reg = <0x0 0x9ff70000 0x0 0x00090000>;
+			no-map;
+		};
+	};
+
+	/*
+	 * Front-panel buttons. The stock firmware drives them through the private
+	 * "zxic,gpio-keys" driver; standard gpio-keys lets procd's
+	 * /etc/rc.button/reset handle the factory-reset gesture.
+	 *   restore = gpio0.0 (stock linux,code 0x163)
+	 *   wps     = gpio1.7 (stock linux,code 0x211)
+	 *   wlan    = gpio1.6 (stock linux,code 0xee)  -- no radio on this board
+	 */
+	keys {
+		compatible = "gpio-keys";
+
+		button-reset {
+			label = "reset";
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+
+		button-wps {
+			label = "wps";
+			gpios = <&gpio1 7 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WPS_BUTTON>;
+			debounce-interval = <60>;
+		};
+	};
+
+	/*
+	 * Panel LEDs. Stock table (D840L's own DTB, `zxic,zx-leds`,
+	 * `sky_valied_vid = <0x2 0x4 0x5 0xc 0xd 0xe 0x0 0x1>`, i.e. valid for
+	 * this unit's vid=5 / TDY0A):
+	 *   PWR   gpio0.10 (on by default)
+	 *   PON   gpio3.15      LOS gpio0.9 (red)      INTERNET gpio1.8
+	 *   LAN1  RTL8226 PHY LED0 (&mdio1 led@0), LAN2..4 gpio4.3..5
+	 *   USB   / telephone windows: see the note on led-usb1 below
+	 * Stock also lists gpio4.2 (led_lan0), gpio4.1 (led_wlan), gpio1.5
+	 * (led_phone1) and gpio0.13 (led_wps). gpio4.1 drives the WLAN window,
+	 * which this shell does not have (no radio); gpio0.13 is bound below as
+	 * the USB window (see the note there). gpio4.2 / gpio1.5 stay unbound.
+	 * Re-map with `echo 1 > /sys/class/leds/<name>/brightness` on the unit.
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led_power: led-power {
+			function = LED_FUNCTION_POWER;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio0 10 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+
+		/* PON / LOS / INTERNET ("net") are auto-discovered by userspace
+		 * zte-pond via OF_FULLNAME=/.../led-{pon,los,net} and the
+		 * :pon / :los / :net classdev suffixes. */
+		led-pon {
+			function = "pon";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio3 15 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-los {
+			function = "los";
+			color = <LED_COLOR_ID_RED>;
+			gpios = <&gpio0 9 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-net {
+			function = "net";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio1 8 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		/* LAN2..4 lamps are auto-discovered by the board-agnostic
+		 * /etc/board.d/01_leds through the :lan2..:lan4 classdev suffixes;
+		 * LAN1 is the PHY's own LED0 (see &mdio1 below). */
+		led-lan2 {
+			function = "lan2";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan3 {
+			function = "lan3";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 4 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan4 {
+			function = "lan4";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		/*
+		 * The stock vid2/TDY09 table lists usb1=gpio2.3 and phone1=gpio1.5,
+		 * but on this shell a plugged USB stick lights the window that the
+		 * stock table calls "telephone" (verified on D849N-CU, same shell:
+		 * panel "USB" = gpio0.13 = stock wps lamp, panel "telephone" =
+		 * gpio2.3). Bind both xHCI root ports directly so the usbport
+		 * trigger works without board-name hardcoding in 01_leds.
+		 * Panel semantics come from the physically verified SK-D849N CU
+		 * (identical TDY09 V1.0 shell), not from this unit's own panel -
+		 * confirm on hardware by plugging a stick into each port.
+		 */
+		led-usb1 {
+			function = LED_FUNCTION_USB;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio0 13 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb2_port1>, <&usb3_port1>;
+			default-state = "off";
+		};
+
+		led-phone1 {
+			function = "phone";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio2 3 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+	};
+
+	soc {
+		/*
+		 * Fallback hardware metadata for zte-pon-tools. Live unit (U-Boot
+		 * `vid is [5]`, active stock DTB board node): board_info_id = <0x5>,
+		 * board_info_name = "TDY0A", "V1.0", outerphy_desc_name =
+		 * "phy_RTL8226". Keep the PON mode and optical vendor fields unset
+		 * so runtime BOSA/protocol auto-detection in zte-pon-calibrate /
+		 * zte-pond / zte-ponctl stays authoritative.
+		 */
+		bdinfo@0 {
+			compatible = "zxic,zx279133-board", "zxic,zx-board";
+			board_info_id = <0x5>;
+			board_info_name = "TDY0A", "V1.0";
+			outerphy_desc_name = "", "phy_RTL8226", "";
+		};
+	};
+};
+
+/* Both xHCI blocks are populated; the template only enables usb3. */
+&usb2 {
+	status = "okay";
+};
+
+/* OEM S45BSP_power_and_driver_cap writes 0x10e20058=0x228420a2 for vid=5 (shared with vid=2). */
+&pinctrl {
+	zte,pad-cfg = <0x58 0x228420a2>;
+};
+
+/* Release p0-8/p0-9 from pwm_pins: gpio0.9 (LOS LED) maps to p0-8 and
+ * gpio0.10 (PWR LED) to p0-9 through gpio-ranges. gpio0.13 (USB LED) maps to
+ * p0-12, so p0-13 stays available for CPU PWM. */
+&pwm_pins {
+	pins = "p0-13";
+};
+
+/* RTL8226/RTL8221B C45 PHY at MDIO1 address 5. The address is hardware-wired
+ * (stock uni-phy list ends ... 0x5 0x1c 0x2); do not copy boards that use @1.
+ * No PHY reset GPIO is described: zxboot releases the PHY before the kernel
+ * handoff and asserting a reset line from Linux disturbs the link. */
+&mdio1 {
+	status = "okay";
+
+	rtl8221b: ethernet-phy@5 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <0x5>;
+
+		leds {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			led@0 {
+				reg = <0>;
+				color = <LED_COLOR_ID_GREEN>;
+				function = "lan1";
+			};
+		};
+	};
+};
+
+/* Inherit the template's 2500base-x / xpcs0 / uni_serdes wiring for &nppt;
+ * xpcs1 is disabled and must not be referenced. */
+&nppt {
+	label = "lan1";
+	phy-handle = <&rtl8221b>;
+};
+
+&direct_ge_ports {
+	port@1 {
+		label = "lan2";
+	};
+
+	port@2 {
+		label = "lan3";
+	};
+
+	port@3 {
+		label = "lan4";
+	};
+};
+
+&pon_port {
+	/*
+	 * No txp-gpios: this unit's stock `pon_plat` carries NO txp property.
+	 * Stock muxes p2-2 as the `pon_ben` function (applied through
+	 * pinctrl-0 = <&pon_ben_pins> above), so claiming gpio2.2 as TX_DIS
+	 * both fights that mux and has no stock evidence behind it. The driver
+	 * treats txp as optional (devm_gpiod_get_optional); bring-up runs
+	 * without it and it can be added back only if O5/laser timing needs it.
+	 *
+	 * stock `opsd-gpio = <0x15 0x1 0x0>` -> gpio2.1, flag 0 = ACTIVE HIGH
+	 * (the opposite of every other board in this tree - verify on hardware).
+	 */
+	opsd-gpios = <&gpio2 1 GPIO_ACTIVE_HIGH>;
+};
+
+&spifc {
+	/* Stock runs this Winbond die at <0x632EA00> (104 MHz). Keep the 50 MHz
+	 * used by every other board in this tree; bump both occurrences if a unit
+	 * is known-good at the stock rate. */
+	spi-max-frequency = <50000000>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <50000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			/*
+			 * IMPORTANT: node DECLARATION order, not physical address order,
+			 * determines the /dev/mtdN numbering (mtdcore add_mtd_device()).
+			 * Keep the stock SK-D840L order so the retained partitions keep
+			 * their original meaning:
+			 *   stock mtd1 boot           -> here mtd1 "u-boot"
+			 *   stock mtd2 parameter tags -> here mtd2 "parameter tags"
+			 *   stock mtd3/4/5 kernel0,kernel1,usercfg
+			 *                             -> here mtd3 "kernel" (merged, FIT)
+			 *   stock mtd6 others         -> here mtd4 "others"
+			 *   stock mtd7 wlan           -> here mtd5 "wlan"
+			 *   stock mtd8..13 rootfs0/1,awifi,framework0/1,apps
+			 *                             -> here mtd6 "ubi" (merged)
+			 * `parameter tags` physically lives at 0x1d00000 (after wlan) yet is
+			 * still declared 2nd, exactly as on stock. Do NOT reorder by address.
+			 */
+
+			/* stock mtd1: boot @0x00000000, 2 MiB */
+			partition@0 {
+				label = "u-boot";
+				reg = <0x00000000 0x00200000>;
+				read-only;
+			};
+
+			/* stock mtd2: parameter tags @0x01d00000, 3 MiB (read-only).
+			 * sismac / PON optical calibration / MAC + SN live here. */
+			partition@1d00000 {
+				label = "parameter tags";
+				reg = <0x01d00000 0x00300000>;
+				read-only;
+			};
+
+			/* stock mtd3+4+5: kernel0(6M @0x200000) + kernel1(6M @0x800000) +
+			 * usercfg(10M @0xe00000) = 22 MiB raw FIT slot. The DTB travels
+			 * inside the FIT (config-1); no separate dtb partition. */
+			partition@200000 {
+				label = "kernel";
+				reg = <0x00200000 0x01600000>;
+			};
+
+			/* stock mtd6: others @0x01800000, 1 MiB (read-only; holds
+			 * UpModeInfo, region code and factory config data). */
+			partition@1800000 {
+				label = "others";
+				reg = <0x01800000 0x00100000>;
+				read-only;
+			};
+
+			/* stock mtd7: wlan @0x01900000, 4 MiB (read-only; kept although
+			 * this board has no radio - region/calib data stays untouched) */
+			partition@1900000 {
+				label = "wlan";
+				reg = <0x01900000 0x00400000>;
+				read-only;
+			};
+
+			/* stock mtd8..13: rootfs0(46M)+rootfs1(46M)+awifi(4M)+
+			 * framework0(16M)+framework1(16M)+apps(96M)
+			 * = 224 MiB dynamic UBI (rootfs + rootfs_data). */
+			partition@2000000 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x02000000 0x0e000000>;
+			};
+		};
+	};
+};
