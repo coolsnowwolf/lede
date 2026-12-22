@@ -41,6 +41,7 @@ struct zmesh_fttr_l1_info {
 	bool is_zwrt_fttr;
 	bool service_ready;
 	bool pon_carrier;
+	bool auth_ok;
 	char olt_vendor[24];
 	char olt_equipment_id[32];
 	char onu_sn[24];
@@ -117,6 +118,11 @@ void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 			   bool *need_reopen_l2);
 
 const char *zmesh_fttr_state_name(zmesh_fttr_state_t st);
+void zmesh_fttr_sanitize_token(char *s);
+bool zmesh_fttr_cascade_enabled(const struct zmesh_fttr_adopt_ctx *fc);
+bool zmesh_fttr_unbind_script(const struct zmesh_fttr_adopt_ctx *fc,
+			      char *buf, size_t cap);
+bool zmesh_fttr_unbind(struct zmesh_fttr_adopt_ctx *fc);
 
 #ifdef __cplusplus
 }

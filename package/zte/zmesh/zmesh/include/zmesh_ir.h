@@ -61,8 +61,26 @@ typedef enum {
 #define ZMESH_CAP_KICK           (1U << 5)
 #define ZMESH_CAP_PORTS          (1U << 6)
 #define ZMESH_CAP_LOCATE         (1U << 7)
+#define ZMESH_CAP_11R_FT         (1U << 8)
 
 #define ZMESH_MAX_PORTS          12U
+#define ZMESH_MAX_NR_ENTRIES     12U
+#define ZMESH_MAX_BTM_CANDS      3U
+
+/* Steering mode flags (0 = default/legacy imminent BTM for 100% backward compat) */
+#define ZMESH_STEER_F_SOFT       (1U << 0)  /* Phase-1 Soft BTM: disassoc_imminent=0 */
+#define ZMESH_STEER_F_HARD       (1U << 1)  /* Phase-2 Hard BTM: disassoc_imminent=1 */
+
+struct zmesh_nr_entry_ir {
+	uint8_t  bssid[6];
+	char     ssid[33];
+	uint8_t  op_class;
+	uint8_t  channel;
+	uint8_t  band;
+	uint16_t bw_mhz;
+	char     nr_hex26[28];   /* 13-byte headless Neighbor Report body (FG-ZRM-08/09) */
+	char     btm_hex32[34];  /* 16-byte Neighbor Report body + 03 01 <pref> */
+};
 
 struct zmesh_port_ir {
 	uint8_t  slot;           /* 1-based physical port slot */
@@ -79,7 +97,8 @@ struct zmesh_port_ir {
 struct zmesh_radio_ir {
 	uint8_t         ruid[6];
 	uint8_t         bssid[6];
-	uint8_t         band;        /* 0=2.4G, 1=5G, 2=6G */
+	bool            bssid_verified; /* FG-ZRM-10: true only when verified unicast AP MAC */
+	uint8_t         band;           /* 0=2.4G, 1=5G, 2=6G */
 	uint8_t         channel;
 	uint16_t        bw_mhz;
 	uint8_t         max_nss;
@@ -88,6 +107,7 @@ struct zmesh_radio_ir {
 	bool            disabled;
 	bool            present;
 	uint16_t        sta_count;
+	uint32_t        nr_hash;
 	zmesh_dialect_t dialect;
 	char            ifname[16];
 	char            htmode[12];
@@ -114,6 +134,7 @@ struct zmesh_node_ir {
 	zmesh_backhaul_tier_t backhaul;
 	uint8_t               hops;
 	int8_t                link_rssi_dbm;
+	int8_t                rssi_offset_db;
 	uint16_t              link_tx_mbps;
 	uint16_t              link_rx_mbps;
 	int8_t                light_state; /* -1=unknown, 0=off, 1=on */
@@ -122,6 +143,7 @@ struct zmesh_node_ir {
 	bool                  online;
 	uint64_t              last_seen_ms;
 	uint32_t              rx_packets;
+	uint32_t              nr_pushed_hash;
 	uint8_t               radio_count;
 	struct zmesh_radio_ir radios[ZMESH_MAX_RADIOS];
 	uint8_t               port_count;
@@ -137,6 +159,7 @@ struct zmesh_node_ir {
 #define ZMESH_CLI_SRC_1905_METRICS (1U << 1)
 #define ZMESH_CLI_SRC_OEM_WIFI     (1U << 2)
 #define ZMESH_CLI_SRC_OEM_WIRED    (1U << 3)
+#define ZMESH_CLI_SRC_LOCAL_HAPD   (1U << 4)
 
 struct zmesh_client_ir {
 	uint8_t  mac[6];
@@ -153,36 +176,53 @@ struct zmesh_client_ir {
 	uint16_t rx_mbps;
 	uint32_t online_sec;
 	uint8_t  source_bit;      /* ZMESH_CLI_SRC_* */
+	bool     btm_capable;
+	bool     rrm_capable;
+	uint16_t roam_count;
 };
 
+/* FG-ZRM-28: Never collide with ordinals 0..13; append new roaming actions >= 14 */
 typedef enum {
-	ZMESH_ACT_NONE = 0,
-	ZMESH_ACT_LED_ON,
-	ZMESH_ACT_LED_OFF,
-	ZMESH_ACT_REBOOT,
-	ZMESH_ACT_LOCATE,
-	ZMESH_ACT_TXPOWER,
-	ZMESH_ACT_RADIO_CFG,
-	ZMESH_ACT_WIRELESS_SYNC,
-	ZMESH_ACT_KICK,
-	ZMESH_ACT_BLOCK,
-	ZMESH_ACT_UNBLOCK,
-	ZMESH_ACT_STEER,
-	ZMESH_ACT_UNBIND,
-	ZMESH_ACT_ADOPT
+	ZMESH_ACT_NONE          = 0,
+	ZMESH_ACT_LED_ON        = 1,
+	ZMESH_ACT_LED_OFF       = 2,
+	ZMESH_ACT_REBOOT        = 3,
+	ZMESH_ACT_LOCATE        = 4,
+	ZMESH_ACT_TXPOWER       = 5,
+	ZMESH_ACT_RADIO_CFG     = 6,
+	ZMESH_ACT_WIRELESS_SYNC = 7,
+	ZMESH_ACT_KICK          = 8,
+	ZMESH_ACT_BLOCK         = 9,
+	ZMESH_ACT_UNBLOCK       = 10,
+	ZMESH_ACT_STEER         = 11,
+	ZMESH_ACT_UNBIND        = 12,
+	ZMESH_ACT_ADOPT         = 13,
+	ZMESH_ACT_SYNC_NR       = 14,
+	ZMESH_ACT_ROAM_FLUSH    = 15,
+	ZMESH_ACT_SYNC_FT       = 16
 } zmesh_action_kind_t;
 
 struct zmesh_action_ir {
-	zmesh_action_kind_t kind;
-	uint8_t             band;            /* 0=2.4G, 1=5G, 2=6G */
-	uint8_t             channel;         /* 0=auto */
-	char                htmode[16];      /* "auto", "HE20", "HE40", "HE80", "HE160" */
-	char                power_level[16]; /* "high", "middle", "low", "0", "1", "2" */
-	int8_t              txpower_dbm;
-	bool                disabled;
-	uint8_t             sta_mac[6];
-	uint8_t             target_bssid[6];
-	uint16_t            disassoc_timer;
+	zmesh_action_kind_t             kind;
+	uint8_t                         band;            /* 0=2.4G, 1=5G, 2=6G */
+	uint8_t                         channel;         /* 0=auto */
+	char                            htmode[16];      /* "auto", "HE20", "HE40", "HE80", "HE160" */
+	char                            power_level[16]; /* "high", "middle", "low", "0", "1", "2" */
+	int8_t                          txpower_dbm;
+	bool                            disabled;
+	uint8_t                         sta_mac[6];
+	uint8_t                         src_bssid[6];
+	uint8_t                         target_bssid[6];
+	uint8_t                         new_owner_al[6];
+	uint16_t                        disassoc_timer;
+	uint8_t                         steer_flags;     /* ZMESH_STEER_F_* */
+	uint8_t                         cand_count;
+	char                            cand_nr_hex[ZMESH_MAX_BTM_CANDS][34];
+	const struct zmesh_nr_entry_ir *nr_entries;
+	uint8_t                         nr_count;
+	bool                            ft_enable;
+	uint16_t                        mdid;
+	char                            kh_key_hex[33];
 };
 
 struct zmesh_intent_ir {
@@ -196,6 +236,14 @@ struct zmesh_intent_ir {
 	bool     roam_11k;
 	bool     roam_11v;
 	bool     roam_11r;
+	uint16_t mdid;
+	bool     split_band;
+	char     ssid_5g[33];
+	char     passphrase_5g[65];
+	uint8_t  akm_mask_5g;
+	char     ssid_5gh[33];
+	char     passphrase_5gh[65];
+	uint8_t  akm_mask_5gh;
 };
 
 struct zmesh_roam_req_ir {
@@ -203,7 +251,11 @@ struct zmesh_roam_req_ir {
 	uint8_t  src_bssid[6];
 	uint8_t  dst_bssid[6];
 	uint8_t  dst_channel;
+	uint8_t  dst_op_class;
 	uint16_t disassoc_timer;
+	uint8_t  steer_flags;  /* ZMESH_STEER_F_* */
+	uint8_t  cand_count;
+	char     cand_nr_hex[ZMESH_MAX_BTM_CANDS][34];
 	char     ifname[16];
 };
 

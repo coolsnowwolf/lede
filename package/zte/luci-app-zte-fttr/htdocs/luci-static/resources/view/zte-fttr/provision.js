@@ -26,6 +26,7 @@ return view.extend({
 		var brInput = E('input', { 'type': 'checkbox', 'checked': cfg.auto_bridge !== false ? 'checked' : null });
 		var hpInput = E('input', { 'type': 'checkbox', 'checked': cfg.hairpin !== false ? 'checked' : null });
 		var rgInput = E('input', { 'type': 'checkbox', 'checked': cfg.rogue_detect !== false ? 'checked' : null });
+		var ofInput = E('input', { 'type': 'checkbox', 'checked': cfg.onu_optical_fix !== false ? 'checked' : null });
 		var authSel = E('select', { 'class': 'zfttr-select' }, [
 			E('option', { 'value': 'auto', 'selected': cfg.auth_mode !== 'whitelist' ? 'selected' : null }, '自动准入（即插即用自动测距上线）'),
 			E('option', { 'value': 'whitelist', 'selected': cfg.auth_mode === 'whitelist' ? 'selected' : null }, '严格 SN 白名单准入')
@@ -39,14 +40,14 @@ return view.extend({
 
 		var wlRows = onus.map(function(o) {
 			return E('tr', {}, [
-				E('td', { 'style': 'font-family:var(--zfttr-mono);' }, o.sn),
-				E('td', {}, o.alias || '-'),
+				E('td', { 'style': 'font-family:var(--zfttr-mono);' }, [ o.sn || '' ]),
+				E('td', {}, [ o.display_name || o.alias || '-' ]),
 				E('td', {}, o.whitelisted ? api.pill('ok', '已授权') : api.pill('warn', '未授权')),
 				E('td', {}, E('button', {
 					'type': 'button',
 					'class': 'zfttr-btn zfttr-btn-danger',
 					'click': function() {
-						api.confirmModal('移除白名单记录', '确认移除从光猫 [' + (o.alias || o.sn) + '] 的登记与白名单记录？', '确认移除', function() {
+						api.confirmModal('移除白名单记录', '确认移除从光猫 [' + (o.display_name || o.alias || o.sn) + '] 的登记与白名单记录？', '确认移除', function() {
 							return api.deleteOnu({ sn: o.sn }).then(function(res) {
 								if (!res || res.ok !== false) {
 									ui.addTimeLimitedNotification(null, E('p', {}, '已移除白名单记录'), 3000, 'notice');
@@ -73,6 +74,13 @@ return view.extend({
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '自动桥接 fttr0 至 br-lan'), brInput ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '允许不同从光猫间二层互访'), hpInput ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '流氓常发光光猫自动隔离'), rgInput ]),
+					E('div', { 'class': 'zfttr-row' }, [
+						E('label', {}, '自动纠正第三方光猫光功率'),
+						E('label', { 'style': 'display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--zfttr-muted);' }, [
+							ofInput,
+							' 部分第三方光猫（YHTC）上报的收发光功率偏高 30 dB，检测到读数异常时自动纠正，并在光功率旁标注“已纠偏”'
+						])
+					]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '从光猫准入认证模式'), authSel ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '单节点保证上行带宽 (Mbps)'), gMbps ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '共享峰值带宽上限 (Mbps)'), mMbps ]),
@@ -89,6 +97,7 @@ return view.extend({
 									auto_bridge: brInput.checked,
 									hairpin: hpInput.checked,
 									rogue_detect: rgInput.checked,
+									onu_optical_fix: ofInput.checked,
 									auth_mode: authSel.value,
 									guaranteed_mbps: Number(gMbps.value),
 									max_mbps: Number(mMbps.value),

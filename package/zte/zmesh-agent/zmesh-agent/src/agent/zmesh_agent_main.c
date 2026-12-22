@@ -42,6 +42,14 @@ static uint8_t g_rx_cmdu[1536];
 static uint8_t g_tx_cmdu[1536];
 static char    g_json_buf[4096];
 
+struct agent_prev_sta {
+	uint8_t mac[6];
+	uint8_t bssid[6];
+};
+static struct agent_prev_sta g_prev_stas[ZMESH_MAX_AGENT_STAS];
+static size_t g_prev_sta_count = 0U;
+static bool   g_prev_sta_seeded = false;
+
 static void on_sig(int sig)
 {
 	(void)sig;
@@ -85,7 +93,8 @@ static void usage(const char *prog)
 		"  --test-btm <sta> <dst_bssid> <ch> [if]\n"
 		"  --flush-sta <sta> [if]\n"
 		"  --setup-bsta <radio> <bsta_if> <ssid> [psk] [akm]\n"
-		"  --reconcile-backhaul [ctrl_mac]\n",
+		"  --reconcile-backhaul [ctrl_mac]\n"
+		"  --fttr-adopt | --fttr-dry-run | --fttr-probe-once | --fttr-unbind\n",
 		prog);
 }
 
@@ -166,6 +175,79 @@ static void broadcast_onboarding_burst(struct zmesh_agent_ctx *ag,
 	}
 }
 
+static void sync_and_notify_sta_assoc(struct zmesh_agent_ctx *ag,
+				      struct zmesh_agent_net *net,
+				      bool emit_notifs)
+{
+	size_t i, j, clen = 0U;
+
+	if (emit_notifs && g_prev_sta_seeded && (net->l2_active || net->udp_active)) {
+		for (i = 0U; i < ag->sta_count && i < ZMESH_MAX_AGENT_STAS; ++i) {
+			bool found_same = false;
+			uint8_t bss[6];
+
+			memcpy(bss, ag->stas[i].bssid, 6U);
+			if (zmesh_mac_is_zero(bss) && ag->radio_count > 0U)
+				memcpy(bss, ag->radios[0].bssid, 6U);
+
+			for (j = 0U; j < g_prev_sta_count; ++j) {
+				if (memcmp(g_prev_stas[j].mac, ag->stas[i].mac, 6U) == 0 &&
+				    memcmp(g_prev_stas[j].bssid, bss, 6U) == 0) {
+					found_same = true;
+					break;
+				}
+			}
+			if (!found_same) {
+				ag->mid_seq++;
+				if (zmesh_1905_build_topo_notif_assoc(g_tx_cmdu, sizeof(g_tx_cmdu),
+								      &clen, ag->mid_seq,
+								      ag->al_mac, ag->stas[i].mac,
+								      bss, true) == ZMESH_OK) {
+					(void)zmesh_agent_net_send_cmdu(net, ag->al_mac,
+									ZMESH_1905_MCAST_MAC,
+									g_tx_cmdu, clen, true);
+				}
+			}
+		}
+		for (j = 0U; j < g_prev_sta_count; ++j) {
+			bool still_here = false;
+			for (i = 0U; i < ag->sta_count && i < ZMESH_MAX_AGENT_STAS; ++i) {
+				uint8_t bss[6];
+				memcpy(bss, ag->stas[i].bssid, 6U);
+				if (zmesh_mac_is_zero(bss) && ag->radio_count > 0U)
+					memcpy(bss, ag->radios[0].bssid, 6U);
+				if (memcmp(g_prev_stas[j].mac, ag->stas[i].mac, 6U) == 0 &&
+				    memcmp(g_prev_stas[j].bssid, bss, 6U) == 0) {
+					still_here = true;
+					break;
+				}
+			}
+			if (!still_here) {
+				ag->mid_seq++;
+				if (zmesh_1905_build_topo_notif_assoc(g_tx_cmdu, sizeof(g_tx_cmdu),
+								      &clen, ag->mid_seq,
+								      ag->al_mac, g_prev_stas[j].mac,
+								      g_prev_stas[j].bssid,
+								      false) == ZMESH_OK) {
+					(void)zmesh_agent_net_send_cmdu(net, ag->al_mac,
+									ZMESH_1905_MCAST_MAC,
+									g_tx_cmdu, clen, true);
+				}
+			}
+		}
+	}
+
+	g_prev_sta_count = 0U;
+	for (i = 0U; i < ag->sta_count && i < ZMESH_MAX_AGENT_STAS; ++i) {
+		memcpy(g_prev_stas[i].mac, ag->stas[i].mac, 6U);
+		memcpy(g_prev_stas[i].bssid, ag->stas[i].bssid, 6U);
+		if (zmesh_mac_is_zero(g_prev_stas[i].bssid) && ag->radio_count > 0U)
+			memcpy(g_prev_stas[i].bssid, ag->radios[0].bssid, 6U);
+		g_prev_sta_count++;
+	}
+	g_prev_sta_seeded = true;
+}
+
 static int run_daemon_loop(struct zmesh_agent_ctx *ag,
 			   const char *bridge,
 			   uint16_t udp_port,
@@ -179,6 +261,7 @@ static int run_daemon_loop(struct zmesh_agent_ctx *ag,
 	struct zmesh_fttr_adopt_ctx *fc;
 	char log_buf[160];
 	uint64_t last_disc_ms = 0ULL, last_search_ms = 0ULL, last_status_ms = 0ULL;
+	uint64_t last_sta_poll_ms = 0ULL;
 	uint64_t prev_mutations = 0ULL;
 
 	net = calloc(1U, sizeof(*net));
@@ -213,6 +296,7 @@ static int run_daemon_loop(struct zmesh_agent_ctx *ag,
 	}
 
 	(void)zmesh_agent_refresh_telemetry(ag);
+	sync_and_notify_sta_assoc(ag, net, false);
 	zmesh_agent_net_init(net, bridge, udp_port, controller_ip);
 	if (!fttr_adopt || !zmesh_fttr_should_yield(fc, log_buf, sizeof(log_buf))) {
 		if (fttr_adopt)
@@ -220,7 +304,7 @@ static int run_daemon_loop(struct zmesh_agent_ctx *ag,
 		(void)zmesh_agent_net_open(net, ag);
 	} else {
 		fc->state = ZMESH_FTTR_ST_YIELDED;
-		(void)snprintf(fc->last_reason, sizeof(fc->last_reason), "%s", log_buf);
+		(void)snprintf(fc->last_reason, sizeof(fc->last_reason), "%.95s", log_buf);
 	}
 	(void)zmesh_agent_write_status_file(ag, g_json_buf, sizeof(g_json_buf));
 
@@ -244,9 +328,10 @@ static int run_daemon_loop(struct zmesh_agent_ctx *ag,
 
 	if (fc->state != ZMESH_FTTR_ST_YIELDED)
 		broadcast_onboarding_burst(ag, net, true);
-	last_disc_ms   = zmesh_mono_ms();
-	last_search_ms = last_disc_ms;
-	last_status_ms = last_disc_ms;
+	last_disc_ms     = zmesh_mono_ms();
+	last_search_ms   = last_disc_ms;
+	last_status_ms   = last_disc_ms;
+	last_sta_poll_ms = last_disc_ms;
 
 	while (!g_stop) {
 		struct pollfd pfds[3];
@@ -433,19 +518,23 @@ static int run_daemon_loop(struct zmesh_agent_ctx *ag,
 			last_search_ms = now_ms;
 		}
 
+		if (now_ms >= last_sta_poll_ms + 1000ULL) {
+			(void)zmesh_agent_refresh_telemetry(ag);
+			sync_and_notify_sta_assoc(ag, net, true);
+			last_sta_poll_ms = now_ms;
+		}
+
 		cur_mutations = ag->intents_applied + ag->btms_dispatched +
 				ag->rollbacks_run + ag->commits_run;
 		if (cur_mutations != prev_mutations || now_ms >= last_status_ms + 5000ULL) {
-			if (now_ms >= last_status_ms + 5000ULL) {
-				(void)zmesh_agent_refresh_telemetry(ag);
 #ifdef ZMESH_AGENT_MOD_QWRT
-				if (ag->controller_pinned &&
-				    strcmp(ag->active_backend, "qwrt") == 0) {
-					(void)zmesh_qwrt_reconcile_backhaul_loop(
-						ag->controller_mac, NULL, 0U);
-				}
-#endif
+			if (now_ms >= last_status_ms + 5000ULL &&
+			    ag->controller_pinned &&
+			    strcmp(ag->active_backend, "qwrt") == 0) {
+				(void)zmesh_qwrt_reconcile_backhaul_loop(
+					ag->controller_mac, NULL, 0U);
 			}
+#endif
 			(void)zmesh_agent_write_status_file(ag, g_json_buf, sizeof(g_json_buf));
 			prev_mutations = cur_mutations;
 			last_status_ms = now_ms;
@@ -500,6 +589,7 @@ int main(int argc, char **argv)
 	bool fttr_adopt           = false;
 	bool fttr_dry_run         = false;
 	bool fttr_probe_once      = false;
+	bool fttr_unbind          = false;
 	int i, rc = 0;
 
 	ag = calloc(1U, sizeof(*ag));
@@ -589,6 +679,8 @@ int main(int argc, char **argv)
 			fttr_dry_run = true;
 		} else if (strcmp(argv[i], "--fttr-probe-once") == 0) {
 			fttr_probe_once = true;
+		} else if (strcmp(argv[i], "--fttr-unbind") == 0) {
+			fttr_unbind = true;
 		} else if (strcmp(argv[i], "--version") == 0) {
 			printf("zmesh-agent %s (static-only, wsc=%s, easymesh-r2+zmesh-ext-v1)\n",
 			       ZMESH_VERSION_STR,
@@ -794,11 +886,30 @@ int main(int argc, char **argv)
 #endif
 	}
 
+	if (fttr_unbind) {
+		struct zmesh_fttr_adopt_ctx *fc = calloc(1U, sizeof(*fc));
+		bool ok;
+
+		if (!fc) {
+			free(ag);
+			return 1;
+		}
+		zmesh_fttr_adopt_init(fc, bridge, true, fttr_dry_run, verbose);
+		ok = zmesh_fttr_unbind(fc);
+		printf("{\"ok\":%s,\"reason\":\"%s\"}\n",
+		       ok ? "true" : "false", ok ? "unbound" : "unbind_failed");
+		zmesh_fttr_adopt_close(fc);
+		free(fc);
+		free(ag);
+		return ok ? 0 : 1;
+	}
+
 	if (fttr_probe_once) {
 		struct zmesh_fttr_adopt_ctx *fc = calloc(1U, sizeof(*fc));
 		struct zmesh_fttr_l1_info l1;
 		char y_reason[96] = "", l2_reason[96] = "", ctrl_s[18] = "00:00:00:00:00:00";
-		bool yielded, l1_ok, l2_ok, bridged, l3_ok = false;
+		char y_esc[192], l2_esc[192], vend_esc[64], eq_esc[64];
+		bool yielded, l1_ok, l2_ok, bridged, cascade, l3_ok = false;
 
 		if (!fc) {
 			free(ag);
@@ -808,6 +919,7 @@ int main(int argc, char **argv)
 		zmesh_fttr_adopt_init(fc, bridge, true, true, verbose);
 		yielded = zmesh_fttr_should_yield(fc, y_reason, sizeof(y_reason));
 		bridged = zmesh_fttr_is_pon_bridged(fc);
+		cascade = zmesh_fttr_cascade_enabled(fc);
 		l1_ok   = zmesh_fttr_check_l1(fc, &l1);
 		l2_ok   = zmesh_fttr_check_l2(fc, l2_reason, sizeof(l2_reason));
 
@@ -832,19 +944,27 @@ int main(int argc, char **argv)
 				}
 			}
 		}
+		(void)zmesh_json_escape(y_esc, sizeof(y_esc), y_reason);
+		(void)zmesh_json_escape(l2_esc, sizeof(l2_esc), l2_reason);
+		(void)zmesh_json_escape(vend_esc, sizeof(vend_esc), l1.olt_vendor);
+		(void)zmesh_json_escape(eq_esc, sizeof(eq_esc), l1.olt_equipment_id);
 		printf("{\"yielded\":%s,\"yield_reason\":\"%s\",\"pon_bridged\":%s,"
-		       "\"l1_ok\":%s,\"pond\":%s,\"olt_vendor\":\"%s\",\"olt_eq\":\"%s\","
+		       "\"fttr_cascade\":%s,"
+		       "\"l1_ok\":%s,\"pond\":%s,\"auth_ok\":%s,"
+		       "\"olt_vendor\":\"%s\",\"olt_eq\":\"%s\","
 		       "\"service_ready\":%s,\"pon_carrier\":%s,"
 		       "\"l2_ok\":%s,\"l2_reason\":\"%s\","
 		       "\"l3_ok\":%s,\"l3_tx\":%u,\"l3_ctrl_mac\":\"%s\"}\n",
-		       yielded ? "true" : "false", y_reason,
+		       yielded ? "true" : "false", y_esc,
 		       bridged ? "true" : "false",
+		       cascade ? "true" : "false",
 		       l1_ok ? "true" : "false",
 		       l1.pond_reachable ? "true" : "false",
-		       l1.olt_vendor, l1.olt_equipment_id,
+		       l1.auth_ok ? "true" : "false",
+		       vend_esc, eq_esc,
 		       l1.service_ready ? "true" : "false",
 		       l1.pon_carrier ? "true" : "false",
-		       l2_ok ? "true" : "false", l2_reason,
+		       l2_ok ? "true" : "false", l2_esc,
 		       l3_ok ? "true" : "false", (unsigned)fc->probe_tx_cnt, ctrl_s);
 		zmesh_fttr_adopt_close(fc);
 		free(fc);

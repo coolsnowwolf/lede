@@ -19,21 +19,44 @@ return view.extend({
 	load: function() {
 		api.ensureCss();
 		return api.ensureI18n().then(function() {
-			return Promise.all([ api.getConfig(), api.getDashboard() ]);
+			return Promise.all([ api.getConfig(), api.getDashboard(), api.getRoamStatus() ]);
 		});
 	},
 
 	render: function(res) {
 		var cfg = res[0] || {};
 		var dash = res[1] || {};
+		var roamSt = res[2] || dash.roam_engine || {};
 		var nodes = dash.nodes || [];
 		var protos = dash.protocols || {};
 		var isEnabled = !!cfg.enabled;
 		var isAgent = (isEnabled && dash.role === 'agent');
 		var disAttr = isAgent ? 'disabled' : null;
 
-		var r11 = E('input', { 'type': 'checkbox', 'checked': cfg.ieee80211r !== false ? 'checked' : null, 'disabled': disAttr });
-		var mdIn = E('input', { 'class': 'zmesh-input', 'value': cfg.mobility_domain || '4f57', 'maxlength': '4', 'disabled': disAttr });
+		var cur11rMode = String(cfg.roam_11r_mode || cfg.roam_11r || (cfg.ieee80211r === false ? '0' : 'auto'));
+		if (cur11rMode !== '0' && cur11rMode !== '1')
+			cur11rMode = 'auto';
+		var hasHeteroNodes = !!roamSt.has_hetero_nodes || nodes.some(function(n) {
+			return !n.is_local && api.isOemStockProto(n.proto);
+		});
+		var ftWarnBanner = E('div', {
+			'class': 'zmesh-banner zmesh-banner-warn',
+			'style': (cur11rMode === '1' && hasHeteroNodes) ? 'margin-bottom:10px;' : 'display:none;margin-bottom:10px;'
+		}, [
+			E('span', {}, _('Heterogeneous OEM nodes detected in topology: forcing 802.11r ON without shared R0KH/R1KH keys may cause iOS/Android FT roaming authentication failures. “Smart Homogeneous Auto” is strongly recommended.'))
+		]);
+		var r11Sel = E('select', {
+			'class': 'zmesh-select',
+			'disabled': disAttr,
+			'change': function() {
+				ftWarnBanner.style.display = (this.value === '1' && hasHeteroNodes) ? '' : 'none';
+			}
+		}, [
+			E('option', { 'value': 'auto', 'selected': cur11rMode === 'auto' ? 'selected' : null }, _('Smart Homogeneous Auto (Recommended)')),
+			E('option', { 'value': '0', 'selected': cur11rMode === '0' ? 'selected' : null }, _('Disabled (802.11k/v Compatibility Mode)')),
+			E('option', { 'value': '1', 'selected': cur11rMode === '1' ? 'selected' : null }, _('Force Enabled (Homogeneous White-Box Only)'))
+		]);
+		var mdIn = E('input', { 'class': 'zmesh-input', 'value': cfg.mobility_domain || '5a4d', 'maxlength': '4', 'disabled': disAttr });
 		var ftDsSel = E('select', { 'class': 'zmesh-select', 'disabled': disAttr }, [
 			E('option', { 'value': '0', 'selected': !cfg.ft_over_ds ? 'selected' : null }, _('FT-over-Air (Default)')),
 			E('option', { 'value': '1', 'selected': cfg.ft_over_ds ? 'selected' : null }, 'FT-over-DS')
@@ -41,6 +64,8 @@ return view.extend({
 		var k11 = E('input', { 'type': 'checkbox', 'checked': cfg.ieee80211k !== false ? 'checked' : null, 'disabled': disAttr });
 		var v11 = E('input', { 'type': 'checkbox', 'checked': cfg.ieee80211v !== false ? 'checked' : null, 'disabled': disAttr });
 		var bandSteerChk = E('input', { 'type': 'checkbox', 'checked': cfg.band_steer !== false ? 'checked' : null, 'disabled': disAttr });
+		var roamAutoChk = E('input', { 'type': 'checkbox', 'checked': cfg.roam_auto_steer !== false ? 'checked' : null, 'disabled': disAttr });
+		var roamHystIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '2', 'max': '25', 'value': String(cfg.roam_hysteresis || 8), 'disabled': disAttr });
 		var rssi2gIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '-95', 'max': '-40', 'value': String(cfg.roam_rssi_2g || -78), 'disabled': disAttr });
 		var rssi5gIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '-95', 'max': '-40', 'value': String(cfg.roam_rssi_5g || cfg.rssi_steer_threshold || -74), 'disabled': disAttr });
 		var roamForceChk = E('input', { 'type': 'checkbox', 'checked': cfg.roam_force ? 'checked' : null, 'disabled': disAttr });
@@ -64,6 +89,12 @@ return view.extend({
 		var marketSignIn = E('input', { 'class': 'zmesh-input', 'value': cfg.market_sign || '8000', 'maxlength': '16', 'disabled': disAttr });
 		var meshV2Chk = E('input', { 'type': 'checkbox', 'checked': cfg.mesh_v2 ? 'checked' : null, 'disabled': disAttr });
 		var wpsGateChk = E('input', { 'type': 'checkbox', 'checked': cfg.wps_gate_1905 !== false ? 'checked' : null, 'disabled': disAttr });
+		var woeInfo = (cfg.woe && typeof cfg.woe === 'object') ? cfg.woe : { supported: false };
+		var woeChk = E('input', {
+			'type': 'checkbox',
+			'checked': woeInfo.configured !== false ? 'checked' : null,
+			'disabled': (disAttr || !woeInfo.supported) ? 'disabled' : null
+		});
 
 		var timerState = (Array.isArray(cfg.timers) ? cfg.timers : []).map(function(t) {
 			var sc = ([ 'all', 'guest', 'led', 'reboot' ].indexOf(t.scope) >= 0) ? t.scope : 'all';
@@ -180,7 +211,7 @@ return view.extend({
 				var m = String(c.mac || '').toLowerCase();
 				if (m && !seenCli[m]) {
 					seenCli[m] = true;
-					onlineClientOpts.push(E('option', { 'value': m }, m + ' (' + (n.alias || n.hostname || n.node_id) + ')'));
+					onlineClientOpts.push(E('option', { 'value': m }, [ m + ' (' + (n.alias || n.hostname || n.node_id) + ')' ]));
 				}
 			});
 		});
@@ -223,7 +254,7 @@ return view.extend({
 			}
 			dom.content(aclTagsHost, E('div', { 'class': 'zmesh-mac-tags' }, aclMacs.map(function(m, idx) {
 				return E('span', { 'class': 'zmesh-mac-tag' }, [
-					E('span', {}, m),
+					E('span', {}, [ String(m) ]),
 					!isAgent ? E('button', {
 						'class': 'zmesh-btn zmesh-btn-sm',
 						'type': 'button',
@@ -268,10 +299,10 @@ return view.extend({
 						(drv === 'mtwifi' ? _('Wired / MWDS') :
 							(r0.supports_wds ? _('Wired / WDS') : _('EasyMesh / Wired'))))));
 			return E('tr', {}, [
-				E('td', {}, n.alias || n.hostname || n.node_id),
+				E('td', {}, [ String(n.alias || n.hostname || n.node_id) ]),
 				E('td', {}, api.pill('accent', api.protoTag(n))),
-				E('td', {}, bhCap),
-				E('td', {}, accel)
+				E('td', {}, [ String(bhCap) ]),
+				E('td', {}, [ String(accel) ])
 			]);
 		});
 
@@ -281,12 +312,16 @@ return view.extend({
 			'click': function() {
 				saveAdvBtn.setAttribute('disabled', 'disabled');
 				api.saveAdvanced({
-					ieee80211r: r11.checked,
+					roam_11r_mode: r11Sel.value,
+					roam_11r: r11Sel.value,
+					ieee80211r: r11Sel.value !== '0',
 					mobility_domain: mdIn.value,
 					ft_over_ds: ftDsSel.value === '1',
 					ieee80211k: k11.checked,
 					ieee80211v: v11.checked,
 					band_steer: bandSteerChk.checked,
+					roam_auto_steer: roamAutoChk.checked,
+					roam_hysteresis: Number(roamHystIn.value),
 					roam_rssi_2g: Number(rssi2gIn.value),
 					roam_rssi_5g: Number(rssi5gIn.value),
 					rssi_steer_threshold: Number(rssi5gIn.value),
@@ -297,7 +332,7 @@ return view.extend({
 					mesh_id: meshIdIn.value,
 					mesh_key: meshKeyIn.value,
 					mesh_rssi_threshold: Number(meshRssiIn.value),
-					woe_offload: true,
+					woe_hw_offload: woeInfo.supported ? woeChk.checked : undefined,
 					market_sign: marketSignIn.value,
 					mesh_v2: meshV2Chk.checked,
 					wps_gate_1905: wpsGateChk.checked,
@@ -307,7 +342,9 @@ return view.extend({
 				}).then(function(r) {
 					saveAdvBtn.removeAttribute('disabled');
 					if (r && r.ok === false)
-						ui.addTimeLimitedNotification(null, E('p', {}, r.error), 4000, 'danger');
+						ui.addTimeLimitedNotification(null, E('p', {}, [ String(r.error || '') ]), 4000, 'danger');
+					else if (r && r.woe_reboot_required)
+						ui.addTimeLimitedNotification(null, E('p', {}, _('Settings saved. Reboot required for mt7915e WOE offload change to take effect.')), 5000, 'notice');
 					else if (r && r.enabled === false)
 						ui.addTimeLimitedNotification(null, E('p', {}, _('Advanced settings saved (Mesh is disabled; will take effect once enabled)')), 3000, 'notice');
 					else
@@ -328,7 +365,7 @@ return view.extend({
 				api.meshAction({ cmd: 'oem_sniff', seconds: 30 }).then(function(r) {
 					sniffBtn.removeAttribute('disabled');
 					if (r && r.ok === false) {
-						ui.addTimeLimitedNotification(null, E('p', {}, r.error || _('Failed to start diagnostic capture')), 4000, 'danger');
+						ui.addTimeLimitedNotification(null, E('p', {}, [ String(r.error || _('Failed to start diagnostic capture')) ]), 4000, 'danger');
 						return;
 					}
 					ui.addTimeLimitedNotification(null, E('p', {}, _('Started 30s protocol handshake and wireless beacon capture')), 3000, 'notice');
@@ -377,10 +414,10 @@ return view.extend({
 						var stageDesc = String(e.stage || e.proto || e.ethertype || '-');
 						var noteDesc = String(e.detail || e.note || e.summary || '-');
 						return E('tr', {}, [
-							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, ageDesc),
-							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, String(e.src_mac || e.peer_mac || '-')),
-							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, stageDesc),
-							E('td', {}, noteDesc)
+							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, [ String(ageDesc) ]),
+							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, [ String(e.src_mac || e.peer_mac || '-') ]),
+							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, [ String(stageDesc) ]),
+							E('td', {}, [ String(noteDesc) ])
 						]);
 					}))
 				])
@@ -398,11 +435,11 @@ return view.extend({
 					E('tbody', {}, airList.map(function(a) {
 						var feat = [ a.candidate_type || a.vendor || '', a.wps_pbc ? 'WPS' : '' ].filter(Boolean).join(' · ') || '802.11 Beacon';
 						return E('tr', {}, [
-							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, String(a.bssid || '-')),
+							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, [ String(a.bssid || '-') ]),
 							E('td', {}, api.pill('purple', String(a.vendor || _('Unknown')))),
-							E('td', {}, String(a.ssid || _('(Hidden SSID)'))),
-							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, 'CH ' + String(a.channel || a.freq || '-') + (a.signal != null ? (' · ' + a.signal + 'dBm') : '')),
-							E('td', {}, feat)
+							E('td', {}, [ String(a.ssid || _('(Hidden SSID)')) ]),
+							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, [ 'CH ' + String(a.channel || a.freq || '-') + (a.signal != null ? (' · ' + a.signal + 'dBm') : '') ]),
+							E('td', {}, [ String(feat) ])
 						]);
 					}))
 				])
@@ -448,15 +485,26 @@ return view.extend({
 					E('div', {}, [
 						E('h3', { 'class': 'zmesh-title' }, _('Roaming & Backhaul Policy')),
 						E('div', { 'class': 'zmesh-sub' }, _('Configure 802.11k/v/r roaming, backhaul switching, and new device pairing security'))
-					])
+					]),
+					api.pill(roamSt.effective_11r ? 'ok' : 'cyan',
+						roamSt.effective_11r ? _('Runtime 802.11r: Active') : _('Runtime 802.11r: 11k/v Safe Mode'))
 				]),
+				ftWarnBanner,
 				E('div', { 'class': 'zmesh-form' }, [
-					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11r Fast Transition (FT)')), r11 ]),
+					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11r Fast Transition (FT)')), r11Sel ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Mobility Domain')), mdIn ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11r Transition Mode')), ftDsSel ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11k Neighbor Reports')), k11 ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11v Weak-Signal Steering')), v11 ]),
+					E('div', { 'class': 'zmesh-row' }, [
+						E('label', {}, _('Active BTM Roam Arbitrator')),
+						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
+							roamAutoChk,
+							(' ' + _('Enable proactive Soft/Hard BTM steering (disabling keeps L0 <1ms flush and L1 802.11k neighbor reports active)'))
+						])
+					]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('5G Band Steering')), bandSteerChk ]),
+					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Anti-Ping-Pong Hysteresis (dB)')), roamHystIn ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('2.4G Roaming Threshold (dBm)')), rssi2gIn ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('5G Roaming Threshold (dBm)')), rssi5gIn ]),
 					E('div', { 'class': 'zmesh-row' }, [
@@ -472,6 +520,15 @@ return view.extend({
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11s Backhaul Mesh ID')), meshIdIn ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11s Backhaul Key')), meshKeyIn ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11s Min Join RSSI')), meshRssiIn ]),
+					woeInfo.supported ? E('div', { 'class': 'zmesh-row' }, [
+						E('label', {}, _('Wi-Fi Hardware WOE Offload (mt7915e)')),
+						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
+							woeChk,
+							(' ' + (woeInfo.reboot_required ?
+								_('NPU zero-CPU Wi-Fi offload (pending reboot to apply change)') :
+								_('Enable mt7915e NPU zero-CPU Wi-Fi offload (changes take effect after reboot)')))
+						])
+					]) : '',
 					E('div', { 'class': 'zmesh-row' }, [
 						E('label', {}, _('New Device Pairing Window Gate')),
 						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [

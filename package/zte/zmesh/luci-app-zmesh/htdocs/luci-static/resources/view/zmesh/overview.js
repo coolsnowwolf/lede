@@ -15,8 +15,125 @@ return view.extend({
 	topoScrollLeft: 0,
 	topoCustomHeight: '',
 	topoExpanded: false,
+	roamTraceExpanded: false,
 	topoLastResizeAt: 0,
 	topoResizeObserver: null,
+
+	formatFtReason: function(reason) {
+		var r = String(reason || 'none');
+		if (r === 'none' || r === 'forced_on')
+			return _('Homogeneous white-box cluster (FT-SAE active)');
+		if (r === 'disabled_by_config')
+			return _('Disabled by user configuration');
+		if (r === 'boot_grace_hetero')
+			return _('60s boot convergence hold (awaiting heterogeneous child nodes)');
+		if (r === 'mtwifi_sae_unsupported')
+			return _('Auto-avoided: closed-source mtwifi lacks FT-SAE key-holder sync');
+		if (r === 'encryption_open')
+			return _('Open Wi-Fi requires no 802.11r FT key exchange');
+		if (r.indexOf('forced_on_with_hetero:') === 0)
+			return _('Forced ON while heterogeneous node present') + ' (' + r.slice(22) + ')';
+		if (r.indexOf('hetero_proto:') === 0)
+			return _('Auto-avoided for heterogeneous node') + ' (' + r.slice(13) + ')';
+		return r;
+	},
+
+	renderRoamingEngineCard: function(d, container) {
+		var self = this;
+		var re = (d && d.roam_engine) || {};
+		var dp = re.datapath || {};
+		var st = re.steering || {};
+		var cands = Array.isArray(re.nr_candidates) ? re.nr_candidates : [];
+		var evs = Array.isArray(re.recent_events) ? re.recent_events : [];
+		var eff11r = !!re.effective_11r;
+		var mode11r = String(re.roam_11r_mode || 'auto');
+		var mdid = String(re.mdid || '5a4d').toUpperCase();
+		var npuFlushes = Number(dp.npu_roam_flushes || 0);
+		var npuFdb = Number(dp.npu_flushed_fdb || (d.roam_stats && d.roam_stats.flushed_fdb) || 0);
+		var npuFlows = Number(dp.npu_flushed_flows || (d.roam_stats && d.roam_stats.flushed_flows) || 0);
+		var fdbFlushes = Number(dp.fdb_flushes || 0);
+		var rarpSent = Number(dp.rarp_sent || 0);
+		var softBtm = Number(st.soft_btm_sent || 0);
+		var hardBtm = Number(st.hard_btm_sent || 0);
+		var btmOk = Number(st.btm_accepted || 0);
+		var btmRej = Number(st.btm_rejected || 0);
+
+		var ftPill = eff11r ?
+			api.pill('ok', _('802.11r FT Active') + ' · MDID ' + mdid) :
+			api.pill(mode11r === 'auto' ? 'cyan' : 'muted',
+				mode11r === 'auto' ? _('802.11r Auto-Avoidance (11k/v Seamless)') : _('802.11r Disabled'));
+		var kvPill = (re.roam_11k !== false && re.roam_11v !== false) ?
+			api.pill('accent', _('802.11k/v Active') + ' · ' + cands.length + ' ' + _('BSSIDs')) :
+			api.pill('muted', _('802.11k/v Partial'));
+
+		var toggleBtn = E('button', {
+			'type': 'button',
+			'class': 'zmesh-btn zmesh-btn-sm',
+			'click': function() {
+				self.roamTraceExpanded = !self.roamTraceExpanded;
+				self.mountContent(container, d);
+			}
+		}, (self.roamTraceExpanded ? _('Hide Roam Trace') : _('Show Roam Trace')) + ' (' + evs.length + ')');
+
+		var traceBlock = '';
+		if (self.roamTraceExpanded) {
+			traceBlock = evs.length ? E('div', { 'class': 'zmesh-table-wrap', 'style': 'margin-top:10px;' }, [
+				E('table', { 'class': 'zmesh-table' }, [
+					E('thead', {}, E('tr', {}, [
+						E('th', {}, _('Event')),
+						E('th', {}, _('Client MAC')),
+						E('th', {}, _('Source BSSID')),
+						E('th', {}, _('Target BSSID')),
+						E('th', {}, _('Signal'))
+					])),
+					E('tbody', {}, evs.map(function(ev) {
+						var act = String(ev.action || 'roam');
+						var tone = (act === 'btm_reject') ? 'warn' : ((act === 'hard_btm') ? 'accent' : 'ok');
+						var rssiTxt = (ev.rssi_dbm !== undefined && Number(ev.rssi_dbm) > -120) ? (String(ev.rssi_dbm) + ' dBm') : '-';
+						return E('tr', {}, [
+							E('td', {}, api.pill(tone, act)),
+							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, ev.sta_mac || '-'),
+							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, ev.src_bssid || '-'),
+							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, ev.dst_bssid || '-'),
+							E('td', { 'style': 'font-family:var(--zmesh-mono);' }, rssiTxt)
+						]);
+					}))
+				])
+			]) : E('div', { 'class': 'zmesh-sub', 'style': 'margin-top:10px;' }, _('No recent roaming or BTM steering events recorded yet.'));
+		}
+
+		return E('div', { 'class': 'zmesh-card' }, [
+			E('div', { 'class': 'zmesh-head' }, [
+				E('div', {}, [
+					E('h3', { 'class': 'zmesh-title' }, _('Seamless Roaming Engine')),
+					E('div', { 'class': 'zmesh-sub' }, self.formatFtReason(re.ft_block_reason))
+				]),
+				E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;align-items:center;' }, [
+					kvPill,
+					ftPill,
+					toggleBtn
+				])
+			]),
+			E('div', { 'class': 'zmesh-roam-kpis' }, [
+				E('div', { 'class': 'zmesh-roam-kpi' }, [
+					E('div', { 'class': 'zmesh-roam-kpi-label' }, _('802.11k/v Neighbor Pool')),
+					E('div', { 'class': 'zmesh-roam-kpi-val' }, String(cands.length) + ' ' + _('VAPs')),
+					E('div', { 'class': 'zmesh-roam-kpi-note' }, _('Hysteresis') + ' ' + String(re.roam_hysteresis || 8) + ' dB · ' + (re.roam_auto_steer !== false ? _('Auto-Steer ON') : _('Auto-Steer OFF')))
+				]),
+				E('div', { 'class': 'zmesh-roam-kpi' }, [
+					E('div', { 'class': 'zmesh-roam-kpi-label' }, _('L0 <1ms Zero-Blackhole Flush')),
+					E('div', { 'class': 'zmesh-roam-kpi-val' }, 'NPU ' + npuFlushes + ' / FDB ' + fdbFlushes),
+					E('div', { 'class': 'zmesh-roam-kpi-note' }, 'SDT ' + npuFdb + ' · Flow ' + npuFlows + ' · RARP ' + rarpSent)
+				]),
+				E('div', { 'class': 'zmesh-roam-kpi' }, [
+					E('div', { 'class': 'zmesh-roam-kpi-label' }, _('L2 Two-Phase BTM Steering')),
+					E('div', { 'class': 'zmesh-roam-kpi-val' }, _('Soft') + ' ' + softBtm + ' / ' + _('Hard') + ' ' + hardBtm),
+					E('div', { 'class': 'zmesh-roam-kpi-note' }, _('Accepted') + ' ' + btmOk + ' · ' + _('Backoff') + ' ' + btmRej)
+				])
+			]),
+			traceBlock
+		]);
+	},
 
 	estimateTopoOverflow: function(svg, availW) {
 		var natW = Number(svg && svg.getAttribute('data-natural-w')) || 720;
@@ -230,11 +347,11 @@ return view.extend({
 		var blocks = [
 			errEl,
 			E('div', { 'style': 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px;' }, [
-				E('span', { 'class': 'zmesh-sub' },
+				E('span', { 'class': 'zmesh-sub' }, [
 					(_('Vendor Model:') + ' ') + (node.oem_name || node.model || '-') +
 					(' ' + _('| Protocol:') + ' ') + api.protoTag(node) +
 					(node.fw_ver ? ((' ' + _('| Firmware:') + ' ') + node.fw_ver) : '') +
-					(' ' + _('| Management IP:') + ' ') + (node.ip || '-'))
+					(' ' + _('| Management IP:') + ' ') + (node.ip || '-') ])
 			].concat(ledPills)),
 			(Array.isArray(node.ports) && node.ports.length) ? E('div', { 'style': 'margin:8px 0 10px;' }, [
 				E('div', { 'class': 'zmesh-sub', 'style': 'margin-bottom:5px;font-weight:600;' }, _('Physical Port Status & Link Rate')),
@@ -255,14 +372,14 @@ return view.extend({
 					((c.conn_type === 'lan') ?
 						_('Shared Port (rate/medium unknown)') : wifiRate);
 				var hostCell = E('span', { 'style': 'display:inline-flex;align-items:center;gap:4px;' }, [
-					E('span', {}, c.alias || c.hostname || c.ip || c.mac || '-')
+					E('span', {}, [ String(c.alias || c.hostname || c.ip || c.mac || '-') ])
 				]);
 				api.decorateOUI(hostCell, c.mac, false);
 				return E('tr', {}, [
 					E('td', {}, hostCell),
 					E('td', { 'style': 'font-family:var(--zmesh-mono);font-size:12px;' }, [
-						E('div', {}, c.ip || '-'),
-						E('div', { 'style': 'color:var(--zmesh-muted);' }, c.mac || '-')
+						E('div', {}, [ String(c.ip || '-') ]),
+						E('div', { 'style': 'color:var(--zmesh-muted);' }, [ String(c.mac || '-') ])
 					]),
 					E('td', {}, E('div', { 'style': 'display:flex;gap:4px;flex-wrap:wrap;' }, api.renderClientBandPills(c))),
 					E('td', {}, sig),
@@ -322,7 +439,7 @@ return view.extend({
 						}).then(function(r) {
 							if (r && r.ok === false)
 								return r;
-							ui.addTimeLimitedNotification(null, E('p', {}, (_('Removed node:') + ' ') + disp), 3000, 'notice');
+							ui.addTimeLimitedNotification(null, E('p', {}, [ (_('Removed node:') + ' ') + disp ]), 3000, 'notice');
 							if (container)
 								self.refresh(container);
 							return r;
@@ -337,7 +454,7 @@ return view.extend({
 		blocks.push(E('div', { 'class': 'button-row', 'style': 'margin-top:14px;display:flex;justify-content:flex-end;align-items:center;gap:8px;flex-wrap:wrap;' }, [
 			E('button', { 'type': 'button', 'class': 'btn cbi-button cbi-button-neutral zmesh-btn', 'click': ui.hideModal }, _('Off')),
 			isTpStockRe ? E('span', { 'class': 'zmesh-pill muted', 'title': _('Stock firmware on this model disables its standalone Web UI once joined; settings are managed by the controller') }, _('Standalone Web UI Unavailable')) : '',
-			nodeUrl ? E('a', { 'class': 'btn zmesh-btn', 'href': nodeUrl, 'target': '_blank', 'rel': 'noopener' }, _('Open Node Web UI (') + node.ip + ')') : '',
+			nodeUrl ? E('a', { 'class': 'btn zmesh-btn', 'href': nodeUrl, 'target': '_blank', 'rel': 'noopener' }, [ _('Open Node Web UI (') + node.ip + ')' ]) : '',
 			delBtn
 		]));
 
@@ -355,7 +472,7 @@ return view.extend({
 		api.meshAction({ cmd: 'wps_press', seconds: 120, prefer_role: pref }).then(function(r) {
 			self.busy = false;
 			if (r && r.ok === false) {
-				ui.addTimeLimitedNotification(null, E('p', {}, r.error || _('Unable to open pairing window')), 4000, 'danger');
+				ui.addTimeLimitedNotification(null, E('p', {}, [ String(r.error || _('Unable to open pairing window')) ]), 4000, 'danger');
 				return;
 			}
 			var isSub = (r && r.pair_mode === 'agent_onboard') || pref === 'agent';
@@ -455,8 +572,8 @@ return view.extend({
 					var tone = ev.step >= 3 ? 'ok' : (ev.step < 0 ? 'warn' : 'accent');
 					return E('div', { 'style': 'display:flex;align-items:center;gap:7px;flex-wrap:wrap;' }, [
 						api.pill(tone, ev.brand || 'Mesh'),
-						E('span', {}, ev.msg || ev.stage || '-'),
-						ev.mac ? E('span', { 'style': 'font-family:var(--zmesh-mono);color:var(--zmesh-muted);' }, '(' + ev.mac + ')') : ''
+						E('span', {}, [ String(ev.msg || ev.stage || '-') ]),
+						ev.mac ? E('span', { 'style': 'font-family:var(--zmesh-mono);color:var(--zmesh-muted);' }, [ '(' + ev.mac + ')' ]) : ''
 					]);
 				})
 			) : ''
@@ -531,7 +648,7 @@ return view.extend({
 			var c = item.client;
 			var n = item.node;
 			var hostCell = E('span', { 'style': 'display:inline-flex;align-items:center;gap:5px;font-weight:600;' }, [
-				E('span', {}, c.alias || c.hostname || c.ip || c.mac || '-')
+				E('span', {}, [ String(c.alias || c.hostname || c.ip || c.mac || '-') ])
 			]);
 			api.decorateOUI(hostCell, c.mac, false);
 			var sig = (c.signal !== null && c.signal !== undefined) ? (c.signal + ' dBm') : '-';
@@ -546,8 +663,8 @@ return view.extend({
 			return E('tr', {}, [
 				E('td', {}, hostCell),
 				E('td', { 'style': 'font-family:var(--zmesh-mono);font-size:12px;' }, [
-					E('div', {}, c.ip || '-'),
-					E('div', { 'style': 'color:var(--zmesh-muted);' }, c.mac || '-')
+					E('div', {}, [ String(c.ip || '-') ]),
+					E('div', { 'style': 'color:var(--zmesh-muted);' }, [ String(c.mac || '-') ])
 				]),
 				E('td', {}, E('a', {
 					'href': '#',
@@ -556,7 +673,7 @@ return view.extend({
 						ev.preventDefault();
 						self.showNodeDetailModal(n, container, nodes);
 					}
-				}, n.alias || n.hostname || n.node_id)),
+				}, [ String(n.alias || n.hostname || n.node_id) ])),
 				E('td', {}, E('div', { 'style': 'display:flex;gap:4px;flex-wrap:wrap;' }, api.renderClientBandPills(c))),
 				E('td', { 'style': 'font-family:var(--zmesh-mono);font-size:12px;' }, [
 					E('div', {}, sig !== '-' ? ((_('Signal') + ' ') + sig) : rateTxt),
@@ -606,10 +723,49 @@ return view.extend({
 		var d = data || {};
 		var caps = d.wpad_caps || {};
 		var isEnabled = !!d.enabled;
+		var isFttrSlave = !!d.fttr_slave;
+		var isFttrDisabled = !!d.fttr_user_disabled;
 		var isAgent = (isEnabled && d.role === 'agent');
 		var isUncfg = false;
 		var pairRem = isEnabled ? Number(d.pair_remaining || 0) : 0;
 		self.pairRemainLocal = pairRem;
+
+		function unbindClick() {
+			api.confirmModal(
+				_('Unbind & Restore Standalone Router'),
+				_('Confirm unbinding from the current Mesh cluster and restoring the standalone 192.168.1.1 router and DHCP configuration?'),
+				_('Confirm Unbind'),
+				function() {
+					self.busy = true;
+					return api.meshAction({ cmd: 'unbind' }).then(function(r) {
+						self.busy = false;
+						if (r && r.ok === false)
+							return r;
+						ui.addTimeLimitedNotification(null, E('p', {}, _('Unbind initiated; device is reverting to standalone router IP (default 192.168.1.1)')), 4000, 'notice');
+						self.refresh(container);
+						return r;
+					}).catch(function(err) {
+						self.busy = false;
+						throw err;
+					});
+				}
+			);
+		}
+
+		function rejoinClick() {
+			self.busy = true;
+			api.rejoin().then(function(r) {
+				self.busy = false;
+				if (r && r.ok === false) {
+					ui.addTimeLimitedNotification(null, E('p', {}, [ String(r.error || '') ]), 4000, 'danger');
+					return;
+				}
+				ui.addTimeLimitedNotification(null, E('p', {}, _('FTTR automatic adoption re-enabled; zmesh-agent will re-probe the upstream OLT')), 4000, 'notice');
+				self.refresh(container);
+			}).catch(function() {
+				self.busy = false;
+			});
+		}
 
 		var ctrlUrl = isAgent ? api.formatControllerUrl(d.controller_ip) : '';
 		var nodes = Array.isArray(d.nodes) ? d.nodes : [];
@@ -624,7 +780,17 @@ return view.extend({
 		var sumWired = Number(csum.wired || 0);
 
 		return E('div', { 'class': 'zmesh-root' }, [
-			!isEnabled ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
+			isFttrSlave ? E('div', { 'class': 'zmesh-banner' }, [
+				E('span', {}, _('This device is adopted as an FTTR Sub-ONT Mesh Agent (zmeshd controller stopped to yield to the upstream Master OLT). Click the button on the right to unbind and restore standalone router mode.')),
+				E('button', { 'type': 'button', 'class': 'zmesh-btn zmesh-btn-danger', 'click': unbindClick }, _('Unbind & Restore Standalone Router'))
+			]) : '',
+
+			(!isFttrSlave && isFttrDisabled) ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
+				E('span', {}, _('FTTR automatic adoption is paused after manual unbind. Re-enable it to allow this device to rejoin an upstream ZWRT FTTR Master.')),
+				E('button', { 'type': 'button', 'class': 'zmesh-btn zmesh-btn-primary', 'click': rejoinClick }, _('Re-enable FTTR Auto-Adoption'))
+			]) : '',
+
+			(!isEnabled && !isFttrSlave) ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
 				E('span', {}, _('Mesh is currently disabled (background daemon stopped, using no system resources). To enable Mesh networking and wireless sync, go to Quick Setup, check “Enable Mesh”, and save.')),
 				E('a', { 'class': 'zmesh-btn zmesh-btn-primary', 'href': L.url('admin/network/zmesh/quick') }, _('Go to Enable Mesh'))
 			]) : '',
@@ -671,27 +837,7 @@ return view.extend({
 					(isAgent && d.enabled) ? E('button', {
 						'type': 'button',
 						'class': 'zmesh-btn zmesh-btn-danger',
-						'click': function() {
-							api.confirmModal(
-								_('Unbind & Restore Standalone Router'),
-								_('Confirm unbinding from the current Mesh cluster and restoring the standalone 192.168.1.1 router and DHCP configuration?'),
-								_('Confirm Unbind'),
-								function() {
-									self.busy = true;
-									return api.meshAction({ cmd: 'unbind' }).then(function(r) {
-										self.busy = false;
-										if (r && r.ok === false)
-											return r;
-										ui.addTimeLimitedNotification(null, E('p', {}, _('Unbind initiated; device is reverting to standalone router IP (default 192.168.1.1)')), 4000, 'notice');
-										self.refresh(container);
-										return r;
-									}).catch(function(err) {
-										self.busy = false;
-										throw err;
-									});
-								}
-							);
-						}
+						'click': unbindClick
 					}, _('Unbind & Restore Standalone Router')) : '',
 					ctrlUrl ? E('a', { 'class': 'zmesh-btn', 'href': ctrlUrl }, _('Open Controller Web UI')) : ''
 				])
@@ -751,10 +897,10 @@ return view.extend({
 					]),
 					E('div', { 'class': 'zmesh-stat' }, [
 						E('div', { 'class': 'zmesh-stat-k' }, _('Primary Wi-Fi (SSID)')),
-						E('div', { 'class': 'zmesh-stat-v' },
+						E('div', { 'class': 'zmesh-stat-v' }, [
 							(d.smart_connect === false && d.ssid_5g && d.ssid_5g !== d.ssid) ?
 							((d.ssid || '-') + ' / ' + d.ssid_5g + (d.ssid_5gh ? (' / ' + d.ssid_5gh) : '')) :
-							((d.ssid || '-') + (d.mlo_enable ? ' · MLO' : '') + (d.iot_enabled ? ' + IoT' : '')))
+							((d.ssid || '-') + (d.mlo_enable ? ' · MLO' : '') + (d.iot_enabled ? ' + IoT' : '')) ])
 					]),
 					E('div', { 'class': 'zmesh-stat' }, [
 						E('div', { 'class': 'zmesh-stat-k' }, _('Online Nodes')),
@@ -803,6 +949,7 @@ return view.extend({
 				]);
 			})() : '',
 
+			isEnabled ? self.renderRoamingEngineCard(d, container) : '',
 			isEnabled ? self.renderGlobalClientsCard(d, container) : '',
 
 			(isEnabled && neighbors.length) ? E('div', { 'class': 'zmesh-card' }, [
@@ -834,14 +981,17 @@ return view.extend({
 								E('td', {}, api.pill('muted', nb.vendor || 'IEEE-1905')),
 								E('td', {}, api.pill(pTone, pLabel + portInfo)),
 								E('td', { 'style': 'white-space:normal;min-width:200px;max-width:360px;' }, [
-									E('div', { 'style': 'font-weight:600;' }, nb.model || '-'),
-									nb.hint ? E('div', { 'style': 'font-size:11px;opacity:.78;margin-top:2px;white-space:normal;word-break:break-word;line-height:1.45;' }, nb.hint) : ''
+									E('div', { 'style': 'font-weight:600;' }, [ String(nb.model || '-') ]),
+									nb.hint ? E('div', { 'style': 'font-size:11px;opacity:.78;margin-top:2px;white-space:normal;word-break:break-word;line-height:1.45;' }, [ String(nb.hint) ]) : ''
 								]),
-								E('td', { 'style': 'font-family:var(--zmesh-mono);' }, nb.al_mac || '-'),
+								E('td', { 'style': 'font-family:var(--zmesh-mono);' }, [ String(nb.al_mac || '-') ]),
 								E('td', { 'style': 'font-family:var(--zmesh-mono);' },
-									(nb.ip && nb.ip.indexOf('.') !== -1) ?
-										E('a', { 'href': 'http://' + nb.ip + '/', 'target': '_blank', 'rel': 'noopener' }, nb.ip) :
-										(nb.ip || '-')),
+									(function(rawIp) {
+										var safeUrl = api.formatHostUrl(rawIp, '/');
+										return safeUrl ?
+											E('a', { 'href': safeUrl, 'target': '_blank', 'rel': 'noopener' }, [ String(rawIp) ]) :
+											[ String(rawIp || '-') ];
+									})(nb.ip)),
 								E('td', {}, canAdopt ? E('button', {
 									'type': 'button',
 									'class': 'zmesh-btn zmesh-btn-primary',

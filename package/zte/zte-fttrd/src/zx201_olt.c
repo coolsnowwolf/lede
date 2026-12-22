@@ -1173,14 +1173,20 @@ void zx201_olt_relight_complete(struct fttr_ctx *ctx)
 	(void)zx201_olt_set_laser(ctx, true);
 }
 
-void zx201_olt_laser_lease_lost(struct fttr_ctx *ctx)
+/* Every online ONU goes offline: the downstream is gone */
+void zx201_olt_drop_onus(struct fttr_ctx *ctx)
 {
-	bool relight = ctx->laser_on;
-
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
 		if (ctx->onus[i].online)
 			zx201_onu_offline(ctx, &ctx->onus[i]);
 	}
+}
+
+void zx201_olt_laser_lease_lost(struct fttr_ctx *ctx)
+{
+	bool relight = ctx->laser_on;
+
+	zx201_olt_drop_onus(ctx);
 	(void)zx201_olt_set_laser(ctx, false);
 	if (!relight || !ctx->hw_ready || !ctx->cfg.enabled || !ctx->bosa.calibrated)
 		return;

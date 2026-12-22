@@ -347,6 +347,26 @@ zmesh_err_t zmesh_agent_flush_sta(struct zmesh_agent_ctx *ag,
 	return ops->flush_sta(sta_mac, old_ifname, log_buf, log_sz);
 }
 
+zmesh_err_t zmesh_agent_sync_neighbors(struct zmesh_agent_ctx *ag,
+				       const struct zmesh_nr_entry_ir *entries,
+				       size_t count, char *log_buf, size_t log_sz)
+{
+	const struct zmesh_agent_backend_ops *ops = active_ops(ag);
+	zmesh_err_t rc;
+
+	if (!ag || (count > 0U && !entries))
+		return ZMESH_ERR_INVAL;
+	if (!ops || !ops->sync_neighbors)
+		return ZMESH_ERR_UNSUPPORTED;
+	rc = ops->sync_neighbors(entries, count, log_buf, log_sz);
+	if (rc == ZMESH_OK) {
+		ag->nr_syncs_applied++;
+		if (log_buf && log_sz > 0U && log_buf[0])
+			(void)snprintf(ag->last_log, sizeof(ag->last_log), "%s", log_buf);
+	}
+	return rc;
+}
+
 zmesh_err_t zmesh_agent_rollback(struct zmesh_agent_ctx *ag, uint32_t tx_id,
 				 char *log_buf, size_t log_sz)
 {
@@ -538,6 +558,17 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 		zmesh_err_t arc;
 		struct zmesh_cmdu_writer w;
 		struct zmesh_ext_2pc_msg ack;
+		const uint8_t *p_ft;
+		size_t ft_len = 0U;
+		struct zmesh_ext_ft_config_msg ftc;
+
+		p_ft = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_FT_CONFIG, NULL, &ft_len);
+		if (p_ft && zmesh_ext_parse_ft_config(p_ft, ft_len, &ftc) == ZMESH_OK) {
+			intent.roam_11r = ftc.enable;
+			intent.mdid     = ftc.mdid;
+		} else if (intent.mdid == 0U) {
+			intent.mdid = 0x5A4DU;
+		}
 
 		if (has_2pc && tpc.phase == ZMESH_2PC_PREPARE) {
 			ag->pending_2pc_armed    = true;
@@ -581,6 +612,111 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 		log_buf[0] = '\0';
 		(void)zmesh_agent_dispatch_btm(ag, &roam, log_buf, sizeof(log_buf));
 		return ZMESH_OK;
+	}
+
+	{
+		const uint8_t *p_fl;
+		size_t fl_len = 0U;
+		struct zmesh_ext_roam_flush_msg fl;
+
+		p_fl = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_ROAM_FLUSH, NULL, &fl_len);
+		if (p_fl && zmesh_ext_parse_roam_flush(p_fl, fl_len, &fl) == ZMESH_OK) {
+			bool self_is_new_owner = (!zmesh_mac_is_zero(fl.new_owner_al) &&
+						  memcmp(fl.new_owner_al, ag->al_mac, 6U) == 0);
+			size_t ri, si = 0U;
+
+			if (ag->radio_count == 0U)
+				(void)zmesh_agent_refresh_telemetry(ag);
+
+			if (ag->radio_count > 0U) {
+				for (ri = 0U; ri < ag->radio_count && ri < ZMESH_MAX_RADIOS; ++ri) {
+					const struct zmesh_radio_ir *rd = &ag->radios[ri];
+					if (!rd->ifname[0])
+						continue;
+					if (!zmesh_mac_is_zero(fl.new_bssid) &&
+					    !zmesh_mac_is_zero(rd->bssid) &&
+					    memcmp(rd->bssid, fl.new_bssid, 6U) == 0)
+						continue;
+					if (self_is_new_owner && zmesh_mac_is_zero(fl.new_bssid))
+						continue;
+					log_buf[0] = '\0';
+					(void)zmesh_agent_flush_sta(ag, fl.sta_mac, rd->ifname,
+								    log_buf, sizeof(log_buf));
+				}
+			} else if (!self_is_new_owner) {
+				log_buf[0] = '\0';
+				(void)zmesh_agent_flush_sta(ag, fl.sta_mac, NULL,
+							    log_buf, sizeof(log_buf));
+			}
+
+			/* Purge stale local STA cache entry unless still on new_bssid here */
+			while (si < ag->sta_count) {
+				if (memcmp(ag->stas[si].mac, fl.sta_mac, 6U) == 0 &&
+				    (!self_is_new_owner ||
+				     (!zmesh_mac_is_zero(fl.new_bssid) &&
+				      memcmp(ag->stas[si].bssid, fl.new_bssid, 6U) != 0))) {
+					if (si + 1U < ag->sta_count) {
+						memmove(&ag->stas[si], &ag->stas[si + 1U],
+							(ag->sta_count - si - 1U) *
+							sizeof(ag->stas[0]));
+					}
+					ag->sta_count--;
+				} else {
+					si++;
+				}
+			}
+			if (log_buf[0])
+				(void)snprintf(ag->last_log, sizeof(ag->last_log), "%s", log_buf);
+			return ZMESH_OK;
+		}
+	}
+
+	{
+		const uint8_t *p_nr;
+		size_t nr_len = 0U, nr_cnt = 0U;
+
+		p_nr = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_NEIGHBOR_LIST, NULL, &nr_len);
+		if (p_nr && zmesh_ext_parse_neighbor_list(p_nr, nr_len, ag->rx_nr_entries,
+							  ZMESH_MAX_NR_ENTRIES,
+							  &nr_cnt) == ZMESH_OK) {
+			ag->rx_nr_count = nr_cnt;
+			log_buf[0] = '\0';
+			(void)zmesh_agent_sync_neighbors(ag, ag->rx_nr_entries, nr_cnt,
+							 log_buf, sizeof(log_buf));
+			return ZMESH_OK;
+		}
+	}
+
+	{
+		const uint8_t *p_ft;
+		size_t ft_len = 0U;
+		struct zmesh_ext_ft_config_msg ftc;
+
+		p_ft = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_FT_CONFIG, NULL, &ft_len);
+		if (p_ft && zmesh_ext_parse_ft_config(p_ft, ft_len, &ftc) == ZMESH_OK) {
+			bool changed = (ag->current_intent.roam_11r != ftc.enable) ||
+				       (ag->current_intent.mdid != ftc.mdid);
+			if (ag->pending_2pc_armed) {
+				char old_cbuf[64] = "";
+				(void)zmesh_agent_confirm_2pc(ag, ag->pending_tx_id,
+							      old_cbuf, sizeof(old_cbuf));
+				ag->pending_2pc_armed = false;
+			}
+			ag->current_intent.roam_11r = ftc.enable;
+			ag->current_intent.mdid     = ftc.mdid;
+			if (changed && ag->configured && ag->current_intent.ssid[0]) {
+				char cbuf[64] = "";
+				ag->current_intent.tx_id++;
+				log_buf[0] = '\0';
+				if (zmesh_agent_apply_intent(ag, &ag->current_intent,
+							     log_buf, sizeof(log_buf)) == ZMESH_OK) {
+					/* Immediately disarm 2PC deadman on standalone FT toggle */
+					(void)zmesh_agent_confirm_2pc(ag, ag->current_intent.tx_id,
+								      cbuf, sizeof(cbuf));
+				}
+			}
+			return ZMESH_OK;
+		}
 	}
 
 	return ZMESH_OK;
@@ -714,6 +850,9 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 	}
 
 	if (hdr.msg_type == ZMESH_CMDU_AP_AUTOCFG_RESP) {
+		if (ag->controller_pinned &&
+		    memcmp(ag->controller_mac, src_mac, 6U) != 0)
+			return ZMESH_ERR_AUTH;
 		memcpy(ag->controller_mac, src_mac, 6U);
 		ag->controller_pinned = true;
 #ifndef ZMESH_NO_WSC
@@ -744,6 +883,11 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 		const struct zmesh_tlv_span *fb =
 			zmesh_tlv_find(tlvs, ZMESH_TLV_SUPPORTED_FREQ_BAND);
 		uint8_t band = (fb && fb->len >= 1U) ? fb->val[0] : ZMESH_1905_BAND_5G;
+
+		/* Reject spoofed Renew from non-controller peers once pinned */
+		if (ag->controller_pinned &&
+		    memcmp(ag->controller_mac, src_mac, 6U) != 0)
+			return ZMESH_ERR_AUTH;
 
 		/* Debounce back-to-back Renews so in-flight WSC DH keypair is not overwritten */
 		if (ag->controller_pinned &&
@@ -798,6 +942,12 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 				last_err = rc;
 				continue;
 			}
+			if (ag->configured) {
+				/* WSC M2 carries no 11r attribute; preserve known FT policy until 0x0B sync */
+				intent.roam_11r = ag->current_intent.roam_11r;
+				if (ag->current_intent.mdid != 0U)
+					intent.mdid = ag->current_intent.mdid;
+			}
 			intent.tx_id = (uint32_t)(++ag->wsc_completed);
 			ag->current_intent = intent;
 			ag->wsc_inflight_until_ms = 0ULL;
@@ -805,8 +955,14 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 			ag->pending_tx_id = intent.tx_id;
 			ag->pending_deadline_sec = 45U;
 			ag->pending_armed_ms = now_ms;
-			if (zmesh_agent_apply_intent(ag, &intent, log_buf, sizeof(log_buf)) != ZMESH_OK)
+			if (zmesh_agent_apply_intent(ag, &intent, log_buf, sizeof(log_buf)) == ZMESH_OK) {
+				/* WSC M2 has no 2PC_COMMIT phase from controller; disarm deadman immediately */
+				char cbuf[64] = "";
+				(void)zmesh_agent_confirm_2pc(ag, intent.tx_id, cbuf, sizeof(cbuf));
 				ag->pending_2pc_armed = false;
+			} else {
+				ag->pending_2pc_armed = false;
+			}
 			applied++;
 		}
 		if (found == 0U)
@@ -857,9 +1013,15 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 		struct zmesh_roam_req_ir roam;
 		char log_buf[128];
 
+		if (!ag->controller_pinned ||
+		    memcmp(ag->controller_mac, src_mac, 6U) != 0)
+			return ZMESH_ERR_AUTH;
+
 		if (st && st->len >= 27U) {
 			memset(&roam, 0, sizeof(roam));
 			memcpy(roam.src_bssid, st->val, 6U);
+			roam.steer_flags = ((st->val[6] & 0x40U) != 0U) ?
+					   ZMESH_STEER_F_HARD : ZMESH_STEER_F_SOFT;
 			roam.disassoc_timer = (uint16_t)(((uint16_t)st->val[9] << 8) | st->val[10]);
 			memcpy(roam.sta_mac, st->val + 12, 6U);
 			memcpy(roam.dst_bssid, st->val + 19, 6U);
@@ -876,6 +1038,9 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 	if (hdr.msg_type == ZMESH_CMDU_CLIENT_ASSOC_CTRL) {
 		const struct zmesh_tlv_span *ac =
 			zmesh_tlv_find(tlvs, ZMESH_TLV_CLIENT_ASSOC_CTRL);
+		if (!ag->controller_pinned ||
+		    memcmp(ag->controller_mac, src_mac, 6U) != 0)
+			return ZMESH_ERR_AUTH;
 		if (ac)
 			handle_assoc_ctrl_tlv(ag, ac);
 		if (reply_buf && reply_cap >= 32U) {

@@ -478,9 +478,9 @@ return view.extend({
 		ui.showModal((_('Node Firmware Upgrade —') + ' ') + dispName, [
 			E('div', { 'class': 'zmesh-modal' }, [
 				E('div', { 'class': 'zmesh-node-card', 'style': 'margin-bottom:10px;' }, [
-					E('div', { 'class': 'zmesh-sub' }, (_('Target Node:') + ' ') + dispName + ' (' + (node.oem_name || node.model || '-') + ')'),
-					E('div', { 'class': 'zmesh-sub' }, _('Current Firmware:') + ' ' + (node.fw_ver || '-') + '  ·  ' + _('IP:') + ' ' + (node.ip || '-')),
-					E('div', { 'class': 'zmesh-sub' }, (_('Upgrade Method:') + ' ') + (isTp ? _('TP-Link EasyMesh Local HTTP Flash Channel') : (isLocal ? _('Local ZMesh Sysupgrade') : _('Remote ZMesh Agent Sysupgrade'))))
+					E('div', { 'class': 'zmesh-sub' }, [ (_('Target Node:') + ' ') + dispName + ' (' + (node.oem_name || node.model || '-') + ')' ]),
+					E('div', { 'class': 'zmesh-sub' }, [ _('Current Firmware:') + ' ' + (node.fw_ver || '-') + '  ·  ' + _('IP:') + ' ' + (node.ip || '-') ]),
+					E('div', { 'class': 'zmesh-sub' }, [ (_('Upgrade Method:') + ' ') + (isTp ? _('TP-Link EasyMesh Local HTTP Flash Channel') : (isLocal ? _('Local ZMesh Sysupgrade') : _('Remote ZMesh Agent Sysupgrade'))) ])
 				]),
 				E('div', { 'class': 'zmesh-form' }, [
 					E('div', { 'class': 'zmesh-row' }, [
@@ -515,7 +515,7 @@ return view.extend({
 			node_id: node ? node.node_id : ''
 		}).then(function(r) {
 			if (r && r.ok === false) {
-				ui.addTimeLimitedNotification(null, E('p', {}, r.error || _('%s failed').format(label)), 4000, 'danger');
+				ui.addTimeLimitedNotification(null, E('p', {}, [ String(r.error || _('%s failed').format(label)) ]), 4000, 'danger');
 				return r;
 			}
 			ui.addTimeLimitedNotification(null, E('p', {}, (_('Executed:') + ' ') + label), 2500, 'notice');
@@ -717,18 +717,18 @@ return view.extend({
 				E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;' }, [
 					E('div', { 'style': 'display:flex;align-items:center;gap:7px;min-width:0;' }, [
 						E('span', { 'class': dotCls, 'title': n.blocked ? _('Isolated') : (isOnline ? _('Online') : _('Offline')) }),
-						E('strong', { 'style': 'font-size:14.5px;' }, dispName)
+						E('strong', { 'style': 'font-size:14.5px;' }, [ String(dispName) ])
 					]),
 					E('div', { 'style': 'display:flex;gap:5px;flex-wrap:wrap;' }, badges)
 				]),
-				E('div', { 'class': 'zmesh-sub' },
+				E('div', { 'class': 'zmesh-sub' }, [
 					(_('Model:') + ' ') + (n.oem_name || n.model || '-') +
 					(' ' + _('· IP:') + ' ') + (n.ip || '-') +
 					fwStatus +
-					ledStatus),
+					ledStatus ]),
 				portStrip,
-				fttrMetaLine ? E('div', { 'class': 'zmesh-sub', 'style': 'font-family:var(--zmesh-mono);' }, fttrMetaLine) : '',
-				E('div', { 'style': 'font-size:12.2px;font-family:var(--zmesh-mono);' }, detailLine),
+				fttrMetaLine ? E('div', { 'class': 'zmesh-sub', 'style': 'font-family:var(--zmesh-mono);' }, [ String(fttrMetaLine) ]) : '',
+				E('div', { 'style': 'font-size:12.2px;font-family:var(--zmesh-mono);' }, [ String(detailLine) ]),
 				E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;margin-top:4px;' }, actions)
 			]);
 		});

@@ -2,21 +2,99 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # One-time seamless migration from legacy /etc/config/zte_mesh to /etc/config/zmesh
 [ -f /etc/config/zte_mesh ] || exit 0
-[ "$(uci -q get zmesh.global._migrated_zte_mesh 2>/dev/null || echo 0)" = "1" ] && exit 0
+dirty=0
 
-for opt in enabled role bridge ssid key passphrase encryption fttr_slave tp_al_mac; do
-	val="$(uci -q get "zte_mesh.global.${opt}" 2>/dev/null || true)"
-	[ -n "$val" ] || continue
-	case "$opt" in
-		key)
-			[ -z "$(uci -q get zmesh.global.passphrase 2>/dev/null || true)" ] && \
-				uci set "zmesh.global.passphrase=${val}"
-			;;
-		*)
-			uci set "zmesh.global.${opt}=${val}"
-			;;
-	esac
-done
-uci set zmesh.global._migrated_zte_mesh='1'
-uci commit zmesh
+uci -q get zmesh.global >/dev/null 2>&1 || {
+	uci set zmesh.global='zmesh'
+	dirty=1
+}
+
+if [ "$(uci -q get zmesh.global._migrated_zte_mesh 2>/dev/null || echo 0)" != "1" ]; then
+	old_ssid="$(uci -q get zte_mesh.global.ssid 2>/dev/null || true)"
+	old_key="$(uci -q get zte_mesh.global.passphrase 2>/dev/null || uci -q get zte_mesh.global.key 2>/dev/null || true)"
+
+	for opt in enabled role arch_mode bridge network blind_plug_wan oem_direct_pair \
+		fttr_cascade wps_gate_1905 fttr_auto_enroll ssid key passphrase encryption \
+		ssid_5g key_5g encryption_5g ssid_5gh key_5gh encryption_5gh \
+		hidden smart_connect essid_suffix mlo_enable beacon_interval \
+		guest_enabled guest_ssid guest_key guest_duration_hours \
+		iot_enabled iot_ssid iot_key wifi5_compat led_enabled \
+		band_steering band_steer roam_11k ieee80211k roam_11v ieee80211v \
+		roam_11r ieee80211r mobility_domain ft_over_ds \
+		roam_rssi_2g roam_rssi_5g roam_rssi_threshold rssi_steer_threshold \
+		roam_hysteresis roam_cooldown roam_auto_steer roam_force \
+		backhaul_mode backhaul_band backhaul_channel mesh_id mesh_key mesh_rssi_threshold \
+		fast_roam_offload woe_offload acl_mode onboard_state controller_id \
+		mesh_token market_sign mesh_v2 fttr_slave user_disabled \
+		tp_al_mac tp_token_ssid tp_token_hist; do
+		val="$(uci -q get "zte_mesh.global.${opt}" 2>/dev/null || true)"
+		[ -n "$val" ] || continue
+		case "$opt" in
+			ssid)
+				# Do not overwrite with factory placeholder SSID when key is empty
+				[ "$old_ssid" = "ZWRT" ] && [ -z "$old_key" ] && continue
+				uci set "zmesh.global.ssid=${val}"
+				;;
+			key)
+				[ -z "$(uci -q get zmesh.global.passphrase 2>/dev/null || true)" ] && \
+					uci set "zmesh.global.passphrase=${val}"
+				;;
+			role)
+				case "$val" in
+					main) val="controller" ;;
+					slave) val="agent" ;;
+				esac
+				uci set "zmesh.global.role=${val}"
+				;;
+			arch_mode)
+				[ "$val" = "zwrt_hybrid" ] && val="zmesh_hybrid"
+				uci set "zmesh.global.arch_mode=${val}"
+				;;
+			ieee80211r)
+				[ -z "$(uci -q get zmesh.global.roam_11r 2>/dev/null || true)" ] && \
+					uci set "zmesh.global.roam_11r=${val}"
+				;;
+			ieee80211k)
+				[ -z "$(uci -q get zmesh.global.roam_11k 2>/dev/null || true)" ] && \
+					uci set "zmesh.global.roam_11k=${val}"
+				;;
+			ieee80211v)
+				[ -z "$(uci -q get zmesh.global.roam_11v 2>/dev/null || true)" ] && \
+					uci set "zmesh.global.roam_11v=${val}"
+				;;
+			band_steer)
+				[ -z "$(uci -q get zmesh.global.band_steering 2>/dev/null || true)" ] && \
+					uci set "zmesh.global.band_steering=${val}"
+				;;
+			rssi_steer_threshold)
+				[ -z "$(uci -q get zmesh.global.roam_rssi_threshold 2>/dev/null || true)" ] && \
+					uci set "zmesh.global.roam_rssi_threshold=${val}"
+				;;
+			woe_offload)
+				[ -z "$(uci -q get zmesh.global.fast_roam_offload 2>/dev/null || true)" ] && \
+					uci set "zmesh.global.fast_roam_offload=${val}"
+				;;
+			*)
+				uci set "zmesh.global.${opt}=${val}"
+				;;
+		esac
+	done
+
+	for mac in $(uci -q get zte_mesh.global.acl_mac 2>/dev/null || true); do
+		uci add_list "zmesh.global.acl_mac=${mac}"
+	done
+
+	uci set zmesh.global._migrated_zte_mesh='1'
+	dirty=1
+else
+	for opt in tp_token_ssid tp_token_hist user_disabled fttr_slave; do
+		[ -n "$(uci -q get "zmesh.global.${opt}" 2>/dev/null || true)" ] && continue
+		val="$(uci -q get "zte_mesh.global.${opt}" 2>/dev/null || true)"
+		[ -n "$val" ] || continue
+		uci set "zmesh.global.${opt}=${val}"
+		dirty=1
+	done
+fi
+
+[ "$dirty" -eq 1 ] && uci commit zmesh
 exit 0

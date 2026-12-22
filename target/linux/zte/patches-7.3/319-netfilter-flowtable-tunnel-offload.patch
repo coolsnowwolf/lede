@@ -428,7 +428,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  #include <linux/etherdevice.h>
  #include <linux/netlink.h>
  #include <linux/netfilter.h>
-@@ -9,7 +10,9 @@
+@@ -9,13 +10,33 @@
  #include <linux/netfilter/nf_conntrack_common.h>
  #include <linux/netfilter/nf_tables.h>
  #include <net/ip.h>
@@ -438,7 +438,31 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  #include <net/netfilter/nf_tables.h>
  #include <net/netfilter/nf_tables_core.h>
  #include <net/netfilter/nf_conntrack_core.h>
-@@ -42,17 +45,50 @@
+ #include <net/netfilter/nf_conntrack_extend.h>
+ #include <net/netfilter/nf_flow_table.h>
+ 
++/* User-space /dev/net/tun interfaces (ZeroTier zt* IFF_TAP, EasyTier
++ * tun0/et* IFF_TUN, Tailscale, TUN-mode proxies, OpenVPN tun) remain on
++ * the classic forwarding path by default to preserve dynamic peer MTU/MSS,
++ * fwmark policy routing, zfp-tun and user-space NAT. Opt in explicitly
++ * with nf_flow_table.tun_fastpath=1 when wanted.
++ */
++static bool tun_fastpath;
++module_param(tun_fastpath, bool, 0644);
++MODULE_PARM_DESC(tun_fastpath,
++		 "Allow flowtable fast path through tun/tap member devices (default: N)");
++
++static bool nft_dev_kind_is(const struct net_device *dev, const char *kind)
++{
++	const struct rtnl_link_ops *ops = dev ? dev->rtnl_link_ops : NULL;
++
++	return ops && ops->kind && !strcmp(ops->kind, kind);
++}
++
+ static enum flow_offload_xmit_type nft_xmit_type(struct dst_entry *dst)
+ {
+ 	if (dst_xfrm(dst))
+@@ -42,17 +63,50 @@
  	return true;
  }
  
@@ -493,7 +517,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		.ieee80211 = true,
  	};
  	struct neighbour *n;
-@@ -89,7 +125,8 @@
+@@ -89,7 +143,8 @@
  		__be16	proto;
  	} encap[NF_FLOW_TABLE_ENCAP_MAX];
  	u8 num_encaps;
@@ -503,7 +527,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	struct dst_entry *tun_dst;
  	u8 num_tuns;
  	u8 ingress_vlans;
-@@ -121,7 +158,8 @@
+@@ -121,7 +176,8 @@
  		case DEV_PATH_PPPOE:
  		case DEV_PATH_TUN:
  			info->dev = path->dev;
@@ -513,7 +537,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				memcpy(info->h_source, path->dev->dev_addr, ETH_ALEN);
  
  			if (path->type == DEV_PATH_ETHERNET ||
-@@ -131,14 +169,15 @@
+@@ -131,14 +187,15 @@
  
  			/* DEV_PATH_VLAN, DEV_PATH_PPPOE and DEV_PATH_TUN */
  			if (path->type == DEV_PATH_TUN) {
@@ -534,27 +558,33 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			} else {
  				if (info->num_encaps >= NF_FLOW_TABLE_ENCAP_MAX)
  					goto err_out;
-@@ -190,6 +229,19 @@
+@@ -190,6 +247,25 @@
  		}
  	}
  
 +	/* User-space /dev/net/tun interfaces (ZeroTier zt* IFF_TAP, EasyTier
 +	 * tun0/et* IFF_TUN, OpenVPN) rely on dynamic peer MTU/MSS clamping,
 +	 * fwmark policy routing, and stateful NAT/conntrack in user space;
-+	 * keep them on the standard kernel forwarding path.
++	 * keep them on the standard kernel forwarding path unless explicitly
++	 * enabled via tun_fastpath.
 +	 */
-+	if (info->dev && info->dev->rtnl_link_ops &&
-+	    !strcmp(info->dev->rtnl_link_ops->kind, "tun"))
++	if (!READ_ONCE(tun_fastpath) && nft_dev_kind_is(info->dev, "tun"))
 +		goto err_out;
 +
++	/* Point-to-point L3 devices (wireguard, tun, ovpn) carry no Ethernet
++	 * header, so DIRECT transmission skips the neighbour layer. ovpn is the
++	 * exception: in multi-peer mode it picks the peer from the route's
++	 * gateway in skb_dst(), which only NEIGH transmission sets.
++	 */
 +	if (info->xmit_type == FLOW_OFFLOAD_XMIT_UNSPEC && info->dev &&
-+	    info->dev->type == ARPHRD_NONE && (info->dev->flags & IFF_NOARP))
++	    info->dev->type == ARPHRD_NONE && (info->dev->flags & IFF_NOARP) &&
++	    !nft_dev_kind_is(info->dev, "ovpn"))
 +		info->xmit_type = FLOW_OFFLOAD_XMIT_DIRECT;
 +
  	if (nf_flowtable_hw_offload(&ft->data) &&
  	    nft_is_valid_ether_device(info->dev))
  		info->xmit_type = FLOW_OFFLOAD_XMIT_DIRECT;
-@@ -228,17 +280,84 @@
+@@ -228,17 +304,84 @@
  				struct nft_flowtable *ft)
  {
  	const struct dst_entry *dst = route->tuple[dir].dst;
@@ -571,8 +601,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	nft_flow_build_ct_fl(ct, dir, pkt->skb->mark, &fl);
 +	if (nft_dev_fill_forward_path(dst, daddr, pkt->ethertype, &fl, ha,
 +				      &stack) < 0)
- 		return -ENOENT;
- 
++		return -ENOENT;
++
 +	/* Two-stage resolution: resolve physical WAN nexthop ND/ARP & VLAN/PPPoE
 +	 * stack using the outer tunnel dst returned by Stage 1.
 +	 */
@@ -632,16 +662,16 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		    !is_zero_ether_addr(info.h_dest))
 +			info.xmit_type = FLOW_OFFLOAD_XMIT_DIRECT;
 +	} else if (nft_dev_path_info(&stack, &info, ha, ft) < 0) {
-+		return -ENOENT;
+ 		return -ENOENT;
 +	}
-+
+ 
  	route->tuple[!dir].in.ifindex = info.dev->ifindex;
  	route->tuple[dir].out.ifindex = info.dev->ifindex;
 +	route->tuple[dir].out.hw_ifindex = orig_ifindex;
  
  	for (i = 0; i < info.num_encaps; i++) {
  		route->tuple[!dir].in.encap[i].id = info.encap[i].id;
-@@ -246,11 +365,29 @@
+@@ -246,11 +389,29 @@
  	}
  
  	if (info.num_tuns) {
@@ -675,7 +705,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		route->tuple[dir].dst = info.tun_dst;
  	}
  
-@@ -261,6 +398,8 @@
+@@ -261,6 +422,8 @@
  		memcpy(route->tuple[dir].out.h_source, info.h_source, ETH_ALEN);
  		memcpy(route->tuple[dir].out.h_dest, info.h_dest, ETH_ALEN);
  		route->tuple[dir].xmit_type = info.xmit_type;

@@ -16,6 +16,9 @@
 
 static char g_last_ssid[33];
 static uint32_t g_last_rollback_tx = 0U;
+static unsigned g_flush_calls = 0U;
+static uint8_t g_last_flushed_sta[6];
+static char g_last_flushed_if[16];
 
 static zmesh_err_t mock_probe(struct zmesh_radio_ir *out)
 {
@@ -54,13 +57,26 @@ static zmesh_err_t mock_rollback(uint32_t tx_id, char *log_buf, size_t log_sz)
 	return ZMESH_OK;
 }
 
+static zmesh_err_t mock_flush_sta(const uint8_t sta_mac[6], const char *old_ifname,
+				  char *log_buf, size_t log_sz)
+{
+	g_flush_calls++;
+	memcpy(g_last_flushed_sta, sta_mac, 6U);
+	snprintf(g_last_flushed_if, sizeof(g_last_flushed_if), "%s",
+		 old_ifname ? old_ifname : "");
+	if (log_buf && log_sz > 0U)
+		snprintf(log_buf, log_sz, "mock flush ok");
+	return ZMESH_OK;
+}
+
 static const struct zmesh_agent_backend_ops g_mock_backend = {
 	.id           = "mock_dev",
 	.name         = "Mock Target Device Backend",
 	.probe_radio  = mock_probe,
 	.apply_intent = mock_apply,
 	.send_btm     = mock_btm,
-	.rollback     = mock_rollback
+	.rollback     = mock_rollback,
+	.flush_sta    = mock_flush_sta
 };
 
 static void test_zero_backend_base(void)
@@ -212,8 +228,93 @@ static void test_zmesh_ext_auto_upgrade_and_2pc(void)
 				       reply, sizeof(reply), &rep_len) == ZMESH_OK);
 	assert(g_last_rollback_tx == 88U && ag->rollbacks_run == 1U);
 
+	/* 5. Signed 0x09 ROAM_FLUSH (seq=3) flushes local VAPs while skipping new_bssid */
+	{
+		struct zmesh_ext_roam_flush_msg fl_msg;
+		struct zmesh_client_assoc_ev cev;
+		const uint8_t sta_mac[6] = { 0x66, 0x55, 0x44, 0x33, 0x22, 0x11 };
+		const uint8_t peer_al[6] = { 0x02, 0x5A, 0x4D, 0xAA, 0xBB, 0xCC };
+		const uint8_t bss0[6]    = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x50 };
+		const uint8_t bss1[6]    = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x51 };
+
+		/* Verify 0x0001 TLV 0x92 helper round-trip */
+		assert(zmesh_1905_build_topo_notif_assoc(tx, sizeof(tx), &tx_len, 99U, ag->al_mac,
+							 sta_mac, bss0, true) == ZMESH_OK);
+		assert(zmesh_cmdu_parse(tx, tx_len, &hdr, &tlvs) == ZMESH_OK);
+		assert(hdr.msg_type == ZMESH_CMDU_TOPO_NOTIFICATION);
+		assert(zmesh_1905_parse_client_assoc_event(&tlvs, NULL, &cev) == ZMESH_OK);
+		assert(cev.joined);
+		assert(memcmp(cev.al_mac, ag->al_mac, 6U) == 0);
+		assert(memcmp(cev.sta_mac, sta_mac, 6U) == 0);
+		assert(memcmp(cev.bssid, bss0, 6U) == 0);
+
+
+		ag->radio_count = 2U;
+		snprintf(ag->radios[0].ifname, sizeof(ag->radios[0].ifname), "phy0-ap0");
+		memcpy(ag->radios[0].bssid, bss0, 6U);
+		snprintf(ag->radios[1].ifname, sizeof(ag->radios[1].ifname), "phy1-ap0");
+		memcpy(ag->radios[1].bssid, bss1, 6U);
+		ag->sta_count = 1U;
+		memcpy(ag->stas[0].mac, sta_mac, 6U);
+
+		memset(&fl_msg, 0, sizeof(fl_msg));
+		memcpy(fl_msg.sta_mac, sta_mac, 6U);
+		memcpy(fl_msg.new_owner_al, peer_al, 6U);
+		memcpy(fl_msg.new_bssid, bss1, 6U);
+		g_flush_calls = 0U;
+
+		zmesh_cmdu_init(&w, tx, sizeof(tx), ZMESH_CMDU_VENDOR_SPECIFIC, 23U,
+				ZMESH_1905_FLAG_LAST_FRAG);
+		assert(zmesh_ext_put_roam_flush(&w, &fl_msg, 0U) == ZMESH_OK);
+		assert(zmesh_ext_sign_cmdu(&w, psk, sizeof(psk) - 1U, 3U, nonce) == ZMESH_OK);
+		assert(zmesh_cmdu_finish(&w, &tx_len) == ZMESH_OK);
+		assert(zmesh_agent_handle_cmdu(ag, zmeshd_mac, tx, tx_len,
+					       reply, sizeof(reply), &rep_len) == ZMESH_OK);
+		assert(g_flush_calls == 1U);
+		assert(strcmp(g_last_flushed_if, "phy0-ap0") == 0);
+		assert(memcmp(g_last_flushed_sta, sta_mac, 6U) == 0);
+		assert(ag->sta_count == 0U);
+	}
+
+	/* #393 counterproof: pinned controller cannot be hijacked or spoof-steered by rogue MAC */
+	{
+		const uint8_t rogue[6] = { 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01 };
+		uint8_t spoof[128];
+		size_t slen = 0U;
+		struct zmesh_cmdu_writer sw;
+		struct zmesh_roam_req_ir sroam;
+
+		assert(zmesh_1905_build_autocfg_resp(spoof, sizeof(spoof), &slen, 30U,
+						     ZMESH_1905_BAND_5G, NULL) == ZMESH_OK);
+		assert(zmesh_agent_handle_cmdu(ag, rogue, spoof, slen,
+					       reply, sizeof(reply), &rep_len) == ZMESH_ERR_AUTH);
+		assert(memcmp(ag->controller_mac, zmeshd_mac, 6U) == 0);
+
+		zmesh_cmdu_init(&sw, spoof, sizeof(spoof), ZMESH_CMDU_AP_AUTOCFG_RENEW, 31U,
+				ZMESH_1905_FLAG_LAST_FRAG);
+		assert(zmesh_cmdu_finish(&sw, &slen) == ZMESH_OK);
+		assert(zmesh_agent_handle_cmdu(ag, rogue, spoof, slen,
+					       reply, sizeof(reply), &rep_len) == ZMESH_ERR_AUTH);
+		assert(memcmp(ag->controller_mac, zmeshd_mac, 6U) == 0);
+
+		memset(&sroam, 0, sizeof(sroam));
+		assert(zmesh_1905_build_client_steer(spoof, sizeof(spoof), &slen, 32U, &sroam) == ZMESH_OK);
+		assert(zmesh_agent_handle_cmdu(ag, rogue, spoof, slen,
+					       reply, sizeof(reply), &rep_len) == ZMESH_ERR_AUTH);
+		assert(zmesh_agent_handle_cmdu(ag, zmeshd_mac, spoof, slen,
+					       reply, sizeof(reply), &rep_len) == ZMESH_OK);
+
+		zmesh_cmdu_init(&sw, spoof, sizeof(spoof), ZMESH_CMDU_CLIENT_ASSOC_CTRL, 33U,
+				ZMESH_1905_FLAG_LAST_FRAG);
+		assert(zmesh_cmdu_finish(&sw, &slen) == ZMESH_OK);
+		assert(zmesh_agent_handle_cmdu(ag, rogue, spoof, slen,
+					       reply, sizeof(reply), &rep_len) == ZMESH_ERR_AUTH);
+		assert(zmesh_agent_handle_cmdu(ag, zmeshd_mac, spoof, slen,
+					       reply, sizeof(reply), &rep_len) == ZMESH_OK);
+	}
+
 	free(ag);
-	printf("[PASS] ZMesh-Ext v1 auto-upgrade + HMAC anti-replay + 2PC rollback verified\n");
+	printf("[PASS] ZMesh-Ext v1 auto-upgrade + HMAC anti-replay + 2PC + 0x09 ROAM_FLUSH + #393 controller-pinning verified\n");
 }
 
 int main(void)

@@ -11,6 +11,7 @@
 #include "zmeshd_ir.h"
 
 #include <dirent.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +19,12 @@
 #ifndef ZMESH_STATIC_ONLY
 #include <dlfcn.h>
 #endif
+
+/* Compile-time ABI v1 size lock on LP64 / AArch64 targets */
+_Static_assert(sizeof(void *) != 8U || sizeof(struct zmesh_mod_desc) == 72U,
+	       "ABI v1 struct zmesh_mod_desc size changed from 72 bytes");
+_Static_assert(sizeof(void *) != 8U || sizeof(struct zmesh_proto_ops) == 56U,
+	       "ABI v1 struct zmesh_proto_ops size changed from 56 bytes");
 
 static bool ends_with(const char *str, const char *suffix)
 {
@@ -206,7 +213,7 @@ int zmeshd_ir_scan_module_dir(struct zmeshd_ir_ctx *ctx, const char *dir_path)
 	return loaded;
 }
 
-/* Lightweight zero-dependency JSON string field extractor for flat profile descriptors */
+/* Lightweight zero-dependency JSON field extractors for flat profile descriptors */
 static bool extract_json_str(const char *json, const char *key, char *out, size_t out_sz)
 {
 	char pat[64];
@@ -243,13 +250,46 @@ static bool extract_json_str(const char *json, const char *key, char *out, size_
 	return (*q == '"');
 }
 
+static bool extract_json_int(const char *json, const char *key, int *out)
+{
+	char pat[64];
+	const char *p;
+	char *endp = NULL;
+	long v;
+
+	if (!json || !key || !out)
+		return false;
+	if (snprintf(pat, sizeof(pat), "\"%s\"", key) >= (int)sizeof(pat))
+		return false;
+	p = strstr(json, pat);
+	if (!p)
+		return false;
+	p += strlen(pat);
+	while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+		p++;
+	if (*p != ':')
+		return false;
+	p++;
+	while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+		p++;
+	if (*p == '"')
+		p++;
+	v = strtol(p, &endp, 10);
+	if (endp == p)
+		return false;
+	*out = (int)v;
+	return true;
+}
+
 zmesh_err_t zmeshd_ir_load_profile_file(struct zmeshd_ir_ctx *ctx, const char *path)
 {
 	FILE *fp;
-	char buf[4096];
+	char *buf;
 	size_t nread;
-	struct zmesh_device_profile prof;
+	struct zmesh_device_profile *prof;
+	char id_tmp[48];
 	char dialect_str[32];
+	int off_db = 0;
 
 	if (!ctx || !path || !path[0])
 		return ZMESH_ERR_INVAL;
@@ -259,27 +299,46 @@ zmesh_err_t zmeshd_ir_load_profile_file(struct zmeshd_ir_ctx *ctx, const char *p
 	fp = fopen(path, "rb");
 	if (!fp)
 		return ZMESH_ERR_IO;
-	nread = fread(buf, 1U, sizeof(buf) - 1U, fp);
+	buf = (char *)malloc(4096U);
+	if (!buf) {
+		(void)fclose(fp);
+		return ZMESH_ERR_NOMEM;
+	}
+	nread = fread(buf, 1U, 4095U, fp);
 	(void)fclose(fp);
 	buf[nread] = '\0';
 
-	memset(&prof, 0, sizeof(prof));
-	if (!extract_json_str(buf, "id", prof.id, sizeof(prof.id)) || !prof.id[0])
+	if (!extract_json_str(buf, "id", id_tmp, sizeof(id_tmp)) || !id_tmp[0]) {
+		free(buf);
 		return ZMESH_ERR_PARSE;
-	if (zmeshd_ir_find_profile(ctx, prof.id) != NULL)
+	}
+	if (zmeshd_ir_find_profile(ctx, id_tmp) != NULL) {
+		free(buf);
 		return ZMESH_ERR_EXIST;
+	}
 
-	(void)extract_json_str(buf, "vendor", prof.vendor, sizeof(prof.vendor));
-	(void)extract_json_str(buf, "model", prof.model, sizeof(prof.model));
+	prof = &ctx->profiles[ctx->profile_count];
+	memset(prof, 0, sizeof(*prof));
+	(void)snprintf(prof->id, sizeof(prof->id), "%s", id_tmp);
+	(void)extract_json_str(buf, "vendor", prof->vendor, sizeof(prof->vendor));
+	(void)extract_json_str(buf, "model", prof->model, sizeof(prof->model));
 	if (extract_json_str(buf, "dialect", dialect_str, sizeof(dialect_str)))
-		prof.dialect = zmesh_dialect_from_name(dialect_str);
-	(void)extract_json_str(buf, "bridge", prof.bridge, sizeof(prof.bridge));
-	(void)extract_json_str(buf, "preempt_stop", prof.preempt_stop, sizeof(prof.preempt_stop));
-	(void)extract_json_str(buf, "preempt_protect", prof.preempt_protect, sizeof(prof.preempt_protect));
-	(void)extract_json_str(buf, "quirks", prof.quirks, sizeof(prof.quirks));
-	(void)snprintf(prof.source_path, sizeof(prof.source_path), "%s", path);
+		prof->dialect = zmesh_dialect_from_name(dialect_str);
+	(void)extract_json_str(buf, "bridge", prof->bridge, sizeof(prof->bridge));
+	(void)extract_json_str(buf, "preempt_stop", prof->preempt_stop, sizeof(prof->preempt_stop));
+	(void)extract_json_str(buf, "preempt_protect", prof->preempt_protect, sizeof(prof->preempt_protect));
+	(void)extract_json_str(buf, "quirks", prof->quirks, sizeof(prof->quirks));
+	if (extract_json_int(buf, "rssi_offset_db", &off_db)) {
+		if (off_db < -12)
+			off_db = -12;
+		else if (off_db > 12)
+			off_db = 12;
+		prof->rssi_offset_db = (int8_t)off_db;
+	}
+	(void)snprintf(prof->source_path, sizeof(prof->source_path), "%s", path);
 
-	ctx->profiles[ctx->profile_count++] = prof;
+	ctx->profile_count++;
+	free(buf);
 	return ZMESH_OK;
 }
 
@@ -457,25 +516,24 @@ zmesh_err_t zmeshd_ir_exec_action(struct zmeshd_ir_ctx *ctx,
 	if (!ctx || !host || !target || !act)
 		return ZMESH_ERR_INVAL;
 
+	/* FG-ZRM-05: Strictly isolate bound proto_id — never fall through across vendor modules! */
 	if (target->proto_id[0]) {
 		for (i = 0U; i < ctx->module_count; ++i) {
 			struct zmeshd_ir_mod_entry *e = &ctx->modules[i];
 
-			if (!e->enabled || !e->desc || !e->desc->id ||
-			    !e->desc->proto_ops || !e->desc->proto_ops->exec_action)
+			if (!e->enabled || !e->desc || !e->desc->id)
 				continue;
 			if (strcmp(e->desc->id, target->proto_id) == 0) {
-				zmesh_err_t rc =
-					e->desc->proto_ops->exec_action(host, target, act);
-				if (rc == ZMESH_OK) {
+				zmesh_err_t rc;
+				if (!e->desc->proto_ops || !e->desc->proto_ops->exec_action)
+					return ZMESH_ERR_UNSUPPORTED;
+				rc = e->desc->proto_ops->exec_action(host, target, act);
+				if (rc == ZMESH_OK)
 					e->tx_lowered++;
-					return ZMESH_OK;
-				}
-				if (rc != ZMESH_ERR_UNSUPPORTED)
-					return rc;
-				break;
+				return rc;
 			}
 		}
+		return ZMESH_ERR_UNSUPPORTED;
 	}
 
 	for (i = 0U; i < ctx->module_count; ++i) {
@@ -484,8 +542,6 @@ zmesh_err_t zmeshd_ir_exec_action(struct zmeshd_ir_ctx *ctx,
 
 		if (!e->enabled || !e->desc || !e->desc->id ||
 		    !e->desc->proto_ops || !e->desc->proto_ops->exec_action)
-			continue;
-		if (target->proto_id[0] && strcmp(e->desc->id, target->proto_id) == 0)
 			continue;
 		rc = e->desc->proto_ops->exec_action(host, target, act);
 		if (rc == ZMESH_OK) {
@@ -497,11 +553,11 @@ zmesh_err_t zmeshd_ir_exec_action(struct zmeshd_ir_ctx *ctx,
 	return ZMESH_ERR_UNSUPPORTED;
 }
 
-static size_t append_fmt(char *buf, size_t sz, size_t pos, const char *s)
+static size_t append_str(char *buf, size_t sz, size_t pos, const char *s)
 {
 	size_t len = strlen(s);
 
-	if (pos >= sz)
+	if (pos + 1U >= sz)
 		return pos;
 	if (pos + len >= sz)
 		len = sz - pos - 1U;
@@ -510,17 +566,36 @@ static size_t append_fmt(char *buf, size_t sz, size_t pos, const char *s)
 	return pos + len;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 4, 5)))
+#endif
+static size_t append_jsonf(char *buf, size_t sz, size_t pos, const char *fmt, ...)
+{
+	va_list ap;
+	int n;
+
+	if (pos + 1U >= sz)
+		return pos;
+	va_start(ap, fmt);
+	n = vsnprintf(buf + pos, sz - pos, fmt, ap);
+	va_end(ap);
+	if (n <= 0)
+		return pos;
+	if ((size_t)n >= sz - pos)
+		return sz - 1U;
+	return pos + (size_t)n;
+}
+
 size_t zmeshd_ir_dump_json(const struct zmeshd_ir_ctx *ctx, char *buf, size_t buf_sz)
 {
 	size_t pos = 0U;
 	size_t i;
-	char tmp[1024];
 	char esc1[128], esc2[128], esc3[192];
 
 	if (!ctx || !buf || buf_sz == 0U)
 		return 0U;
 	buf[0] = '\0';
-	pos = append_fmt(buf, buf_sz, pos, "{\"abi_version\":1,\"modules\":[");
+	pos = append_str(buf, buf_sz, pos, "{\"abi_version\":1,\"modules\":[");
 
 	for (i = 0U; i < ctx->module_count; ++i) {
 		const struct zmeshd_ir_mod_entry *e = &ctx->modules[i];
@@ -536,39 +611,39 @@ size_t zmeshd_ir_dump_json(const struct zmeshd_ir_ctx *ctx, char *buf, size_t bu
 		zmesh_json_escape(esc1, sizeof(esc1), d->name);
 		zmesh_json_escape(esc2, sizeof(esc2), d->vendor ? d->vendor : "");
 		zmesh_json_escape(esc3, sizeof(esc3), e->source_path);
-		(void)snprintf(tmp, sizeof(tmp),
-			       "%s{\"id\":\"%s\",\"name\":\"%s\",\"version\":\"%s\","
-			       "\"vendor\":\"%s\",\"mode\":\"%s\",\"oui\":\"%s\","
-			       "\"ethertype\":\"0x%04x\",\"caps\":%u,\"enabled\":%s,"
-			       "\"experimental\":%s,"
-			       "\"rx_matched\":%llu,\"tx_lowered\":%llu,\"source\":\"%s\"}",
-			       (i > 0U) ? "," : "",
-			       d->id, esc1, d->version, esc2,
-			       e->is_dynamic ? "dynamic" : "builtin",
-			       oui_s, (unsigned)d->ethertype, (unsigned)d->caps,
-			       e->enabled ? "true" : "false",
-			       ((d->caps & ZMESH_MOD_CAP_EXPERIMENTAL) != 0U) ? "true" : "false",
-			       (unsigned long long)e->rx_matched,
-			       (unsigned long long)e->tx_lowered, esc3);
-		pos = append_fmt(buf, buf_sz, pos, tmp);
+		pos = append_jsonf(buf, buf_sz, pos,
+				   "%s{\"id\":\"%s\",\"name\":\"%s\",\"version\":\"%s\","
+				   "\"vendor\":\"%s\",\"mode\":\"%s\",\"oui\":\"%s\","
+				   "\"ethertype\":\"0x%04x\",\"caps\":%u,\"enabled\":%s,"
+				   "\"experimental\":%s,"
+				   "\"rx_matched\":%llu,\"tx_lowered\":%llu,\"source\":\"%s\"}",
+				   (i > 0U) ? "," : "",
+				   d->id, esc1, d->version, esc2,
+				   e->is_dynamic ? "dynamic" : "builtin",
+				   oui_s, (unsigned)d->ethertype, (unsigned)d->caps,
+				   e->enabled ? "true" : "false",
+				   ((d->caps & ZMESH_MOD_CAP_EXPERIMENTAL) != 0U) ? "true" : "false",
+				   (unsigned long long)e->rx_matched,
+				   (unsigned long long)e->tx_lowered, esc3);
 	}
 
-	pos = append_fmt(buf, buf_sz, pos, "],\"profiles\":[");
+	pos = append_str(buf, buf_sz, pos, "],\"profiles\":[");
 	for (i = 0U; i < ctx->profile_count; ++i) {
 		const struct zmesh_device_profile *p = &ctx->profiles[i];
 
 		zmesh_json_escape(esc1, sizeof(esc1), p->model);
 		zmesh_json_escape(esc2, sizeof(esc2), p->quirks);
 		zmesh_json_escape(esc3, sizeof(esc3), p->preempt_stop);
-		(void)snprintf(tmp, sizeof(tmp),
-			       "%s{\"id\":\"%s\",\"vendor\":\"%s\",\"model\":\"%s\","
-			       "\"dialect\":\"%s\",\"bridge\":\"%s\","
-			       "\"preempt_stop\":\"%s\",\"quirks\":\"%s\"}",
-			       (i > 0U) ? "," : "",
-			       p->id, p->vendor, esc1,
-			       zmesh_dialect_name(p->dialect), p->bridge, esc3, esc2);
-		pos = append_fmt(buf, buf_sz, pos, tmp);
+		pos = append_jsonf(buf, buf_sz, pos,
+				   "%s{\"id\":\"%s\",\"vendor\":\"%s\",\"model\":\"%s\","
+				   "\"dialect\":\"%s\",\"bridge\":\"%s\","
+				   "\"rssi_offset_db\":%d,"
+				   "\"preempt_stop\":\"%s\",\"quirks\":\"%s\"}",
+				   (i > 0U) ? "," : "",
+				   p->id, p->vendor, esc1,
+				   zmesh_dialect_name(p->dialect), p->bridge,
+				   (int)p->rssi_offset_db, esc3, esc2);
 	}
-	pos = append_fmt(buf, buf_sz, pos, "]}");
+	pos = append_str(buf, buf_sz, pos, "]}");
 	return pos;
 }

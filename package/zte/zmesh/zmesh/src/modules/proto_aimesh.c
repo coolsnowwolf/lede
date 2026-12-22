@@ -35,6 +35,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define AIMESH_PORT_DISCOVERY  9999U
@@ -116,6 +117,9 @@ struct aimesh_runtime {
 	uint8_t                  gk[32];
 	uint32_t                 cfg_ver;
 	uint8_t                  last_intent_hash[32];
+	bool                     auth_peers_loaded;
+	uint8_t                  auth_peers[ZMESH_MAX_NODES][6];
+	size_t                   auth_peer_count;
 
 	bool                     net_attempted;
 	bool                     test_mode;
@@ -124,6 +128,8 @@ struct aimesh_runtime {
 	int                      tcp_cm_lfd;   /* TCP 7788 listener */
 	uint64_t                 last_probe_ms;
 	uint32_t                 ibox_seq;
+	uint64_t                 rsa_win_ms;
+	uint32_t                 rsa_win_cnt;
 
 	uint8_t                  udp_scratch[2048];
 	char                     json_scratch[1536];
@@ -147,6 +153,113 @@ static void am_put_be32(uint8_t *p, uint32_t v)
 	p[1] = (uint8_t)(v >> 16);
 	p[2] = (uint8_t)(v >> 8);
 	p[3] = (uint8_t)v;
+}
+
+static const char *am_state_dir(void)
+{
+	const char *env = getenv("ZMESH_STATE_DIR");
+	return (env && env[0]) ? env : "/etc/zmesh";
+}
+
+static void am_load_auth_peers(struct aimesh_runtime *am)
+{
+	char path[256], line[64];
+	FILE *fp;
+
+	if (!am || am->auth_peers_loaded)
+		return;
+	am->auth_peers_loaded = true;
+	am->auth_peer_count = 0U;
+	(void)snprintf(path, sizeof(path), "%s/aimesh_peers.list", am_state_dir());
+	fp = fopen(path, "r");
+	if (!fp)
+		return;
+	while (am->auth_peer_count < ZMESH_MAX_NODES && fgets(line, sizeof(line), fp)) {
+		uint8_t mac[6];
+		if (zmesh_parse_mac(line, mac) && !zmesh_mac_is_zero(mac) && (mac[0] & 1U) == 0U) {
+			memcpy(am->auth_peers[am->auth_peer_count], mac, 6U);
+			am->auth_peer_count++;
+		}
+	}
+	(void)fclose(fp);
+}
+
+static void am_save_auth_peers(const struct aimesh_runtime *am)
+{
+	char dir[224], path[256], tmp[272];
+	int fd;
+	FILE *fp;
+	size_t i;
+
+	if (!am)
+		return;
+	(void)snprintf(dir, sizeof(dir), "%s", am_state_dir());
+	(void)mkdir(dir, 0700);
+	(void)snprintf(path, sizeof(path), "%s/aimesh_peers.list", dir);
+	(void)snprintf(tmp, sizeof(tmp), "%s/aimesh_peers.list.tmp", dir);
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd < 0)
+		return;
+	fp = fdopen(fd, "w");
+	if (!fp) {
+		(void)close(fd);
+		(void)unlink(tmp);
+		return;
+	}
+	for (i = 0U; i < am->auth_peer_count; ++i) {
+		(void)fprintf(fp, "%02X:%02X:%02X:%02X:%02X:%02X\n",
+			      (unsigned)am->auth_peers[i][0], (unsigned)am->auth_peers[i][1],
+			      (unsigned)am->auth_peers[i][2], (unsigned)am->auth_peers[i][3],
+			      (unsigned)am->auth_peers[i][4], (unsigned)am->auth_peers[i][5]);
+	}
+	(void)fclose(fp);
+	(void)rename(tmp, path);
+}
+
+static bool am_is_auth_peer(struct aimesh_runtime *am, const uint8_t mac[6])
+{
+	size_t i;
+
+	if (!am || !mac || zmesh_mac_is_zero(mac))
+		return false;
+	am_load_auth_peers(am);
+	for (i = 0U; i < am->auth_peer_count; ++i) {
+		if (memcmp(am->auth_peers[i], mac, 6U) == 0)
+			return true;
+	}
+	return false;
+}
+
+static void am_record_auth_peer(struct aimesh_runtime *am, const uint8_t mac[6])
+{
+	if (!am || !mac || zmesh_mac_is_zero(mac) || (mac[0] & 1U) != 0U)
+		return;
+	if (am_is_auth_peer(am, mac))
+		return;
+	if (am->auth_peer_count >= ZMESH_MAX_NODES)
+		return;
+	memcpy(am->auth_peers[am->auth_peer_count], mac, 6U);
+	am->auth_peer_count++;
+	am_save_auth_peers(am);
+}
+
+static void am_forget_auth_peer(struct aimesh_runtime *am, const uint8_t mac[6])
+{
+	size_t i;
+
+	if (!am || !mac || zmesh_mac_is_zero(mac))
+		return;
+	am_load_auth_peers(am);
+	for (i = 0U; i < am->auth_peer_count; ++i) {
+		if (memcmp(am->auth_peers[i], mac, 6U) == 0) {
+			if (i + 1U < am->auth_peer_count)
+				memmove(am->auth_peers[i], am->auth_peers[i + 1U],
+					(am->auth_peer_count - i - 1U) * 6U);
+			am->auth_peer_count--;
+			am_save_auth_peers(am);
+			return;
+		}
+	}
 }
 
 static size_t cm_tlv_pack(uint8_t *out, size_t out_cap,
@@ -341,7 +454,7 @@ static struct aimesh_runtime *ensure_runtime(void)
 	return g_am;
 }
 
-static int open_nonblock_udp(uint16_t port, bool allow_bcast)
+static int open_nonblock_udp(uint16_t port, bool allow_bcast, const char *bind_if)
 {
 	int fd, one = 1, fl;
 	struct sockaddr_in sin;
@@ -352,6 +465,13 @@ static int open_nonblock_udp(uint16_t port, bool allow_bcast)
 	(void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, (socklen_t)sizeof(one));
 	if (allow_bcast)
 		(void)setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, (socklen_t)sizeof(one));
+#ifdef SO_BINDTODEVICE
+	if (bind_if && bind_if[0])
+		(void)setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, bind_if,
+				 (socklen_t)strlen(bind_if) + 1U);
+#else
+	(void)bind_if;
+#endif
 	fl = fcntl(fd, F_GETFL, 0);
 	if (fl >= 0)
 		(void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
@@ -366,7 +486,7 @@ static int open_nonblock_udp(uint16_t port, bool allow_bcast)
 	return fd;
 }
 
-static int open_nonblock_tcp_listener(uint16_t port)
+static int open_nonblock_tcp_listener(uint16_t port, const char *bind_if)
 {
 	int fd, one = 1, fl;
 	struct sockaddr_in sin;
@@ -375,6 +495,13 @@ static int open_nonblock_tcp_listener(uint16_t port)
 	if (fd < 0)
 		return -1;
 	(void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, (socklen_t)sizeof(one));
+#ifdef SO_BINDTODEVICE
+	if (bind_if && bind_if[0])
+		(void)setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, bind_if,
+				 (socklen_t)strlen(bind_if) + 1U);
+#else
+	(void)bind_if;
+#endif
 	fl = fcntl(fd, F_GETFL, 0);
 	if (fl >= 0)
 		(void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
@@ -390,14 +517,19 @@ static int open_nonblock_tcp_listener(uint16_t port)
 	return fd;
 }
 
-static void ensure_aimesh_sockets(struct aimesh_runtime *am)
+static void ensure_aimesh_sockets(struct aimesh_runtime *am,
+				  const struct zmesh_mod_host_api *host)
 {
+	const char *bind_if = (host && host->bridge_if[0]) ? host->bridge_if : NULL;
+
 	if (!am || am->test_mode || am->net_attempted)
 		return;
+	if (host && host->is_agent_role)
+		return;
 	am->net_attempted = true;
-	am->udp_disc_fd = open_nonblock_udp(AIMESH_PORT_DISCOVERY, true);
-	am->udp_cm_fd = open_nonblock_udp(AIMESH_PORT_CFGMNT, true);
-	am->tcp_cm_lfd = open_nonblock_tcp_listener(AIMESH_PORT_CFGMNT);
+	am->udp_disc_fd = open_nonblock_udp(AIMESH_PORT_DISCOVERY, true, bind_if);
+	am->udp_cm_fd = open_nonblock_udp(AIMESH_PORT_CFGMNT, true, bind_if);
+	am->tcp_cm_lfd = open_nonblock_tcp_listener(AIMESH_PORT_CFGMNT, bind_if);
 }
 
 /* ---- Digital-Twin Test Socket Injection Hooks (Zero Production Cost) ---- */
@@ -427,6 +559,13 @@ void zmesh_aimesh_attach_test_sockets(int udp9999_fd, int udp7788_fd)
 		if (fl >= 0)
 			(void)fcntl(udp7788_fd, F_SETFL, fl | O_NONBLOCK);
 	}
+}
+
+void zmesh_aimesh_get_test_gk(uint8_t gk_out[32])
+{
+	struct aimesh_runtime *am = ensure_runtime();
+	if (am && gk_out)
+		memcpy(gk_out, am->gk, 32U);
 }
 
 int zmesh_aimesh_accept_test_tcp(int stream_fd, const char *peer_ip)
@@ -768,6 +907,10 @@ static void parse_aimesh_radios_from_join(struct zmesh_node_ir *nd,
 	(void)snprintf(r0->htmode, sizeof(r0->htmode), "HE40");
 	if (!b2[0] || !zmesh_parse_mac(b2, r0->bssid)) {
 		memcpy(r0->bssid, nd->al_mac, 6U);
+		r0->bssid_verified = false; /* FG-ZRM-10: guessed BSSID from AL MAC */
+	} else {
+		r0->bssid_verified = ((r0->bssid[0] & 0x01U) == 0U &&
+				      !zmesh_mac_is_zero(r0->bssid));
 	}
 	memcpy(r0->ruid, r0->bssid, 6U);
 
@@ -780,6 +923,10 @@ static void parse_aimesh_radios_from_join(struct zmesh_node_ir *nd,
 	if (!b5[0] || !zmesh_parse_mac(b5, r1->bssid)) {
 		memcpy(r1->bssid, nd->al_mac, 6U);
 		r1->bssid[5] ^= 0x01U;
+		r1->bssid_verified = false; /* FG-ZRM-10: guessed BSSID (bssid[5]^=1) */
+	} else {
+		r1->bssid_verified = ((r1->bssid[0] & 0x01U) == 0U &&
+				      !zmesh_mac_is_zero(r1->bssid));
 	}
 	memcpy(r1->ruid, r1->bssid, 6U);
 }
@@ -924,6 +1071,16 @@ static int handle_tcp_cm_tlv(struct aimesh_runtime *am,
 
 		if (len != ZMESH_RSA2048_BYTES)
 			return -1;
+		if (!am->test_mode) {
+			if (am->rsa_win_ms == 0ULL || host->now_ms < am->rsa_win_ms ||
+			    host->now_ms - am->rsa_win_ms >= 1000ULL) {
+				am->rsa_win_ms = host->now_ms;
+				am->rsa_win_cnt = 0U;
+			}
+			if (am->rsa_win_cnt >= 4U)
+				return -1;
+			am->rsa_win_cnt++;
+		}
 		if (zmesh_rsa2048_priv_decrypt_pkcs1(&am->rsa_key, val,
 						     pt, sizeof(pt), &pt_len) != 0)
 			return -1;
@@ -1039,23 +1196,53 @@ static int handle_tcp_cm_tlv(struct aimesh_runtime *am,
 			}
 		}
 
-		if (!zmesh_mac_is_zero(c->peer_mac)) {
-			if (host->is_node_unbound &&
-			    host->is_node_unbound(host->host_ctx, c->peer_mac) &&
-			    !host->pairing_open) {
+		{
+			bool need_auth = (tlv_type == CM_TLV_REQ_JOIN ||
+					  tlv_type == CM_TLV_REQ_GKEY ||
+					  tlv_type == CM_TLV_REQ_RPT);
+			bool peer_authorized = false;
+			bool unbound = false;
+
+			if (!zmesh_mac_is_zero(c->peer_mac)) {
+				unbound = host->is_node_unbound &&
+					  host->is_node_unbound(host->host_ctx, c->peer_mac);
+				if (unbound && !host->pairing_open) {
+					am_forget_auth_peer(am, c->peer_mac);
+					zmesh_wipe_secret(jbuf, AIMESH_MAX_TLV_BODY + 1U);
+					free(jbuf);
+					free(resp_json);
+					return -1;
+				}
+				if (!unbound) {
+					struct zmesh_node_ir *existing = host->find_node
+						? host->find_node(host->host_ctx, c->peer_mac) : NULL;
+					if ((existing && existing->encrypted_ready) ||
+					    am_is_auth_peer(am, c->peer_mac))
+						peer_authorized = true;
+				}
+			}
+
+			if (need_auth && (zmesh_mac_is_zero(c->peer_mac) ||
+					  (!peer_authorized && !host->pairing_open))) {
+				zmesh_wipe_secret(jbuf, AIMESH_MAX_TLV_BODY + 1U);
 				free(jbuf);
 				free(resp_json);
 				return -1;
 			}
-			if (host->find_or_add_node)
-				nd = host->find_or_add_node(host->host_ctx, c->peer_mac, "aimesh");
-			sess = find_or_alloc_sess(am, c->peer_mac);
-			if (sess) {
-				memcpy(sess->sk, c->sk, 32U);
-				sess->has_sk = true;
-				if (c->peer_ip[0])
-					(void)snprintf(sess->peer_ip, sizeof(sess->peer_ip),
-						       "%s", c->peer_ip);
+
+			if (!zmesh_mac_is_zero(c->peer_mac)) {
+				if (need_auth && (host->pairing_open || peer_authorized))
+					am_record_auth_peer(am, c->peer_mac);
+				if (host->find_or_add_node)
+					nd = host->find_or_add_node(host->host_ctx, c->peer_mac, "aimesh");
+				sess = find_or_alloc_sess(am, c->peer_mac);
+				if (sess) {
+					memcpy(sess->sk, c->sk, 32U);
+					sess->has_sk = true;
+					if (c->peer_ip[0])
+						(void)snprintf(sess->peer_ip, sizeof(sess->peer_ip),
+							       "%s", c->peer_ip);
+				}
 			}
 		}
 
@@ -1418,12 +1605,12 @@ static void aimesh_on_tick(const struct zmesh_mod_host_api *host,
 
 	(void)nodes;
 	(void)node_count;
-	if (!host)
+	if (!host || host->is_agent_role)
 		return;
 	am = ensure_runtime();
 	if (!am)
 		return;
-	ensure_aimesh_sockets(am);
+	ensure_aimesh_sockets(am, host);
 	refresh_cfg_ver(am, host);
 
 	if (am->last_probe_ms == 0ULL ||
@@ -1448,12 +1635,14 @@ static zmesh_err_t aimesh_exec_action(const struct zmesh_mod_host_api *host,
 
 	if (!host || !target || !act)
 		return ZMESH_ERR_INVAL;
+	if (host->is_agent_role)
+		return ZMESH_ERR_UNSUPPORTED;
 	if (strcmp(target->proto_id, "aimesh") != 0)
 		return ZMESH_ERR_UNSUPPORTED;
 	am = ensure_runtime();
 	if (!am)
 		return ZMESH_ERR_NOMEM;
-	ensure_aimesh_sockets(am);
+	ensure_aimesh_sockets(am, host);
 	sess = find_or_alloc_sess(am, target->al_mac);
 	jbuf = am->json_scratch;
 	jcap = sizeof(am->json_scratch);
@@ -1486,12 +1675,19 @@ static zmesh_err_t aimesh_exec_action(const struct zmesh_mod_host_api *host,
 
 	case ZMESH_ACT_STEER: {
 		char smac[18], tbss[18];
+		unsigned blk_sec;
+
+		if (zmesh_mac_is_zero(act->sta_mac) ||
+		    !zmesh_is_verified_unicast_bssid(act->target_bssid))
+			return ZMESH_ERR_INVAL;
+		/* FG-ZRM-16 / M4-R3: Phase-1 Soft -> BLOCK_TIME:0 (zero lockout); Phase-2 Hard -> BLOCK_TIME:3 */
+		blk_sec = ((act->steer_flags & ZMESH_STEER_F_HARD) != 0U) ? 3U : 0U;
 		format_mac_upper(act->sta_mac, smac);
 		format_mac_upper(act->target_bssid, tbss);
 		(void)snprintf(jbuf, jcap,
 			       "{\"RAST\":{\"EID\":3,\"STA\":\"%s\","
-			       "\"TARGET_AP\":\"%s\",\"BLOCK_TIME\":10}}",
-			       smac, tbss);
+			       "\"TARGET_AP\":\"%s\",\"BLOCK_TIME\":%u}}",
+			       smac, tbss, blk_sec);
 		rc = send_udp_req_ntf(am, target, jbuf);
 		if (rc == ZMESH_OK)
 			(void)snprintf(target->tx_status, sizeof(target->tx_status), "steered");

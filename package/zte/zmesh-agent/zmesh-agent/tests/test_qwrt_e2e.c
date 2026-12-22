@@ -291,7 +291,8 @@ static void test_e2e_live_l2_and_udp_dual_mode(void)
 	struct zmesh_agent_net *net = calloc(1U, sizeof(*net));
 	int l2_sv[2], udp_sv[2];
 	const uint8_t std_ctrl_mac[6] = { 0xAC, 0x84, 0xC6, 0x10, 0x20, 0x30 };
-	const uint8_t zmeshd_mac[6]   = { 0x02, 0x5A, 0x4D, 0x00, 0x00, 0x01 };
+	/* Keep the same pinned controller when switching from L2 to UDP. */
+	const uint8_t *zmeshd_mac = std_ctrl_mac;
 	const uint8_t psk[]           = "qwrt-pair-key-2026";
 	const uint8_t nonce[8]        = { 1, 2, 3, 4, 5, 6, 7, 8 };
 	uint8_t rx_src[6];

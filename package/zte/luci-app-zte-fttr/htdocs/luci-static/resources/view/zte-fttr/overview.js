@@ -37,13 +37,13 @@ return view.extend({
 
 		var errEl = E('div', { 'class': 'alert-message danger', 'style': 'display:none;margin-bottom:10px;' });
 
-		ui.showModal('从光猫节点详情 — ' + (onu.alias || onu.sn), [
+		ui.showModal('从光猫节点详情 — ' + (onu.display_name || onu.alias || onu.sn), [
 			E('div', { 'class': 'zfttr-modal' }, [
 				errEl,
 				E('div', { 'class': 'zfttr-form' }, [
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '设备 SN'), E('strong', {}, onu.sn) ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '终端型号 / GEM'), E('span', {}, (onu.model || '-') + ' (GEM: ' + (onu.data_gem || '-') + ')') ]),
-					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '双端光功率'), E('span', {}, '从光猫收光: ' + api.fmtDbm(onu.onu_rx_dbm) + ' / 主光猫突发收光: ' + api.fmtDbm(onu.olt_rx_dbm)) ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '双端光功率'), E('span', {}, [ '从光猫收光: ' + api.fmtDbm(onu.onu_rx_dbm) + ' / 主光猫突发收光: ' + api.fmtDbm(onu.olt_rx_dbm), api.opticalFixMark(onu) ]) ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '房间/位置别名'), aliasInput ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '加入准入白名单'), wlCheck ])
 				]),
@@ -61,7 +61,7 @@ return view.extend({
 						'click': function() {
 							api.confirmModal(
 								'重测距 / 重启从光猫',
-								'确认对从光猫 [' + (onu.alias || onu.sn) + '] 执行重测距/重启？该房间网络将短暂中断。',
+								'确认对从光猫 [' + (onu.display_name || onu.alias || onu.sn) + '] 执行重测距/重启？该房间网络将短暂中断。',
 								'重测距/重启',
 								function() {
 									self.busy = true;
@@ -116,7 +116,7 @@ return view.extend({
 		if (!data || !data.supported) {
 			return E('div', { 'class': 'zfttr-card' }, [
 				E('h3', { 'class': 'zfttr-title' }, '当前机型未检测到 FTTR 下行伴随光模块'),
-				E('p', { 'class': 'zfttr-sub' }, '本功能需要搭载 ZX279201 伴随 mini-OLT 与 UX3326 BOSA 的 FTTR 主网关硬件（如 ZTE ZXHN G7615AV5）。')
+				E('p', { 'class': 'zfttr-sub' }, '本功能需要搭载 ZX279201 伴随 mini-OLT 与 UX3326/UX3326S 下行 BOSA 的 FTTR 主网关硬件（如 ZTE ZXHN G7615AV5、G100P-17N3）。')
 			]);
 		}
 
@@ -131,12 +131,12 @@ return view.extend({
 			var tone = o.blocked ? 'err' : (o.online ? 'ok' : 'muted');
 			return E('tr', {}, [
 				E('td', {}, o.onu_id >= 0 ? ('#' + o.onu_id) : '-'),
-				E('td', {}, E('strong', {}, o.alias || o.sn)),
-				E('td', { 'style': 'font-family:var(--zfttr-mono);' }, o.sn),
+				E('td', {}, E('strong', {}, [ o.display_name || o.alias || o.sn ])),
+				E('td', { 'style': 'font-family:var(--zfttr-mono);' }, [ o.sn || '' ]),
 				E('td', {}, o.model || '-'),
 				E('td', {}, api.pill(tone, o.state)),
 				E('td', {}, o.online ? (o.distance_m.toFixed(1) + ' m') : '-'),
-				E('td', {}, api.fmtDbm(o.onu_rx_dbm)),
+				E('td', {}, [ E('span', {}, api.fmtDbm(o.onu_rx_dbm)), api.opticalFixMark(o) ]),
 				E('td', {}, api.fmtDbm(o.olt_rx_dbm)),
 				E('td', {}, E('button', {
 					'type': 'button',
@@ -152,7 +152,7 @@ return view.extend({
 		return E('div', { 'class': 'zfttr-root' }, [
 			!fttrEnabled ? E('div', { 'class': 'zfttr-card', 'style': 'border-left:4px solid #64748b;' }, [
 				E('h3', { 'class': 'zfttr-title' }, 'FTTR 下行光口默认已关闭（低功耗待机）'),
-				E('div', { 'class': 'zfttr-sub' }, 'ZX279201 下行 GPON OLT SerDes 与 UX3326 激光器已关断，fttr0 处于无载波隔离态，完全不影响 2.5G 网口 (lan1) 正常工作。如需启用，请前往「配置与准入」勾选“启用 FTTR 下行服务”并保存。')
+				E('div', { 'class': 'zfttr-sub' }, 'ZX279201 下行 GPON OLT SerDes 与下行 BOSA 激光器已关断，fttr0 处于无载波隔离态，完全不影响 2.5G 网口 (lan1) 正常工作。如需启用，请前往「配置与准入」勾选“启用 FTTR 下行服务”并保存。')
 			]) : '',
 			E('div', { 'class': 'zfttr-card' }, [
 				E('div', { 'class': 'zfttr-head' }, [

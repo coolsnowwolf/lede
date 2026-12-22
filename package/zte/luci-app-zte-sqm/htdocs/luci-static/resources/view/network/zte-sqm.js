@@ -3322,7 +3322,7 @@ return view.extend({
 												ui.showModal('确认删除管控策略', [
 													E('div', { 'class': 'zsqm-modal-body' }, [
 														delErrEl,
-														E('p', {}, '确认删除定时管控策略「' + (sec.name || sec.mac || sid) + '」？删除后将立即同步 NPU 集合规则。')
+														E('p', {}, [ '确认删除定时管控策略「' + (sec.name || sec.mac || sid) + '」？删除后将立即同步 NPU 集合规则。' ])
 													]),
 													E('div', { 'class': 'zsqm-modal-foot button-row right' }, [ cBtn, dBtn ])
 												], 'cbi-modal', 'zsqm-modal');

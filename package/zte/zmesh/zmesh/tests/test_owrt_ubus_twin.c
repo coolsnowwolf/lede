@@ -39,7 +39,11 @@ struct mock_ubus_srv {
 	unsigned        uci_confirm_calls;
 	unsigned        hostapd_ubus_calls;
 	unsigned        hostapd_cli_calls;
+	int             uci_mode;
+	bool            saw_bogus_iwinfo;
 	char            last_uci_set_json[1024];
+	char            last_uci_set_2g[512];
+	char            last_uci_set_5g[512];
 	char            last_cli_json[512];
 };
 
@@ -155,23 +159,61 @@ static void *mock_ubus_thread(void *arg)
 				 "\"release\":{\"distribution\":\"QWRT\","
 				 "\"description\":\"QWRT 25.12.2 r26.12.05 @ QWRT\"}}]}");
 		} else if (strstr(body, "\"uci\",\"get\"") != NULL) {
-			snprintf(resp, sizeof(resp),
-				 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0,{\"values\":{"
-				 "\"wifi0\":{\".type\":\"wifi-device\",\"band\":\"2g\",\"channel\":\"6\",\"htmode\":\"HE40\"},"
-				 "\"wifi1\":{\".type\":\"wifi-device\",\"band\":\"5g\",\"channel\":\"149\",\"htmode\":\"HE80\"},"
-				 "\"default_wifi0\":{\".type\":\"wifi-iface\",\"device\":\"wifi0\",\"mode\":\"ap\",\"ifname\":\"ath0\",\"ssid\":\"QWRT-2G\"},"
-				 "\"default_wifi1\":{\".type\":\"wifi-iface\",\"device\":\"wifi1\",\"mode\":\"ap\",\"ifname\":\"ath1\",\"ssid\":\"QWRT-5G\"}"
-				 "}}]}");
+			if (srv->uci_mode == 1) {
+				snprintf(resp, sizeof(resp),
+					 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0,{\"values\":{"
+					 "\"wifi0\":{\".type\":\"wifi-device\",\"band\":\"2g\",\"channel\":\"6\",\"htmode\":\"HE40\"},"
+					 "\"wifi1\":{\".type\":\"wifi-device\",\"band\":\"5g\",\"channel\":\"149\",\"htmode\":\"HE80\"},"
+					 "\"ath0\":{\".type\":\"wifi-iface\",\"device\":\"wifi0\",\"mode\":\"ap\",\"ssid\":\"QWRT-2G\"},"
+					 "\"ath1\":{\".type\":\"wifi-iface\",\"device\":\"wifi1\",\"mode\":\"ap\",\"ssid\":\"QWRT-5G\"}"
+					 "}}]}");
+			} else if (srv->uci_mode == 2) {
+				snprintf(resp, sizeof(resp),
+					 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0,{\"values\":{"
+					 "\"radio0\":{\".type\":\"wifi-device\",\"band\":\"2g\",\"channel\":\"6\",\"htmode\":\"HE40\"},"
+					 "\"radio1\":{\".type\":\"wifi-device\",\"band\":\"5g\",\"channel\":\"149\",\"htmode\":\"HE80\"},"
+					 "\"default_radio0\":{\".type\":\"wifi-iface\",\"device\":\"radio0\",\"mode\":\"ap\",\"ssid\":\"OWRT-2G\"},"
+					 "\"cfg033579\":{\".type\":\"wifi-iface\",\"device\":\"radio1\",\"mode\":\"ap\",\"ssid\":\"OWRT-5G\"}"
+					 "}}]}");
+			} else {
+				snprintf(resp, sizeof(resp),
+					 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0,{\"values\":{"
+					 "\"wifi0\":{\".type\":\"wifi-device\",\"band\":\"2g\",\"channel\":\"6\",\"htmode\":\"HE40\"},"
+					 "\"wifi1\":{\".type\":\"wifi-device\",\"band\":\"5g\",\"channel\":\"149\",\"htmode\":\"HE80\"},"
+					 "\"default_wifi0\":{\".type\":\"wifi-iface\",\"device\":\"wifi0\",\"mode\":\"ap\",\"ifname\":\"ath0\",\"ssid\":\"QWRT-2G\"},"
+					 "\"default_wifi1\":{\".type\":\"wifi-iface\",\"device\":\"wifi1\",\"mode\":\"ap\",\"ifname\":\"ath1\",\"ssid\":\"QWRT-5G\"}"
+					 "}}]}");
+			}
 		} else if (strstr(body, "\"network.wireless\",\"status\"") != NULL) {
-			snprintf(resp, sizeof(resp),
-				 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0,{"
-				 "\"wifi0\":{\"up\":true,\"config\":{\"band\":\"2g\",\"channel\":6,\"htmode\":\"HE40\"},"
-				 "\"interfaces\":[{\"section\":\"default_wifi0\",\"ifname\":\"ath0\",\"config\":{\"mode\":\"ap\",\"ssid\":\"QWRT-2G\"}}]},"
-				 "\"wifi1\":{\"up\":true,\"config\":{\"band\":\"5g\",\"channel\":149,\"htmode\":\"HE80\"},"
-				 "\"interfaces\":[{\"section\":\"default_wifi1\",\"ifname\":\"ath1\",\"config\":{\"mode\":\"ap\",\"ssid\":\"QWRT-5G\"}}]}"
-				 "}]}");
+			if (srv->uci_mode == 1) {
+				snprintf(resp, sizeof(resp),
+					 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0,{"
+					 "\"wifi0\":{\"up\":true,\"config\":{\"band\":\"2g\",\"channel\":6,\"htmode\":\"HE40\"},"
+					 "\"interfaces\":[{\"section\":\"ath0\",\"config\":{\"mode\":\"ap\",\"ssid\":\"QWRT-2G\"}}]},"
+					 "\"wifi1\":{\"up\":true,\"config\":{\"band\":\"5g\",\"channel\":149,\"htmode\":\"HE80\"},"
+					 "\"interfaces\":[{\"section\":\"ath1\",\"config\":{\"mode\":\"ap\",\"ssid\":\"QWRT-5G\"}}]}"
+					 "}]}");
+			} else if (srv->uci_mode == 2) {
+				snprintf(resp, sizeof(resp),
+					 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0,{"
+					 "\"radio0\":{\"up\":true,\"config\":{\"band\":\"2g\",\"channel\":6,\"htmode\":\"HE40\"},"
+					 "\"interfaces\":[{\"section\":\"default_radio0\",\"ifname\":\"phy0-ap0\",\"config\":{\"mode\":\"ap\",\"ssid\":\"OWRT-2G\"}}]},"
+					 "\"radio1\":{\"up\":true,\"config\":{\"band\":\"5g\",\"channel\":149,\"htmode\":\"HE80\"},"
+					 "\"interfaces\":[{\"section\":\"cfg033579\",\"ifname\":\"phy1-ap0\",\"config\":{\"mode\":\"ap\",\"ssid\":\"OWRT-5G\"}}]}"
+					 "}]}");
+			} else {
+				snprintf(resp, sizeof(resp),
+					 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0,{"
+					 "\"wifi0\":{\"up\":true,\"config\":{\"band\":\"2g\",\"channel\":6,\"htmode\":\"HE40\"},"
+					 "\"interfaces\":[{\"section\":\"default_wifi0\",\"ifname\":\"ath0\",\"config\":{\"mode\":\"ap\",\"ssid\":\"QWRT-2G\"}}]},"
+					 "\"wifi1\":{\"up\":true,\"config\":{\"band\":\"5g\",\"channel\":149,\"htmode\":\"HE80\"},"
+					 "\"interfaces\":[{\"section\":\"default_wifi1\",\"ifname\":\"ath1\",\"config\":{\"mode\":\"ap\",\"ssid\":\"QWRT-5G\"}}]}"
+					 "}]}");
+			}
 		} else if (strstr(body, "\"iwinfo\",\"info\"") != NULL) {
-			if (strstr(body, "\"ath0\"") != NULL) {
+			if (strstr(body, "\"default_radio0\"") != NULL || strstr(body, "\"cfg033579\"") != NULL)
+				srv->saw_bogus_iwinfo = true;
+			if (strstr(body, "\"ath0\"") != NULL || strstr(body, "\"phy0-ap0\"") != NULL) {
 				snprintf(resp, sizeof(resp),
 					 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0,"
 					 "{\"bssid\":\"68:DB:54:AA:11:24\",\"ssid\":\"QWRT-2G\","
@@ -197,6 +239,10 @@ static void *mock_ubus_thread(void *arg)
 		} else if (strstr(body, "\"uci\",\"set\"") != NULL) {
 			srv->uci_set_calls++;
 			snprintf(srv->last_uci_set_json, sizeof(srv->last_uci_set_json), "%s", body);
+			if (strstr(body, "\"ath0\"") != NULL)
+				snprintf(srv->last_uci_set_2g, sizeof(srv->last_uci_set_2g), "%s", body);
+			else if (strstr(body, "\"ath1\"") != NULL)
+				snprintf(srv->last_uci_set_5g, sizeof(srv->last_uci_set_5g), "%s", body);
 			snprintf(resp, sizeof(resp),
 				 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0]}");
 		} else if (strstr(body, "\"uci\",\"apply\"") != NULL) {
@@ -469,6 +515,87 @@ int main(void)
 		pthread_mutex_unlock(&srv.lock);
 	}
 	printf("[PASS] Stage Z3 CP-Z3-06 (FG-ZIR-05): Unbind session wipe & non-resurrection verified\n");
+
+	/* 8. CP-Z3-07 (#391 + #386): QWRT node without UCI/status ifname (section=ath0/ath1)
+	 *    + split-band 2.4G/5G WIRELESS_SYNC */
+	{
+		struct zmesh_node_ir qnd;
+		const uint8_t qmac[6] = { 0x68, 0xDB, 0x54, 0xBB, 0x22, 0x01 };
+		int k;
+
+		memset(&qnd, 0, sizeof(qnd));
+		memcpy(qnd.al_mac, qmac, 6U);
+		snprintf(qnd.proto_id, sizeof(qnd.proto_id), "owrt_ubus");
+		snprintf(qnd.mgmt_ip, sizeof(qnd.mgmt_ip), "192.168.1.89");
+		qnd.online = true;
+		henv.unbound = false;
+		pthread_mutex_lock(&srv.lock);
+		srv.uci_mode = 1;
+		srv.saw_bogus_iwinfo = false;
+		srv.last_uci_set_2g[0] = '\0';
+		srv.last_uci_set_5g[0] = '\0';
+		pthread_mutex_unlock(&srv.lock);
+		for (k = 0; k < 40 && (qnd.radio_count < 2U || zmesh_mac_is_zero(qnd.radios[0].bssid) || zmesh_mac_is_zero(qnd.radios[1].bssid)); ++k) {
+			sleep_ms(5U);
+			hapi.now_ms = zmesh_mono_ms();
+			zmeshd_ir_dispatch_tick(&ir, &hapi, &qnd, 1U);
+		}
+		assert(qnd.radio_count >= 2U);
+		assert(strcmp(qnd.radios[0].ifname, "ath0") == 0);
+		assert(strcmp(qnd.radios[1].ifname, "ath1") == 0);
+		assert(!zmesh_mac_is_zero(qnd.radios[0].bssid));
+		assert(!zmesh_mac_is_zero(qnd.radios[1].bssid));
+
+		/* Split-band WIRELESS_SYNC writes Home-2G to ath0 and Home-5G to ath1 */
+		hapi.split_band = true;
+		snprintf(hapi.ssid, sizeof(hapi.ssid), "Home-2G");
+		snprintf(hapi.ssid_5g, sizeof(hapi.ssid_5g), "Home-5G");
+		snprintf(hapi.passphrase_5g, sizeof(hapi.passphrase_5g), "pass5g5g");
+		memset(&act, 0, sizeof(act));
+		act.kind = ZMESH_ACT_WIRELESS_SYNC;
+		hapi.now_ms = zmesh_mono_ms();
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &qnd, &act) == ZMESH_OK);
+		for (k = 0; k < 40 && strcmp(qnd.tx_status, "synced") != 0; ++k) {
+			sleep_ms(5U);
+			hapi.now_ms = zmesh_mono_ms();
+			zmeshd_ir_dispatch_tick(&ir, &hapi, &qnd, 1U);
+		}
+		pthread_mutex_lock(&srv.lock);
+		assert(strstr(srv.last_uci_set_2g, "\"Home-2G\"") != NULL);
+		assert(strstr(srv.last_uci_set_5g, "\"Home-5G\"") != NULL);
+		assert(strstr(srv.last_uci_set_5g, "\"pass5g5g\"") != NULL);
+		pthread_mutex_unlock(&srv.lock);
+		printf("[PASS] Stage Z3 CP-Z3-07 (#391/#386): QWRT section-name fallback (ath0/ath1) + split-band sync verified\n");
+	}
+
+	/* 9. CP-Z3-08 (#391 anti-regression): Standard OpenWrt default_radio0/cfg033579 never sent to iwinfo */
+	{
+		struct zmesh_node_ir ond;
+		const uint8_t omac[6] = { 0x68, 0xDB, 0x54, 0xCC, 0x33, 0x01 };
+		int k;
+
+		memset(&ond, 0, sizeof(ond));
+		memcpy(ond.al_mac, omac, 6U);
+		snprintf(ond.proto_id, sizeof(ond.proto_id), "owrt_ubus");
+		snprintf(ond.mgmt_ip, sizeof(ond.mgmt_ip), "192.168.1.90");
+		ond.online = true;
+		pthread_mutex_lock(&srv.lock);
+		srv.uci_mode = 2;
+		srv.saw_bogus_iwinfo = false;
+		pthread_mutex_unlock(&srv.lock);
+		for (k = 0; k < 40 && (ond.radio_count < 2U || zmesh_mac_is_zero(ond.radios[0].bssid) || zmesh_mac_is_zero(ond.radios[1].bssid)); ++k) {
+			sleep_ms(5U);
+			hapi.now_ms = zmesh_mono_ms();
+			zmeshd_ir_dispatch_tick(&ir, &hapi, &ond, 1U);
+		}
+		pthread_mutex_lock(&srv.lock);
+		assert(!srv.saw_bogus_iwinfo);
+		pthread_mutex_unlock(&srv.lock);
+		assert(ond.radio_count >= 2U);
+		assert(strcmp(ond.radios[0].ifname, "phy0-ap0") == 0);
+		assert(strcmp(ond.radios[1].ifname, "phy1-ap0") == 0);
+		printf("[PASS] Stage Z3 CP-Z3-08 (#391): Standard OpenWrt default_radio0/cfg033579 isolation & phy0-ap0 verified\n");
+	}
 
 	pthread_mutex_lock(&srv.lock);
 	srv.stop = true;

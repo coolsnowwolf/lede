@@ -120,6 +120,8 @@ static void load_uci_config(struct fttr_ctx *ctx)
 	ctx->cfg.guaranteed_mbps = 100;
 	ctx->cfg.max_mbps = 2400;
 	ctx->cfg.iptv_vlan = 0;
+	/* Not in a config kept from an older release: on */
+	ctx->cfg.onu_optical_fix = true;
 
 	if (!u)
 		return;
@@ -143,6 +145,8 @@ static void load_uci_config(struct fttr_ctx *ctx)
 					ctx->cfg.max_mbps = (uint32_t)atoi(v);
 				if ((v = uci_lookup_option_string(u, s, "iptv_vlan")))
 					ctx->cfg.iptv_vlan = (uint16_t)atoi(v);
+				if ((v = uci_lookup_option_string(u, s, "onu_optical_fix")))
+					ctx->cfg.onu_optical_fix = atoi(v) != 0;
 			} else if (strcmp(s->type, "onu") == 0) {
 				const char *sn = uci_lookup_option_string(u, s, "sn");
 				if (!sn || strlen(sn) < 8)
@@ -201,12 +205,22 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 		blobmsg_add_string(&b, "laser_guard_error", strerror(-g_ctx.lease_err));
 	blobmsg_add_u8(&b, "calibrated", g_ctx.bosa.calibrated);
 	blobmsg_add_u32(&b, "cal_crc32", g_ctx.bosa.cal_crc32);
+	blobmsg_add_string(&b, "bob_chip", ux3326_chip_name(g_ctx.bosa.chip));
+	blobmsg_add_u8(&b, "bob_id_ok", g_ctx.bosa.chip == FTTR_BOB_UX3326S ?
+		       g_ctx.bosa.id_ok : g_ctx.bosa.i2c_fd >= 0);
+	blobmsg_add_u8(&b, "cal_loaded", g_ctx.bosa.cal_loaded && !g_ctx.bosa.cal_rejected);
+	blobmsg_add_string(&b, "cal_file", ux3326_cal_file_name(&g_ctx.bosa));
+	if (g_ctx.bosa.chip == FTTR_BOB_UX3326S) {
+		blobmsg_add_u32(&b, "cal_verify_errors", g_ctx.bosa.verify_errors);
+		blobmsg_add_double(&b, "olt_bosa_rx_dbm", g_ctx.bosa.rx_power_dbm);
+	}
 	blobmsg_add_double(&b, "olt_tx_dbm", g_ctx.bosa.tx_power_dbm);
 	blobmsg_add_double(&b, "olt_bias_ma", g_ctx.bosa.bias_ma);
 	blobmsg_add_double(&b, "olt_temp_c", g_ctx.bosa.temp_c);
 	blobmsg_add_double(&b, "olt_vcc_v", g_ctx.bosa.vcc_v);
 	blobmsg_add_u8(&b, "rogue_alarm", g_ctx.rogue_alarm);
 	blobmsg_add_u32(&b, "rogue_slot", (uint32_t)g_ctx.rogue_slot);
+	blobmsg_add_u8(&b, "onu_optical_fix", g_ctx.cfg.onu_optical_fix);
 
 	void *arr = blobmsg_open_array(&b, "onus");
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
@@ -233,6 +247,12 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 		blobmsg_add_double(&b, "olt_rx_dbm", o->olt_rx_dbm);
 		blobmsg_add_double(&b, "onu_rx_dbm", o->onu_rx_dbm);
 		blobmsg_add_double(&b, "onu_tx_dbm", o->onu_tx_dbm);
+		/* Levels corrected from dBuW; the raw ones as the ONU sent them */
+		blobmsg_add_u8(&b, "onu_optical_fixed", o->onu_optical_fixed);
+		if (o->onu_optical_fixed) {
+			blobmsg_add_double(&b, "onu_rx_raw_dbm", o->onu_rx_raw_dbm);
+			blobmsg_add_double(&b, "onu_tx_raw_dbm", o->onu_tx_raw_dbm);
+		}
 		blobmsg_add_u32(&b, "data_gem", o->data_gem);
 		blobmsg_add_u32(&b, "uptime_s", up_s);
 		void *uarr = blobmsg_open_array(&b, "unis");
@@ -318,10 +338,17 @@ static int ubus_fttr_action(struct ubus_context *ctx, struct ubus_object *obj,
 	g_ctx.idle_ticks = 0;
 	if (strcmp(cmd, "laser_on") == 0) {
 		cancel_pending_relight();
+		/* A UX3326S in an I2C fault cannot be lit now: light it when
+		 * it comes back instead of dropping the request.
+		 */
+		if (g_ctx.bosa.i2c_fault)
+			g_ctx.bosa.i2c_fault_lit = true;
 		rc = zx201_olt_set_laser(&g_ctx, g_ctx.bosa.calibrated);
 		uloop_timeout_set(&g_poll_timer, 500);
 	} else if (strcmp(cmd, "laser_off") == 0) {
 		cancel_pending_relight();
+		/* Nor may a UX3326S coming back from an I2C fault light it */
+		g_ctx.bosa.i2c_fault_lit = false;
 		rc = zx201_olt_set_laser(&g_ctx, false);
 	} else if (strcmp(cmd, "rescan") == 0) {
 		(void)zx201_olt_poll_ploam_and_ranging(&g_ctx);
@@ -359,7 +386,13 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 		for (int i = 0; i < FTTR_MAX_ONUS; i++)
 			g_ctx.onus[i].online = false;
 	}
+	/* onu_optical_fix shows at once, not at the next ANI-G reply */
+	for (int i = 0; i < FTTR_MAX_ONUS; i++)
+		omci_olt_optical_apply(&g_ctx, &g_ctx.onus[i]);
 	fttr_sync_datapath_sysfs(&g_ctx, true);
+	/* The new config decides what a UX3326S back from an I2C fault does */
+	if (g_ctx.bosa.i2c_fault)
+		g_ctx.bosa.i2c_fault_lit = g_ctx.cfg.enabled;
 	if (g_ctx.hw_ready)
 		(void)zx201_olt_set_laser(&g_ctx, g_ctx.cfg.enabled && g_ctx.bosa.calibrated);
 	uloop_timeout_set(&g_poll_timer, 500);

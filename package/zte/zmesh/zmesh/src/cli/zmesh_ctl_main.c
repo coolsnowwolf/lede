@@ -108,7 +108,7 @@ int main(int argc, char **argv)
 	}
 	if (argi >= argc || strcmp(argv[argi], "--help") == 0) {
 		printf("Usage: zmesh-ctl [--sock PATH] "
-		       "<status|dashboard|modules|reload-modules|nodes|sync [SSID]|pair [start|stop]|node-action AL_MAC ACTION [EXTRA_JSON]|adopt HOST [--proto PROTO] [--user USER] [--pass PASS] [--port PORT] [--mac AL_MAC] [PROFILE]|roam STA_MAC [DST_BSSID]|--version>\n");
+		       "<status|dashboard|roam-status|modules|reload-modules|nodes|sync [SSID]|pair [start|stop]|node-action AL_MAC ACTION [EXTRA_JSON]|adopt HOST [--proto PROTO] [--user USER] [--pass PASS] [--port PORT] [--mac AL_MAC] [PROFILE]|roam STA_MAC [DST_BSSID]|--version>\n");
 		return 0;
 	}
 	if (strcmp(argv[argi], "--version") == 0) {
@@ -222,6 +222,9 @@ int main(int argc, char **argv)
 			       "\"params\":{\"al_mac\":\"%s\",\"action\":\"%s\"}}\n",
 			       argv[argi + 1], argv[argi + 2]);
 		return send_rpc(sock, req);
+	}
+	if (strcmp(argv[argi], "roam-status") == 0) {
+		return send_rpc(sock, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.roam.status\"}\n");
 	}
 	if (strcmp(argv[argi], "roam") == 0 && argi + 1 < argc) {
 		const char *sta = argv[argi + 1];

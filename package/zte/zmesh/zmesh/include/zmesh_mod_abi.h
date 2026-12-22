@@ -92,6 +92,16 @@ struct zmesh_mod_host_api {
 	bool (*get_node_cred)(void *host_ctx, const uint8_t al_mac[6],
 			      const char *mgmt_ip, struct zmesh_node_cred *out);
 	bool (*is_node_unbound)(void *host_ctx, const uint8_t al_mac[6]);
+
+	char     bridge_if[32];
+	bool     is_agent_role;
+	bool     split_band;
+	char     ssid_5g[33];
+	char     passphrase_5g[65];
+	uint8_t  akm_mask_5g;
+	char     ssid_5gh[33];
+	char     passphrase_5gh[65];
+	uint8_t  akm_mask_5gh;
 };
 
 struct zmesh_proto_ops {
@@ -163,6 +173,7 @@ struct zmesh_device_profile {
 	char            preempt_protect[128];
 	char            quirks[128];
 	char            source_path[160];
+	int8_t          rssi_offset_db;
 };
 
 #ifdef __cplusplus

@@ -357,7 +357,7 @@ return view.extend({
 		var ponName = (netdevs.pon && netdevs.pon.name) || 'pon';
 		var supportedModes = resolveSupportedPonModes(this.statusData);
 		var dualBob = api.flagOn(caps.dual_bob);
-		var defaultMode = clampSupportedPonMode('xgpon', supportedModes);
+		var defaultMode = clampSupportedPonMode(dualBob ? 'gpon' : 'xgpon', supportedModes);
 		var rawSavedMode = uci.get('pon', 'main', 'mode');
 		var normSavedMode = normalizePonMode(rawSavedMode);
 		var hasUnsupportedSavedMode = !!(normSavedMode && supportedModes.indexOf(normSavedMode) === -1);
@@ -391,8 +391,8 @@ return view.extend({
 
 		/* Tab 1: Link & Hardware */
 		o = s.taboption('general', form.Flag, 'enabled', _('PON Optical Master Switch'),
-			_('Default off. When disabled, the optical TX laser stays off across reboots and zte-pond is not started. Enable and click Save & Apply to bring up the optical link.'));
-		o.default = '0';
+			_('Default on. When disabled, the optical TX laser stays off across reboots and zte-pond is not started. Toggle and click Save & Apply to apply changes.'));
+		o.default = '1';
 		o.rmempty = false;
 
 		o = s.taboption('general', form.ListValue, 'mode', _('PON Operating Mode'), modeDesc);

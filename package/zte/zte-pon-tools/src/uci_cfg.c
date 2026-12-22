@@ -1177,6 +1177,14 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 		case 2177:
 			tagh_copy_ascii(val, vlen, out->vssn,
 					sizeof(out->vssn), false);
+			/* Some factory tags omit the trailing zero nibble. */
+			if (vlen == 7 && strlen(out->vssn) == 7 &&
+			    strspn(out->vssn, "0123456789abcdefABCDEF") == 7 &&
+			    !access("/proc/device-tree/soc/bdinfo@0/"
+				    "zte,vssn-pad-trailing-zero", F_OK)) {
+				out->vssn[7] = '0';
+				out->vssn[8] = '\0';
+			}
 			break;
 		case 2178:
 			/* GPONPWD (GPON PLOAM password; fallback when 2179 REG_ID is empty). */
@@ -1918,6 +1926,37 @@ int zte_detect_active_pon_mode(const char *pon_cfg_path)
 	return mode;
 }
 
+bool zte_has_dual_bob_optics(void)
+{
+	static const char * const dt_paths[] = {
+		"/sys/firmware/devicetree/base/soc/ethernet@19000000/pon/zte,gpon-i2c",
+		"/sys/firmware/devicetree/base/soc/ethernet@19000000/pon/gpon-txp-gpios",
+		"/sys/firmware/devicetree/base/soc/ethernet@19000000/pon/gpon-mux-gpios",
+		"/sys/firmware/devicetree/base/soc/nppt@19000000/pon/zte,gpon-i2c",
+		"/sys/firmware/devicetree/base/soc/nppt@19000000/pon/gpon-txp-gpios",
+		"/sys/firmware/devicetree/base/soc/nppt@19000000/pon/gpon-mux-gpios",
+		"/proc/device-tree/soc/ethernet@19000000/pon/zte,gpon-i2c",
+		"/proc/device-tree/soc/ethernet@19000000/pon/gpon-txp-gpios",
+		"/proc/device-tree/soc/ethernet@19000000/pon/gpon-mux-gpios",
+		"/proc/device-tree/soc/nppt@19000000/pon/zte,gpon-i2c",
+		"/proc/device-tree/soc/nppt@19000000/pon/gpon-txp-gpios",
+		"/proc/device-tree/soc/nppt@19000000/pon/gpon-mux-gpios",
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(dt_paths) / sizeof(dt_paths[0]); i++) {
+		if (access(dt_paths[i], F_OK) == 0)
+			return true;
+	}
+	return false;
+}
+
+uint8_t zte_default_pon_mode(void)
+{
+	return zte_has_dual_bob_optics() ?
+	       ZTE_PON_MODE_GPON : ZTE_PON_MODE_XGPON;
+}
+
 bool zte_has_aux_bob_epon(void)
 {
 	static const char * const dt_paths[] = {
@@ -2651,8 +2690,8 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 		return -EINVAL;
 	memset(out, 0, sizeof(*out));
 
-	out->enabled = false;
-	out->pon_mode = ZTE_PON_MODE_XGPON;
+	out->enabled = true;
+	out->pon_mode = zte_default_pon_mode();
 	out->omci_tx_mode = 5;
 	out->omci_ik_mode = ZTE_PON_IK_AFTER_NEXT_TX;
 	out->i2c_bus = -1;

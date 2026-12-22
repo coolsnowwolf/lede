@@ -10,6 +10,8 @@
 #define FTTR_MAX_UNIS		4
 #define UX3326_I2C_ADDR		0x60
 #define UX3326_CAL_SIZE		1344
+#define UX3326S_CAL_SIZE	5744	/* bob_ux3326s.bin, last 4 bytes IEEE CRC32 LE */
+#define UX3326_CAL_MAX		UX3326S_CAL_SIZE
 #define FTTR_ONU_STALE_SEC	30LL
 #define FTTR_ONU_RANGING_SEC	10LL	/* G.984.3 TO1: ONU falls back to O3 after 10 s in O4 */
 #define FTTR_OMCI_RETRY_SEC	6LL	/* doubled after every attempt */
@@ -208,6 +210,9 @@ struct fttr_onu {
 	double olt_rx_dbm;	/* OLT burst RX power via 0x03022d + UX3326 */
 	double onu_rx_dbm;	/* ONU remote RX power via OMCI ME 263 */
 	double onu_tx_dbm;	/* ONU remote TX power via OMCI ME 263 */
+	double onu_rx_raw_dbm;	/* ME 263 levels as the ONU sent them */
+	double onu_tx_raw_dbm;
+	bool onu_optical_fixed;	/* onu_rx/tx_dbm corrected from dBuW (onu_optical_fix) */
 	uint16_t omci_gem;
 	uint16_t data_gem;
 	uint16_t alloc_id;
@@ -239,6 +244,13 @@ struct fttr_onu {
 	uint8_t prov_tries;	/* attempts since the ONU entered O5 */
 };
 
+/* Downstream BOSA on the ZX279201 FTTR port, chosen by DT zte,fttr-bob */
+enum fttr_bob_chip {
+	FTTR_BOB_UX3326 = 0,	/* property absent: G7615AV5 and the like */
+	FTTR_BOB_UX3326S,	/* "ux3326s": G100P/G100S-17N3 */
+	FTTR_BOB_UNKNOWN,	/* any other value: never lit */
+};
+
 struct ux3326_ctx {
 	int i2c_fd;
 	int i2c_bus;
@@ -247,11 +259,23 @@ struct ux3326_ctx {
 	int last_lut_idx;
 	uint32_t poll_seq;
 	uint32_t cal_crc32;
-	uint8_t cal_buf[UX3326_CAL_SIZE];
+	uint8_t cal_buf[UX3326_CAL_MAX];
 	double tx_power_dbm;
 	double bias_ma;
 	double temp_c;
 	double vcc_v;
+	uint8_t chip;		/* enum fttr_bob_chip */
+	bool id_ok;		/* UX3326S: page 0x80 0xc4 reads "UX3326S" */
+	bool cal_rejected;	/* file passed its CRC but cannot be used */
+	uint8_t por_hits;	/* UX3326S polls that found the calibration gone */
+	uint8_t i2c_fails;	/* UX3326S polls in a row whose coefficient read failed */
+	bool i2c_fault;		/* UX3326S: laser forced off by I2C failures, reload pending */
+	bool i2c_fault_lit;	/* the laser was on when the I2C fault took it off */
+	uint8_t reloads;	/* UX3326S reloads after it lost the calibration */
+	uint32_t verify_errors;	/* UX3326S bytes that did not read back as written */
+	const char *cal_name;	/* file the calibration came from */
+	char cal_src[24];	/* "file", "ini" or the mtdblock it was found on */
+	double rx_power_dbm;	/* UX3326S DDM RX power (last triggered burst) */
 };
 
 struct fttr_cfg {
@@ -262,6 +286,7 @@ struct fttr_cfg {
 	uint32_t guaranteed_mbps;
 	uint32_t max_mbps;
 	uint16_t iptv_vlan;
+	bool onu_optical_fix;	/* correct ANI-G levels of vendors known to send dBuW (default on) */
 };
 
 struct fttr_ctx {
@@ -312,6 +337,17 @@ int ux3326_diag(void);
 void ux3326_poll_ddm_and_lut(struct fttr_ctx *ctx);
 double ux3326_sample_burst_rssi_dbm(struct fttr_ctx *ctx);
 void ux3326_close(struct fttr_ctx *ctx);
+enum fttr_bob_chip ux3326_detect_chip(void);
+const char *ux3326_chip_name(uint8_t chip);
+const char *ux3326_cal_file_name(const struct ux3326_ctx *b);
+double ux3326_raw01uw_to_dbm(uint16_t raw);
+
+/* ux3326s.c */
+int ux3326s_init(struct fttr_ctx *ctx, const char *devpath);
+void ux3326s_poll(struct fttr_ctx *ctx);
+void ux3326s_sample_ddm(struct ux3326_ctx *b);
+const char *ux3326s_cal_problem(const struct ux3326_ctx *b);
+void ux3326s_diag_dump(struct ux3326_ctx *b);
 
 /* zx201_olt.c */
 void zx201_parse_gpon_sn(const char *sn_str, uint8_t raw[8]);
@@ -322,6 +358,7 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx);
 int zx201_olt_set_laser(struct fttr_ctx *ctx, bool on);
 void zx201_laser_lease_feed(struct fttr_ctx *ctx);
 void zx201_olt_laser_lease_lost(struct fttr_ctx *ctx);
+void zx201_olt_drop_onus(struct fttr_ctx *ctx);
 void zx201_olt_relight_complete(struct fttr_ctx *ctx);
 const char *zx201_laser_lease_name(const struct fttr_ctx *ctx);
 bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx);
@@ -335,6 +372,7 @@ void omci_olt_handle_rx(struct fttr_ctx *ctx);
 int omci_olt_provision_onu(struct fttr_ctx *ctx, struct fttr_onu *onu);
 bool omci_olt_provision_tick(struct fttr_ctx *ctx);
 int omci_olt_poll_onu_telemetry(struct fttr_ctx *ctx, struct fttr_onu *onu);
+void omci_olt_optical_apply(const struct fttr_ctx *ctx, struct fttr_onu *onu);
 void omci_olt_close(struct fttr_ctx *ctx);
 
 /* zte_fttrd.c */

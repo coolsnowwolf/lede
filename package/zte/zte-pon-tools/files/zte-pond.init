@@ -162,14 +162,17 @@ has_pon_hardware() {
 }
 
 # Unified PON optical master switch (pon.main.enabled).
-# Default OFF: missing, empty, or 0 values keep optical TX dark across reboots.
+# Default ON: missing or empty values enable PON; explicit 0/off/false/no/disabled
+# keeps optical TX dark across reboots.
 pon_master_enabled() {
 	local enabled=""
 
 	enabled="$(uci -q get pon.main.enabled 2>/dev/null || true)"
 	case "$enabled" in
-		1|true|yes|on|enabled) return 0 ;;
-		*) return 1 ;;
+		0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]|[Dd][Ii][Ss][Aa][Bb][Ll][Ee][Dd])
+			return 1 ;;
+		*)
+			return 0 ;;
 	esac
 }
 
@@ -474,10 +477,38 @@ clamp_supported_pon_mode() {
 	printf '%s' "${supported%% *}"
 }
 
+default_pon_mode() {
+	if has_dual_bob_optics; then
+		clamp_supported_pon_mode "gpon"
+	else
+		clamp_supported_pon_mode "xgpon"
+	fi
+}
+
+configured_pon_mode() {
+	local raw_mode=""
+	raw_mode="$(uci -q get pon.main.mode 2>/dev/null || true)"
+	if [ -n "$raw_mode" ]; then
+		printf '%s' "$raw_mode"
+	else
+		default_pon_mode
+	fi
+}
+
 sanitize_pon_uci_mode() {
 	local raw_mode="" want_mode=""
-	raw_mode="$(uci -q get pon.main.mode || true)"
-	[ -n "$raw_mode" ] || return 0
+	raw_mode="$(uci -q get pon.main.mode 2>/dev/null || true)"
+	if [ -z "$raw_mode" ]; then
+		want_mode="$(default_pon_mode)"
+		if [ -f /etc/config/pon ]; then
+			uci -q get pon.main >/dev/null 2>&1 || uci -q set pon.main='pon' 2>/dev/null || true
+			if uci -q set "pon.main.mode=$want_mode" 2>/dev/null; then
+				uci -q commit pon 2>/dev/null || true
+			fi
+		fi
+		logger -t zte-pond -p daemon.info "Initialized default PON mode to '$want_mode'" 2>/dev/null || true
+		return 0
+	fi
 	if is_pon_mode_supported "$raw_mode"; then
 		return 0
 	fi
@@ -534,7 +565,7 @@ sync_npu_pon_initial_mode() {
 		# xgpon and let S45zte-pond switch modes safely after userspace bring-up.
 		want_line="npu-pon disable_tx=0"
 	else
-		cur_mode="$(clamp_supported_pon_mode "$(uci -q get pon.main.mode || echo xgpon)")"
+		cur_mode="$(clamp_supported_pon_mode "$(configured_pon_mode)")"
 		mode_id="$(pon_mode_to_id "$cur_mode")"
 		if [ "$mode_id" = "7" ]; then
 			want_line="npu-pon disable_tx=0"
@@ -555,7 +586,7 @@ prepare_pon_mode_switch() {
 	local pon_dev="$1" want_id drv_id
 
 	[ -n "$pon_dev" ] && [ -d "/sys/class/net/$pon_dev" ] || return 0
-	want_id="$(pon_mode_to_id "$(clamp_supported_pon_mode "$(uci -q get pon.main.mode || echo xgpon)")")"
+	want_id="$(pon_mode_to_id "$(clamp_supported_pon_mode "$(configured_pon_mode)")")"
 	drv_id="$(driver_pon_mode_id || true)"
 	if [ -n "$drv_id" ] && [ "$drv_id" != "$want_id" ]; then
 		snapshot_pon_subdevs_up "$pon_dev"
@@ -602,7 +633,7 @@ ensure_bosa_calibration() {
 	fi
 
 	if grep -q '^calib_format=bin$' "$CALIB_STATE" 2>/dev/null; then
-		cur_mode="$(uci -q get pon.main.mode || echo xgpon)"
+		cur_mode="$(configured_pon_mode)"
 		if has_dual_bob_optics; then
 			case "$cur_mode" in
 				epon|epon-1g|1gepon|10gepon|10gepon_asym|10gepon-asym|10gepon_sym|10gepon-sym|epon-10g|xepon|0|1|4)
@@ -655,7 +686,7 @@ orchestrate_pon_bringup() {
 		sanitize_pon_uci_mode
 		prepare_pon_mode_switch "$pon_dev"
 		if [ -x /usr/sbin/zte-ponctl ] && { [ ! -s "$CALIB_STATE" ] || \
-		   [ "$(driver_pon_mode_id || true)" != "$(pon_mode_to_id "$(uci -q get pon.main.mode || echo xgpon)")" ]; }; then
+		   [ "$(driver_pon_mode_id || true)" != "$(pon_mode_to_id "$(configured_pon_mode)")" ]; }; then
 			/usr/sbin/zte-ponctl stop >/dev/null 2>&1 || true
 		fi
 		ensure_bosa_calibration
@@ -681,7 +712,7 @@ orchestrate_pon_bringup() {
 		local was_uninit=0
 		driver_pon_initialized || was_uninit=1
 		drv_id="$(driver_pon_mode_id || true)"
-		want_id="$(pon_mode_to_id "$(uci -q get pon.main.mode || echo xgpon)")"
+		want_id="$(pon_mode_to_id "$(configured_pon_mode)")"
 		if [ "$was_uninit" = "1" ] || { [ -n "$drv_id" ] && [ "$drv_id" != "$want_id" ]; }; then
 			[ "$was_uninit" = "0" ] && prepare_pon_mode_switch "$pon_dev"
 			if [ -x /usr/sbin/zte-ponctl ]; then

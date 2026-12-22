@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zmesh
 PKG_VERSION:=1.1.0
-PKG_RELEASE:=1
+PKG_RELEASE:=7
 PKG_LICENSE:=GPL-2.0-only
 PKG_FILE_DEPENDS:=$(CURDIR)/include $(CURDIR)/src $(CURDIR)/files
 
@@ -180,6 +180,9 @@ TRANS_SRCS := \
 	$(PKG_BUILD_DIR)/src/translator/zmeshd_ir_builtins.c
 DAEMON_SRCS := \
 	$(PKG_BUILD_DIR)/src/daemon/zmeshd_net.c \
+	$(PKG_BUILD_DIR)/src/daemon/zmeshd_datapath.c \
+	$(PKG_BUILD_DIR)/src/daemon/zmeshd_local_hapd.c \
+	$(PKG_BUILD_DIR)/src/daemon/zmeshd_roam.c \
 	$(PKG_BUILD_DIR)/src/daemon/zmeshd_main.c
 
 DYN_MODS := easymesh tplink_tpds zte_oem zml2 zmesh_ext owrt_ubus aimesh
@@ -229,7 +232,8 @@ define Package/zmeshd/install
 		$(1)/etc/config \
 		$(1)/etc/init.d \
 		$(1)/etc/hotplug.d/button \
-		$(1)/etc/uci-defaults
+		$(1)/etc/uci-defaults \
+		$(1)/lib/upgrade/keep.d
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zmeshd $(1)/usr/sbin/zmeshd
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zmesh-upgrade $(1)/usr/sbin/zmesh-upgrade
 	$(INSTALL_CONF) ./files/zmesh.config $(1)/etc/config/zmesh
@@ -238,6 +242,7 @@ define Package/zmeshd/install
 	$(INSTALL_BIN) ./files/90-zmesh-migrate $(1)/etc/uci-defaults/90-zmesh-migrate
 	$(INSTALL_BIN) ./files/sync-local-wifi.uc $(1)/usr/libexec/zmesh/sync-local-wifi
 	$(INSTALL_BIN) ./files/10-bridge-fdb.sh $(1)/usr/libexec/zmesh/hooks.d/roam.d/10-bridge-fdb.sh
+	$(INSTALL_DATA) ./files/zmeshd.keep $(1)/lib/upgrade/keep.d/zmeshd
 endef
 
 define Package/zmesh-ctl/install

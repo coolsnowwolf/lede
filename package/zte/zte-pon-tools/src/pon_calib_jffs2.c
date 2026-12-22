@@ -302,12 +302,14 @@ static uint8_t *extract_ino_from_jffs2(const uint8_t *buf, size_t len,
 			const uint8_t *payload = (const uint8_t *)(ri + 1);
 
 			if (ri->ino == target_ino &&
-			    sizeof(*ri) + ri->csize <= un->totlen &&
+			    un->totlen >= sizeof(*ri) &&
+			    ri->csize <= un->totlen - sizeof(*ri) &&
 			    jffs2_crc32_calc(ri, sizeof(*ri) - 8U) == ri->node_crc &&
 			    (ri->csize == 0U ||
 			     jffs2_crc32_calc(payload, ri->csize) == ri->data_crc)) {
 				if (ri->isize > max_bytes ||
-				    ri->offset + ri->dsize > max_bytes) {
+				    ri->offset > max_bytes ||
+				    ri->dsize > max_bytes - ri->offset) {
 					free(frags);
 					return NULL;
 				}
@@ -378,7 +380,7 @@ static uint8_t *extract_ino_from_jffs2(const uint8_t *buf, size_t len,
 
 		if (dlen == 0U || f->offset >= file_size)
 			continue;
-		if (f->offset + dlen > file_size)
+		if (dlen > file_size - f->offset)
 			dlen = file_size - f->offset;
 
 		switch (f->compr) {

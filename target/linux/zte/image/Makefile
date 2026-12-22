@@ -113,6 +113,9 @@ define Device/Default
   KERNEL_SUFFIX := .itb
   KERNEL_INITRAMFS_SUFFIX := .itb
   DEVICE_DTS_DIR := $(DTS_DIR)/zte
+  # ZX279132 boards share the zx279133 subtarget kernel/feeds, while emitting
+  # firmware filenames prefixed with zx279132 instead of zx279133.
+  DEVICE_IMG_PREFIX = $$(if $$(filter zx279132-%,$$(firstword $$(DEVICE_DTS))),$(patsubst %-$(SUBTARGET),%-zx279132,$(IMG_PREFIX)),$(IMG_PREFIX))-$(1)
   ZTE_ONU_HEADER_LAYOUT :=
   IMAGES :=
 endef

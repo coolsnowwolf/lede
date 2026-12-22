@@ -8,7 +8,7 @@
 
 var SVG_NS = 'http://www.w3.org/2000/svg';
 var XLINK_NS = 'http://www.w3.org/1999/xlink';
-var CSS_ID = 'zmesh-css-v7';
+var CSS_ID = 'zmesh-css-v8';
 var ouiPromise = null;
 var i18nPromise = null;
 
@@ -43,7 +43,7 @@ function ensureI18n() {
 	if (!i18nPromise) {
 		i18nPromise = new Promise(function(resolve) {
 			var script = document.createElement('script');
-			script.src = L.url('admin/translations', lang) + '?zmesh=7&_=' + Date.now();
+			script.src = L.url('admin/translations', lang) + '?zmesh=8&_=' + Date.now();
 			script.onload = function() {
 				try {
 					var links = document.querySelectorAll('.tabs a, #tabmenu a, .nav a');
@@ -228,6 +228,12 @@ var callGetConfig = rpc.declare({
 	expect: { '': {} }
 });
 
+var callGetRoamStatus = rpc.declare({
+	object: 'luci.zmesh',
+	method: 'get_roam_status',
+	expect: { '': {} }
+});
+
 var callGetDiag = rpc.declare({
 	object: 'luci.zmesh',
 	method: 'get_diag',
@@ -262,6 +268,12 @@ var callMeshAction = rpc.declare({
 	expect: { '': {} }
 });
 
+var callRejoin = rpc.declare({
+	object: 'luci.zmesh',
+	method: 'rejoin',
+	expect: { '': {} }
+});
+
 var callClientAction = rpc.declare({
 	object: 'luci.zmesh',
 	method: 'client_action',
@@ -288,7 +300,7 @@ function ensureCss() {
 	var link = document.createElement('link');
 	link.id = CSS_ID;
 	link.rel = 'stylesheet';
-	link.href = L.resource('zmesh/zmesh.css') + '?v=1.0.0-r2';
+	link.href = L.resource('zmesh/zmesh.css') + '?v=1.0.0-r3';
 	document.head.appendChild(link);
 }
 
@@ -308,7 +320,7 @@ function svgEl(tag, attrs, children) {
 }
 
 function pill(tone, text) {
-	return E('span', { 'class': 'zmesh-pill zmesh-pill-' + tone }, text);
+	return E('span', { 'class': 'zmesh-pill zmesh-pill-' + tone }, [ String(text == null ? '' : text) ]);
 }
 
 function formatHostUrl(ip, path) {
@@ -697,6 +709,8 @@ function renderMeshTopologySvg(nodes, onSelectNode) {
 					} else {
 						linkMeta = (n.backhaul_port ? (n.backhaul_port + (' ' + _('Wired'))) : _('Wired Backhaul')) + (spd ? (' · ' + spd) : '');
 					}
+				} else if (n.backhaul_type === 'fttr') {
+					linkMeta = st.label;
 				} else {
 					linkMeta = st.label + (spd ? (' · ' + spd) : '');
 					if (n.link_rssi_dbm !== null && n.link_rssi_dbm !== undefined && isFinite(Number(n.link_rssi_dbm)))
@@ -1004,9 +1018,9 @@ function renderPortStrip(ports) {
 			'title': titleTip
 		}, [
 			E('span', { 'class': 'zmesh-port-dot' }),
-			E('strong', {}, p.label || p.ifname || ('LAN' + (p.slot || ''))),
-			roleTxt ? E('span', { 'class': 'zmesh-port-role' }, roleTxt) : '',
-			E('span', {}, spdTxt)
+			E('strong', {}, [ String(p.label || p.ifname || ('LAN' + (p.slot || ''))) ]),
+			roleTxt ? E('span', { 'class': 'zmesh-port-role' }, [ String(roleTxt) ]) : '',
+			E('span', {}, [ String(spdTxt) ])
 		]);
 	}));
 }
@@ -1213,8 +1227,8 @@ function openClientActionModal(client, currentNode, allNodes, onDone, onCancel) 
 			E('div', { 'class': 'zmesh-modal' }, [
 				errEl,
 				E('div', { 'class': 'zmesh-sub', 'style': 'margin-bottom:10px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;' }, [
-					E('span', { 'style': 'font-family:var(--zmesh-mono);' }, 'MAC: ' + (c.mac || '-') + ' | IP: ' + (c.ip || '-')),
-					E('span', {}, (_('| Current Node:') + ' ') + (curNode.alias || curNode.hostname || curNode.node_id || '-'))
+					E('span', { 'style': 'font-family:var(--zmesh-mono);' }, [ 'MAC: ' + (c.mac || '-') + ' | IP: ' + (c.ip || '-') ]),
+					E('span', {}, [ (_('| Current Node:') + ' ') + (curNode.alias || curNode.hostname || curNode.node_id || '-') ])
 				].concat(renderClientBandPills(c))),
 				mapEl,
 				E('div', { 'class': 'button-row', 'style': 'display:flex;gap:8px;justify-content:flex-end;align-items:center;flex-wrap:wrap;margin-top:14px;' }, [
@@ -1286,7 +1300,7 @@ function confirmModal(title, message, confirmLabel, onConfirm, onCancel) {
 	ui.showModal(title || _('Confirm Action'), [
 		E('div', { 'class': 'zmesh-modal' }, [
 			errEl,
-			E('p', { 'style': 'margin:0 0 14px;white-space:pre-line;line-height:1.55;' }, message || ''),
+			E('p', { 'style': 'margin:0 0 14px;white-space:pre-line;line-height:1.55;' }, [ String(message || '') ]),
 			E('div', { 'class': 'button-row', 'style': 'display:flex;gap:8px;justify-content:flex-end;margin-top:14px;' }, [
 				cancelBtn,
 				okBtn
@@ -1433,11 +1447,13 @@ return baseclass.extend({
 	formatWifiSpeedShort: formatWifiSpeedShort,
 	getDashboard: callGetDashboard,
 	getConfig: callGetConfig,
+	getRoamStatus: callGetRoamStatus,
 	getDiag: callGetDiag,
 	saveQuick: callSaveQuick,
 	saveNodeOverride: callSaveNodeOverride,
 	saveAdvanced: callSaveAdvanced,
 	meshAction: callMeshAction,
+	rejoin: callRejoin,
 	clientAction: callClientAction,
 	nodeUpgrade: callNodeUpgrade,
 	upgradeStatus: callUpgradeStatus,

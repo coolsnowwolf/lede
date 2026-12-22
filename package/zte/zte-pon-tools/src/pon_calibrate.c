@@ -1284,12 +1284,13 @@ void zte_pon_calib_lock_release(const char *lock_dir, bool owned)
 static uint8_t detect_requested_pon_mode(void)
 {
 	struct zc_uci_doc doc;
-	uint8_t pon_mode = ZTE_PON_MODE_XGPON;
+	uint8_t pon_mode = zte_default_pon_mode();
 
 	if (zc_uci_load("/etc/config/pon", &doc) == 0) {
 		const struct zc_uci_sec *sec = zc_uci_find_named(&doc, "pon", "main");
-		const char *mode = zc_uci_get(sec, "mode", "xgpon");
-		pon_mode = zte_mode_from_str(mode);
+		const char *mode = zc_uci_get(sec, "mode", NULL);
+		if (mode && mode[0])
+			pon_mode = zte_mode_from_str(mode);
 		zc_uci_free(&doc);
 		return pon_mode;
 	}

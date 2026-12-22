@@ -5,7 +5,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 
 --- a/Documentation/devicetree/bindings/mfd/zte,zx279201.yaml
 +++ b/Documentation/devicetree/bindings/mfd/zte,zx279201.yaml
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,60 @@
 +# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
 +%YAML 1.2
 +---
@@ -27,6 +27,19 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +    maxItems: 1
 +  spi-max-frequency:
 +    maximum: 500000
++  reset-gpios:
++    maxItems: 1
++    description: Optional hardware reset line for the ZX279201 companion.
++  reset-assert-us:
++    description: Time to hold hardware reset asserted.
++    default: 20000
++    minimum: 1
++    maximum: 2000000
++  reset-deassert-us:
++    description: Settling time after reset release before the first SPI read.
++    default: 50000
++    minimum: 1
++    maximum: 2000000
 +  phy-handle:
 +    $ref: /schemas/types.yaml#/definitions/phandle
 +    description: External copper PHY connected to the companion RJ45 MAC.
@@ -78,7 +91,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +obj-$(CONFIG_MFD_ZX279201)		+= zx279201.o
 --- a/drivers/mfd/zx279201.c
 +++ b/drivers/mfd/zx279201.c
-@@ -0,0 +1,1392 @@
+@@ -0,0 +1,1421 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Copyright (C) 2026 Enceka <enceka@yeah.net> */
 +#include <linux/bitfield.h>
@@ -86,6 +99,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +#include <linux/compat.h>
 +#include <linux/delay.h>
 +#include <linux/device.h>
++#include <linux/gpio/consumer.h>
 +#include <linux/gpio/driver.h>
 +#include <linux/limits.h>
 +#include <linux/mdio.h>
@@ -1335,8 +1349,10 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +static int zx201_probe(struct spi_device *spi)
 +{
++	struct gpio_desc *rst_gpio;
 +	struct zx201_bus *bus;
 +	struct regmap *regmap;
++	u32 assert_us = 20000, settle_us = 50000;
 +	unsigned int id;
 +	bool dt_miniolt, en_serdes, en_compat;
 +	int ret;
@@ -1353,6 +1369,32 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	regmap = devm_regmap_init(&spi->dev, NULL, bus, &zx201_regmap_config);
 +	if (IS_ERR(regmap))
 +		return dev_err_probe(&spi->dev, PTR_ERR(regmap), "regmap setup failed\n");
++
++	ret = of_property_read_u32(spi->dev.of_node, "reset-assert-us", &assert_us);
++	if (ret && ret != -EINVAL)
++		return dev_err_probe(&spi->dev, ret, "invalid reset-assert-us\n");
++	ret = of_property_read_u32(spi->dev.of_node, "reset-deassert-us", &settle_us);
++	if (ret && ret != -EINVAL)
++		return dev_err_probe(&spi->dev, ret, "invalid reset-deassert-us\n");
++	if (!assert_us || !settle_us || assert_us > 2000000 || settle_us > 2000000)
++		return dev_err_probe(&spi->dev, -EINVAL, "invalid reset timing\n");
++
++	rst_gpio = devm_gpiod_get_optional(&spi->dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(rst_gpio))
++		return dev_err_probe(&spi->dev, PTR_ERR(rst_gpio),
++				     "reset GPIO setup failed\n");
++	if (rst_gpio) {
++		fsleep(assert_us);
++		ret = gpiod_set_value_cansleep(rst_gpio, 0);
++		if (ret)
++			return dev_err_probe(&spi->dev, ret, "reset release failed\n");
++		fsleep(settle_us);
++		dev_info(&spi->dev, "reset %u us, settle %u us, SPI mode %u, max %u Hz\n",
++			 assert_us, settle_us,
++			 (unsigned int)(spi->mode & (SPI_CPHA | SPI_CPOL)),
++			 spi->max_speed_hz);
++	}
++
 +	ret = regmap_read(regmap, ZX201_ID_REG, &id);
 +	if (ret)
 +		return dev_err_probe(&spi->dev, ret, "chip ID read failed\n");

@@ -447,12 +447,14 @@ static uint8_t *extract_jffs2_file(const uint8_t *buf, size_t len,
 			const uint8_t *payload = (const uint8_t *)(ri + 1);
 
 			if (ri->ino == target_ino &&
-			    sizeof(*ri) + ri->csize <= un->totlen &&
+			    un->totlen >= sizeof(*ri) &&
+			    ri->csize <= un->totlen - sizeof(*ri) &&
 			    jffs2_crc32(ri, sizeof(*ri) - 8) == ri->node_crc &&
 			    (ri->csize == 0 ||
 			     jffs2_crc32(payload, ri->csize) == ri->data_crc) &&
 			    ri->isize <= MAX_CALDATA_BYTES &&
-			    ri->offset + ri->dsize <= MAX_CALDATA_BYTES) {
+			    ri->offset <= MAX_CALDATA_BYTES &&
+			    ri->dsize <= MAX_CALDATA_BYTES - ri->offset) {
 				if (frag_cnt == frag_cap) {
 					size_t nc = frag_cap ? frag_cap * 2 : 64;
 					struct inode_frag *nf =
@@ -523,7 +525,7 @@ static uint8_t *extract_jffs2_file(const uint8_t *buf, size_t len,
 
 		if (dlen == 0 || f->offset >= file_size)
 			continue;
-		if (f->offset + dlen > file_size)
+		if (dlen > file_size - f->offset)
 			dlen = file_size - f->offset;
 
 		switch (f->compr) {
@@ -888,6 +890,7 @@ static int read_board_factory_mac(const char *param_override,
 {
 	static const char * const param_mtds[] = {
 		"parameter tags",
+		"parameter-tags",
 		"parameter_tags",
 		"tagparam",
 		"wlan",

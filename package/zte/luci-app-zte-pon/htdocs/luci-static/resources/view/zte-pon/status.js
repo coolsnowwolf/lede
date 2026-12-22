@@ -545,23 +545,23 @@ return view.extend({
 			E('div', { 'class': 'zpon-hero-stats' }, [
 				E('div', { 'class': 'zpon-stat-tile' }, [
 					E('div', { 'class': 'zpon-stat-label' }, _('OLT Vendor / Ver')),
-					E('div', { 'class': 'zpon-stat-val' }, oltLabel)
+					E('div', { 'class': 'zpon-stat-val' }, [ String(oltLabel) ])
 				]),
 				E('div', { 'class': 'zpon-stat-tile' }, [
 					E('div', { 'class': 'zpon-stat-label' }, _('ONU-ID')),
-					E('div', { 'class': 'zpon-stat-val' }, drv.onu_id || '-')
+					E('div', { 'class': 'zpon-stat-val' }, [ String(drv.onu_id || '-') ])
 				]),
 				E('div', { 'class': 'zpon-stat-tile' }, [
 					E('div', { 'class': 'zpon-stat-label' }, _('EqD')),
-					E('div', { 'class': 'zpon-stat-val' }, drv.eqd !== undefined ? String(drv.eqd) : '-')
+					E('div', { 'class': 'zpon-stat-val' }, [ drv.eqd !== undefined ? String(drv.eqd) : '-' ])
 				]),
 				E('div', { 'class': 'zpon-stat-tile' }, [
 					E('div', { 'class': 'zpon-stat-label' }, _('Alloc / GEM')),
-					E('div', { 'class': 'zpon-stat-val' }, allocGem)
+					E('div', { 'class': 'zpon-stat-val' }, [ String(allocGem) ])
 				]),
 				E('div', { 'class': 'zpon-stat-tile' }, [
 					E('div', { 'class': 'zpon-stat-label' }, _('LOID / Auth')),
-					E('div', { 'class': 'zpon-stat-val' }, loidLabel)
+					E('div', { 'class': 'zpon-stat-val' }, [ String(loidLabel) ])
 				]),
 				E('div', { 'class': 'zpon-stat-tile' }, [
 					E('div', { 'class': 'zpon-stat-label' }, _('Control Plane')),

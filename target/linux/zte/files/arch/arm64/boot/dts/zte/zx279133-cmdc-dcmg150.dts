@@ -13,9 +13,8 @@
  *    i.e. the companion switch owns the 2.5G port.  U-Boot's "mdio_8226_id
  *    is 1" means the PHY sits on MDIO1 at address 5 (outerphy_mode 5), not
  *    that it is directly attached to the SoC XMAC.
- *  - SoC Combo PON, 3x 1G internal GE PHYs, 16-bit serial shift-register
- *    front-panel LEDs, MT7916 DBDC Wi-Fi 6 and the 32 MiB WOE carveout
- *    follow ZTE G7615AV5 (both are GPON/XGPON combo + Wi-Fi 6 designs).
+ *  - SoC Combo PON, 3x 1G internal GE PHYs, MT7916 DBDC Wi-Fi 6 and
+ *    the 32 MiB WOE carveout follow ZTE G7615AV5.
  *  - Flash controller and partition map are DCMG150-specific (supplied by
  *    the board owner): 256 MiB parallel Denali NAND, Toshiba TC58BVG1S3HTA00,
  *    128 KiB eraseblock / 2 KiB page / 64 B OOB, ECC step 512.
@@ -39,32 +38,32 @@
  *   0x0f600000-0x10000000  (unlisted)        10 MiB
  * The OEM "whole" entry is the full-chip alias, not a usable MTD partition.
  *
- * ZWRT layout (stock zxboot-compatible, same family as SG350H/HX5-9saLite):
- *  - kernel1 @ 0x02200000 (32 MiB): zxboot 0x99999999 pure-FIT slot,
- *    rootfs_size=0, written by zte-onu-kernel-slot;
- *  - ubiconcat0 @ 0x00200000 (32 MiB, reclaimed OEM kernel0);
- *  - ubiconcat1 @ 0x04c00000 (153 MiB, usercfg..plugin_data);
- *  - concatenated "ubi" = 185 MiB (0xb900000), linux,ubi hosting
- *    ubi0:rootfs + ubi0:rootfs_data via sysupgrade-tar;
- *  - boot/others/parameter tags/security_plugin/GN25L95_datas kept
- *    read-only and at their stock sizes/offsets (others keeps its full
- *    6 MiB, including the stock PerformanceTest profile string);
- *  - caldata @ 0x0f600000 (256 KiB, writable) stores the MT7916 EEPROM in
- *    the stock-unlisted trailing region, outside UBI/kernel and outside
- *    every OEM partition, so sysupgrade -n cannot destroy it and an OEM
- *    firmware reflash sees all of its own partitions unchanged;
- *  - the remaining trailing ~9.75 MiB above caldata is left untouched.
+ * RAM-only profile. Keep the prospective zxboot layout read-only until
+ * upgrade and recovery have been validated. Do not mix this layout with
+ * older builds using a second segment at 0x04c00000.
+ *  - kernel1 @ 0x02200000 (32 MiB) remains the pure-FIT slot.
+ *  - kernel0 (32 MiB) + phoneapp0..security_plugin (153 MiB) form ubi.
+ *  - Keep usercfg, middleware and wlan at the original offsets.
+ *  - Leave the unlisted 10 MiB above GN25L95_datas unmapped.
  */
 
 /dts-v1/;
 
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
 
 #include "zx279133-xgpon-onu.dtsi"
 
 / {
 	model = "CMDC DCMG150";
 	compatible = "cmdc,dcmg150", "zte,zx279133";
+
+	aliases {
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
 
 	reserved-memory {
 		/* 32 MiB WOE offload window @ 0x93000000, inherited from G7615AV5. */
@@ -89,92 +88,94 @@
 			linux,code = <KEY_RESTART>;
 			debounce-interval = <60>;
 		};
+
+		button-wlan {
+			label = "wlan";
+			gpios = <&gpio2 3 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WLAN>;
+			debounce-interval = <60>;
+		};
 	};
 
 	/*
-	 * 16-bit serial shift-register front-panel LEDs (stock DCMG150 uses
-	 * "zte,zx279133-led-sr", data/clock/latch on gpio1.7/10/11).
-	 *
-	 * NOTE: gpio1.7 (LED data) is physically shared with the GPON TX-ENABLE
-	 * line used by ZWRT.  Both consumers cannot own the same pin: enabling
-	 * this node makes the LED driver claim gpio1.7 and gpon-txp then fails
-	 * with -EBUSY, which (verified on every firmware after 505c296) leaves
-	 * the GPON laser dark.  Restoring light takes priority, so this node is
-	 * disabled and gpio1.7 is handed back to gpon-txp-gpios below -- the
-	 * exact configuration that produced light on 505c296 (O5, TX +2.49 dBm).
-	 * The panel LEDs (wlan/pon/los/net/fttr) stay off as a consequence.
+	 * Direct GPIOs observed on DCMG150 V1. Leave GPIO2.2 to txp-gpios
+	 * and GPIO1.7 to gpon-txp-gpios. LAN1 control is unconfirmed.
 	 */
-	panel_leds: panel-leds {
-		compatible = "zte,zx279133-led-sr";
-		status = "disabled";
-		#address-cells = <1>;
-		#size-cells = <0>;
-		data-gpios = <&gpio1 7 GPIO_ACTIVE_HIGH>;
-		clock-gpios = <&gpio1 10 GPIO_ACTIVE_HIGH>;
-		latch-gpios = <&gpio1 11 GPIO_ACTIVE_HIGH>;
-		num-leds = <16>;
+	leds {
+		compatible = "gpio-leds";
 
-		led@0 {
-			reg = <0>;
-			label = "green:usb";
-			linux,default-trigger = "usbport";
-			trigger-sources = <&usb2_port1>, <&usb3_port1>;
+		led_power: led-power {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_POWER;
+			gpios = <&gpio1 4 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+			retain-state-shutdown;
 		};
 
-		led@1 {
-			reg = <1>;
-			label = "green:wps";
+		led-pon {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "pon";
+			gpios = <&gpio3 15 GPIO_ACTIVE_LOW>;
+			default-state = "off";
 		};
 
-		led@2 {
-			reg = <2>;
-			label = "green:wlan";
+		led-net {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "net";
+			gpios = <&gpio1 12 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan2 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan2";
+			gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan3 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan3";
+			gpios = <&gpio4 4 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan4 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan4";
+			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-wlan {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WLAN;
+			gpios = <&gpio4 1 GPIO_ACTIVE_LOW>;
 			linux,default-trigger = "phy0tpt";
+			default-state = "off";
 		};
 
-		led@3 {
-			reg = <3>;
-			label = "green:lan4";
+		led-usb {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_USB;
+			gpios = <&gpio2 6 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb2_port1>;
+			default-state = "off";
 		};
 
-		led@4 {
-			reg = <4>;
-			label = "green:phone";
+		led-phone {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "phone";
+			gpios = <&gpio1 5 GPIO_ACTIVE_LOW>;
+			default-state = "off";
 		};
 
-		led@5 {
-			reg = <5>;
-			label = "green:lan3";
-		};
-
-		led@8 {
-			reg = <8>;
-			label = "green:pon";
-		};
-
-		led@9 {
-			reg = <9>;
-			label = "red:los";
-		};
-
-		led@10 {
-			reg = <10>;
-			label = "green:net";
-		};
-
-		led@11 {
-			reg = <11>;
-			label = "green:fttr";
-		};
-
-		led@12 {
-			reg = <12>;
-			label = "green:lan1";
-		};
-
-		led@13 {
-			reg = <13>;
-			label = "green:lan2";
+		led-fttr {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "fttr";
+			gpios = <&gpio1 9 GPIO_ACTIVE_LOW>;
+			default-state = "off";
 		};
 	};
 
@@ -216,6 +217,8 @@
 			compatible = "zxic,zx279133-board", "zxic,zx-board";
 			board_info_id = <0x2080002>;
 			board_info_name = "DCMG150", "V1.0";
+			/* Factory tag 2177 omits a final zero on seven-digit VSSNs. */
+			zte,vssn-pad-trailing-zero;
 			outerphy_desc_mode = <0x0 0x05 0x0>;
 			outerphy_desc_name = "", "phy_RTL8226", "";
 		};
@@ -223,7 +226,7 @@
 
 	/*
 	 * Concatenate reclaimed OEM kernel0 (32 MiB) and the contiguous
-	 * usercfg..plugin_data span (153 MiB) into one 185 MiB shared UBI.
+	 * phoneapp0..security_plugin span (153 MiB) into one 185 MiB shared UBI.
 	 * Boot-mode gating: 1 = parallel Denali NAND (&nand), 3 = SPI-NAND.
 	 */
 	ubi-concat {
@@ -241,6 +244,7 @@
 				compatible = "linux,ubi";
 				label = "ubi";
 				reg = <0x00000000 0x0b900000>;
+				read-only;
 			};
 		};
 	};
@@ -274,6 +278,9 @@
 		compatible = "zte,zx279201";
 		reg = <0>;
 		spi-max-frequency = <500000>;
+		reset-gpios = <&gpio1 6 GPIO_ACTIVE_LOW>;
+		reset-assert-us = <1000000>;
+		reset-deassert-us = <1000000>;
 		spi-cpha;
 		zte,split-write;
 		zte,frame-gap-us = <12>;
@@ -430,9 +437,8 @@
 	 * zx279133_pon_select_aux_mux() on every mode change.
 	 *
 	 * gpon-txp is the GPON TX power GPIO (active-low, TX-ENABLE semantics:
-	 * the driver asserts it only in GPON mode with TX on).  gpio1.7 is the
-	 * same physical pin as the panel-LED data line, so panel_leds is kept
-	 * disabled above and this line is restored here.  This is the exact TX
+	 * the driver asserts it only in GPON mode with TX on).  Keep gpio1.7
+	 * dedicated to this function.  This is the exact TX
 	 * configuration that worked on 505c296 (O5, TX +2.49 dBm): every later
 	 * firmware that dropped this property lost GPON light even with the
 	 * correct MUX polarity, because the A2h 0x51:0x6e Soft TX_DIS fallback
@@ -497,11 +503,13 @@
 			ubiconcat0: partition@200000 {
 				label = "ubiconcat0";
 				reg = <0x00200000 0x02000000>;
+				read-only;
 			};
 
 			partition@2200000 {
 				label = "kernel1";
 				reg = <0x02200000 0x02000000>;
+				read-only;
 			};
 
 			partition@4200000 {
@@ -516,35 +524,35 @@
 				read-only;
 			};
 
-			/* usercfg + middleware + wlan + phoneapp0/1 + osgi0/1
-			 * + plugin_data = 153 MiB of reclaimable vendor data. */
-			ubiconcat1: partition@4c00000 {
-				label = "ubiconcat1";
-				reg = <0x04c00000 0x09900000>;
-			};
-
-			partition@e500000 {
-				label = "security_plugin";
-				reg = <0x0e500000 0x01000000>;
+			partition@4c00000 {
+				label = "usercfg";
+				reg = <0x04c00000 0x00800000>;
 				read-only;
 			};
 
-			/* JFFS2 BOSA calibration batch: GN25L95_datas/ZX279511.ini
-			 * (686 entries) and GN28L95_datas/UX3326.ini (40 used by
-			 * the stock GPON path) live here; keep read-only. */
+			partition@5400000 {
+				label = "middleware";
+				reg = <0x05400000 0x00400000>;
+				read-only;
+			};
+
+			partition@5800000 {
+				label = "wlan";
+				reg = <0x05800000 0x00400000>;
+				read-only;
+			};
+
+			/* Includes the OEM security_plugin area (16 MiB). */
+			ubiconcat1: partition@5c00000 {
+				label = "ubiconcat1";
+				reg = <0x05c00000 0x09900000>;
+				read-only;
+			};
+
 			partition@f500000 {
 				label = "GN25L95_datas";
 				reg = <0x0f500000 0x00100000>;
 				read-only;
-			};
-
-			/* Stock-unlisted trailing region.  Holds the MT7916 EEPROM
-			 * outside UBI/kernel and outside every OEM partition, so
-			 * sysupgrade -n cannot destroy it and an OEM reflash sees
-			 * all stock partitions unchanged. */
-			partition@f600000 {
-				label = "caldata";
-				reg = <0x0f600000 0x00040000>;
 			};
 		};
 	};

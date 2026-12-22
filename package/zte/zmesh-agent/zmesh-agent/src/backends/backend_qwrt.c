@@ -1917,7 +1917,9 @@ static bool is_managed_hostapd_key(const char *line, bool replace_channel)
 		"ssid=", "wpa=", "wpa_key_mgmt=", "wpa_pairwise=", "rsn_pairwise=",
 		"wpa_passphrase=", "wpa_psk=", "sae_password=", "sae_pwe=",
 		"sae_require_mfp=", "ieee80211w=", "bss_transition=",
-		"rrm_neighbor_report=", "rrm_beacon_report=", NULL
+		"rrm_neighbor_report=", "rrm_beacon_report=",
+		"mobility_domain=", "ft_over_ds=", "ft_psk_generate_local=",
+		"pmk_r1_push=", "r0kh=", "r1kh=", NULL
 	};
 	size_t i;
 
@@ -1990,27 +1992,53 @@ static ZMESH_NOINLINE zmesh_err_t rewrite_hostapd_conf(const char *conf_abs,
 		(void)fprintf(out_fp,
 			      "wpa=2\nwpa_key_mgmt=OWE\nwpa_pairwise=CCMP\n"
 			      "rsn_pairwise=CCMP\nieee80211w=2\n");
-	} else if ((akm & ZMESH_AKM_PSK2_SAE) == ZMESH_AKM_PSK2_SAE) {
-		(void)fprintf(out_fp,
-			      "wpa=2\nwpa_key_mgmt=WPA-PSK SAE\nwpa_pairwise=CCMP\n"
-			      "rsn_pairwise=CCMP\n%s=%s\nsae_password=%s\n"
-			      "sae_pwe=2\nieee80211w=1\n",
-			      raw_hex_psk ? "wpa_psk" : "wpa_passphrase",
-			      intent->passphrase, intent->passphrase);
-	} else if ((akm & ZMESH_AKM_SAE) != 0U) {
-		(void)fprintf(out_fp,
-			      "wpa=2\nwpa_key_mgmt=SAE\nwpa_pairwise=CCMP\n"
-			      "rsn_pairwise=CCMP\n%s=%s\nsae_password=%s\n"
-			      "sae_pwe=%u\nieee80211w=2\nsae_require_mfp=1\n",
-			      raw_hex_psk ? "wpa_psk" : "wpa_passphrase",
-			      intent->passphrase, intent->passphrase,
-			      (r->band == 2U) ? 1U : 2U);
 	} else {
-		(void)fprintf(out_fp,
-			      "wpa=2\nwpa_key_mgmt=WPA-PSK\nwpa_pairwise=CCMP\n"
-			      "rsn_pairwise=CCMP\n%s=%s\nieee80211w=0\n",
-			      raw_hex_psk ? "wpa_psk" : "wpa_passphrase",
-			      intent->passphrase);
+		uint16_t mdid = intent->mdid ? intent->mdid : 0x5A4DU;
+		bool use_ft = intent->roam_11r && strlen(intent->passphrase) >= 8U;
+		bool has_sae = ((akm & ZMESH_AKM_SAE) != 0U);
+
+		if ((akm & ZMESH_AKM_PSK2_SAE) == ZMESH_AKM_PSK2_SAE) {
+			(void)fprintf(out_fp,
+				      "wpa=2\nwpa_key_mgmt=%s\nwpa_pairwise=CCMP\n"
+				      "rsn_pairwise=CCMP\n%s=%s\nsae_password=%s\n"
+				      "sae_pwe=2\nieee80211w=1\n",
+				      use_ft ? "WPA-PSK FT-PSK SAE FT-SAE" : "WPA-PSK SAE",
+				      raw_hex_psk ? "wpa_psk" : "wpa_passphrase",
+				      intent->passphrase, intent->passphrase);
+		} else if (has_sae) {
+			(void)fprintf(out_fp,
+				      "wpa=2\nwpa_key_mgmt=%s\nwpa_pairwise=CCMP\n"
+				      "rsn_pairwise=CCMP\n%s=%s\nsae_password=%s\n"
+				      "sae_pwe=%u\nieee80211w=2\nsae_require_mfp=1\n",
+				      use_ft ? "SAE FT-SAE" : "SAE",
+				      raw_hex_psk ? "wpa_psk" : "wpa_passphrase",
+				      intent->passphrase, intent->passphrase,
+				      (r->band == 2U) ? 1U : 2U);
+		} else {
+			(void)fprintf(out_fp,
+				      "wpa=2\nwpa_key_mgmt=%s\nwpa_pairwise=CCMP\n"
+				      "rsn_pairwise=CCMP\n%s=%s\nieee80211w=0\n",
+				      use_ft ? "WPA-PSK FT-PSK" : "WPA-PSK",
+				      raw_hex_psk ? "wpa_psk" : "wpa_passphrase",
+				      intent->passphrase);
+		}
+		if (use_ft) {
+			(void)fprintf(out_fp, "mobility_domain=%04x\nft_over_ds=0\n",
+				      (unsigned)mdid);
+			if (has_sae) {
+				char kh[33];
+				if (zmesh_derive_ft_kh_key(intent->passphrase, mdid,
+							   intent->ssid, kh)) {
+					(void)fprintf(out_fp,
+						      "ft_psk_generate_local=0\npmk_r1_push=0\n"
+						      "r0kh=ff:ff:ff:ff:ff:ff * %s\n"
+						      "r1kh=00:00:00:00:00:00 00:00:00:00:00:00 %s\n",
+						      kh, kh);
+				}
+			} else {
+				(void)fprintf(out_fp, "ft_psk_generate_local=1\n");
+			}
+		}
 	}
 
 	if (intent->roam_11v)
@@ -2068,6 +2096,76 @@ static ZMESH_NOINLINE zmesh_err_t spawn_detached_deadman(const char *arm_script_
 	}
 	(void)waitpid(pid, &status, 0);
 	return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? ZMESH_OK : ZMESH_ERR_IO;
+}
+
+static size_t append_sh_sq(char *dst, size_t cap, size_t off, const char *s)
+{
+	if (!dst || off + 2U >= cap)
+		return off;
+	dst[off++] = '\'';
+	if (s) {
+		while (*s != '\0') {
+			if (*s == '\'') {
+				if (off + 5U >= cap)
+					break;
+				memcpy(dst + off, "'\\''", 4U);
+				off += 4U;
+			} else {
+				if (off + 2U >= cap)
+					break;
+				dst[off++] = *s;
+			}
+			s++;
+		}
+	}
+	if (off + 1U < cap)
+		dst[off++] = '\'';
+	dst[off] = '\0';
+	return off;
+}
+
+static size_t append_mtk_iwpriv_set_line(char *dst, size_t cap, size_t off,
+					 const char *bin, const char *ifname,
+					 const char *key, const char *val)
+{
+	int n;
+
+	off = append_sh_sq(dst, cap, off, bin);
+	n = snprintf(dst + off, cap - off, " ");
+	if (n > 0 && off + (size_t)n < cap)
+		off += (size_t)n;
+	off = append_sh_sq(dst, cap, off, ifname);
+	n = snprintf(dst + off, cap - off, " set ");
+	if (n > 0 && off + (size_t)n < cap)
+		off += (size_t)n;
+	if (off + 2U < cap) {
+		dst[off++] = '\'';
+		n = snprintf(dst + off, cap - off, "%s=", key);
+		if (n > 0 && off + (size_t)n < cap)
+			off += (size_t)n;
+		if (val) {
+			while (*val != '\0') {
+				if (*val == '\'') {
+					if (off + 5U >= cap)
+						break;
+					memcpy(dst + off, "'\\''", 4U);
+					off += 4U;
+				} else {
+					if (off + 2U >= cap)
+						break;
+					dst[off++] = *val;
+				}
+				val++;
+			}
+		}
+		if (off + 1U < cap)
+			dst[off++] = '\'';
+		dst[off] = '\0';
+	}
+	n = snprintf(dst + off, cap - off, " >/dev/null 2>&1 || true\n");
+	if (n > 0 && off + (size_t)n < cap)
+		off += (size_t)n;
+	return off;
 }
 
 /* FG-QWRT-004 & FG-QMESH-08: Dual-Stack QCOM+MTK Snapshot & Detached setsid() 2PC Rollback */
@@ -2136,41 +2234,34 @@ prepare_2pc_transaction(uint32_t tx_id,
 			const char *oe = (ms && ms->orig_encr[0]) ? ms->orig_encr : "NONE";
 			const char *op = (ms && ms->orig_psk[0]) ? ms->orig_psk : "";
 			const char *os = r->ssid[0] ? r->ssid : "QWRT-MTK";
+			char ch_s[16];
 
-			n = snprintf(g_qwrt.script_scratch + off,
-				     sizeof(g_qwrt.script_scratch) - off,
-				     "\"%s\" \"%s\" set \"AuthMode=%s\" >/dev/null 2>&1 || true\n"
-				     "\"%s\" \"%s\" set \"EncrypType=%s\" >/dev/null 2>&1 || true\n"
-				     "\"%s\" \"%s\" set \"AccessPolicy=0\" >/dev/null 2>&1 || true\n"
-				     "\"%s\" \"%s\" set \"ACLClearAll=1\" >/dev/null 2>&1 || true\n",
-				     g_qwrt.tx_mtk_abs, r->ifname, oa,
-				     g_qwrt.tx_mtk_abs, r->ifname, oe,
-				     g_qwrt.tx_mtk_abs, r->ifname,
-				     g_qwrt.tx_mtk_abs, r->ifname);
-			if (n > 0 && off + (size_t)n < sizeof(g_qwrt.script_scratch))
-				off += (size_t)n;
+			off = append_mtk_iwpriv_set_line(g_qwrt.script_scratch,
+							 sizeof(g_qwrt.script_scratch), off,
+							 g_qwrt.tx_mtk_abs, r->ifname, "AuthMode", oa);
+			off = append_mtk_iwpriv_set_line(g_qwrt.script_scratch,
+							 sizeof(g_qwrt.script_scratch), off,
+							 g_qwrt.tx_mtk_abs, r->ifname, "EncrypType", oe);
+			off = append_mtk_iwpriv_set_line(g_qwrt.script_scratch,
+							 sizeof(g_qwrt.script_scratch), off,
+							 g_qwrt.tx_mtk_abs, r->ifname, "AccessPolicy", "0");
+			off = append_mtk_iwpriv_set_line(g_qwrt.script_scratch,
+							 sizeof(g_qwrt.script_scratch), off,
+							 g_qwrt.tx_mtk_abs, r->ifname, "ACLClearAll", "1");
 			if (op[0] != '\0') {
-				n = snprintf(g_qwrt.script_scratch + off,
-					     sizeof(g_qwrt.script_scratch) - off,
-					     "\"%s\" \"%s\" set \"WPAPSK=%s\" >/dev/null 2>&1 || true\n",
-					     g_qwrt.tx_mtk_abs, r->ifname, op);
-				if (n > 0 && off + (size_t)n < sizeof(g_qwrt.script_scratch))
-					off += (size_t)n;
+				off = append_mtk_iwpriv_set_line(g_qwrt.script_scratch,
+								 sizeof(g_qwrt.script_scratch), off,
+								 g_qwrt.tx_mtk_abs, r->ifname, "WPAPSK", op);
 			}
 			if (r->channel > 0U) {
-				n = snprintf(g_qwrt.script_scratch + off,
-					     sizeof(g_qwrt.script_scratch) - off,
-					     "\"%s\" \"%s\" set \"Channel=%u\" >/dev/null 2>&1 || true\n",
-					     g_qwrt.tx_mtk_abs, r->ifname, (unsigned)r->channel);
-				if (n > 0 && off + (size_t)n < sizeof(g_qwrt.script_scratch))
-					off += (size_t)n;
+				(void)snprintf(ch_s, sizeof(ch_s), "%u", (unsigned)r->channel);
+				off = append_mtk_iwpriv_set_line(g_qwrt.script_scratch,
+								 sizeof(g_qwrt.script_scratch), off,
+								 g_qwrt.tx_mtk_abs, r->ifname, "Channel", ch_s);
 			}
-			n = snprintf(g_qwrt.script_scratch + off,
-				     sizeof(g_qwrt.script_scratch) - off,
-				     "\"%s\" \"%s\" set \"SSID=%s\" >/dev/null 2>&1 || true\n",
-				     g_qwrt.tx_mtk_abs, r->ifname, os);
-			if (n > 0 && off + (size_t)n < sizeof(g_qwrt.script_scratch))
-				off += (size_t)n;
+			off = append_mtk_iwpriv_set_line(g_qwrt.script_scratch,
+							 sizeof(g_qwrt.script_scratch), off,
+							 g_qwrt.tx_mtk_abs, r->ifname, "SSID", os);
 		} else if (r->channel > 0U && bi->has_cfg80211tool) {
 			n = snprintf(g_qwrt.script_scratch + off,
 				     sizeof(g_qwrt.script_scratch) - off,
@@ -2306,6 +2397,38 @@ static ZMESH_NOINLINE void persist_qwrt_uci_vif(const struct zmesh_radio_ir *r,
 	exec_uci_op("set", kv);
 	(void)snprintf(kv, sizeof(kv), "wireless.%s.wds=1", vif);
 	exec_uci_op("set", kv);
+
+	(void)snprintf(kv, sizeof(kv), "wireless.%s.r0kh", vif);
+	exec_uci_op("delete", kv);
+	(void)snprintf(kv, sizeof(kv), "wireless.%s.r1kh", vif);
+	exec_uci_op("delete", kv);
+	if (intent->roam_11r && (akm & (ZMESH_AKM_OPEN | ZMESH_AKM_OWE)) == 0U &&
+	    strlen(intent->passphrase) >= 8U) {
+		uint16_t mdid = intent->mdid ? intent->mdid : 0x5A4DU;
+		bool has_sae = ((akm & ZMESH_AKM_SAE) != 0U);
+		(void)snprintf(kv, sizeof(kv), "wireless.%s.ieee80211r=1", vif);
+		exec_uci_op("set", kv);
+		(void)snprintf(kv, sizeof(kv), "wireless.%s.mobility_domain=%04x", vif, (unsigned)mdid);
+		exec_uci_op("set", kv);
+		(void)snprintf(kv, sizeof(kv), "wireless.%s.ft_over_ds=0", vif);
+		exec_uci_op("set", kv);
+		(void)snprintf(kv, sizeof(kv), "wireless.%s.ft_psk_generate_local=%u", vif, has_sae ? 0U : 1U);
+		exec_uci_op("set", kv);
+		if (has_sae) {
+			char kh[33];
+			if (zmesh_derive_ft_kh_key(intent->passphrase, mdid, intent->ssid, kh)) {
+				(void)snprintf(kv, sizeof(kv), "wireless.%s.r0kh=ff:ff:ff:ff:ff:ff,*,%s", vif, kh);
+				exec_uci_op("add_list", kv);
+				(void)snprintf(kv, sizeof(kv), "wireless.%s.r1kh=00:00:00:00:00:00,00:00:00:00:00:00,%s", vif, kh);
+				exec_uci_op("add_list", kv);
+			}
+		}
+	} else {
+		(void)snprintf(kv, sizeof(kv), "wireless.%s.ieee80211r=0", vif);
+		exec_uci_op("set", kv);
+		(void)snprintf(kv, sizeof(kv), "wireless.%s.ft_psk_generate_local", vif);
+		exec_uci_op("delete", kv);
+	}
 }
 
 /* FG-QWRT-001, FG-QWRT-014 & FG-QMESH-11: AF_UNIX fast-path -> hostapd_cli -> global self-heal */
@@ -2461,7 +2584,9 @@ static zmesh_err_t qwrt_apply_intent(const struct zmesh_intent_ir *intent,
 	    g_qwrt.last_intent.channel_2g == intent->channel_2g &&
 	    g_qwrt.last_intent.channel_5g == intent->channel_5g &&
 	    g_qwrt.last_intent.roam_11k == intent->roam_11k &&
-	    g_qwrt.last_intent.roam_11v == intent->roam_11v) {
+	    g_qwrt.last_intent.roam_11v == intent->roam_11v &&
+	    g_qwrt.last_intent.roam_11r == intent->roam_11r &&
+	    g_qwrt.last_intent.mdid == intent->mdid) {
 		if (log_buf && log_sz > 0U)
 			(void)snprintf(log_buf, log_sz, "qwrt intent unchanged (idempotent skip)");
 		return ZMESH_OK;
@@ -2689,18 +2814,53 @@ resolve_if_dialect_and_ctrl(const char *ifname, char ctrl_abs[256])
 	       ZMESH_DIALECT_QCAWIFI_CFG80211 : ZMESH_DIALECT_QCAWIFI_WEXT;
 }
 
+static size_t qwrt_decode_nr_token(const char *hx, char *out, size_t out_sz)
+{
+	char b0[3], b1[3], b2[3], b3[3], oc_s[3], ch_s[3], ph_s[3];
+	uint32_t info_le;
+	int n;
+
+	if (!hx || strlen(hx) < 26U || !out || out_sz < 48U)
+		return 0U;
+	b0[0] = hx[12]; b0[1] = hx[13]; b0[2] = '\0';
+	b1[0] = hx[14]; b1[1] = hx[15]; b1[2] = '\0';
+	b2[0] = hx[16]; b2[1] = hx[17]; b2[2] = '\0';
+	b3[0] = hx[18]; b3[1] = hx[19]; b3[2] = '\0';
+	oc_s[0] = hx[20]; oc_s[1] = hx[21]; oc_s[2] = '\0';
+	ch_s[0] = hx[22]; ch_s[1] = hx[23]; ch_s[2] = '\0';
+	ph_s[0] = hx[24]; ph_s[1] = hx[25]; ph_s[2] = '\0';
+	info_le = (uint32_t)strtoul(b0, NULL, 16) |
+		  ((uint32_t)strtoul(b1, NULL, 16) << 8) |
+		  ((uint32_t)strtoul(b2, NULL, 16) << 16) |
+		  ((uint32_t)strtoul(b3, NULL, 16) << 24);
+	n = snprintf(out, out_sz,
+		     "neighbor=%c%c:%c%c:%c%c:%c%c:%c%c:%c%c,0x%08x,%lu,%lu,%lu",
+		     hx[0], hx[1], hx[2], hx[3], hx[4], hx[5],
+		     hx[6], hx[7], hx[8], hx[9], hx[10], hx[11],
+		     (unsigned)info_le,
+		     strtoul(oc_s, NULL, 16),
+		     strtoul(ch_s, NULL, 16),
+		     strtoul(ph_s, NULL, 16));
+	return (n > 0 && (size_t)n < out_sz) ? (size_t)n : 0U;
+}
+
 static zmesh_err_t qwrt_send_btm(const struct zmesh_roam_req_ir *req,
 				 char *log_buf, size_t log_sz)
 {
 	char sta_s[18], dst_s[18], ifn[16], ctrl_abs[256];
+	char nbr_tok[3][64];
+	uint8_t nbr_cnt = 0U, ci;
 	zmesh_dialect_t dialect;
 	uint8_t ch, op_class;
 	uint16_t timer_tu;
+	bool is_soft;
 	int ec = 0;
 
 	if (!req || zmesh_mac_is_zero(req->sta_mac))
 		return ZMESH_ERR_INVAL;
 
+	is_soft = ((req->steer_flags & ZMESH_STEER_F_SOFT) != 0U) &&
+		  ((req->steer_flags & ZMESH_STEER_F_HARD) == 0U);
 	(void)snprintf(ifn, sizeof(ifn), "%s",
 		       req->ifname[0] ? req->ifname :
 		       ((g_qwrt.query_bi.family == ZMESH_QWRT_FAM_MTK) ? "ra0" : "ath0"));
@@ -2709,8 +2869,21 @@ static zmesh_err_t qwrt_send_btm(const struct zmesh_roam_req_ir *req,
 	zmesh_format_mac(req->dst_bssid, dst_s);
 
 	ch = req->dst_channel ? req->dst_channel : 36U;
-	op_class = zmesh_channel_to_opclass_20m(ch, (ch <= 14U) ? 0U : 1U);
-	timer_tu = req->disassoc_timer ? req->disassoc_timer : 100U;
+	op_class = req->dst_op_class ? req->dst_op_class :
+		   zmesh_channel_to_opclass_20m(ch, (ch <= 14U) ? 0U : 1U);
+	timer_tu = is_soft ? 0U : (req->disassoc_timer ? req->disassoc_timer : 100U);
+
+	for (ci = 0U; ci < req->cand_count && ci < ZMESH_MAX_BTM_CANDS; ++ci) {
+		if (qwrt_decode_nr_token(req->cand_nr_hex[ci], nbr_tok[nbr_cnt],
+					 sizeof(nbr_tok[0])) > 0U)
+			nbr_cnt++;
+	}
+	if (nbr_cnt == 0U && !zmesh_mac_is_zero(req->dst_bssid)) {
+		(void)snprintf(nbr_tok[0], sizeof(nbr_tok[0]),
+			       "neighbor=%s,0x1f,%u,%u,9",
+			       dst_s, (unsigned)op_class, (unsigned)ch);
+		nbr_cnt = 1U;
+	}
 
 	if (is_mtk_dialect(dialect)) {
 		char conf_rel[96], arg_btm[128];
@@ -2737,42 +2910,62 @@ static zmesh_err_t qwrt_send_btm(const struct zmesh_roam_req_ir *req,
 	}
 
 	{
-		char sock_cmd[192];
-		(void)snprintf(sock_cmd, sizeof(sock_cmd),
-			       "BSS_TM_REQ %s neighbor=%s,0x1f,%u,%u,9 disassoc_imminent=1 abridged=1 disassoc_timer=%u",
-			       sta_s, dst_s, (unsigned)op_class, (unsigned)ch, (unsigned)timer_tu);
+		char sock_cmd[320];
+		size_t spos;
+		int sn = snprintf(sock_cmd, sizeof(sock_cmd),
+				  "BSS_TM_REQ %s disassoc_imminent=%u abridged=1 pref=1 disassoc_timer=%u",
+				  sta_s, is_soft ? 0U : 1U, (unsigned)timer_tu);
+		spos = (sn > 0 && (size_t)sn < sizeof(sock_cmd)) ? (size_t)sn : 0U;
+		for (ci = 0U; ci < nbr_cnt; ++ci) {
+			sn = snprintf(sock_cmd + spos, sizeof(sock_cmd) - spos,
+				      " %s", nbr_tok[ci]);
+			if (sn > 0 && spos + (size_t)sn < sizeof(sock_cmd))
+				spos += (size_t)sn;
+		}
 		if (hapd_unix_request(ctrl_abs, ifn, sock_cmd,
 				      g_qwrt.stdout_scratch, sizeof(g_qwrt.stdout_scratch)) &&
 		    strstr(g_qwrt.stdout_scratch, "FAIL") == NULL) {
 			if (log_buf && log_sz > 0U)
 				(void)snprintf(log_buf, log_sz,
-					       "qwrt BTM via AF_UNIX hostapd (%s -> ch%u)",
-					       ifn, (unsigned)ch);
+					       "qwrt %s BTM via AF_UNIX hostapd (%s -> ch%u cands=%u)",
+					       is_soft ? "soft" : "hard", ifn,
+					       (unsigned)ch, (unsigned)nbr_cnt);
 			return ZMESH_OK;
 		}
 	}
 
 	if (g_qwrt.query_bi.has_hostapd_cli || g_qwrt.dry_run) {
-		char nbr_arg[80], tmr_arg[32];
+		char imm_arg[28], tmr_arg[32];
+		const char *argv_btm[16];
+		size_t ai = 0U;
 		zmesh_err_t rc;
 
-		(void)snprintf(nbr_arg, sizeof(nbr_arg), "neighbor=%s,0x1f,%u,%u,9",
-			       dst_s, (unsigned)op_class, (unsigned)ch);
+		(void)snprintf(imm_arg, sizeof(imm_arg), "disassoc_imminent=%u",
+			       is_soft ? 0U : 1U);
 		(void)snprintf(tmr_arg, sizeof(tmr_arg), "disassoc_timer=%u", (unsigned)timer_tu);
-		{
-			const char *const argv_btm[] = {
-				"hostapd_cli", "-p", ctrl_abs, "-i", ifn, "bss_tm_req",
-				sta_s, nbr_arg, "disassoc_imminent=1", "abridged=1", tmr_arg, NULL
-			};
-			rc = qwrt_exec_argv(argv_btm, 1500U, g_qwrt.stdout_scratch,
-					    sizeof(g_qwrt.stdout_scratch), &ec);
-		}
+		argv_btm[ai++] = "hostapd_cli";
+		argv_btm[ai++] = "-p";
+		argv_btm[ai++] = ctrl_abs;
+		argv_btm[ai++] = "-i";
+		argv_btm[ai++] = ifn;
+		argv_btm[ai++] = "bss_tm_req";
+		argv_btm[ai++] = sta_s;
+		for (ci = 0U; ci < nbr_cnt; ++ci)
+			argv_btm[ai++] = nbr_tok[ci];
+		argv_btm[ai++] = imm_arg;
+		argv_btm[ai++] = "abridged=1";
+		argv_btm[ai++] = "pref=1";
+		argv_btm[ai++] = tmr_arg;
+		argv_btm[ai]   = NULL;
+		rc = qwrt_exec_argv(argv_btm, 1500U, g_qwrt.stdout_scratch,
+				    sizeof(g_qwrt.stdout_scratch), &ec);
 		if (rc == ZMESH_OK && ec == 0 &&
 		    strstr(g_qwrt.stdout_scratch, "FAIL") == NULL) {
 			if (log_buf && log_sz > 0U)
 				(void)snprintf(log_buf, log_sz,
-					       "qwrt BTM via hostapd_cli (%s -> ch%u)",
-					       ifn, (unsigned)ch);
+					       "qwrt %s BTM via hostapd_cli (%s -> ch%u cands=%u)",
+					       is_soft ? "soft" : "hard", ifn,
+					       (unsigned)ch, (unsigned)nbr_cnt);
 			return ZMESH_OK;
 		}
 	}
@@ -2846,27 +3039,37 @@ static zmesh_err_t qwrt_flush_sta(const uint8_t sta_mac[6], const char *old_ifna
 				  char *log_buf, size_t log_sz)
 {
 	char mac_s[18], ctrl_abs[256], ecm_defunct_abs[256];
-	const char *ifn;
-	zmesh_dialect_t dialect;
+	const char *ifs[2];
+	size_t if_cnt = 0U, i;
 
 	if (!sta_mac)
 		return ZMESH_ERR_INVAL;
 	(void)zmesh_qwrt_inspect_board(&g_qwrt.query_bi);
-	ifn = (old_ifname && old_ifname[0]) ? old_ifname :
-	      ((g_qwrt.query_bi.family == ZMESH_QWRT_FAM_MTK) ? "ra0" : "ath0");
-	dialect = resolve_if_dialect_and_ctrl(ifn, ctrl_abs);
 	zmesh_format_mac(sta_mac, mac_s);
 
-	{
+	if (old_ifname && old_ifname[0]) {
+		ifs[if_cnt++] = old_ifname;
+	} else if (g_qwrt.query_bi.family == ZMESH_QWRT_FAM_MTK) {
+		ifs[if_cnt++] = "ra0";
+		ifs[if_cnt++] = "rax0";
+	} else {
+		ifs[if_cnt++] = "ath0";
+		ifs[if_cnt++] = "ath1";
+	}
+
+	for (i = 0U; i < if_cnt; ++i) {
+		const char *ifn = ifs[i];
+		zmesh_dialect_t dialect = resolve_if_dialect_and_ctrl(ifn, ctrl_abs);
 		const char *const a_fdb[] = {
 			"bridge", "fdb", "del", mac_s, "dev", ifn, "master", NULL
 		};
 		(void)qwrt_exec_argv(a_fdb, 1000U, NULL, 0U, NULL);
-	}
 
-	if (is_mtk_dialect(dialect) || g_qwrt.query_bi.has_mtk_hnat) {
-		const char *ctl = (dialect == ZMESH_DIALECT_MTWIFI_LOGAN) ? "mwctl" : "iwpriv";
-		(void)exec_mtk_set(ctl, ifn, "hnat_clear=1");
+		if (is_mtk_dialect(dialect) || g_qwrt.query_bi.has_mtk_hnat) {
+			const char *ctl = (dialect == ZMESH_DIALECT_MTWIFI_LOGAN) ?
+					  "mwctl" : "iwpriv";
+			(void)exec_mtk_set(ctl, ifn, "hnat_clear=1");
+		}
 	}
 
 	if (!g_qwrt.dry_run &&
@@ -2881,7 +3084,7 @@ static zmesh_err_t qwrt_flush_sta(const uint8_t sta_mac[6], const char *old_ifna
 
 	if (log_buf && log_sz > 0U)
 		(void)snprintf(log_buf, log_sz,
-			       "qwrt flushed FDB & HW-accel for %s (%s)", mac_s, ifn);
+			       "qwrt flushed FDB & HW-accel for %s (%s)", mac_s, ifs[0]);
 	return ZMESH_OK;
 }
 
@@ -3534,6 +3737,99 @@ size_t zmesh_qwrt_probe_json(char *out, size_t out_sz)
 	return pos;
 }
 
+static uint8_t g_qwrt_prev_nr[ZMESH_MAX_RADIOS][ZMESH_MAX_NR_ENTRIES][6];
+static uint8_t g_qwrt_prev_nr_cnt[ZMESH_MAX_RADIOS];
+
+static void qwrt_ssid_to_hex(const char *ssid, char *hex_out, size_t hex_cap)
+{
+	static const char lut[] = "0123456789abcdef";
+	size_t i, n;
+
+	if (!hex_out || hex_cap == 0U)
+		return;
+	hex_out[0] = '\0';
+	if (!ssid)
+		return;
+	n = strnlen(ssid, 32U);
+	if (n * 2U + 1U > hex_cap)
+		n = (hex_cap - 1U) / 2U;
+	for (i = 0U; i < n; ++i) {
+		uint8_t b = (uint8_t)ssid[i];
+		hex_out[i * 2U]      = lut[(b >> 4) & 0x0FU];
+		hex_out[i * 2U + 1U] = lut[b & 0x0FU];
+	}
+	hex_out[n * 2U] = '\0';
+}
+
+static zmesh_err_t qwrt_sync_neighbors(const struct zmesh_nr_entry_ir *entries,
+				       size_t count, char *log_buf, size_t log_sz)
+{
+	size_t rcnt = 0U, r, i, j, applied_vaps = 0U;
+	char ctrl_abs[256], cmd[192], bmac[18], hex_ssid[68];
+
+	if (count > 0U && !entries)
+		return ZMESH_ERR_INVAL;
+	if (qwrt_probe_radios(g_qwrt.query_radios, ZMESH_MAX_RADIOS, &rcnt,
+			      NULL, 0U, NULL, 0U) != ZMESH_OK || rcnt == 0U)
+		return ZMESH_ERR_NOENT;
+
+	for (r = 0U; r < rcnt && r < ZMESH_MAX_RADIOS; ++r) {
+		const struct zmesh_radio_ir *rad = &g_qwrt.query_radios[r];
+		uint8_t new_cnt = 0U;
+
+		if (rad->aux_iot || !rad->ifname[0])
+			continue;
+		(void)resolve_if_dialect_and_ctrl(rad->ifname, ctrl_abs);
+
+		/* Differential REMOVE_NEIGHBOR for stale BSSIDs */
+		for (i = 0U; i < g_qwrt_prev_nr_cnt[r]; ++i) {
+			bool keep = false;
+			for (j = 0U; j < count && j < ZMESH_MAX_NR_ENTRIES; ++j) {
+				if (memcmp(g_qwrt_prev_nr[r][i], entries[j].bssid, 6U) == 0 &&
+				    (!rad->ssid[0] || strcmp(rad->ssid, entries[j].ssid) == 0)) {
+					keep = true;
+					break;
+				}
+			}
+			if (!keep) {
+				zmesh_format_mac(g_qwrt_prev_nr[r][i], bmac);
+				(void)snprintf(cmd, sizeof(cmd), "REMOVE_NEIGHBOR %s", bmac);
+				(void)hapd_unix_request(ctrl_abs, rad->ifname, cmd,
+							g_qwrt.stdout_scratch,
+							sizeof(g_qwrt.stdout_scratch));
+			}
+		}
+
+		for (j = 0U; j < count && new_cnt < ZMESH_MAX_NR_ENTRIES; ++j) {
+			const struct zmesh_nr_entry_ir *e = &entries[j];
+			if (!e->nr_hex26[0] || !e->ssid[0])
+				continue;
+			if (!zmesh_mac_is_zero(rad->bssid) &&
+			    memcmp(rad->bssid, e->bssid, 6U) == 0)
+				continue;
+			if (rad->ssid[0] && strcmp(rad->ssid, e->ssid) != 0)
+				continue;
+
+			zmesh_format_mac(e->bssid, bmac);
+			qwrt_ssid_to_hex(e->ssid, hex_ssid, sizeof(hex_ssid));
+			(void)snprintf(cmd, sizeof(cmd),
+				       "SET_NEIGHBOR %s ssid=%s nr=%s",
+				       bmac, hex_ssid, e->nr_hex26);
+			(void)hapd_unix_request(ctrl_abs, rad->ifname, cmd,
+						g_qwrt.stdout_scratch,
+						sizeof(g_qwrt.stdout_scratch));
+			memcpy(g_qwrt_prev_nr[r][new_cnt++], e->bssid, 6U);
+		}
+		g_qwrt_prev_nr_cnt[r] = new_cnt;
+		applied_vaps++;
+	}
+
+	if (log_buf && log_sz > 0U)
+		(void)snprintf(log_buf, log_sz, "qwrt: synced %zu neighbors across %zu VAPs",
+			       count, applied_vaps);
+	return ZMESH_OK;
+}
+
 static const struct zmesh_agent_backend_ops g_qwrt_ops = {
 	.id              = "qwrt",
 	.name            = "QWRT Unified Multi-SoC Wi-Fi Layer (QCOM QSDK12 + MTK mtwifi/DBDC + AN7581)",
@@ -3547,7 +3843,8 @@ static const struct zmesh_agent_backend_ops g_qwrt_ops = {
 	.confirm_2pc     = qwrt_confirm_2pc,
 	.flush_sta       = qwrt_flush_sta,
 	.assoc_ctrl      = qwrt_assoc_ctrl,
-	.detect_backhaul = zmesh_qwrt_detect_backhaul
+	.detect_backhaul = zmesh_qwrt_detect_backhaul,
+	.sync_neighbors  = qwrt_sync_neighbors
 };
 
 const struct zmesh_agent_backend_ops *zmesh_agent_backend_qwrt_ops(void)

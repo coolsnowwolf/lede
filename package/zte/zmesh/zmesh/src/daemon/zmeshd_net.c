@@ -47,6 +47,68 @@ void zmeshd_net_init(struct zmeshd_net *net, const char *bridge, uint16_t udp_po
 	net->local_mac[5] = 0x01U;
 }
 
+void zmeshd_net_refresh_slaves(struct zmeshd_net *net)
+{
+	if (!net)
+		return;
+#ifdef __linux__
+	{
+		static const uint8_t lldp_mcast[6] = { 0x01, 0x80, 0xC2, 0x00, 0x00, 0x0E };
+		struct packet_mreq mreq;
+		unsigned int cur_idx;
+		char brif_dir[96];
+		DIR *d;
+
+		cur_idx = if_nametoindex(net->bridge);
+		if (cur_idx > 0U && (int)cur_idx != net->ifindex)
+			net->ifindex = (int)cur_idx;
+
+		memset(&mreq, 0, sizeof(mreq));
+		mreq.mr_type = PACKET_MR_MULTICAST;
+		mreq.mr_alen = 6U;
+
+		if (net->l2_fd >= 0 && net->ifindex > 0) {
+			mreq.mr_ifindex = net->ifindex;
+			memcpy(mreq.mr_address, ZMESH_1905_MCAST_MAC, 6U);
+			(void)setsockopt(net->l2_fd, SOL_PACKET, PACKET_ADD_MEMBERSHIP,
+					 &mreq, sizeof(mreq));
+			memcpy(mreq.mr_address, lldp_mcast, 6U);
+			(void)setsockopt(net->l2_fd, SOL_PACKET, PACKET_ADD_MEMBERSHIP,
+					 &mreq, sizeof(mreq));
+		} else {
+			memcpy(mreq.mr_address, lldp_mcast, 6U);
+		}
+
+		net->slave_count = 0U;
+		memset(net->slave_ifidx, 0, sizeof(net->slave_ifidx));
+		memset(net->slave_ifname, 0, sizeof(net->slave_ifname));
+		(void)snprintf(brif_dir, sizeof(brif_dir), "/sys/class/net/%.15s/brif", net->bridge);
+		d = opendir(brif_dir);
+		if (d) {
+			struct dirent *de;
+			while ((de = readdir(d)) != NULL && net->slave_count < ZMESHD_NET_MAX_SLAVES) {
+				unsigned int sidx;
+				if (de->d_name[0] == '.')
+					continue;
+				sidx = if_nametoindex(de->d_name);
+				if (sidx == 0U)
+					continue;
+				(void)snprintf(net->slave_ifname[net->slave_count],
+					       sizeof(net->slave_ifname[0]), "%.15s", de->d_name);
+				net->slave_ifidx[net->slave_count++] = (int)sidx;
+				if (net->l2_fd >= 0) {
+					mreq.mr_ifindex = (int)sidx;
+					(void)setsockopt(net->l2_fd, SOL_PACKET,
+							 PACKET_ADD_MEMBERSHIP,
+							 &mreq, sizeof(mreq));
+				}
+			}
+			(void)closedir(d);
+		}
+	}
+#endif
+}
+
 #ifdef __linux__
 static void attach_ethertype_bpf(int fd, const uint16_t *ets, size_t count)
 {
@@ -133,41 +195,13 @@ static zmesh_err_t open_linux_l2(struct zmeshd_net *net,
 	memcpy(mreq.mr_address, ZMESH_1905_MCAST_MAC, 6U);
 	(void)setsockopt(fd, SOL_PACKET, PACKET_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
 
-	/* Join IEEE 802.1AB LLDP multicast 01:80:C2:00:00:0E on bridge and its slaves */
-	{
-		static const uint8_t lldp_mcast[6] = { 0x01, 0x80, 0xC2, 0x00, 0x00, 0x0E };
-		char brif_dir[96];
-		DIR *d;
-
-		memcpy(mreq.mr_address, lldp_mcast, 6U);
-		(void)setsockopt(fd, SOL_PACKET, PACKET_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
-		net->slave_count = 0U;
-		(void)snprintf(brif_dir, sizeof(brif_dir), "/sys/class/net/%.15s/brif", net->bridge);
-		d = opendir(brif_dir);
-		if (d) {
-			struct dirent *de;
-			while ((de = readdir(d)) != NULL && net->slave_count < 16U) {
-				unsigned int sidx;
-				if (de->d_name[0] == '.')
-					continue;
-				sidx = if_nametoindex(de->d_name);
-				if (sidx == 0U)
-					continue;
-				net->slave_ifidx[net->slave_count++] = (int)sidx;
-				mreq.mr_ifindex = (int)sidx;
-				(void)setsockopt(fd, SOL_PACKET, PACKET_ADD_MEMBERSHIP,
-						 &mreq, sizeof(mreq));
-			}
-			(void)closedir(d);
-		}
-	}
-
 	flags = fcntl(fd, F_GETFL, 0);
 	if (flags >= 0)
 		(void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
 	net->l2_fd = fd;
 	net->l2_active = true;
+	zmeshd_net_refresh_slaves(net);
 	return ZMESH_OK;
 }
 #endif /* __linux__ */
@@ -235,16 +269,18 @@ zmesh_err_t zmeshd_net_send_l2(struct zmeshd_net *net,
 			       const uint8_t dst_mac[6], uint16_t ethertype,
 			       const uint8_t *payload, size_t payload_len)
 {
-	uint8_t frame[1536];
+	uint8_t *frame;
 	size_t flen;
 
-	if (!net || !dst_mac || !payload || payload_len == 0U || payload_len > sizeof(frame) - 14U)
+	if (!net || !dst_mac || !payload || payload_len == 0U ||
+	    payload_len > 1536U - 14U)
 		return ZMESH_ERR_INVAL;
 	if (!net->l2_active || net->l2_fd < 0) {
 		net->tx_frames++; /* Track logically lowered frames even in IPC-only mode */
 		return ZMESH_OK;
 	}
 
+	frame = net->tx_buf;
 	memcpy(frame, dst_mac, 6U);
 	memcpy(frame + 6, net->local_mac, 6U);
 	frame[12] = (uint8_t)((ethertype >> 8) & 0xFFU);
@@ -267,6 +303,15 @@ zmesh_err_t zmeshd_net_send_l2(struct zmeshd_net *net,
 		sll.sll_halen   = 6U;
 		memcpy(sll.sll_addr, dst_mac, 6U);
 		n = sendto(net->l2_fd, frame, flen, 0, (struct sockaddr *)&sll, sizeof(sll));
+		if (n < 0 && (errno == ENODEV || errno == ENXIO || errno == ENETDOWN)) {
+			int old_idx = net->ifindex;
+			zmeshd_net_refresh_slaves(net);
+			if (net->ifindex > 0 && net->ifindex != old_idx) {
+				sll.sll_ifindex = net->ifindex;
+				n = sendto(net->l2_fd, frame, flen, 0,
+					   (struct sockaddr *)&sll, sizeof(sll));
+			}
+		}
 		if (n < 0) {
 			net->tx_errors++;
 			return ZMESH_ERR_IO;
@@ -285,12 +330,13 @@ ssize_t zmeshd_net_recv_l2(struct zmeshd_net *net,
 			   uint16_t *ethertype_out,
 			   uint8_t *payload_out, size_t payload_cap)
 {
-	uint8_t frame[1600];
+	uint8_t *frame;
 	ssize_t n;
 	size_t plen;
 
 	if (!net || !net->l2_active || net->l2_fd < 0 || !payload_out)
 		return -1;
+	frame = net->rx_buf;
 #ifdef __linux__
 	{
 		struct sockaddr_ll sll;
@@ -298,7 +344,7 @@ ssize_t zmeshd_net_recv_l2(struct zmeshd_net *net,
 		uint16_t et;
 
 		memset(&sll, 0, sizeof(sll));
-		n = recvfrom(net->l2_fd, frame, sizeof(frame), 0,
+		n = recvfrom(net->l2_fd, frame, sizeof(net->rx_buf), 0,
 			     (struct sockaddr *)&sll, &slen);
 		if (n < 14)
 			return -1;
@@ -314,11 +360,15 @@ ssize_t zmeshd_net_recv_l2(struct zmeshd_net *net,
 			if (!ok)
 				return 0;
 		} else if (sll.sll_ifindex != net->ifindex) {
-			return 0;
+			unsigned int cur_idx = if_nametoindex(net->bridge);
+			if (cur_idx > 0U && (int)cur_idx != net->ifindex)
+				zmeshd_net_refresh_slaves(net);
+			if (sll.sll_ifindex != net->ifindex)
+				return 0;
 		}
 	}
 #else
-	n = recv(net->l2_fd, frame, sizeof(frame), 0);
+	n = recv(net->l2_fd, frame, sizeof(net->rx_buf), 0);
 	if (n < 14)
 		return -1;
 #endif
@@ -345,14 +395,15 @@ ssize_t zmeshd_net_recv_udp(struct zmeshd_net *net,
 			    uint8_t src_al_mac_out[6],
 			    uint8_t *cmdu_out, size_t cmdu_cap)
 {
-	uint8_t pkt[1600];
+	uint8_t *pkt;
 	ssize_t n;
 	const uint8_t *cmdu = NULL;
 	size_t clen = 0U;
 
 	if (!net || !net->udp_active || net->udp_fd < 0 || !cmdu_out)
 		return -1;
-	n = recv(net->udp_fd, pkt, sizeof(pkt), 0);
+	pkt = net->rx_buf;
+	n = recv(net->udp_fd, pkt, sizeof(net->rx_buf), 0);
 	if (n <= 0)
 		return -1;
 	if (zmesh_udp_decap(pkt, (size_t)n, src_al_mac_out, NULL, &cmdu, &clen) != ZMESH_OK)

@@ -15,34 +15,171 @@ json_escape() {
 }
 
 generate_json_config() {
-	local role bridge ssid enc mod_dir profile_dir hook_dir
+	local role bridge ssid psk enc ubus_pass mod_dir profile_dir hook_dir
+	local smart_connect mlo_enable band_steering roam_11k roam_11v roam_11r
+	local mobility_domain ft_over_ds roam_rssi_2g roam_rssi_5g roam_rssi_threshold
+	local roam_hysteresis roam_cooldown roam_auto_steer roam_force fast_roam_offload
+	local wps_gate_1905 fttr_auto_enroll
+	local ssid_5g psk_5g enc_5g ssid_5gh psk_5gh enc_5gh
+
 	config_get role global role 'controller'
 	config_get bridge global bridge 'br-lan'
 	config_get ssid global ssid 'ZMesh'
+	config_get psk global passphrase ''
+	[ -z "$psk" ] && config_get psk global key ''
 	config_get enc global encryption 'sae-mixed'
+	config_get ssid_5g global ssid_5g ''
+	config_get psk_5g global passphrase_5g ''
+	[ -z "$psk_5g" ] && config_get psk_5g global key_5g ''
+	config_get enc_5g global encryption_5g ''
+	config_get ssid_5gh global ssid_5gh ''
+	config_get psk_5gh global passphrase_5gh ''
+	[ -z "$psk_5gh" ] && config_get psk_5gh global key_5gh ''
+	config_get enc_5gh global encryption_5gh ''
+	config_get ubus_pass global ubus_pass ''
 	config_get mod_dir global mod_dir '/usr/lib/zmesh/modules'
 	config_get profile_dir global profile_dir '/usr/share/zmesh/profiles'
 	config_get hook_dir global hook_dir '/usr/libexec/zmesh/hooks.d/roam.d'
 
+	config_get_bool smart_connect global smart_connect 1
+	config_get_bool mlo_enable global mlo_enable 1
+	config_get_bool band_steering global band_steering 1
+	config_get_bool roam_11k global roam_11k 1
+	config_get_bool roam_11v global roam_11v 1
+	config_get roam_11r global roam_11r 'auto'
+	config_get mobility_domain global mobility_domain '5a4d'
+	config_get_bool ft_over_ds global ft_over_ds 0
+	config_get roam_rssi_2g global roam_rssi_2g '-78'
+	config_get roam_rssi_5g global roam_rssi_5g '-74'
+	config_get roam_rssi_threshold global roam_rssi_threshold '-74'
+	config_get roam_hysteresis global roam_hysteresis '8'
+	config_get roam_cooldown global roam_cooldown '45'
+	config_get_bool roam_auto_steer global roam_auto_steer 1
+	config_get_bool roam_force global roam_force 0
+	config_get_bool fast_roam_offload global fast_roam_offload 1
+	config_get_bool wps_gate_1905 global wps_gate_1905 1
+	config_get_bool fttr_auto_enroll global fttr_auto_enroll 1
+
+	local trusted_ports_json=""
+	local _tp_seen=" "
+	_zmesh_append_tp() {
+		local _p="$1"
+		case "$_p" in
+			""|*[!A-Za-z0-9._-]*) return 0 ;;
+		esac
+		case "$_tp_seen" in
+			*" $_p "*) return 0 ;;
+		esac
+		_tp_seen="${_tp_seen}${_p} "
+		if [ -n "$trusted_ports_json" ]; then
+			trusted_ports_json="${trusted_ports_json}, \"$(json_escape "$_p")\""
+		else
+			trusted_ports_json="\"$(json_escape "$_p")\""
+		fi
+	}
+	config_list_foreach global trusted_port _zmesh_append_tp
+	if [ "$fttr_auto_enroll" -eq 1 ] && \
+	   [ "$(uci -q get zte_fttr.global.enabled 2>/dev/null || echo 0)" = "1" ]; then
+		_zmesh_append_tp "fttr0"
+	fi
+
 	mkdir -p "$RUN_DIR"
-	cat > "$CONF_JSON" <<EOF
+	chmod 700 "$RUN_DIR" 2>/dev/null || true
+	(
+		umask 077
+		cat > "${CONF_JSON}.tmp.$$" <<EOF
 {
   "role": "$(json_escape "$role")",
   "bridge": "$(json_escape "$bridge")",
   "ssid": "$(json_escape "$ssid")",
+  "passphrase": "$(json_escape "$psk")",
   "encryption": "$(json_escape "$enc")",
+  "ssid_5g": "$(json_escape "$ssid_5g")",
+  "passphrase_5g": "$(json_escape "$psk_5g")",
+  "encryption_5g": "$(json_escape "$enc_5g")",
+  "ssid_5gh": "$(json_escape "$ssid_5gh")",
+  "passphrase_5gh": "$(json_escape "$psk_5gh")",
+  "encryption_5gh": "$(json_escape "$enc_5gh")",
+  "ubus_pass": "$(json_escape "$ubus_pass")",
+  "smart_connect": $smart_connect,
+  "mlo_enable": $mlo_enable,
+  "band_steering": $band_steering,
+  "roam_11k": $roam_11k,
+  "roam_11v": $roam_11v,
+  "roam_11r": "$(json_escape "$roam_11r")",
+  "mobility_domain": "$(json_escape "$mobility_domain")",
+  "ft_over_ds": $ft_over_ds,
+  "roam_rssi_2g": $roam_rssi_2g,
+  "roam_rssi_5g": $roam_rssi_5g,
+  "roam_rssi_threshold": $roam_rssi_threshold,
+  "roam_hysteresis": $roam_hysteresis,
+  "roam_cooldown": $roam_cooldown,
+  "roam_auto_steer": $roam_auto_steer,
+  "roam_force": $roam_force,
+  "fast_roam_offload": $fast_roam_offload,
+  "wps_gate_1905": $wps_gate_1905,
+  "trusted_ports": [$trusted_ports_json],
   "mod_dir": "$(json_escape "$mod_dir")",
   "profile_dir": "$(json_escape "$profile_dir")",
   "hook_dir": "$(json_escape "$hook_dir")"
 }
 EOF
+		chmod 600 "${CONF_JSON}.tmp.$$" 2>/dev/null || true
+		mv -f "${CONF_JSON}.tmp.$$" "$CONF_JSON"
+	)
+}
+
+seed_enroll_file() {
+	local state_dir="${ZMESH_STATE_DIR:-/etc/zmesh}"
+	local efile="${state_dir}/enrolled"
+	local tmp="${efile}.seed.$$"
+
+	(
+		config_load zmesh 2>/dev/null || exit 0
+		_z_node() { local _a; config_get _a "$1" al_mac ''; [ -n "$_a" ] && printf '%s\n' "$_a"; }
+		config_foreach _z_node node
+	) > "${tmp}.in" 2>/dev/null || true
+	if [ -f /etc/config/zte_mesh ]; then
+		(
+			config_load zte_mesh 2>/dev/null || exit 0
+			_zm_en() { local _a; config_get _a "$1" mac ''; [ -n "$_a" ] && printf '%s\n' "$_a"; }
+			config_foreach _zm_en enrolled
+		) >> "${tmp}.in" 2>/dev/null || true
+	fi
+	[ -s "${tmp}.in" ] || { rm -f "${tmp}.in"; return 0; }
+	mkdir -p "$state_dir"
+	chmod 700 "$state_dir" 2>/dev/null || true
+	(
+		umask 077
+		{
+			[ -f "$efile" ] && cat "$efile"
+			cat "${tmp}.in"
+		} | tr 'A-F' 'a-f' | grep -E '^[0-9a-f]{2}(:[0-9a-f]{2}){5}$' | sort -u > "$tmp"
+		chmod 600 "$tmp" 2>/dev/null || true
+		mv -f "$tmp" "$efile"
+	)
+	rm -f "${tmp}.in"
+}
+
+restore_local_wifi_if_disabled() {
+	local en slave rl
+	en="$(uci -q get zmesh.global.enabled 2>/dev/null || echo 1)"
+	slave="$(uci -q get zmesh.global.fttr_slave 2>/dev/null || echo 0)"
+	rl="$(uci -q get zmesh.global.role 2>/dev/null || echo controller)"
+	if [ "$en" = "0" ] && [ "$slave" != "1" ] && [ "$rl" != "agent" ] && \
+	   [ -x /usr/libexec/zmesh/sync-local-wifi ]; then
+		/usr/libexec/zmesh/sync-local-wifi --restore >/dev/null 2>&1 || true
+	fi
 }
 
 start_service() {
 	local enabled fttr_slave role bridge ssid psk enc udp_port mod_dir profile_dir hook_dir ubus_user ubus_pass
 	config_load zmesh
 	config_get_bool enabled global enabled 1
-	[ "$enabled" -eq 1 ] || return 0
+	if [ "$enabled" -ne 1 ]; then
+		restore_local_wifi_if_disabled
+		return 0
+	fi
 	config_get_bool fttr_slave global fttr_slave 0
 	[ "$fttr_slave" -eq 1 ] && return 0
 	[ "$(uci -q get prplmesh.config.enabled 2>/dev/null || echo 0)" = "1" ] && return 0
@@ -59,6 +196,7 @@ start_service() {
 	config_get mod_dir global mod_dir '/usr/lib/zmesh/modules'
 	config_get profile_dir global profile_dir '/usr/share/zmesh/profiles'
 	config_get hook_dir global hook_dir '/usr/libexec/zmesh/hooks.d/roam.d'
+	seed_enroll_file
 	generate_json_config
 	if [ "$role" != "agent" ]; then
 		if [ -n "$psk" ] || [ "$ssid" != "ZMesh" ]; then
@@ -81,14 +219,37 @@ start_service() {
 		--mod-dir "$mod_dir" \
 		--profile-dir "$profile_dir" \
 		--hook-dir "$hook_dir"
-	[ -n "$psk" ] && procd_append_param command --psk "$psk"
 	[ -n "$ubus_user" ] && procd_append_param command --ubus-user "$ubus_user"
-	[ -n "$ubus_pass" ] && procd_append_param command --ubus-pass "$ubus_pass"
 	procd_set_param respawn 3600 5 5
 	procd_set_param file /etc/config/zmesh
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
+}
+
+stop_service() {
+	restore_local_wifi_if_disabled
+}
+
+reload_service() {
+	local enabled role
+	config_load zmesh
+	config_get_bool enabled global enabled 1
+	if [ "$enabled" -ne 1 ]; then
+		stop
+		return 0
+	fi
+	config_get role global role 'controller'
+	seed_enroll_file
+	generate_json_config
+	if [ -S "$SOCK_PATH" ] && procd_running zmeshd; then
+		procd_send_signal zmeshd '*' HUP 2>/dev/null || true
+		if [ "$role" != "agent" ] && [ -x /usr/libexec/zmesh/sync-local-wifi ]; then
+			/usr/libexec/zmesh/sync-local-wifi >/dev/null 2>&1 || true
+		fi
+		return 0
+	fi
+	start
 }
 
 service_triggers() {

@@ -244,11 +244,29 @@ static void test_t2_zwrt_backend_probe_apply_rollback(const char *root)
 	assert(file_contains(p, "option ssid 'ZWRT-2G'"));
 	assert(file_contains(p, "option ssid 'ZWRT-5G'"));
 
-	/* Re-apply + confirm_2pc */
+	/* Re-apply + confirm_2pc + M5-R2 FT-SAE comma-separated r0kh/r1kh & 11r->0 cleanup */
 	intent.tx_id = 43U;
+	intent.mdid  = 0x5A4DU;
 	assert(zmesh_agent_apply_intent(&ag, &intent, log_buf, sizeof(log_buf)) == ZMESH_OK);
 	assert(zmesh_agent_confirm_2pc(&ag, 43U, log_buf, sizeof(log_buf)) == ZMESH_OK);
 	assert(file_contains(p, "option ssid 'MyHome-FTTR'"));
+	assert(file_contains(p, "option ieee80211r '1'"));
+	assert(file_contains(p, "option ft_over_ds '0'"));
+	assert(file_contains(p, "option ft_psk_generate_local '0'"));
+	{
+		char kh[33], r0_line[80];
+		assert(zmesh_derive_ft_kh_key("Pass12345678", 0x5A4DU, "MyHome-FTTR", kh));
+		(void)snprintf(r0_line, sizeof(r0_line), "list r0kh 'ff:ff:ff:ff:ff:ff,*,%s'", kh);
+		assert(file_contains(p, r0_line));
+	}
+	/* Toggle roam_11r -> false: verify ieee80211r='0' and r0kh/r1kh deleted (FG-ZRM-32)! */
+	intent.tx_id = 44U;
+	intent.roam_11r = false;
+	assert(zmesh_agent_apply_intent(&ag, &intent, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(zmesh_agent_confirm_2pc(&ag, 44U, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(file_contains(p, "option ieee80211r '0'"));
+	assert(!file_contains(p, "list r0kh"));
+	assert(!file_contains(p, "list r1kh"));
 
 	/* Counter-proof Bug #12 (ASAN UAF guard): detect_backhaul via brforward -> brif/pon/port_no */
 	{
@@ -478,6 +496,113 @@ static void test_t4_l3_scheme_a_handshake_adopt_confirm_and_rollback(const char 
 	printf("[PASS] T4: L3 Scheme A handshake, peer-ONT reject, atomic adopt, 2PC confirm & dead-man rollback verified\n");
 }
 
+static void test_t5_fttr_hardening_and_slave_yield_fix(const char *root)
+{
+	struct zmesh_fttr_adopt_ctx fc;
+	struct zmesh_fttr_l1_info l1;
+	char p[256], reason[96], script[2048], tok[64];
+	char sock[96];
+	pid_t pid;
+
+	/* 1. #398 regression fix: adopted FTTR slave (enabled=0 + fttr_slave=1) MUST NOT yield */
+	(void)snprintf(p, sizeof(p), "%s/etc/config", root);
+	mkdir_p(p);
+	(void)snprintf(p, sizeof(p), "%s/etc/config/zte_mesh", root);
+	unlink(p);
+	(void)snprintf(p, sizeof(p), "%s/etc/config/prplmesh", root);
+	unlink(p);
+	(void)snprintf(p, sizeof(p), "%s/etc/config/zte_fttr", root);
+	unlink(p);
+	(void)snprintf(p, sizeof(p), "%s/etc/config/zmesh", root);
+	write_text(p,
+		   "config zmesh 'global'\n"
+		   "\toption enabled '0'\n"
+		   "\toption role 'agent'\n"
+		   "\toption fttr_slave '1'\n");
+	zmesh_fttr_adopt_init(&fc, "br-lan", true, true, false);
+	zmesh_fttr_adopt_set_paths(&fc, root, "/tmp/nonexistent-pond.sock");
+	assert(!zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
+
+	/* 2. Standalone disabled zmesh (enabled=0, no fttr_slave) MUST still yield (#398 guard) */
+	write_text(p,
+		   "config zmesh 'global'\n"
+		   "\toption enabled '0'\n"
+		   "\toption role 'controller'\n");
+	assert(zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
+	assert(strstr(reason, "enabled=0") != NULL);
+
+	/* 3. user_disabled=1 MUST ALWAYS yield, even when fttr_slave=1 */
+	write_text(p,
+		   "config zmesh 'global'\n"
+		   "\toption enabled '0'\n"
+		   "\toption role 'agent'\n"
+		   "\toption fttr_slave '1'\n"
+		   "\toption user_disabled '1'\n");
+	assert(zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
+	assert(strstr(reason, "user_disabled=1") != NULL);
+
+	/* 4. read_mesh_option prefers zmesh over zte_mesh for L2 auto_adopt_fttr */
+	write_text(p,
+		   "config zmesh 'global'\n"
+		   "\toption enabled '1'\n"
+		   "\toption role 'agent'\n"
+		   "\toption auto_adopt_fttr '0'\n");
+	assert(!zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	assert(strstr(reason, "auto_adopt_fttr=0") != NULL);
+
+	/* 5. fttr_cascade=1 allows daisy-chain even when local zte-fttrd master is active */
+	write_text(p,
+		   "config zmesh 'global'\n"
+		   "\toption enabled '1'\n"
+		   "\toption role 'agent'\n"
+		   "\toption fttr_cascade '1'\n");
+	(void)snprintf(p, sizeof(p), "%s/tmp", root);
+	mkdir_p(p);
+	(void)snprintf(p, sizeof(p), "%s/tmp/zte_fttrd.status", root);
+	write_text(p, "{\"laser_on\":true,\"online_count\":1}\n");
+	assert(zmesh_fttr_cascade_enabled(&fc));
+	assert(!zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
+	unlink(p);
+
+	/* 6. L1 authentication_status gate: 0/2/3 reject, 1/null/absent accept */
+	(void)snprintf(sock, sizeof(sock), "/tmp/test-pond-auth-%ld.sock", (long)getpid());
+	pid = start_mock_pond(
+		sock,
+		"{\"olt_vendor_id\":\"ZTEG\",\"olt_equipment_id\":\"ZWRT-FTTR-G7615\",\"sn\":\"ZTEG12345678\",\"authentication_status\":0}\n",
+		"{\"service_ready\":true}\n");
+	zmesh_fttr_adopt_set_paths(&fc, root, sock);
+	assert(!zmesh_fttr_check_l1(&fc, &l1));
+	assert(l1.pond_reachable && l1.is_zwrt_fttr && l1.service_ready && !l1.auth_ok);
+	stop_mock_pond(pid, sock);
+
+	pid = start_mock_pond(
+		sock,
+		"{\"olt_vendor_id\":\"ZTEG\",\"olt_equipment_id\":\"ZWRT-FTTR-G7615\",\"sn\":\"ZTEG12345678\",\"authentication_status\":1}\n",
+		"{\"service_ready\":true}\n");
+	assert(zmesh_fttr_check_l1(&fc, &l1));
+	assert(l1.auth_ok);
+	stop_mock_pond(pid, sock);
+
+	/* 7. Token sanitizer strips quotes/backslashes/control chars */
+	(void)snprintf(tok, sizeof(tok), "ZWRT\"FTTR\\X\x01'ok`  ");
+	zmesh_fttr_sanitize_token(tok);
+	assert(strcmp(tok, "ZWRTFTTRXok") == 0);
+
+	/* 8. Unbind script respects fc->bridge, preserves backup role, defers reload */
+	zmesh_fttr_adopt_init(&fc, "br-mesh0", true, true, false);
+	zmesh_fttr_adopt_set_paths(&fc, root, sock);
+	assert(zmesh_fttr_unbind_script(&fc, script, sizeof(script)));
+	assert(strstr(script, "BR='br-mesh0'") != NULL);
+	assert(strstr(script, "user_disabled='1'") != NULL);
+	assert(strstr(script, "sleep 1; /etc/init.d/dnsmasq restart") != NULL);
+	assert(strstr(script, "zmesh.global.role='controller'") == NULL);
+	assert(zmesh_fttr_unbind(&fc));
+	assert(fc.state == ZMESH_FTTR_ST_YIELDED);
+	zmesh_fttr_adopt_close(&fc);
+
+	printf("[PASS] T5: FTTR hardening (#387) & #398 slave-yield regression fix verified\n");
+}
+
 int main(void)
 {
 	char root[96];
@@ -489,6 +614,7 @@ int main(void)
 	test_t2_zwrt_backend_probe_apply_rollback(root);
 	test_t3_l1_isp_pon_rejection_and_l2_guards(root);
 	test_t4_l3_scheme_a_handshake_adopt_confirm_and_rollback(root);
+	test_t5_fttr_hardening_and_slave_yield_fix(root);
 
 	printf("[PASS] All ZWRT + FTTR Scheme A counter-proof tests passed!\n");
 	return 0;

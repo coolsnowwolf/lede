@@ -61,6 +61,22 @@ typedef enum {
 } zmesh_ir_event_kind_t;
 
 #define ZMESH_MAX_PORTS          12U
+#define ZMESH_MAX_NR_ENTRIES     12U
+#define ZMESH_MAX_BTM_CANDS      3U
+
+#define ZMESH_STEER_F_SOFT       (1U << 0)
+#define ZMESH_STEER_F_HARD       (1U << 1)
+
+struct zmesh_nr_entry_ir {
+	uint8_t  bssid[6];
+	char     ssid[33];
+	uint8_t  op_class;
+	uint8_t  channel;
+	uint8_t  band;
+	uint16_t bw_mhz;
+	char     nr_hex26[28];
+	char     btm_hex32[34];
+};
 
 struct zmesh_port_ir {
 	uint8_t  slot;           /* 1-based physical port slot */
@@ -131,6 +147,7 @@ struct zmesh_intent_ir {
 	bool     roam_11k;
 	bool     roam_11v;
 	bool     roam_11r;
+	uint16_t mdid;
 	uint8_t  band_mask;   /* 0=all bands, bit0=2.4G, bit1=5G, bit2=6G */
 };
 
@@ -139,7 +156,11 @@ struct zmesh_roam_req_ir {
 	uint8_t  src_bssid[6];
 	uint8_t  dst_bssid[6];
 	uint8_t  dst_channel;
+	uint8_t  dst_op_class;
 	uint16_t disassoc_timer;
+	uint8_t  steer_flags;
+	uint8_t  cand_count;
+	char     cand_nr_hex[ZMESH_MAX_BTM_CANDS][34];
 	char     ifname[16];
 };
 

@@ -12,11 +12,14 @@
 extern "C" {
 #endif
 
+#define ZMESHD_NET_MAX_SLAVES 16U
+
 struct zmeshd_net {
 	int      l2_fd;
 	int      udp_fd;
 	int      ifindex;
-	int      slave_ifidx[16];
+	int      slave_ifidx[ZMESHD_NET_MAX_SLAVES];
+	char     slave_ifname[ZMESHD_NET_MAX_SLAVES][16];
 	size_t   slave_count;
 	uint8_t  local_mac[6];
 	char     bridge[32];
@@ -26,12 +29,18 @@ struct zmeshd_net {
 	uint64_t rx_frames;
 	uint64_t tx_frames;
 	uint64_t tx_errors;
+	/* Off-stack I/O scratch buffers (FG-ZRM-37: keeps all stack frames <= 1536 B) */
+	uint8_t  tx_buf[1600];
+	uint8_t  rx_buf[1600];
 };
 
 void        zmeshd_net_init(struct zmeshd_net *net, const char *bridge, uint16_t udp_port);
 zmesh_err_t zmeshd_net_open(struct zmeshd_net *net,
 			    const uint16_t *extra_ethertypes, size_t extra_count);
 void        zmeshd_net_close(struct zmeshd_net *net);
+
+/* Dynamically re-enumerate bridge slave ports & re-join LLDP multicast (FG-ZRM-36) */
+void        zmeshd_net_refresh_slaves(struct zmeshd_net *net);
 
 zmesh_err_t zmeshd_net_send_l2(struct zmeshd_net *net,
 			       const uint8_t dst_mac[6], uint16_t ethertype,

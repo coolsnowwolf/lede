@@ -1327,6 +1327,76 @@ zte_g100s_do_upgrade() {
 	return 0
 }
 
+zte_pure_ubi_check_image() {
+	local img="$1"
+	local ubi gz board_dir kmagic ksz rtype rsz part_sz
+
+	if zte_is_sr1010_vendor_pkg "$img"; then
+		v "refusing legacy 0x99999999 vendor image on pure-UBI layout"
+		return 1
+	fi
+
+	if zte_tar_root_is_ubi "$img"; then
+		v "refusing raw UBI# rootfs tar on pure-UBI layout"
+		return 1
+	fi
+
+	ubi="$(find_mtd_index ubi)"
+	if [ -z "$ubi" ] || ! zte_mtd_is_writeable "$ubi"; then
+		v "flash upgrade disabled: ubi MTD partition missing or read-only"
+		return 1
+	fi
+
+	CI_KERNPART="kernel"
+	CI_UBIPART="ubi"
+	CI_ROOTPART="rootfs"
+	nand_do_platform_check "$(zte_board_name)" "$img" || return 1
+
+	gz="$(identify_if_gzip "$img")"
+	nand_verify_tar_file "$img" "$gz" || {
+		v "pure-UBI layout requires a valid sysupgrade tar archive (raw FIT/initramfs refused)"
+		return 1
+	}
+
+	board_dir="$(tar t${gz}f "$img" 2>/dev/null | grep -m 1 '^sysupgrade-.*/$')"
+	board_dir="${board_dir%/}"
+	if [ -z "$board_dir" ]; then
+		v "sysupgrade tar is missing sysupgrade-<board>/ directory"
+		return 1
+	fi
+
+	kmagic="$(get_magic_long_tar "$img" "$board_dir/kernel" "$gz")"
+	if [ "$kmagic" != "d00dfeed" ]; then
+		v "invalid FIT magic in $board_dir/kernel (${kmagic:-missing})"
+		return 1
+	fi
+
+	ksz="$( (tar xO${gz}f "$img" "$board_dir/kernel" | wc -c) 2>/dev/null )"
+	[ -n "$ksz" ] && [ "$((ksz))" -ge 4096 ] || {
+		v "missing or truncated $board_dir/kernel"
+		return 1
+	}
+
+	rtype="$(identify_tar "$img" "$board_dir/root" "$gz")"
+	rsz="$( (tar xO${gz}f "$img" "$board_dir/root" | wc -c) 2>/dev/null )"
+	if [ -z "$rsz" ] || [ "$((rsz))" -lt 4096 ] || \
+	   [ "$rtype" != "squashfs" -a "$rtype" != "ubifs" ]; then
+		v "sysupgrade tar is missing a valid rootfs image in $board_dir/root (type=${rtype:-none})"
+		return 1
+	fi
+
+	if [ -r "/sys/class/mtd/mtd${ubi}/size" ]; then
+		part_sz="$(cat "/sys/class/mtd/mtd${ubi}/size" 2>/dev/null)"
+		if [ -n "$part_sz" ] && [ "$((part_sz))" -gt 8388608 ] && \
+		   [ "$((ksz + rsz))" -gt "$((part_sz - 8388608))" ]; then
+			v "combined kernel+rootfs ($((ksz + rsz)) bytes) exceeds safe pure-UBI budget ($((part_sz - 8388608)) bytes)"
+			return 1
+		fi
+	fi
+
+	return 0
+}
+
 platform_check_image() {
 	local k1 k ubi rfs rdata
 	case "$(zte_board_name)" in
@@ -1385,10 +1455,13 @@ platform_check_image() {
 					return 1
 				fi
 				zte_dual_ubi_check_image "$1"
+			elif [ -n "$ubi" ] && [ -n "$(zte_find_ubi "$ubi")" ] && \
+			     [ -n "$(zte_find_ubi_vol "$(zte_find_ubi "$ubi")" kernel)" ]; then
+				zte_pure_ubi_check_image "$1"
 			elif command -v zte-fwslot >/dev/null 2>&1; then
 				zte-fwslot check "$1"
 			else
-				v "unsupported ZTE board layout (no kernel1, kernel+ubi, kernel+rootfs+rootfs_data, or zte-fwslot)"
+				v "unsupported ZTE board layout (no kernel1, kernel+ubi, kernel+rootfs+rootfs_data, unified ubi, or zte-fwslot)"
 				return 1
 			fi
 			;;
@@ -1489,6 +1562,16 @@ platform_do_upgrade() {
 					v "ZTE dual-UBI firmware flash failed"
 					return 1
 				}
+			elif [ -n "$ubi" ] && [ -n "$(zte_find_ubi "$ubi")" ] && \
+			     [ -n "$(zte_find_ubi_vol "$(zte_find_ubi "$ubi")" kernel)" ]; then
+				if ! zte_mtd_is_writeable "$ubi"; then
+					v "flash upgrade disabled: ubi (mtd${ubi}) is read-only"
+					return 1
+				fi
+				CI_KERNPART="kernel"
+				CI_UBIPART="ubi"
+				CI_ROOTPART="rootfs"
+				nand_do_upgrade "$1"
 			elif command -v zte-fwslot >/dev/null 2>&1; then
 				zte-fwslot flash "$1" || {
 					v "firmware flash failed; the running slot is unchanged"

@@ -64,6 +64,7 @@ extern "C" {
 #define ZMESH_TLV_AP_RADIO_BASIC_CAPS   0x85U
 #define ZMESH_TLV_CHAN_SEL_RESP         0x8EU
 #define ZMESH_TLV_OPER_CHAN_REPORT      0x8FU
+#define ZMESH_TLV_CLIENT_ASSOC_EVENT    0x92U
 #define ZMESH_TLV_AP_METRICS            0x94U
 #define ZMESH_TLV_ASSOC_STA_LINK_METRIC 0x96U
 #define ZMESH_TLV_STEERING_REQ          0x9BU
@@ -96,14 +97,17 @@ extern "C" {
 #define ZMESH_EXT_FLAG_UDP_ENCAP        0x04U
 
 typedef enum {
-	ZMESH_EXT_SUB_CAPS         = 0x01,
-	ZMESH_EXT_SUB_INTENT_DELTA = 0x02,
-	ZMESH_EXT_SUB_2PC_CTRL     = 0x03,
-	ZMESH_EXT_SUB_ROAM_STEER   = 0x04,
-	ZMESH_EXT_SUB_TELEMETRY    = 0x05,
-	ZMESH_EXT_SUB_AUTH_MAC     = 0x06,
-	ZMESH_EXT_SUB_PORT_STATE   = 0x07,
-	ZMESH_EXT_SUB_SERIAL       = 0x08
+	ZMESH_EXT_SUB_CAPS          = 0x01,
+	ZMESH_EXT_SUB_INTENT_DELTA  = 0x02,
+	ZMESH_EXT_SUB_2PC_CTRL      = 0x03,
+	ZMESH_EXT_SUB_ROAM_STEER    = 0x04,
+	ZMESH_EXT_SUB_TELEMETRY     = 0x05,
+	ZMESH_EXT_SUB_AUTH_MAC      = 0x06,
+	ZMESH_EXT_SUB_PORT_STATE    = 0x07,
+	ZMESH_EXT_SUB_SERIAL        = 0x08,
+	ZMESH_EXT_SUB_ROAM_FLUSH    = 0x09,
+	ZMESH_EXT_SUB_NEIGHBOR_LIST = 0x0A,
+	ZMESH_EXT_SUB_FT_CONFIG     = 0x0B
 } zmesh_ext_subtype_t;
 
 #define ZMESH_EXT_CAP_EASYMESH_R2       (1U << 0)
@@ -170,6 +174,12 @@ struct zmesh_ext_telemetry_msg {
 	int8_t   min_rcpi;
 	uint8_t  link_tier;
 	uint32_t uptime_s;
+};
+
+struct zmesh_ext_roam_flush_msg {
+	uint8_t sta_mac[6];
+	uint8_t new_owner_al[6];
+	uint8_t new_bssid[6];
 };
 
 /*
@@ -326,6 +336,54 @@ zmesh_err_t zmesh_ext_parse_telemetry(const uint8_t *payload, size_t len,
 zmesh_err_t zmesh_ext_parse_ports(const uint8_t *payload, size_t len,
 				  struct zmesh_port_ir *ports, size_t max_ports,
 				  size_t *count_out);
+struct zmesh_client_assoc_ev {
+	uint8_t al_mac[6];
+	uint8_t sta_mac[6];
+	uint8_t bssid[6];
+	bool    joined;
+};
+
+struct zmesh_btm_report_ev {
+	uint8_t src_bssid[6];
+	uint8_t sta_mac[6];
+	uint8_t status_code;
+	bool    has_target_bssid;
+	uint8_t target_bssid[6];
+};
+
+zmesh_err_t zmesh_1905_build_topo_notif_assoc(uint8_t *buf, size_t cap, size_t *out_len,
+					      uint16_t mid, const uint8_t al_mac[6],
+					      const uint8_t sta_mac[6],
+					      const uint8_t bssid[6], bool joined);
+zmesh_err_t zmesh_1905_parse_client_assoc_event(const struct zmesh_tlv_index *tlvs,
+						const uint8_t fallback_al[6],
+						struct zmesh_client_assoc_ev *out);
+
+zmesh_err_t zmesh_ext_put_roam_flush(struct zmesh_cmdu_writer *w,
+				     const struct zmesh_ext_roam_flush_msg *msg,
+				     uint8_t flags);
+zmesh_err_t zmesh_ext_parse_roam_flush(const uint8_t *payload, size_t len,
+				       struct zmesh_ext_roam_flush_msg *out);
+
+/* M2: IEEE 802.11k Neighbor Report & ZMesh-Ext SubType 0x0A */
+bool    zmesh_is_verified_unicast_bssid(const uint8_t mac[6]);
+uint8_t zmesh_calc_global_opclass(uint8_t band, uint8_t ch, uint16_t bw_mhz);
+size_t  zmesh_build_11k_nr_body(const uint8_t bssid[6], uint8_t band, uint8_t ch,
+				uint16_t bw_mhz, bool is_he, bool is_11r,
+				bool with_pref, uint8_t pref,
+				uint8_t *raw_out, size_t raw_cap,
+				char *hex_out, size_t hex_cap);
+zmesh_err_t zmesh_ext_put_neighbor_list(struct zmesh_cmdu_writer *w,
+					const struct zmesh_nr_entry_ir *entries,
+					size_t count, uint8_t flags);
+zmesh_err_t zmesh_ext_parse_neighbor_list(const uint8_t *payload, size_t len,
+					  struct zmesh_nr_entry_ir *entries,
+					  size_t max_entries, size_t *count_out);
+zmesh_err_t zmesh_1905_build_btm_report(uint8_t *buf, size_t cap, size_t *out_len,
+					uint16_t mid,
+					const struct zmesh_btm_report_ev *ev);
+zmesh_err_t zmesh_1905_parse_btm_report(const struct zmesh_tlv_index *tlvs,
+					struct zmesh_btm_report_ev *out);
 
 /* ZMesh-Ext v1 HMAC-SHA256 anti-replay signing & verification */
 zmesh_err_t zmesh_ext_sign_cmdu(struct zmesh_cmdu_writer *w,
@@ -343,6 +401,21 @@ zmesh_err_t zmesh_udp_encap(const uint8_t al_mac[6], uint8_t flags,
 zmesh_err_t zmesh_udp_decap(const uint8_t *pkt, size_t pkt_len,
 			    uint8_t al_mac_out[6], uint8_t *flags_out,
 			    const uint8_t **cmdu_out, size_t *cmdu_len_out);
+
+/* M5: Deterministic Zero-Wire-Key FT-SAE KH Key & ZMesh-Ext SubType 0x0B (4B, FG-ZRM-19, 39) */
+struct zmesh_ext_ft_config_msg {
+	bool     enable;
+	uint16_t mdid;     /* e.g. 0x5A4D -> "5a4d" */
+	uint8_t  ft_flags; /* bit0 = ft_over_ds (0) */
+};
+
+bool        zmesh_derive_ft_kh_key(const char *passphrase, uint16_t mdid,
+				   const char *ssid, char hex32_out[33]);
+zmesh_err_t zmesh_ext_put_ft_config(struct zmesh_cmdu_writer *w,
+				    const struct zmesh_ext_ft_config_msg *msg,
+				    uint8_t flags);
+zmesh_err_t zmesh_ext_parse_ft_config(const uint8_t *payload, size_t len,
+				      struct zmesh_ext_ft_config_msg *out);
 
 #ifdef __cplusplus
 }

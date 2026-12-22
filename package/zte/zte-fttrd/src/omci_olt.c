@@ -725,17 +725,61 @@ void omci_olt_handle_rx(struct fttr_ctx *ctx)
 			}
 		} else if (action == 9U && me_class == 263U && f.content[0] == 0 &&
 			   f.content[1] == 0x00U && f.content[2] == 0x44U) {
-			/* ITU-T G.988 9.2.1 ANI-G: 2s complement in 0.002 dBm units */
+			/* ITU-T G.988 9.2.1 ANI-G: 2s complement in 0.002 dB units,
+			 * referenced to 1 mW. Kept as sent; omci_olt_optical_apply()
+			 * corrects the vendors that reference 1 uW.
+			 */
 			int16_t rx_raw = (int16_t)(((uint16_t)f.content[3] << 8) | f.content[4]);
 			int16_t tx_raw = (int16_t)(((uint16_t)f.content[5] << 8) | f.content[6]);
-			o->onu_rx_dbm = (double)rx_raw * 0.002;
-			o->onu_tx_dbm = (double)tx_raw * 0.002;
+
+			o->onu_rx_raw_dbm = (double)rx_raw * 0.002;
+			o->onu_tx_raw_dbm = (double)tx_raw * 0.002;
+			omci_olt_optical_apply(ctx, o);
 		}
 
 		omci_prov_reply(ctx, o, &f);
 		if (action == 9U && me_class == 2U && f.content[0] == 0)
 			omci_audit(ctx, o, f.content[3]);
 	}
+}
+
+/* GPON SN vendor IDs whose ANI-G optical signal level and transmit optical
+ * level are referenced to 1 uW instead of 1 mW, so both read 30 dB high (a
+ * YHTC ONU sent rx 13.616 / tx 32.718 while its own page showed -16.38 dBm).
+ */
+static const char omci_olt_dbuw_vendors[][4] = {
+	{ 'Y', 'H', 'T', 'C' },
+};
+
+static bool omci_olt_dbuw_vendor(const struct fttr_onu *onu)
+{
+	for (size_t i = 0; i < sizeof(omci_olt_dbuw_vendors) / sizeof(omci_olt_dbuw_vendors[0]); i++) {
+		if (!memcmp(onu->raw_sn, omci_olt_dbuw_vendors[i], 4))
+			return true;
+	}
+	return false;
+}
+
+/* onu_rx/tx_dbm from the levels last received, under the current
+ * onu_optical_fix: called on every ANI-G reply and on reload, so switching
+ * it shows at once. Only listed vendors, and only with a level no GPON ONU
+ * can have in dBm: none transmits above +7 dBm, and receivers overload
+ * above -8 dBm, so tx past +15 or rx past +10 can only be dBuW. Other
+ * ONUs are shown as they report, however odd.
+ */
+void omci_olt_optical_apply(const struct fttr_ctx *ctx, struct fttr_onu *onu)
+{
+	double rx = onu->onu_rx_raw_dbm;
+	double tx = onu->onu_tx_raw_dbm;
+
+	onu->onu_optical_fixed = ctx->cfg.onu_optical_fix && omci_olt_dbuw_vendor(onu) &&
+				 (tx > 15.0 || rx > 10.0);
+	if (onu->onu_optical_fixed) {
+		rx -= 30.0;
+		tx -= 30.0;
+	}
+	onu->onu_rx_dbm = rx;
+	onu->onu_tx_dbm = tx;
 }
 
 void omci_olt_close(struct fttr_ctx *ctx)

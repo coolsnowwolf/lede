@@ -115,13 +115,31 @@ static zmesh_err_t zte_oem_lower_roam(const struct zmesh_node_ir *target,
 				      const struct zmesh_roam_req_ir *req,
 				      struct zmesh_tx_frame *tx_out)
 {
+	struct zmesh_roam_req_ir safe_req;
+	uint8_t r;
+
 	if (!target || !req || !tx_out)
 		return ZMESH_ERR_INVAL;
+	safe_req = *req;
+	/* FG-ZRM-10 / R-RM064: Never send ASCII ruid ("MAP5GL") as src_bssid to ZX279201 mapd */
+	if (!zmesh_is_verified_unicast_bssid(safe_req.src_bssid)) {
+		bool filled = false;
+		for (r = 0U; r < target->radio_count && r < ZMESH_MAX_RADIOS; ++r) {
+			if (target->radios[r].bssid_verified &&
+			    zmesh_is_verified_unicast_bssid(target->radios[r].bssid)) {
+				memcpy(safe_req.src_bssid, target->radios[r].bssid, 6U);
+				filled = true;
+				break;
+			}
+		}
+		if (!filled && !zmesh_mac_is_zero(req->src_bssid))
+			return ZMESH_ERR_INVAL;
+	}
 	memset(tx_out, 0, sizeof(*tx_out));
 	tx_out->ethertype = ZMESH_ETH_P_1905;
 	memcpy(tx_out->dst_mac, target->al_mac, 6U);
 	return zmesh_1905_build_client_steer(tx_out->buf, sizeof(tx_out->buf), &tx_out->len,
-					     g_zte_mid++, req);
+					     g_zte_mid++, &safe_req);
 }
 
 static const struct zmesh_proto_ops g_zte_oem_ops = {

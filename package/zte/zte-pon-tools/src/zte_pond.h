@@ -212,6 +212,8 @@ bool zte_bosa_calib_status_ok(const char *status);
 bool zte_bosa_is_calibrated(int bus);
 int zte_find_pon_i2c_bus(void);
 int zte_find_gpon_i2c_bus(void);
+bool zte_has_dual_bob_optics(void);
+uint8_t zte_default_pon_mode(void);
 bool zte_has_aux_bob_epon(void);
 bool zte_mode_uses_aux_bob(int mode);
 int zte_detect_active_pon_mode(const char *pon_cfg_path);

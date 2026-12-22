@@ -64,6 +64,8 @@ struct zmesh_agent_backend_ops {
 						 char *uplink_if, size_t if_sz);
 	zmesh_err_t (*probe_ports)(struct zmesh_port_ir *ports, size_t max_ports,
 				   size_t *count_out);
+	zmesh_err_t (*sync_neighbors)(const struct zmesh_nr_entry_ir *entries,
+				      size_t count, char *log_buf, size_t log_sz);
 };
 
 struct zmesh_agent_ctx {
@@ -108,6 +110,8 @@ struct zmesh_agent_ctx {
 	uint64_t                              wsc_inflight_until_ms;
 	struct zmesh_tlv_index                rx_tlvs;
 	struct zmesh_acl_block_slot           acl_blocks[ZMESH_AGENT_MAX_ACL_BLOCKS];
+	struct zmesh_nr_entry_ir              rx_nr_entries[ZMESH_MAX_NR_ENTRIES];
+	size_t                                rx_nr_count;
 	char                                  last_log[160];
 
 #ifndef ZMESH_NO_WSC
@@ -119,6 +123,7 @@ struct zmesh_agent_ctx {
 	uint64_t                              ext_upgrades;
 	uint64_t                              intents_applied;
 	uint64_t                              btms_dispatched;
+	uint64_t                              nr_syncs_applied;
 	uint64_t                              rollbacks_run;
 	uint64_t                              commits_run;
 };
@@ -153,6 +158,9 @@ zmesh_err_t zmesh_agent_dispatch_btm(struct zmesh_agent_ctx *ag,
 zmesh_err_t zmesh_agent_flush_sta(struct zmesh_agent_ctx *ag,
 				  const uint8_t sta_mac[6], const char *old_ifname,
 				  char *log_buf, size_t log_sz);
+zmesh_err_t zmesh_agent_sync_neighbors(struct zmesh_agent_ctx *ag,
+				       const struct zmesh_nr_entry_ir *entries,
+				       size_t count, char *log_buf, size_t log_sz);
 zmesh_err_t zmesh_agent_rollback(struct zmesh_agent_ctx *ag, uint32_t tx_id,
 				 char *log_buf, size_t log_sz);
 void        zmesh_agent_tick(struct zmesh_agent_ctx *ag, uint64_t now_ms);

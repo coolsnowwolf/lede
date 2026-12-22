@@ -74,10 +74,11 @@ function list_hostapd_objects() {
 	const b = bus();
 	if (!b)
 		return [];
-	const objs = b.list('hostapd.*') || [];
+	/* ucode ubus.list() with no args returns object name array; passing a pattern returns signature dicts */
+	const objs = b.list() || [];
 	const out = [];
 	for (let o in objs) {
-		if (match('' + o, /^hostapd\.[A-Za-z0-9_.-]{1,32}$/))
+		if (type(o) == 'string' && match(o, /^hostapd\.[A-Za-z0-9_.-]{1,32}$/))
 			push(out, o);
 	}
 	return out;
@@ -254,6 +255,94 @@ function mesh_cfg_enabled() {
 	return (uci.get('zmesh', 'global', 'enabled') == '1');
 }
 
+function is_fttr_slave_local(uci_z) {
+	const cdir = getenv('ZMESH_UCI_CONFDIR');
+	const uci = uci_z || (cdir ? cursor(cdir) : cursor());
+	if (!uci_z)
+		uci.load('zmesh');
+	if (uci.get('zmesh', 'global', 'fttr_slave') == '1')
+		return true;
+	const nuci = cdir ? cursor(cdir) : cursor();
+	if (nuci.load('network') && nuci.get('network', 'lan', 'fttr_slave') == '1')
+		return true;
+	const br = uci.get('zmesh', 'global', 'bridge') || 'br-lan';
+	return access(`/sys/class/net/${br}/brif/pon`);
+}
+
+function user_disabled_set(uci_z) {
+	const cdir = getenv('ZMESH_UCI_CONFDIR');
+	const uci = uci_z || (cdir ? cursor(cdir) : cursor());
+	if (!uci_z)
+		uci.load('zmesh');
+	if (uci.get('zmesh', 'global', 'user_disabled') == '1')
+		return true;
+	const zu = cdir ? cursor(cdir) : cursor();
+	return zu.load('zte_mesh') && zu.get('zte_mesh', 'global', 'user_disabled') == '1';
+}
+
+function clear_user_disabled(uci_z) {
+	const cdir = getenv('ZMESH_UCI_CONFDIR');
+	const uci = uci_z || (cdir ? cursor(cdir) : cursor());
+	if (!uci_z)
+		uci.load('zmesh');
+	if (uci.get('zmesh', 'global', 'user_disabled') != null) {
+		uci.delete('zmesh', 'global', 'user_disabled');
+		if (!uci_z)
+			uci.commit('zmesh');
+	}
+	const zu = cdir ? cursor(cdir) : cursor();
+	if (zu.load('zte_mesh') && zu.get('zte_mesh', 'global', 'user_disabled') != null) {
+		zu.delete('zte_mesh', 'global', 'user_disabled');
+		zu.commit('zte_mesh');
+	}
+}
+
+function woe_status() {
+	const ppath = '/sys/module/mt7915e/parameters/zte_woe_en';
+	const supported = access(ppath);
+	if (!supported)
+		return { supported: false, active: false, configured: false, reboot_required: false };
+	const raw = trim('' + (readfile(ppath) || '1'));
+	const active = (raw != '0' && lc(raw) != 'n' && lc(raw) != 'false');
+	const mconf = '' + (readfile('/etc/modules.d/mt7915e') || '');
+	const configured = !match(mconf, /zte_woe_en\s*=\s*0\b/);
+	return {
+		supported: true,
+		active: active,
+		configured: configured,
+		reboot_required: (active != configured)
+	};
+}
+
+function woe_apply(want_on) {
+	if (getenv('ZMESH_DRY_RUN') == '1')
+		return woe_status();
+	const st = woe_status();
+	if (!st.supported)
+		return st;
+	const mpath = '/etc/modules.d/mt7915e';
+	const cur = '' + (readfile(mpath) || 'mt7915e\n');
+	const lines = split(cur, '\n');
+	const out = [];
+	let seen = false;
+	for (let ln in lines) {
+		const t = trim(ln);
+		if (match(t, /^mt7915e(\s|$)/)) {
+			if (!seen) {
+				let cleaned = replace(t, /\s*zte_woe_en=\S+/g, '');
+				push(out, want_on ? cleaned : `${cleaned} zte_woe_en=0`);
+				seen = true;
+			}
+		} else if (length(t) > 0) {
+			push(out, ln);
+		}
+	}
+	if (!seen)
+		push(out, want_on ? 'mt7915e' : 'mt7915e zte_woe_en=0');
+	writefile(mpath, join('\n', out) + '\n');
+	return woe_status();
+}
+
 function call_ctl(args) {
 	if (!access(CTL_BIN) || !access(SOCK_PATH))
 		return { ok: false, daemon_online: false, error: 'zmeshd 服务未就绪' };
@@ -294,10 +383,40 @@ function ensure_zmeshd(want_en, wait_ready, sync_ssid) {
 		system('/etc/init.d/zmeshd disable >/dev/null 2>&1; /etc/init.d/zmeshd stop >/dev/null 2>&1');
 		return false;
 	}
-	system('/etc/init.d/zmeshd enable >/dev/null 2>&1; /etc/init.d/zmeshd restart >/dev/null 2>&1');
-	let ready = false;
+	let need_restart = true;
+	if (access(SOCK_PATH)) {
+		const cur = call_ctl([ 'dashboard' ]);
+		if (cur.daemon_online) {
+			let same_topo = true;
+			const run_raw = readfile('/var/run/zmesh/zmeshd.json');
+			if (run_raw) {
+				try {
+					const run_cfg = json(run_raw);
+					const uc = cursor();
+					const want_role = uc.get('zmesh', 'global', 'role') || 'controller';
+					const want_br = uc.get('zmesh', 'global', 'bridge') || 'br-lan';
+					if ((run_cfg.role || 'controller') != want_role ||
+					    (run_cfg.bridge || 'br-lan') != want_br)
+						same_topo = false;
+				} catch (e) {
+					same_topo = false;
+				}
+			} else {
+				same_topo = false;
+			}
+			if (same_topo) {
+				system('/etc/init.d/zmeshd enable >/dev/null 2>&1; /etc/init.d/zmeshd reload >/dev/null 2>&1');
+				sleep(150);
+				if (call_ctl([ 'dashboard' ]).daemon_online)
+					need_restart = false;
+			}
+		}
+	}
+	if (need_restart)
+		system('/etc/init.d/zmeshd enable >/dev/null 2>&1; /etc/init.d/zmeshd restart >/dev/null 2>&1');
+	let ready = !need_restart;
 	const tries = wait_ready ? 12 : 6;
-	for (let i = 0; i < tries; i++) {
+	for (let i = 0; !ready && i < tries; i++) {
 		if (access(SOCK_PATH)) {
 			const st = call_ctl([ 'dashboard' ]);
 			if (st.daemon_online) {
@@ -993,6 +1112,14 @@ function read_local_wireless(net_maps, g, client_meta, acl_mode, acl_set) {
 	let has_5gh = false;
 	let primary_driver = 'nl80211';
 
+	const uci_dev_by_band = {};
+	uci.foreach('wireless', 'wifi-device', (s) => {
+		const sb = lc(s.band || '');
+		const bk = (sb == '6g') ? '6g' : ((sb == '5g' || sb == '5gh') ? '5g' : '2g');
+		if (!uci_dev_by_band[bk])
+			uci_dev_by_band[bk] = s;
+	});
+
 	const hap_objs = list_hostapd_objects();
 	for (let obj in hap_objs) {
 		const ifname = substr(obj, 8);
@@ -1001,11 +1128,34 @@ function read_local_wireless(net_maps, g, client_meta, acl_mode, acl_set) {
 			continue;
 		const freq = +(st.freq || 0);
 		const band = (freq >= 5900) ? '6G' : ((freq >= 4900) ? '5G' : '2.4G');
+		const band_key = (band == '6G') ? '6g' : ((band == '5G') ? '5g' : '2g');
+		const udev = uci_dev_by_band[band_key] || {};
 		const bssid = lc(st.bssid || trim_file(`/sys/class/net/${ifname}/address`));
 		const ruid = lc(trim_file(`/sys/class/net/${ifname}/phy80211/macaddress`) || bssid);
 		const ssid = st.ssid || '';
 		const ch = +(st.channel || 0);
-		const bw = +(st.vht_oper_chwidth == 2 ? 160 : (st.vht_oper_chwidth == 1 ? 80 : 40));
+		const op_cls = +(st.op_class || 0);
+		let bw = 0;
+		if (op_cls == 134)
+			bw = 320;
+		else if (op_cls == 129 || op_cls == 130 || op_cls == 133)
+			bw = 160;
+		else if (op_cls == 128 || op_cls == 132)
+			bw = 80;
+		else if (op_cls in [ 83, 84, 116, 117, 119, 120, 122, 123, 126, 127 ])
+			bw = 40;
+		else if (op_cls in [ 81, 115, 118, 121, 124, 125, 131 ])
+			bw = 20;
+		else if (st.vht_oper_chwidth != null)
+			bw = +(st.vht_oper_chwidth == 2 ? 160 : (st.vht_oper_chwidth == 1 ? 80 : 40));
+		else {
+			const hm_m = match('' + (udev.htmode || ''), /(320|160|80|40|20)/);
+			bw = hm_m ? +hm_m[1] : (band_key == '2g' ? 20 : 80);
+		}
+		const htmode_str = trim('' + (udev.htmode || '')) ||
+			(bw >= 320 ? 'EHT320' : (bw >= 160 ? 'HE160' : (bw >= 80 ? 'HE80' : (bw >= 40 ? 'HE40' : 'HE20'))));
+		const txpwr = +(udev.txpower || 0) || 20;
+		const util_pct = (st.airtime?.utilization != null) ? +st.airtime.utilization : 0;
 		const drv = detect_wifi_driver(ifname);
 		if (primary_driver == 'nl80211' && drv != 'nl80211')
 			primary_driver = drv;
@@ -1017,7 +1167,6 @@ function read_local_wireless(net_maps, g, client_meta, acl_mode, acl_set) {
 				if (ch >= 100 || freq >= 5470)
 					has_5gh = true;
 			}
-			const band_key = (band == '6G') ? '6g' : ((band == '5G') ? '5g' : '2g');
 			const subband_key = (band_key == '5g' && (ch >= 100 || freq >= 5470)) ? '5gh' : band_key;
 			push(radios, {
 				ruid: ruid,
@@ -1028,11 +1177,11 @@ function read_local_wireless(net_maps, g, client_meta, acl_mode, acl_set) {
 				subband: subband_key,
 				channel: ch,
 				bw_mhz: bw,
-				htmode: (bw >= 160 ? 'HE160' : (bw >= 80 ? 'HE80' : 'HT40')),
-				txpower: 20,
+				htmode: htmode_str,
+				txpower: txpwr,
 				power_level: '',
 				txpower_label: '',
-				chan_util_pct: 0,
+				chan_util_pct: util_pct,
 				disabled: st.disabled ? true : false,
 				ssid: ssid,
 				supports_wds: true,
@@ -1054,8 +1203,18 @@ function read_local_wireless(net_maps, g, client_meta, acl_mode, acl_set) {
 		const cl = call_hostapd(obj, 'get_clients');
 		if (type(cl?.clients) == 'object') {
 			for (let mac, info in cl.clients) {
+				if (type(info) != 'object' || info.assoc === false)
+					continue;
 				const lmac = lc(mac);
 				const cm = client_meta[lmac] || {};
+				const wifi_gen = info.eht ? 7 : (info.he ? 6 : (info.vht ? 5 : (info.ht ? 4 : 0)));
+				const phy_mode = (wifi_gen == 7) ? '11be' : ((wifi_gen == 6) ? '11ax' : ((wifi_gen == 5) ? '11ac' : ((wifi_gen == 4) ? '11n' : '')));
+				/* OpenWrt hostapd ubus rate.{tx,rx} is in 10 bps units (100000 == 1 Mbps); fallback kbps if <100000 */
+				const raw_tx = +(info.rate?.tx || 0);
+				const raw_rx = +(info.rate?.rx || 0);
+				const tx_mbps = raw_tx >= 100000 ? int((raw_tx + 50000) / 100000) : (raw_tx > 0 ? int((raw_tx + 500) / 1000) : null);
+				const rx_mbps = raw_rx >= 100000 ? int((raw_rx + 50000) / 100000) : (raw_rx > 0 ? int((raw_rx + 500) / 1000) : null);
+				const sig_v = (info.signal != null && +info.signal < 0) ? +info.signal : null;
 				push(wifi_clients, {
 					mac: lmac,
 					ip: net_maps.ip_by_mac[lmac] || '',
@@ -1070,11 +1229,13 @@ function read_local_wireless(net_maps, g, client_meta, acl_mode, acl_set) {
 					ifname: ifname,
 					bssid: bssid,
 					ssid: ssid,
-					signal: +(info.signal || -65),
-					tx_mbps: +(info.rate?.tx ? int(info.rate.tx / 1000) : 0),
-					rx_mbps: +(info.rate?.rx ? int(info.rate.rx / 1000) : 0),
-					kv_11k: !!(info.rrm && info.rrm[0]),
-					kv_11v: !!(info.extended_capabilities && length(info.extended_capabilities) > 2),
+					phy_mode: phy_mode,
+					wifi_gen: wifi_gen,
+					signal: sig_v,
+					tx_mbps: tx_mbps,
+					rx_mbps: rx_mbps,
+					kv_11k: !!(info.rrm && +info.rrm[0] > 0),
+					kv_11v: !!(info.extended_capabilities && length(info.extended_capabilities) > 2 && ((+info.extended_capabilities[2] & 0x08) != 0)),
 					online_sec: +(info.connected_time || 0)
 				});
 			}
@@ -1435,8 +1596,10 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 	const known_macs = {};
 
 	const ctrl_clients = [];
+	const ctrl_wifi_macs = {};
 	for (let c in wifi_info.wifi_clients) {
 		known_macs[c.mac] = true;
+		ctrl_wifi_macs[c.mac] = true;
 		push(ctrl_clients, c);
 	}
 
@@ -1472,7 +1635,7 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 		const r_clients = [];
 		for (let rc in (type(r.clients) == 'array' ? r.clients : [])) {
 			const cm_mac = lc(trim('' + (rc.mac || '')));
-			if (!valid_mac(cm_mac) || mesh_macs[cm_mac])
+			if (!valid_mac(cm_mac) || mesh_macs[cm_mac] || ctrl_wifi_macs[cm_mac])
 				continue;
 			known_macs[cm_mac] = true;
 			const cm = client_meta[cm_mac] || {};
@@ -2222,6 +2385,29 @@ const methods = {
 				rogue_dhcp_alerts: (type(live.rogue_dhcp_alerts) == 'array') ? live.rogue_dhcp_alerts : [],
 				fttr: topo.fttr,
 				protocols: build_protocols_info(g, mods, profs, topo.has_local_wifi, lldp.ready),
+				roam_engine: (() => {
+					const re = cfg_en ? call_ctl([ 'roam-status' ]) : { ok: false };
+					if (re.ok && type(re.result) == 'object')
+						return re.result;
+					const rt = read_json_file('/var/run/zmesh/ft_runtime.json') || {};
+					const raw_m = lc(trim('' + (g.roam_11r ?? g.ieee80211r ?? 'auto')));
+					const mode = (raw_m == '0' || raw_m == 'false') ? '0' : ((raw_m == '1' || raw_m == 'true') ? '1' : 'auto');
+					return {
+						effective_11r: ('effective_11r' in rt) ? !!rt.effective_11r : (mode != '0'),
+						roam_11r_mode: rt.roam_11r_mode || mode,
+						mdid: rt.mdid || (g.mobility_domain || '5a4d'),
+						has_hetero_nodes: !!rt.has_hetero_nodes,
+						ft_block_reason: rt.ft_block_reason || (mode == '0' ? 'disabled_by_config' : 'none'),
+						roam_11k: g.roam_11k != '0',
+						roam_11v: g.roam_11v != '0',
+						roam_auto_steer: g.roam_auto_steer != '0',
+						roam_hysteresis: +(g.roam_hysteresis || 8),
+						nr_candidates: [],
+						datapath: {},
+						steering: {},
+						recent_events: []
+					};
+				})(),
 				roam_stats: {
 					events: rs_ev,
 					flushed_fdb: +(raw_rs.flushed_fdb ?? rs_hooks),
@@ -2232,7 +2418,44 @@ const methods = {
 					last_ts_ms: +(raw_rs.last_ts_ms || 0)
 				},
 				wpad_caps: probe_wpad_caps(),
+				fttr_slave: is_fttr_slave_local(uci),
+				fttr_user_disabled: user_disabled_set(uci),
 				nodes: cfg_en ? nodes : []
+			};
+		}
+	},
+
+	get_roam_status: {
+		call: function() {
+			const cdir = getenv('ZMESH_UCI_CONFDIR');
+			const uci = cdir ? cursor(cdir) : cursor();
+			uci.load('zmesh');
+			const g = uci.get_all('zmesh', 'global') || {};
+			const raw_m = lc(trim('' + (g.roam_11r ?? g.ieee80211r ?? 'auto')));
+			const mode = (raw_m == '0' || raw_m == 'false') ? '0' : ((raw_m == '1' || raw_m == 'true') ? '1' : 'auto');
+			if (g.enabled == '1' && getenv('ZMESH_DRY_RUN') != '1') {
+				const re = call_ctl([ 'roam-status' ]);
+				if (re.ok && type(re.result) == 'object')
+					return { ok: true, ...re.result };
+			}
+			const rt_path = getenv('ZMESH_FT_RUNTIME_JSON') || '/var/run/zmesh/ft_runtime.json';
+			const rt = read_json_file(rt_path) || {};
+			return {
+				ok: true,
+				effective_11r: ('effective_11r' in rt) ? !!rt.effective_11r : (mode != '0'),
+				roam_11r_mode: rt.roam_11r_mode || mode,
+				mdid: rt.mdid || (g.mobility_domain || '5a4d'),
+				has_hetero_nodes: !!rt.has_hetero_nodes,
+				ft_block_reason: rt.ft_block_reason || (mode == '0' ? 'disabled_by_config' : 'none'),
+				roam_11k: g.roam_11k != '0',
+				roam_11v: g.roam_11v != '0',
+				roam_auto_steer: g.roam_auto_steer != '0',
+				roam_hysteresis: +(g.roam_hysteresis || 8),
+				local_radios: [],
+				nr_candidates: [],
+				datapath: {},
+				steering: {},
+				recent_events: []
 			};
 		}
 	},
@@ -2240,7 +2463,8 @@ const methods = {
 	/* Low-frequency form configuration loader (flat top-level schema; never exposes mesh_token) */
 	get_config: {
 		call: function() {
-			const uci = cursor();
+			const cdir = getenv('ZMESH_UCI_CONFDIR');
+			const uci = cdir ? cursor(cdir) : cursor();
 			uci.load('zmesh');
 			const g = uci.get_all('zmesh', 'global') || {};
 			const legacy_steer = +(g.roam_rssi_threshold || g.rssi_steer_threshold || -74);
@@ -2304,6 +2528,7 @@ const methods = {
 				onboard_state: g.onboard_state || (g.enabled == '1' ? 'standalone' : 'unconfigured'),
 				blind_plug_wan: g.blind_plug_wan != '0',
 				oem_direct_pair: g.oem_direct_pair != '0',
+				fttr_cascade: g.fttr_cascade == '1',
 				wps_gate_1905: g.wps_gate_1905 != '0',
 				ssid: ssid_base,
 				key: key_val,
@@ -2328,7 +2553,22 @@ const methods = {
 				guest_ssid: g.guest_ssid || 'ZMesh-Guest',
 				guest_key: g.guest_key || '',
 				guest_duration_hours: +(g.guest_duration_hours || 0),
-				ieee80211r: opt_bool(g, 'roam_11r', 'ieee80211r', false),
+				roam_11r_mode: (() => {
+					const rm = lc(trim('' + (g.roam_11r ?? g.ieee80211r ?? 'auto')));
+					if (rm == '0' || rm == 'false') return '0';
+					if (rm == '1' || rm == 'true') return '1';
+					return 'auto';
+				})(),
+				roam_11r: (() => {
+					const rm = lc(trim('' + (g.roam_11r ?? g.ieee80211r ?? 'auto')));
+					if (rm == '0' || rm == 'false') return '0';
+					if (rm == '1' || rm == 'true') return '1';
+					return 'auto';
+				})(),
+				ieee80211r: (() => {
+					const rm = lc(trim('' + (g.roam_11r ?? g.ieee80211r ?? 'auto')));
+					return !(rm == '0' || rm == 'false');
+				})(),
 				mobility_domain: g.mobility_domain || '5a4d',
 				ft_over_ds: g.ft_over_ds == '1',
 				ieee80211k: opt_bool(g, 'roam_11k', 'ieee80211k', true),
@@ -2337,6 +2577,8 @@ const methods = {
 				roam_rssi_2g: +(g.roam_rssi_2g || -78),
 				roam_rssi_5g: +(g.roam_rssi_5g || legacy_steer),
 				rssi_steer_threshold: +(g.roam_rssi_5g || legacy_steer),
+				roam_hysteresis: +(g.roam_hysteresis || 8),
+				roam_auto_steer: (g.roam_auto_steer != '0'),
 				roam_force: g.roam_force == '1',
 				backhaul_mode: g.backhaul_mode || 'auto',
 				backhaul_band: g.backhaul_band || '5g',
@@ -2344,7 +2586,9 @@ const methods = {
 				mesh_id: g.mesh_id || 'ZMesh-11S-BACKHAUL',
 				mesh_key: g.mesh_key || '',
 				mesh_rssi_threshold: +(g.mesh_rssi_threshold || -78),
+				fast_roam_offload: opt_bool(g, 'fast_roam_offload', 'woe_offload', true),
 				woe_offload: opt_bool(g, 'fast_roam_offload', 'woe_offload', true),
+				woe: woe_status(),
 				market_sign: g.market_sign || '8000',
 				mesh_v2: g.mesh_v2 == '1',
 				acl_mode: (g.acl_mode in [ 'deny', 'allow' ]) ? g.acl_mode : 'disabled',
@@ -2611,16 +2855,21 @@ const methods = {
 
 			const uci = cursor();
 			uci.load('zmesh');
+			const was_en = (uci.get('zmesh', 'global', 'enabled') == '1');
 			if (!uci.get('zmesh', 'global'))
 				uci.set('zmesh', 'global', 'zmesh');
 
 			uci.set('zmesh', 'global', 'enabled', want_en ? '1' : '0');
+			if (!was_en && want_en)
+				clear_user_disabled(uci);
 			uci.set('zmesh', 'global', 'arch_mode', arch);
 			uci.set('zmesh', 'global', 'role', role);
 			if (p.blind_plug_wan != null)
 				uci.set('zmesh', 'global', 'blind_plug_wan', p.blind_plug_wan ? '1' : '0');
 			if (p.oem_direct_pair != null)
 				uci.set('zmesh', 'global', 'oem_direct_pair', p.oem_direct_pair ? '1' : '0');
+			if (p.fttr_cascade != null)
+				uci.set('zmesh', 'global', 'fttr_cascade', p.fttr_cascade ? '1' : '0');
 
 			if (want_en && role != 'agent') {
 				uci.set('zmesh', 'global', 'onboard_state', 'standalone');
@@ -2909,6 +3158,9 @@ const methods = {
 			const r5g = +(p.roam_rssi_5g ?? p.roam_rssi_threshold ?? p.rssi_steer_threshold ?? -74);
 			if (r2g < -95 || r2g > -40 || r5g < -95 || r5g > -40)
 				return { ok: false, error: '2.4G / 5G 漫游引导阈值必须在 -95..-40 dBm 负数区间内' };
+			const rhyst = +(p.roam_hysteresis ?? 8);
+			if (rhyst < 2 || rhyst > 25)
+				return { ok: false, error: '漫游防乒乓迟滞裕量需在 2..25 dB 之间（默认 8 dB）' };
 
 			const bint = +(p.beacon_interval ?? 100);
 			if (bint < 40 || bint > 1000)
@@ -2996,18 +3248,44 @@ const methods = {
 				}
 			}
 
-			const r11r = (p.ieee80211r != null) ? !!p.ieee80211r : !!p.roam_11r;
-			const r11k = (p.ieee80211k != null) ? !!p.ieee80211k : ((p.roam_11k != null) ? !!p.roam_11k : true);
-			const r11v = (p.ieee80211v != null) ? !!p.ieee80211v : ((p.roam_11v != null) ? !!p.roam_11v : true);
-			const bsteer_val = (p.band_steer != null) ? p.band_steer : p.band_steering;
-			const woe_val = (p.woe_offload != null) ? !!p.woe_offload : ((p.fast_roam_offload != null) ? !!p.fast_roam_offload : true);
-
-			const uci = cursor();
+			const cdir = getenv('ZMESH_UCI_CONFDIR');
+			const uci = cdir ? cursor(cdir) : cursor();
 			uci.load('zmesh');
 			if (!uci.get('zmesh', 'global'))
 				uci.set('zmesh', 'global', 'zmesh');
 
-			uci.set('zmesh', 'global', 'roam_11r', r11r ? '1' : '0');
+			/* FG-ZRM-34 / M5-R4: Preserve tri-state roam_11r ('auto' | '0' | '1') without clobbering 'auto'! */
+			let r11r_mode = null;
+			const raw_m = p.roam_11r_mode ?? p.roam_11r;
+			if (raw_m != null) {
+				const s = lc(trim('' + raw_m));
+				if (s == 'auto')
+					r11r_mode = 'auto';
+				else if (raw_m === true || s == '1' || s == 'true' || s == 'on')
+					r11r_mode = '1';
+				else
+					r11r_mode = '0';
+			} else if (p.ieee80211r != null) {
+				const cur_m = lc(trim('' + (uci.get('zmesh', 'global', 'roam_11r') ?? 'auto')));
+				if (!p.ieee80211r)
+					r11r_mode = '0';
+				else if (cur_m == 'auto')
+					r11r_mode = 'auto';
+				else
+					r11r_mode = '1';
+			} else {
+				const cur_m = lc(trim('' + (uci.get('zmesh', 'global', 'roam_11r') ?? 'auto')));
+				r11r_mode = (cur_m == '0' || cur_m == '1') ? cur_m : 'auto';
+			}
+
+			const r11k = (p.ieee80211k != null) ? !!p.ieee80211k : ((p.roam_11k != null) ? !!p.roam_11k : true);
+			const r11v = (p.ieee80211v != null) ? !!p.ieee80211v : ((p.roam_11v != null) ? !!p.roam_11v : true);
+			const bsteer_val = (p.band_steer != null) ? p.band_steer : p.band_steering;
+			const rauto_val = (p.roam_auto_steer != null) ? !!p.roam_auto_steer : (uci.get('zmesh', 'global', 'roam_auto_steer') != '0');
+			const fro_set = (p.fast_roam_offload != null || p.woe_offload != null);
+			const fro_val = (p.fast_roam_offload != null) ? !!p.fast_roam_offload : (p.woe_offload != null ? !!p.woe_offload : true);
+
+			uci.set('zmesh', 'global', 'roam_11r', r11r_mode);
 			uci.delete('zmesh', 'global', 'ieee80211r');
 			uci.set('zmesh', 'global', 'mobility_domain', md);
 			uci.set('zmesh', 'global', 'ft_over_ds', p.ft_over_ds ? '1' : '0');
@@ -3022,6 +3300,8 @@ const methods = {
 			uci.set('zmesh', 'global', 'roam_rssi_2g', '' + int(r2g));
 			uci.set('zmesh', 'global', 'roam_rssi_5g', '' + int(r5g));
 			uci.set('zmesh', 'global', 'roam_rssi_threshold', '' + int(r5g));
+			uci.set('zmesh', 'global', 'roam_hysteresis', '' + int(rhyst));
+			uci.set('zmesh', 'global', 'roam_auto_steer', rauto_val ? '1' : '0');
 			uci.set('zmesh', 'global', 'roam_force', p.roam_force ? '1' : '0');
 			uci.set('zmesh', 'global', 'beacon_interval', '' + int(bint));
 			uci.set('zmesh', 'global', 'backhaul_mode', (p.backhaul_mode in [ 'auto', 'wired', 'wireless' ]) ? p.backhaul_mode : 'auto');
@@ -3030,8 +3310,11 @@ const methods = {
 			if (length(mkey) >= 8)
 				uci.set('zmesh', 'global', 'mesh_key', mkey);
 			uci.set('zmesh', 'global', 'mesh_rssi_threshold', '' + int(mrssi));
-			uci.set('zmesh', 'global', 'fast_roam_offload', woe_val ? '1' : '0');
-			uci.delete('zmesh', 'global', 'woe_offload');
+			if (fro_set) {
+				uci.set('zmesh', 'global', 'fast_roam_offload', fro_val ? '1' : '0');
+				uci.delete('zmesh', 'global', 'woe_offload');
+			}
+			const woe_st = (p.woe_hw_offload != null) ? woe_apply(!!p.woe_hw_offload) : woe_status();
 			uci.set('zmesh', 'global', 'market_sign', msign);
 			uci.set('zmesh', 'global', 'mesh_v2', p.mesh_v2 ? '1' : '0');
 			if (p.wps_gate_1905 != null)
@@ -3063,10 +3346,12 @@ const methods = {
 
 			uci.commit('zmesh');
 			const is_en = (uci.get('zmesh', 'global', 'enabled') == '1');
+			if (getenv('ZMESH_DRY_RUN') == '1')
+				return { ok: true, enabled: is_en, service_running: false, roam_11r: r11r_mode, woe: woe_st, woe_reboot_required: !!woe_st.reboot_required };
 			if (is_en)
 				sync_local_wifi(true);
 			const running = is_en ? ensure_zmeshd(true, false, null) : false;
-			return { ok: true, enabled: is_en, service_running: running };
+			return { ok: true, enabled: is_en, service_running: running, roam_11r: r11r_mode, woe: woe_st, woe_reboot_required: !!woe_st.reboot_required };
 		}
 	},
 
@@ -3075,12 +3360,15 @@ const methods = {
 		call: function(req) {
 			const p = (type(req.args?.payload) == 'object') ? req.args.payload : {};
 			const cmd = '' + (p.cmd ?? '');
-			if (!mesh_cfg_enabled())
-				return { ok: false, error: 'Mesh 总开关未启用，请先在「快速设置」勾选“启用 Mesh”' };
-
 			const uci = cursor();
 			uci.load('zmesh');
 			const g = uci.get_all('zmesh', 'global') || {};
+			const target_pre = lc(trim('' + (p.node_id || p.target || p.al_mac || '')));
+			const local_fttr_unbind = (cmd == 'leave_cluster' || cmd == 'unbind') &&
+				length(target_pre) == 0 && is_fttr_slave_local(uci);
+			if (!mesh_cfg_enabled() && !local_fttr_unbind)
+				return { ok: false, error: 'Mesh 总开关未启用，请先在「快速设置」勾选“启用 Mesh”' };
+
 			const st_d = call_ctl([ 'dashboard' ]);
 			const local_id = get_local_controller_id(g, st_d.ok ? st_d.result : null);
 
@@ -3136,6 +3424,13 @@ const methods = {
 					if (!r.ok)
 						return { ok: false, error: r.error || '远端节点解绑失败' };
 					return { ok: true, result: r.result };
+				}
+				if (is_fttr_slave_local(uci) && access('/usr/sbin/zmesh-agent')) {
+					const br = g.bridge || 'br-lan';
+					const rc = system(`/usr/sbin/zmesh-agent --bridge ${shell_quote(br)} --fttr-unbind >/dev/null 2>&1`);
+					if (rc != 0)
+						return { ok: false, error: 'FTTR 从光猫解绑失败' };
+					return { ok: true, fttr_unbound: true, user_disabled: true };
 				}
 				if (!uci.get('zmesh', 'global'))
 					uci.set('zmesh', 'global', 'zmesh');
@@ -3758,6 +4053,15 @@ const methods = {
 				progress: 2,
 				message: '已开始向 TP-Link 节点推送固件'
 			};
+		}
+	},
+
+	rejoin: {
+		call: function() {
+			clear_user_disabled(null);
+			if (getenv('ZMESH_DRY_RUN') != '1' && access('/etc/init.d/zmesh-agent'))
+				system('/etc/init.d/zmesh-agent restart >/dev/null 2>&1 || true');
+			return { ok: true, user_disabled: false };
 		}
 	}
 };

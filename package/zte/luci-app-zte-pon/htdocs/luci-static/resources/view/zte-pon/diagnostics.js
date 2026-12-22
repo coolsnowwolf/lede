@@ -73,8 +73,8 @@ function fmtPeerTime(sec) {
 
 function renderKvRow(label, value) {
 	return E('div', { 'class': 'zpon-kv-row' }, [
-		E('span', { 'class': 'zpon-kv-k' }, label),
-		E('span', { 'class': 'zpon-kv-v' }, (value !== null && value !== undefined && value !== '') ? String(value) : '-')
+		E('span', { 'class': 'zpon-kv-k' }, [ String(label == null ? '' : label) ]),
+		E('span', { 'class': 'zpon-kv-v' }, [ (value !== null && value !== undefined && value !== '') ? String(value) : '-' ])
 	]);
 }
 
@@ -227,9 +227,9 @@ return view.extend({
 						detail = JSON.stringify(copy);
 					}
 					return E('tr', {}, [
-						E('td', { 'class': 'zpon-mono' }, formatEventSeqTime(ev)),
+						E('td', { 'class': 'zpon-mono' }, [ String(formatEventSeqTime(ev)) ]),
 						E('td', {}, api.pill(tone, String(kind))),
-						E('td', { 'class': 'zpon-mono', 'style': 'font-size:11.5px;word-break:break-word;' }, String(detail))
+						E('td', { 'class': 'zpon-mono', 'style': 'font-size:11.5px;word-break:break-word;' }, [ String(detail) ])
 					]);
 				}))
 			])
