@@ -19,6 +19,128 @@ def output(*args):
     return subprocess.check_output(args, text=True).strip()
 
 
+def header_input(path):
+    # headers_install exports UAPI and generated syscall headers. Keep Kbuild
+    # inputs too, including the extra assembler headers copied on MIPS.
+    return (path.startswith(("include/uapi/", "scripts/", "usr/include/",
+                             "arch/mips/include/asm/"))
+            or re.match(r"arch/[^/]+/(include/uapi/|kernel/syscalls/|tools/)", path)
+            or path.endswith((".tbl", ".lds.S"))
+            or re.fullmatch(r"(?:arch/[^/]+/|include/)?(?:Makefile.*|Kbuild|Kconfig.*)", path))
+
+
+def header_patch(data):
+    # A driver patch can also contain UAPI changes. Hash just those file
+    # sections, in application order. Keep unfamiliar patch formats intact.
+    parts = re.split(rb"(?m)(?=^--- \S+[^\n]*\n\+\+\+ \S+)", data)
+    if len(parts) == 1 or b"GIT binary patch" in data or b"rename from " in data:
+        return data
+    selected = []
+    for part in parts[1:]:
+        paths = [line.split()[1].decode("utf-8", "replace") for line in part.split(b"\n", 2)[:2]]
+        if any(header_input(p.partition("/")[2]) or "/" not in p for p in paths):
+            selected.append(part.split(b"\ndiff --git ", 1)[0])
+    return b"\n".join(selected)
+
+
+def kernel_inputs(revision, roots):
+    if not roots:
+        return []
+    entries = output("git", "ls-tree", "-r", revision, "--", *roots).splitlines()
+    inputs, patches = [], []
+    for entry in entries:
+        meta, path = entry.split("\t", 1)
+        overlay = re.search(r"/files(?:-\d+\.\d+)?/(.*)", path)
+        if overlay:
+            if header_input(overlay[1]):
+                inputs.append(entry)
+        elif path.endswith(".patch"):
+            patches.append((path, meta.split()[2]))
+        else:
+            inputs.append(entry)
+    # One git process for the whole patch stack, including historical tags.
+    with subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE) as git:
+        for path, oid in patches:
+            git.stdin.write((oid + "\n").encode())
+            git.stdin.flush()
+            _, kind, size = git.stdout.readline().split()
+            if kind != b"blob":
+                raise ValueError(f"Unexpected patch object: {path}")
+            data = git.stdout.read(int(size))
+            if git.stdout.read(1) != b"\n":
+                raise ValueError(f"Incomplete patch object: {path}")
+            relevant = header_patch(data)
+            if relevant:
+                inputs.append((path, hashlib.sha256(relevant).hexdigest()))
+        git.stdin.close()
+        if git.wait():
+            raise ValueError("Cannot read kernel patches")
+    return inputs
+
+
+def gcc_recipe(text, gcc):
+    # Only fold simple version branches. Leave nested or unfamiliar make
+    # expressions in the key rather than guessing how make will evaluate them.
+    version = gcc.split("+")[0]
+    major = version.split(".")[0]
+
+    def select(match):
+        value = version if match[1] == "PKG_VERSION" else major
+        yes, _, no = match[3].partition("else\n")
+        return yes if value == match[2] else no
+
+    text = re.sub(r"^ifeq \(\$\((PKG_VERSION|GCC_MAJOR_VERSION)\),([\d.]+)\)\n"
+                  r"((?:(?!if|endif|else ).*\n)*?)^endif$", select, text, flags=re.M)
+    text = re.sub(r"\$\(filter ([0-9 ]+),\$\(GCC_MAJOR_VERSION\)\)",
+                  lambda m: major if major in m[1].split() else "", text)
+    # GCC_DIR is an alias for the release archive basename. GCC snapshots
+    # introduced this spelling and moved the URL assignment above GCC_DIR.
+    text = text.replace("PKG_SOURCE:=$(GCC_DIR).tar.xz",
+                        "PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.xz")
+    text = text.replace(" \\\n\n", "\n\n")
+    return [line.rstrip() for line in text.splitlines()
+            if line.strip() and not line.lstrip().startswith(("#", "PKG_SOURCE_URL:="))]
+
+
+def selected_inputs(trees, revision, gcc):
+    major = gcc.split(".")[0]
+    inputs = [("gcc", gcc)]
+    roots = []
+    for entry in trees:
+        path = entry.split("\t", 1)[1]
+        if path == "toolchain":
+            continue
+        if path == "include/version.mk":
+            # The firmware release number is independent of the compiler.
+            text = output("git", "show", f"{revision}:{path}")
+            inputs.append((path, re.sub(r"(?m)^(VERSION_NUMBER:=.*?,)\d+\.\d+\.\d+\)$", r"\1)", text)))
+        elif path.startswith("target/linux/"):
+            if re.search(r"/(?:backport|pending|hack|patches|files)(?:-\d+\.\d+)?$", path):
+                roots.append(path)
+            elif path.endswith("/Makefile") or path.endswith("/target.mk"):
+                # Target recipes can override the source, patch or overlay directories.
+                inputs.append(entry)
+        else:
+            inputs.append(entry)
+
+    gcc_paths = ["toolchain/", "toolchain/gcc/", "toolchain/gcc/initial/"]
+    for entry in output("git", "ls-tree", revision, "--", *gcc_paths).splitlines():
+        path = entry.split("\t", 1)[1]
+        if path in ("toolchain/gcc", "toolchain/gcc/Config.in", "toolchain/gcc/Config.version"):
+            continue
+        if path.startswith("toolchain/gcc/patches-") and path != f"toolchain/gcc/patches-{major}.x":
+            continue
+        if path in ("toolchain/gcc/common.mk", "toolchain/gcc/initial/Makefile"):
+            inputs.append((path, gcc_recipe(output("git", "show", f"{revision}:{path}"), gcc)))
+        elif path == "toolchain/gcc/exclude-testsuite":
+            patterns = output("git", "show", f"{revision}:{path}").splitlines()
+            inputs.extend((path, line) for line in patterns if not line.startswith("gcc-*/gcc/testsuite/"))
+        else:
+            inputs.append(entry)
+    return inputs + kernel_inputs(revision, roots)
+
+
 def cache_names(settings, revision="HEAD"):
     # Use source tree IDs instead of the commit ID. Package updates should
     # reuse the toolchain, but kernel headers also depend on target patches.
@@ -51,7 +173,11 @@ def cache_names(settings, revision="HEAD"):
 
     # Base files, device trees and image recipes are applied after toolchain installation.
     inputs = [t for t in trees if not t.endswith(("/base-files", "/dts", "/image"))]
-    return name(inputs), name(trees)
+    legacy = (name(inputs), name(trees))
+    gcc = re.search(r'^CONFIG_GCC_VERSION="([0-9][^"]*)"$', config, re.M)
+    if not gcc or len(series) != 1:
+        return legacy[0], legacy
+    return name(selected_inputs(trees, revision, gcc[1])), legacy
 
 
 def release_asset(target, name, settings, env):
@@ -77,10 +203,9 @@ def release_asset(target, name, settings, env):
                 continue
             if asset["name"] == name:
                 return tag, asset
-            # Older releases hashed the firmware directories too. Require both
-            # their exact original key and matching toolchain inputs today.
-            compatible, original = cache_names(settings, release["target_commitish"])
-            if compatible == name and asset["name"] == original:
+            # Require the exact historical key and matching selected inputs.
+            compatible, legacy = cache_names(settings, release["target_commitish"])
+            if compatible == name and asset["name"] in legacy:
                 return tag, asset
     return None
 
