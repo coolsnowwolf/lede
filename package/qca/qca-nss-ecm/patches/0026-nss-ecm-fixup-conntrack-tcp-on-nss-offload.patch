@@ -1,0 +1,214 @@
+From: tianzhisun <tianzhisun@qq.com>
+Subject: [PATCH] nss-ecm: fix up TCP conntrack flags on NSS offload
+
+On IPQ807x HPPE/NSS offload, accelerated Ethernet-to-Ethernet TCP packets
+bypass both Linux conntrack and the NSS Ubikom32 cores, so conntrack's
+td_end, td_maxend and td_maxack stay frozen at their pre-offload values
+even across periodic CONN_STATS_SYNC_MANY and final FLUSH syncs. Once
+FIN/RST returns the flow to Linux slow path, strict nf_conntrack drops
+post-offload packets as INVALID (SEQ/ACK over upper bound) and Linux 6.18
+RST validation against stale td_maxack either leaves sender-RST flows
+stuck in ESTABLISHED or rejects RSTs after >2 GiB sequence wraparound.
+
+Mirror upstream Linux nf_flow_table flow_offload_fixup_tcp() per offloaded
+TCP connection while keeping global conntrack sysctls strict:
+- Set IP_CT_TCP_FLAG_BE_LIBERAL and clear stale IP_CT_TCP_FLAG_MAXACK_SET
+  in the async rule-create callback only after NSS confirms creation
+  (NSS_CMN_RESPONSE_ACK), never on NACK, tx failure or cancelled offload.
+- Apply the same fixup in sync_conntrack on active syncs (rx_pkt > 0) and
+  final FLUSH to cover out-of-order FLUSH-before-ACK.
+- Preserve td_maxwin so re-acceleration after an idle flush still passes a
+  valid window to NSS.
+
+Signed-off-by: tianzhisun <tianzhisun@qq.com>
+---
+--- a/frontends/nss/ecm_nss_ipv4.c
++++ b/frontends/nss/ecm_nss_ipv4.c
+@@ -577,6 +577,19 @@ static void ecm_nss_ipv4_process_one_con
+ 		if ((int32_t)(ct->proto.tcp.seen[return_dir].td_maxend - sync->return_max_end) < 0) {
+ 			ct->proto.tcp.seen[return_dir].td_maxend = sync->return_max_end;
+ 		}
++		/*
++		 * Keep offloaded TCP conntrack state consistent on active syncs and
++		 * final FLUSH (including OOO FLUSH-before-ACK). td_maxwin is kept
++		 * intact for potential re-acceleration; MAXACK_SET is cleared since
++		 * NSS sync never advances td_maxack.
++		 */
++		if (sync->flow_rx_packet_count || sync->return_rx_packet_count ||
++		    sync->reason == NSS_IPV4_RULE_SYNC_REASON_FLUSH) {
++			ct->proto.tcp.seen[0].flags |= IP_CT_TCP_FLAG_BE_LIBERAL;
++			ct->proto.tcp.seen[1].flags |= IP_CT_TCP_FLAG_BE_LIBERAL;
++			ct->proto.tcp.seen[0].flags &= ~IP_CT_TCP_FLAG_MAXACK_SET;
++			ct->proto.tcp.seen[1].flags &= ~IP_CT_TCP_FLAG_MAXACK_SET;
++		}
+ 		spin_unlock_bh(&ct->lock);
+ 		break;
+ 	case IPPROTO_UDP:
+--- a/frontends/nss/ecm_nss_ipv6.c
++++ b/frontends/nss/ecm_nss_ipv6.c
+@@ -557,6 +557,19 @@ static void ecm_nss_ipv6_process_one_con
+ 		if ((int32_t)(ct->proto.tcp.seen[return_dir].td_maxend - sync->return_max_end) < 0) {
+ 			ct->proto.tcp.seen[return_dir].td_maxend = sync->return_max_end;
+ 		}
++		/*
++		 * Keep offloaded TCP conntrack state consistent on active syncs and
++		 * final FLUSH (including OOO FLUSH-before-ACK). td_maxwin is kept
++		 * intact for potential re-acceleration; MAXACK_SET is cleared since
++		 * NSS sync never advances td_maxack.
++		 */
++		if (sync->flow_rx_packet_count || sync->return_rx_packet_count ||
++		    sync->reason == NSS_IPV6_RULE_SYNC_REASON_FLUSH) {
++			ct->proto.tcp.seen[0].flags |= IP_CT_TCP_FLAG_BE_LIBERAL;
++			ct->proto.tcp.seen[1].flags |= IP_CT_TCP_FLAG_BE_LIBERAL;
++			ct->proto.tcp.seen[0].flags &= ~IP_CT_TCP_FLAG_MAXACK_SET;
++			ct->proto.tcp.seen[1].flags &= ~IP_CT_TCP_FLAG_MAXACK_SET;
++		}
+ 		spin_unlock_bh(&ct->lock);
+ 		break;
+ 	case IPPROTO_UDP:
+--- a/frontends/nss/ecm_nss_ported_ipv4.c
++++ b/frontends/nss/ecm_nss_ported_ipv4.c
+@@ -109,6 +109,57 @@ extern int nf_ct_tcp_no_window_check;
+ extern int nf_ct_tcp_be_liberal;
+ #endif
+ 
++/*
++ * ecm_nss_ported_ipv4_conntrack_tcp_fixup()
++ *	Mark an NSS/HPPE-offloaded TCP conntrack entry liberal and clear stale
++ *	MAXACK_SET once NSS confirms rule creation (NSS_CMN_RESPONSE_ACK).
++ *
++ * On IPQ807x HPPE/NSS offload, data packets bypass Linux conntrack (and NSS
++ * cores), so td_end/td_maxend/td_maxack stop advancing while offloaded.
++ * Mirroring upstream Linux nf_flow_table flow_offload_fixup_tcp():
++ *  - IP_CT_TCP_FLAG_BE_LIBERAL stays set for the remainder of this offloaded
++ *    ct's lifetime so post-offload slow-path packets are not rejected against
++ *    frozen td_end/td_maxend while keeping global sysctls strict (0/0/0).
++ *  - IP_CT_TCP_FLAG_MAXACK_SET is cleared (owned solely by nf_conntrack_tcp)
++ *    so Linux 6.18 RST validation neither drops >2GiB wraparound RSTs nor
++ *    leaves sender-RST flows stuck in ESTABLISHED.
++ *  - td_maxwin is intentionally preserved so subsequent re-acceleration after
++ *    an idle flush still passes a valid flow/return max_window to NSS.
++ */
++static void ecm_nss_ported_ipv4_conntrack_tcp_fixup(const struct nss_ipv4_rule_create_msg *nircm)
++{
++	struct nf_conntrack_tuple tuple;
++	struct nf_conntrack_tuple_hash *h;
++	struct nf_conn *ct;
++
++	if (nircm->tuple.protocol != IPPROTO_TCP) {
++		return;
++	}
++
++	memset(&tuple, 0, sizeof(tuple));
++	tuple.src.u3.ip = htonl(nircm->tuple.flow_ip);
++	tuple.src.u.all = (__be16)htons(nircm->tuple.flow_ident);
++	tuple.src.l3num = AF_INET;
++	tuple.dst.u3.ip = htonl(nircm->tuple.return_ip);
++	tuple.dst.dir = IP_CT_DIR_ORIGINAL;
++	tuple.dst.protonum = IPPROTO_TCP;
++	tuple.dst.u.all = (__be16)htons(nircm->tuple.return_ident);
++
++	h = nf_conntrack_find_get(&init_net, &nf_ct_zone_dflt, &tuple);
++	if (!h) {
++		return;
++	}
++
++	ct = nf_ct_tuplehash_to_ctrack(h);
++	spin_lock_bh(&ct->lock);
++	ct->proto.tcp.seen[0].flags |= IP_CT_TCP_FLAG_BE_LIBERAL;
++	ct->proto.tcp.seen[1].flags |= IP_CT_TCP_FLAG_BE_LIBERAL;
++	ct->proto.tcp.seen[0].flags &= ~IP_CT_TCP_FLAG_MAXACK_SET;
++	ct->proto.tcp.seen[1].flags &= ~IP_CT_TCP_FLAG_MAXACK_SET;
++	spin_unlock_bh(&ct->lock);
++	nf_ct_put(ct);
++}
++
+ /*
+  * ecm_nss_ported_ipv4_connection_callback()
+  *	Callback for handling create ack/nack calls.
+@@ -272,6 +323,8 @@ static void ecm_nss_ported_ipv4_connecti
+ 		spin_unlock_bh(&ecm_nss_ipv4_lock);
+ 		spin_unlock_bh(&feci->lock);
+ 
++		ecm_nss_ported_ipv4_conntrack_tcp_fixup(nircm);
++
+ 		/*
+ 		 * Release the connection.
+ 		 */
+@@ -294,6 +347,8 @@ static void ecm_nss_ported_ipv4_connecti
+ 	spin_unlock_bh(&ecm_nss_ipv4_lock);
+ 	spin_unlock_bh(&feci->lock);
+ 
++	ecm_nss_ported_ipv4_conntrack_tcp_fixup(nircm);
++
+ 	/*
+ 	 * If the pending decelerate was done through defunct process, we should
+ 	 * re-try it here with the same defunct function, because the purpose of that
+--- a/frontends/nss/ecm_nss_ported_ipv6.c
++++ b/frontends/nss/ecm_nss_ported_ipv6.c
+@@ -110,6 +110,47 @@ extern int nf_ct_tcp_no_window_check;
+ extern int nf_ct_tcp_be_liberal;
+ #endif
+ 
++/*
++ * ecm_nss_ported_ipv6_conntrack_tcp_fixup()
++ *	Mark an NSS/HPPE-offloaded IPv6 TCP conntrack entry liberal and clear
++ *	stale MAXACK_SET once NSS confirms rule creation (NSS_CMN_RESPONSE_ACK).
++ *	See ecm_nss_ported_ipv4_conntrack_tcp_fixup() for lifecycle rationale.
++ */
++static void ecm_nss_ported_ipv6_conntrack_tcp_fixup(const struct nss_ipv6_rule_create_msg *nircm,
++						    ip_addr_t flow_ip, ip_addr_t return_ip)
++{
++	struct nf_conntrack_tuple tuple;
++	struct nf_conntrack_tuple_hash *h;
++	struct nf_conn *ct;
++
++	if (nircm->tuple.protocol != IPPROTO_TCP) {
++		return;
++	}
++
++	memset(&tuple, 0, sizeof(tuple));
++	ECM_IP_ADDR_TO_NIN6_ADDR(tuple.src.u3.in6, flow_ip);
++	tuple.src.u.all = (__be16)htons(nircm->tuple.flow_ident);
++	tuple.src.l3num = AF_INET6;
++	ECM_IP_ADDR_TO_NIN6_ADDR(tuple.dst.u3.in6, return_ip);
++	tuple.dst.dir = IP_CT_DIR_ORIGINAL;
++	tuple.dst.protonum = IPPROTO_TCP;
++	tuple.dst.u.all = (__be16)htons(nircm->tuple.return_ident);
++
++	h = nf_conntrack_find_get(&init_net, &nf_ct_zone_dflt, &tuple);
++	if (!h) {
++		return;
++	}
++
++	ct = nf_ct_tuplehash_to_ctrack(h);
++	spin_lock_bh(&ct->lock);
++	ct->proto.tcp.seen[0].flags |= IP_CT_TCP_FLAG_BE_LIBERAL;
++	ct->proto.tcp.seen[1].flags |= IP_CT_TCP_FLAG_BE_LIBERAL;
++	ct->proto.tcp.seen[0].flags &= ~IP_CT_TCP_FLAG_MAXACK_SET;
++	ct->proto.tcp.seen[1].flags &= ~IP_CT_TCP_FLAG_MAXACK_SET;
++	spin_unlock_bh(&ct->lock);
++	nf_ct_put(ct);
++}
++
+ /*
+  * ecm_nss_ported_ipv6_connection_callback()
+  *	Callback for handling create ack/nack calls.
+@@ -278,6 +319,8 @@ static void ecm_nss_ported_ipv6_connecti
+ 		spin_unlock_bh(&ecm_nss_ipv6_lock);
+ 		spin_unlock_bh(&feci->lock);
+ 
++		ecm_nss_ported_ipv6_conntrack_tcp_fixup(nircm, flow_ip, return_ip);
++
+ 		/*
+ 		 * Release the connection.
+ 		 */
+@@ -300,6 +343,8 @@ static void ecm_nss_ported_ipv6_connecti
+ 	spin_unlock_bh(&ecm_nss_ipv6_lock);
+ 	spin_unlock_bh(&feci->lock);
+ 
++	ecm_nss_ported_ipv6_conntrack_tcp_fixup(nircm, flow_ip, return_ip);
++
+ 	/*
+ 	 * If the pending decelerate was done through defunct process, we should
+ 	 * re-try it here with the same defunct function, because the purpose of that
