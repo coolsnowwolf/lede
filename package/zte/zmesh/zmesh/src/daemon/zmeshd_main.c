@@ -2586,6 +2586,31 @@ static bool zmeshd_node_is_closed_mtwifi(const struct zmeshd_state *st,
 	return false;
 }
 
+static bool zmeshd_node_is_qca_wifi(const struct zmeshd_state *st,
+				    const struct zmesh_node_ir *nd)
+{
+	uint8_t r;
+	size_t pi;
+
+	if (!nd)
+		return false;
+	for (r = 0U; r < nd->radio_count && r < ZMESH_MAX_RADIOS; ++r) {
+		if (nd->radios[r].dialect == ZMESH_DIALECT_QCAWIFI_CFG80211 ||
+		    nd->radios[r].dialect == ZMESH_DIALECT_QCAWIFI_WEXT)
+			return true;
+	}
+	if (nd->profile_id[0] && st) {
+		for (pi = 0U; pi < st->ir.profile_count; ++pi) {
+			const struct zmesh_device_profile *pf = &st->ir.profiles[pi];
+			if (strcmp(pf->id, nd->profile_id) == 0 &&
+			    (pf->dialect == ZMESH_DIALECT_QCAWIFI_CFG80211 ||
+			     pf->dialect == ZMESH_DIALECT_QCAWIFI_WEXT))
+				return true;
+		}
+	}
+	return false;
+}
+
 static bool zmeshd_eval_node_11r_cap(const struct zmeshd_state *st,
 				     struct zmesh_node_ir *nd,
 				     char *reason_out, size_t reason_sz)
@@ -2606,6 +2631,13 @@ static bool zmeshd_eval_node_11r_cap(const struct zmeshd_state *st,
 		nd->caps_mask &= (uint16_t)~ZMESH_CAP_11R_FT;
 		if (reason_out && reason_sz > 0U)
 			(void)snprintf(reason_out, reason_sz, "mtwifi_sae_unsupported");
+		return false;
+	}
+	if (strcmp(nd->proto_id, "owrt_ubus") == 0 && zmeshd_node_is_qca_wifi(st, nd)) {
+		/* QWRT QSDK qcawificfg80211 hostapd.sh fails VAP start when ieee80211r=1 lacks nas_identifier */
+		nd->caps_mask &= (uint16_t)~ZMESH_CAP_11R_FT;
+		if (reason_out && reason_sz > 0U)
+			(void)snprintf(reason_out, reason_sz, "qcawifi_11r_unsupported");
 		return false;
 	}
 	nd->caps_mask |= ZMESH_CAP_11R_FT;
