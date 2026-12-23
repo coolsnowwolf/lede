@@ -423,7 +423,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +#endif /* _ZX279133_WOE_SER_H */
 --- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
 +++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
-@@ -0,0 +1,2853 @@
+@@ -0,0 +1,2862 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 QCN9224 Stock Direct WOE backend (REO8 + TCL3/WBM4).
@@ -585,6 +585,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	bool is_wan;
 +	bool isolate;
 +	bool hairpin_cpu;
++	bool mc2uc;
 +	bool mac_hashed;
 +	struct zx279133_woe_ap_row ssid;
 +	struct zx279133_woe_ap_row bssid;
@@ -2186,13 +2187,14 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +}
 +
 +static u32 zx279133_woe_ap_bssid_r36(const struct zte_nppt_woe_peer *peer,
-+				     bool isolate, bool hairpin_cpu)
++				     bool isolate, bool hairpin_cpu,
++				     bool mc2uc)
 +{
 +	u32 flags = 0;
 +
 +	if (isolate)
 +		flags |= ZX279133_WIFI_VPORT_F_ISOLATE;
-+	if (hairpin_cpu)
++	if (zx279133_wifi_hairpin_punt(hairpin_cpu, mc2uc, isolate))
 +		flags |= ZX279133_WIFI_VPORT_F_HAIRPIN_CPU;
 +	return BIT(31) | BIT(27) | BIT(25) | flags |
 +	       FIELD_PREP(GENMASK(21, 20), peer->pdev_id) |
@@ -2270,7 +2272,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	struct zx279133_woe_sta *sta = &provider->stations[group];
 +	u32 *row = sta->bssid.installed;
 +	u32 slots;
-+	bool isolate = false, hairpin = false, is_wan = false;
++	bool isolate = false, hairpin = false, mc2uc = false, is_wan = false;
 +	unsigned int i;
 +	int ret;
 +
@@ -2296,6 +2298,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		if (netif_is_bridge_port(ap_dev)) {
 +			isolate = br_port_flag_is_set(ap_dev, BR_ISOLATED);
 +			hairpin = br_port_flag_is_set(ap_dev, BR_HAIRPIN_MODE);
++			mc2uc = br_port_flag_is_set(ap_dev,
++						    BR_MULTICAST_TO_UNICAST);
 +		}
 +	}
 +
@@ -2305,13 +2309,14 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	sta->is_wan = is_wan;
 +	sta->isolate = isolate;
 +	sta->hairpin_cpu = hairpin;
++	sta->mc2uc = mc2uc;
 +
 +	row[0] = get_unaligned_be32(peer->mac + 2);
 +	row[1] = get_unaligned_be16(peer->mac) | ((u32)(group * 8) << 16);
 +	row[2] = FIELD_PREP(GENMASK(20, 15), peer->bank_id) |
 +		 FIELD_PREP(GENMASK(11, 6), 49) |
 +		 FIELD_PREP(GENMASK(5, 1), ZX279133_WIFI_IDM_PUNT_Q);
-+	row[3] = zx279133_woe_ap_bssid_r36(peer, isolate, hairpin);
++	row[3] = zx279133_woe_ap_bssid_r36(peer, isolate, hairpin, mc2uc);
 +
 +	sta->ssid.installed[0] = BIT(31) | ((u32)(peer->pmac_id & 1U) << 24) |
 +				 sta->logical_ssid;
@@ -3094,7 +3099,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	}
 +	for (i = 0; i < ARRAY_SIZE(lease->aps); i++) {
 +		struct zx279133_woe_sta *ap = &provider->stations[i];
-+		bool now_wan, now_iso = false, now_hp = false;
++		bool now_wan, now_iso = false, now_hp = false, now_mc = false;
 +		u32 new_r36;
 +
 +		if (rcu_access_pointer(lease->aps[i].dev) != dev ||
@@ -3104,14 +3109,18 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		if (netif_is_bridge_port(dev)) {
 +			now_iso = br_port_flag_is_set(dev, BR_ISOLATED);
 +			now_hp = br_port_flag_is_set(dev, BR_HAIRPIN_MODE);
++			now_mc = br_port_flag_is_set(dev,
++						     BR_MULTICAST_TO_UNICAST);
 +		}
 +		if (now_wan == ap->is_wan && now_iso == ap->isolate &&
-+		    now_hp == ap->hairpin_cpu)
++		    now_hp == ap->hairpin_cpu && now_mc == ap->mc2uc)
 +			break;
 +		ap->is_wan = now_wan;
 +		ap->isolate = now_iso;
 +		ap->hairpin_cpu = now_hp;
-+		new_r36 = zx279133_woe_ap_bssid_r36(&ap->peer, now_iso, now_hp);
++		ap->mc2uc = now_mc;
++		new_r36 = zx279133_woe_ap_bssid_r36(&ap->peer, now_iso, now_hp,
++						    now_mc);
 +		ap->bssid.installed[3] = new_r36;
 +		spin_unlock_bh(&provider->ap_lock);
 +
@@ -3290,7 +3299,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  obj-$(CONFIG_ZTE_ZX279133_RTL8372N) += zx279133-rtl8372n.o
 --- a/drivers/net/ethernet/zte/zx279133-wifi.h
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.h
-@@ -261,4 +261,40 @@
+@@ -264,4 +264,40 @@
  extern const struct zte_woe_ops zx279133_mtk_woe_ops;
  extern struct platform_driver zx279133_woe_driver;
  
@@ -3353,7 +3362,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	struct notifier_block wifi_switchdev_nb;
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -1972,6 +1972,9 @@
+@@ -1980,6 +1980,9 @@
  	ret = zx279133_wanid_debugfs_init(eth);
  	if (ret)
  		return ret;

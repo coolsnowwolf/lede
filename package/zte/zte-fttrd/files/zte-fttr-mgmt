@@ -1,0 +1,495 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Master side of the FTTR management VLAN (zte_fttr.mgmt). zte-fttrd provisions
+# the slaves over OMCI; this sets up the rest:
+#  - netifd interface fttr_mgmtdn on fttr0.<vid> (8021q), static address
+#  - dnsmasq pool dhcp.fttr_mgmtdn (.100-.199, 12h)
+#  - firewall zone fttr_mgmtdn: DHCP, DNS and ping in, nothing forwarded out;
+#    lan -> fttr_mgmtdn (masqueraded) with lan_access '1'; a client behind
+#    a slave reaching a slave's address is routed fttr0 -> fttr0.<vid>, which
+#    the NPU keeps on the CPU (zfp-fttr-hp drops 56 -> 56 back into the
+#    ingress GEM); from lan1 or Wi-Fi the flow can be offloaded as usual
+#  - nftables table bridge zte_fttr_mgmt: frames with VID <vid> are not bridged
+#    to or from fttr0 (fttr0.<vid> takes the slaves' frames before the bridge)
+# Every UCI section written here carries option zte_fttr_mgmt '1'; sections
+# without it are never changed or deleted. The names end in "dn": on a unit
+# that is a slave and a master at once, zte-pon-mgmt owns pon_mgmt (the
+# management VLAN from its own master, on pon.<vid>).
+#
+# sync runs from the init script and from hotplug.d/iface, so the subnet is
+# checked again when another interface changes. Runs do not overlap: a sync
+# started while one is running makes that one run once more.
+#
+# usage: zte-fttr-mgmt sync | status
+
+TAG=zte_fttr_mgmt
+RUN_DIR=/var/run/zte-fttr-mgmt
+NFT_TABLE=zte_fttr_mgmt
+NFT_FILE="$RUN_DIR/bridge.nft"
+LOCK_DIR=/var/lock/zte-fttr-mgmt.lock
+AGAIN_FILE="$RUN_DIR/again"
+DEF_VID=4000
+DEF_IPADDR=172.31.254.1
+DEF_NETMASK=255.255.255.0
+
+chg_network=0
+chg_dhcp=0
+chg_firewall=0
+conflict=0
+
+log() {
+	logger -t zte-fttr-mgmt -p "daemon.$1" "$2"
+}
+
+u() {
+	uci -q "$@"
+}
+
+# Take the lock, or leave the work to its holder: false when it is held
+mg_lock() {
+	local pid
+
+	mkdir -p /var/lock 2>/dev/null
+	mkdir "$LOCK_DIR" 2>/dev/null && return 0
+	# The holder checks this after its run and after unlocking
+	: > "$AGAIN_FILE"
+	mkdir "$LOCK_DIR" 2>/dev/null && return 0
+	pid="$(cat "$LOCK_DIR/pid" 2>/dev/null)"
+	# No pid yet: the holder is just starting
+	[ -z "$pid" ] && return 1
+	kill -0 "$pid" 2>/dev/null && return 1
+	# Left by a run that was killed
+	rm -rf "$LOCK_DIR"
+	mkdir "$LOCK_DIR" 2>/dev/null
+}
+
+mg_unlock() {
+	rm -rf "$LOCK_DIR"
+}
+
+# Dotted quad -> integer on stdout; fails on anything else
+ip2int() {
+	local a b c d
+	case "$1" in
+	*[!0-9.]*|*..*|.*|*.) return 1 ;;
+	esac
+	local IFS=.
+	set -- $1
+	[ $# -eq 4 ] || return 1
+	for a in "$@"; do
+		case "$a" in
+		''|0?*) return 1 ;;	# no octal
+		esac
+		[ "${#a}" -le 3 ] && [ "$a" -le 255 ] || return 1
+	done
+	a=$1 b=$2 c=$3 d=$4
+	echo $(((a << 24) | (b << 16) | (c << 8) | d))
+}
+
+# Integer -> mask of that prefix length
+len2mask() {
+	[ "$1" -le 0 ] && { echo 0; return; }
+	echo $(((0xffffffff << (32 - $1)) & 0xffffffff))
+}
+
+# Contiguous netmask -> prefix length; fails on anything else
+mask2len() {
+	local n len=0
+	n="$(ip2int "$1")" || return 1
+	while [ "$len" -lt 32 ] && [ $((n & (0x80000000 >> len))) -ne 0 ]; do
+		len=$((len + 1))
+	done
+	[ "$(len2mask "$len")" -eq "$n" ] || return 1
+	echo "$len"
+}
+
+# Effective settings into mg_on, mg_vid, mg_ip, mg_mask, mg_len, mg_lan
+mg_read() {
+	local v
+
+	mg_on=0
+	[ "$(u get zte_fttr.global.enabled)" = 1 ] &&
+		[ "$(u get zte_fttr.mgmt)" = mgmt ] &&
+		[ "$(u get zte_fttr.mgmt.enabled)" = 1 ] && mg_on=1
+
+	# Decimal, as zte-fttrd reads it; 59..62 are the internal DSA VIDs
+	mg_vid="$DEF_VID"
+	v="$(u get zte_fttr.mgmt.vid)"
+	case "$v" in
+	'') ;;
+	*[!0-9]*) log warn "mgmt vid '$v' ignored (2..4094, not 59..62)" ;;
+	*)
+		local d="$v"
+		while [ "${#d}" -gt 1 ] && [ "${d#0}" != "$d" ]; do
+			d="${d#0}"
+		done
+		if [ "${#d}" -le 4 ] && [ "$d" -ge 2 ] && [ "$d" -le 4094 ] &&
+		   { [ "$d" -lt 59 ] || [ "$d" -gt 62 ]; }; then
+			mg_vid="$d"
+		else
+			log warn "mgmt vid '$v' ignored (2..4094, not 59..62)"
+		fi
+		;;
+	esac
+
+	mg_ip="$(u get zte_fttr.mgmt.ipaddr)"
+	if [ -z "$mg_ip" ] || ! ip2int "$mg_ip" >/dev/null; then
+		[ -n "$mg_ip" ] && log warn "mgmt ipaddr '$mg_ip' ignored"
+		mg_ip="$DEF_IPADDR"
+	fi
+	mg_mask="$(u get zte_fttr.mgmt.netmask)"
+	mg_len="$(mask2len "${mg_mask:-x}")"
+	# The pool is .100-.199 of the subnet: /24 at most
+	if [ -z "$mg_len" ] || [ "$mg_len" -lt 8 ] || [ "$mg_len" -gt 24 ]; then
+		[ -n "$mg_mask" ] && log warn "mgmt netmask '$mg_mask' ignored (/8../24)"
+		mg_mask="$DEF_NETMASK"
+		mg_len=24
+	fi
+
+	mg_lan=1
+	[ "$(u get zte_fttr.mgmt.lan_access)" = 0 ] && mg_lan=0
+}
+
+# Whether net/len overlaps the management subnet
+mg_overlaps() {
+	local n m l
+
+	n="$(ip2int "$1")" || return 1
+	l="$2"
+	[ "$l" -gt "$mg_len" ] && l="$mg_len"
+	m="$(len2mask "$l")"
+	[ $((n & m)) -eq $(($(ip2int "$mg_ip") & m)) ]
+}
+
+# First IPv4 network on the device (up now, or static in UCI) that overlaps
+# the management subnet, as "where addr/len"; empty when there is none
+mg_clash() {
+	local line dev addr len s a mask
+
+	ip -4 -o addr show 2>/dev/null | while read -r _ dev _ addr _; do
+		dev="${dev%%@*}"
+		case "$dev" in
+		lo|fttr0.*) continue ;;
+		esac
+		len="${addr#*/}"
+		[ "$len" = "$addr" ] && len=32
+		addr="${addr%%/*}"
+		if mg_overlaps "$addr" "$len"; then
+			echo "$dev $addr/$len"
+			break
+		fi
+	done | head -n 1 | grep . && return
+
+	for s in $(u -X show network | sed -n 's/^network\.\([^.=]*\)=interface$/\1/p'); do
+		[ "$(u get "network.$s.$TAG")" = 1 ] && continue
+		[ "$(u get "network.$s.proto")" = static ] || continue
+		mask="$(u get "network.$s.netmask")"
+		for a in $(u get "network.$s.ipaddr"); do
+			len="${a#*/}"
+			if [ "$len" = "$a" ]; then
+				len="$(mask2len "${mask:-255.255.255.255}")" || len=32
+			fi
+			a="${a%%/*}"
+			case "$len" in
+			''|*[!0-9]*) continue ;;
+			esac
+			if mg_overlaps "$a" "$len"; then
+				echo "network.$s $a/$len"
+				return
+			fi
+		done
+	done
+}
+
+mg_owned() {
+	[ "$(u get "$1.$2.$TAG")" = 1 ]
+}
+
+# The section name is free or ours
+mg_free() {
+	u get "$1.$2" >/dev/null || return 0
+	mg_owned "$1" "$2" && return 0
+	log warn "$1.$2 exists without option $TAG; left alone, management VLAN not set up"
+	conflict=1
+	return 1
+}
+
+mg_changed() {
+	eval "chg_$1=1"
+}
+
+# mg_sec pkg sec type: our section of that type
+mg_sec() {
+	if [ "$(u get "$1.$2")" != "$3" ] || ! mg_owned "$1" "$2"; then
+		u delete "$1.$2"
+		u set "$1.$2=$3"
+		u set "$1.$2.$TAG=1"
+		mg_changed "$1"
+	fi
+}
+
+# mg_opt pkg.sec.opt value
+mg_opt() {
+	[ "$(u get "$1")" = "$2" ] && return 0
+	u set "$1=$2"
+	mg_changed "${1%%.*}"
+}
+
+# mg_list pkg.sec.opt value: a list holding just that value
+mg_list() {
+	[ "$(u get "$1")" = "$2" ] && return 0
+	u delete "$1"
+	u add_list "$1=$2"
+	mg_changed "${1%%.*}"
+}
+
+mg_del() {
+	u get "$1" >/dev/null || return 0
+	u delete "$1"
+	mg_changed "${1%%.*}"
+}
+
+# mg_prune pkg "keep ...": delete our sections not named
+mg_prune() {
+	local s
+
+	for s in $(u -X show "$1" | sed -n "s/^$1\.\([^.=]*\)\.$TAG='1'\$/\1/p"); do
+		case " $2 " in
+		*" $s "*) continue ;;
+		esac
+		u delete "$1.$s"
+		mg_changed "$1"
+	done
+}
+
+mg_nft_up() {
+	command -v nft >/dev/null 2>&1 || {
+		log warn "nft not found: VID $mg_vid is not kept off the LAN bridge"
+		return 1
+	}
+	# Bridge family (in nf_tables core with CONFIG_NF_TABLES_BRIDGE).
+	# Without nft_meta_bridge the bridge cannot be named, so both rules
+	# are anchored on fttr0: LAN port -> fttr0 (injection) and fttr0 ->
+	# LAN port (leak). A frame fttr0.<vid> takes never reaches the bridge.
+	# Software path only: frames the NPU bridges in hardware do not pass.
+	cat > "$NFT_FILE.new" <<-EOF
+	# generated by zte-fttr-mgmt
+	table bridge $NFT_TABLE
+	delete table bridge $NFT_TABLE
+	table bridge $NFT_TABLE {
+		chain forward {
+			type filter hook forward priority filter; policy accept;
+			iifname != "fttr0" oifname "fttr0" vlan id $mg_vid counter drop
+			iifname "fttr0" oifname != "fttr0" vlan id $mg_vid counter drop
+		}
+	}
+	EOF
+	mv -f "$NFT_FILE.new" "$NFT_FILE"
+	nft -f "$NFT_FILE" 2>/dev/null || {
+		log err "loading $NFT_FILE failed: VID $mg_vid is not kept off the LAN bridge"
+		return 1
+	}
+}
+
+mg_nft_down() {
+	rm -f "$NFT_FILE"
+	command -v nft >/dev/null 2>&1 || return 0
+	nft list table bridge "$NFT_TABLE" >/dev/null 2>&1 || return 0
+	nft delete table bridge "$NFT_TABLE" 2>/dev/null
+}
+
+mg_apply() {
+	local dev="fttr0.$mg_vid" auto_old auto clash s
+
+	for s in network.fttr_mgmtdn network.fttr_mgmtdn_dev dhcp.fttr_mgmtdn \
+		 firewall.fttr_mgmtdn firewall.fttr_mgmtdn_dhcp firewall.fttr_mgmtdn_dns \
+		 firewall.fttr_mgmtdn_ping firewall.fttr_mgmtdn_lan; do
+		mg_free "${s%%.*}" "${s#*.}"
+	done
+	[ "$conflict" = 0 ] || return 1
+
+	clash="$(mg_clash)"
+	auto=1
+	if [ -n "$clash" ]; then
+		log err "management subnet $mg_ip/$mg_len overlaps $clash: fttr_mgmtdn stays down"
+		auto=0
+	fi
+
+	mg_sec network fttr_mgmtdn_dev device
+	mg_opt network.fttr_mgmtdn_dev.type 8021q
+	mg_opt network.fttr_mgmtdn_dev.ifname fttr0
+	mg_opt network.fttr_mgmtdn_dev.vid "$mg_vid"
+	mg_opt network.fttr_mgmtdn_dev.name "$dev"
+
+	auto_old="$(u get network.fttr_mgmtdn.auto)"
+	mg_sec network fttr_mgmtdn interface
+	mg_opt network.fttr_mgmtdn.device "$dev"
+	mg_opt network.fttr_mgmtdn.proto static
+	mg_opt network.fttr_mgmtdn.ipaddr "$mg_ip"
+	mg_opt network.fttr_mgmtdn.netmask "$mg_mask"
+	mg_opt network.fttr_mgmtdn.auto "$auto"
+	mg_prune network "fttr_mgmtdn fttr_mgmtdn_dev"
+	[ "${auto_old:-1}" = "$auto" ] || auto_changed=1
+
+	mg_sec dhcp fttr_mgmtdn dhcp
+	mg_opt dhcp.fttr_mgmtdn.interface fttr_mgmtdn
+	mg_opt dhcp.fttr_mgmtdn.start 100
+	mg_opt dhcp.fttr_mgmtdn.limit 100
+	mg_opt dhcp.fttr_mgmtdn.leasetime 12h
+	# No probe for another DHCP server: zte-fttrd stop sets fttr0 down without
+	# netifd noticing, and the udhcpc that dnsmasq's init script then runs on
+	# fttr0.<vid> does not return. The LAN has no DNS and DHCP meanwhile.
+	mg_opt dhcp.fttr_mgmtdn.force 1
+	mg_opt dhcp.fttr_mgmtdn.dhcpv6 disabled
+	mg_opt dhcp.fttr_mgmtdn.ra disabled
+	mg_prune dhcp fttr_mgmtdn
+
+	mg_sec firewall fttr_mgmtdn zone
+	mg_opt firewall.fttr_mgmtdn.name fttr_mgmtdn
+	mg_opt firewall.fttr_mgmtdn.input REJECT
+	mg_opt firewall.fttr_mgmtdn.output ACCEPT
+	mg_opt firewall.fttr_mgmtdn.forward REJECT
+	mg_list firewall.fttr_mgmtdn.network fttr_mgmtdn
+
+	mg_sec firewall fttr_mgmtdn_dhcp rule
+	mg_opt firewall.fttr_mgmtdn_dhcp.name Allow-FTTR-Mgmt-DHCP
+	mg_opt firewall.fttr_mgmtdn_dhcp.src fttr_mgmtdn
+	mg_opt firewall.fttr_mgmtdn_dhcp.proto udp
+	mg_opt firewall.fttr_mgmtdn_dhcp.dest_port 67-68
+	mg_opt firewall.fttr_mgmtdn_dhcp.family ipv4
+	mg_opt firewall.fttr_mgmtdn_dhcp.target ACCEPT
+
+	mg_sec firewall fttr_mgmtdn_dns rule
+	mg_opt firewall.fttr_mgmtdn_dns.name Allow-FTTR-Mgmt-DNS
+	mg_opt firewall.fttr_mgmtdn_dns.src fttr_mgmtdn
+	mg_opt firewall.fttr_mgmtdn_dns.proto 'tcp udp'
+	mg_opt firewall.fttr_mgmtdn_dns.dest_port 53
+	mg_opt firewall.fttr_mgmtdn_dns.family ipv4
+	mg_opt firewall.fttr_mgmtdn_dns.target ACCEPT
+
+	mg_sec firewall fttr_mgmtdn_ping rule
+	mg_opt firewall.fttr_mgmtdn_ping.name Allow-FTTR-Mgmt-Ping
+	mg_opt firewall.fttr_mgmtdn_ping.src fttr_mgmtdn
+	mg_opt firewall.fttr_mgmtdn_ping.proto icmp
+	mg_opt firewall.fttr_mgmtdn_ping.icmp_type echo-request
+	mg_opt firewall.fttr_mgmtdn_ping.family ipv4
+	mg_opt firewall.fttr_mgmtdn_ping.target ACCEPT
+
+	if [ "$mg_lan" = 1 ]; then
+		mg_opt firewall.fttr_mgmtdn.masq 1
+		mg_sec firewall fttr_mgmtdn_lan forwarding
+		mg_opt firewall.fttr_mgmtdn_lan.src lan
+		mg_opt firewall.fttr_mgmtdn_lan.dest fttr_mgmtdn
+		mg_prune firewall "fttr_mgmtdn fttr_mgmtdn_dhcp fttr_mgmtdn_dns fttr_mgmtdn_ping fttr_mgmtdn_lan"
+	else
+		mg_del firewall.fttr_mgmtdn.masq
+		mg_prune firewall "fttr_mgmtdn fttr_mgmtdn_dhcp fttr_mgmtdn_dns fttr_mgmtdn_ping"
+	fi
+	return 0
+}
+
+mg_remove() {
+	mg_prune network ""
+	mg_prune dhcp ""
+	mg_prune firewall ""
+}
+
+mg_commit() {
+	local was_up
+
+	if [ "$chg_network" = 1 ]; then
+		u commit network
+		/etc/init.d/network reload >/dev/null 2>&1
+	fi
+	if [ "$chg_dhcp" = 1 ]; then
+		u commit dhcp
+		/etc/init.d/dnsmasq reload >/dev/null 2>&1
+	fi
+	if [ "$chg_firewall" = 1 ]; then
+		u commit firewall
+		/etc/init.d/firewall reload >/dev/null 2>&1
+	fi
+	# netifd keeps an interface's state when only its auto option changes
+	if [ "$auto_changed" = 1 ] && [ "$mg_on" = 1 ]; then
+		if [ "$(u get network.fttr_mgmtdn.auto)" = 0 ]; then
+			ifdown fttr_mgmtdn >/dev/null 2>&1
+		else
+			ifup fttr_mgmtdn >/dev/null 2>&1
+		fi
+	fi
+}
+
+mg_once() {
+	local rc=0
+
+	chg_network=0
+	chg_dhcp=0
+	chg_firewall=0
+	conflict=0
+	auto_changed=0
+	mg_read
+	if [ "$mg_on" = 1 ]; then
+		mg_apply || rc=1
+		mg_nft_up || rc=1
+	else
+		mg_remove
+		mg_nft_down
+	fi
+	mg_commit
+	return $rc
+}
+
+mg_sync() {
+	local rc=0
+
+	mkdir -p "$RUN_DIR" || return 1
+	while mg_lock; do
+		echo "$$" > "$LOCK_DIR/pid"
+		while :; do
+			rm -f "$AGAIN_FILE"
+			mg_once || rc=1
+			[ -e "$AGAIN_FILE" ] || break
+		done
+		mg_unlock
+		[ -e "$AGAIN_FILE" ] || break
+	done
+	return $rc
+}
+
+mg_status() {
+	local up=unknown
+
+	mkdir -p "$RUN_DIR" || return 1
+	mg_read
+	echo "enabled=$mg_on"
+	echo "vid=$mg_vid"
+	echo "ipaddr=$mg_ip"
+	echo "netmask=$mg_mask"
+	echo "lan_access=$mg_lan"
+	if command -v jsonfilter >/dev/null 2>&1; then
+		up="$(ubus -t 2 -S call network.interface.fttr_mgmtdn status 2>/dev/null |
+		      jsonfilter -e '@.up' 2>/dev/null)"
+		up="${up:-absent}"
+	fi
+	echo "interface=$up"
+	if command -v nft >/dev/null 2>&1 &&
+	   nft list table bridge "$NFT_TABLE" >/dev/null 2>&1; then
+		echo "isolation=loaded"
+	else
+		echo "isolation=absent"
+	fi
+}
+
+case "$1" in
+sync)
+	mg_sync
+	;;
+status)
+	mg_status
+	;;
+*)
+	echo "usage: $0 sync|status" >&2
+	exit 2
+	;;
+esac

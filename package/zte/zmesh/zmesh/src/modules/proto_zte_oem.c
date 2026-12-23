@@ -12,6 +12,9 @@
  */
 #include "zmesh_1905.h"
 #include "zmesh_mod_abi.h"
+#ifdef ZMESH_ZTE_ROOMPON
+#include "zte_roompon/zte_roompon.h"
+#endif
 
 #include <stdio.h>
 #include <string.h>
@@ -561,7 +564,15 @@ static const struct zmesh_proto_ops g_zte_oem_ops = {
 	.decode_to_ir = zte_oem_decode,
 	.lower_intent = zte_oem_lower_intent,
 	.lower_roam   = zte_oem_lower_roam,
-	.on_rx_cmdu   = zte_oem_on_rx_cmdu
+	.on_rx_cmdu   = zte_oem_on_rx_cmdu,
+#ifdef ZMESH_ZTE_ROOMPON
+	/* stock ZTE FTTR slaves over RoomPON (src/modules/zte_roompon) */
+	.on_tick      = zte_roompon_tick,
+	.exec_action  = zte_roompon_exec_action,
+	.ipc_call     = zte_roompon_ipc,
+	.fill_pollfds = zte_roompon_fill_pollfds,
+	.on_pollfds   = zte_roompon_on_pollfds,
+#endif
 };
 
 static const struct zmesh_mod_desc g_zte_oem_desc = {

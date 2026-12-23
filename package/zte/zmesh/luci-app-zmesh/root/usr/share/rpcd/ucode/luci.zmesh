@@ -367,10 +367,69 @@ function call_ctl(args) {
 		return { ok: false, daemon_online: true, error: 'zmeshd 返回了无效 JSON' };
 	}
 
+	/* zmeshd --mgmt-only (Mesh off, RoomPON on): Mesh is not running */
+	if (parsed && parsed.error && parsed.error.code == -32002)
+		return { ok: false, daemon_online: false, mgmt_only: true, error: 'Mesh 未运行（zmeshd 只在管理原厂从光猫）' };
 	if (parsed && parsed.error)
 		return { ok: false, daemon_online: true, error: parsed.error.message || 'zmeshd RPC 错误' };
 
 	return { ok: true, daemon_online: true, result: parsed ? parsed.result : {} };
+}
+
+/*
+ * RoomPON (stock ZTE FTTR slaves) in the zte_oem module: zmesh.mod.call
+ * through zmesh-ctl. Ops that wait for the slave answer with a ticket at
+ * once; the page fetches the answer with roompon_result (no rpcd wait).
+ * Answers are as the slave sent them.
+ */
+const RP_DIR = '/var/run/zmesh/rp/';
+/* installed with zmeshd when RoomPON is built into the zte_oem module */
+const RP_MARK = '/usr/share/zmesh/roompon';
+const RP_READ_OPS = { status: true, list: true, info: true };
+const RP_CALL_OPS = {
+	sfu_info: true, pon_info: true, clients: true, ext_clients: true, lan_info: true,
+	wifi: true, radio: true, neighbor: true, perf: true, mf: true, set_wifi: true,
+	set_radio: true, reboot: true, upgrade: true, wanled: true, resync: true,
+	forget: true
+};
+/* reset (factory reset) and push (raw frames) are zmesh-ctl only */
+
+/* built in and switched on: same test as roompon_enabled in zmeshd.init */
+function roompon_enabled() {
+	if (!access(RP_MARK))
+		return false;
+	const c = cursor();
+	c.load('zmesh');
+	return c.get('zmesh', 'roompon') == 'roompon' &&
+	       !((c.get('zmesh', 'roompon', 'enabled') || '0') in [ '0', 'off', 'false', 'no', 'disabled' ]);
+}
+
+function roompon_ctl(params) {
+	const r = call_ctl([ 'mod-call', 'zte_oem', sprintf('%J', params) ]);
+	if (!r.ok)
+		return { status: 9, error: r.error, daemon_online: r.daemon_online };
+	const res = r.result || {};
+	/* big answers come as a file of the module (mode 0600, under RP_DIR) */
+	if (type(res.file) == 'string') {
+		const f = res.file;
+		if (substr(f, 0, length(RP_DIR)) != RP_DIR || index(f, '..') >= 0)
+			return { status: 9, error: 'bad answer file' };
+		const raw = readfile(f);
+		unlink(f);
+		let d = null;
+		try { d = json(raw || 'null'); } catch (e) { d = null; }
+		return { status: (res.status != null) ? res.status : 9, data: d };
+	}
+	return res;
+}
+
+function roompon_args(op, args) {
+	const p = { op: op };
+	if (type(args) == 'object')
+		for (let k, v in args)
+			if (k != 'op')
+				p[k] = v;
+	return p;
 }
 
 function sync_local_wifi(force) {
@@ -380,7 +439,15 @@ function sync_local_wifi(force) {
 
 function ensure_zmeshd(want_en, wait_ready, sync_ssid) {
 	if (!want_en) {
-		system('/etc/init.d/zmeshd disable >/dev/null 2>&1; /etc/init.d/zmeshd stop >/dev/null 2>&1');
+		/*
+		 * With RoomPON on zmeshd stays enabled, and its init runs it for
+		 * RoomPON alone (--mgmt-only), or not at all while this unit is
+		 * no FTTR master.
+		 */
+		if (roompon_enabled())
+			system('/etc/init.d/zmeshd enable >/dev/null 2>&1; /etc/init.d/zmeshd restart >/dev/null 2>&1');
+		else
+			system('/etc/init.d/zmeshd disable >/dev/null 2>&1; /etc/init.d/zmeshd stop >/dev/null 2>&1');
 		return false;
 	}
 	let need_restart = true;
@@ -4061,6 +4128,50 @@ const methods = {
 				progress: 2,
 				message: '已开始向 TP-Link 节点推送固件'
 			};
+		}
+	},
+
+	roompon_query: {
+		args: { op: 'status', args: {} },
+		call: function(req) {
+			const op = req.args?.op;
+			if (!RP_READ_OPS[op])
+				return { status: 3, error: 'unknown op' };
+			return roompon_ctl(roompon_args(op, req.args?.args));
+		}
+	},
+
+	roompon_call: {
+		args: { op: '', args: {} },
+		call: function(req) {
+			const op = req.args?.op;
+			if (!RP_CALL_OPS[op])
+				return { status: 3, error: 'unknown op' };
+			return roompon_ctl(roompon_args(op, req.args?.args));
+		}
+	},
+
+	roompon_result: {
+		args: { ticket: 0 },
+		call: function(req) {
+			const t = +req.args?.ticket;
+			if (!(t > 0))
+				return { status: 2, error: 'ticket missing' };
+			return roompon_ctl({ op: 'result', ticket: t });
+		}
+	},
+
+	/*
+	 * After the page applied its settings: with Mesh off zmeshd may be
+	 * disabled and have no reload trigger, so switching RoomPON on has to
+	 * start it. A running zmeshd is reloaded by its own trigger.
+	 */
+	roompon_apply: {
+		call: function() {
+			const on = roompon_enabled();
+			if (on && !access(SOCK_PATH))
+				system('/etc/init.d/zmeshd enable >/dev/null 2>&1; /etc/init.d/zmeshd reload >/dev/null 2>&1');
+			return { ok: true, enabled: on };
 		}
 	},
 

@@ -423,8 +423,8 @@ function renderDdmGauge(kind, rawVal) {
 			tone = 'warn';
 			badge = _('Marginal');
 		} else {
-			tone = 'err';
-			badge = (kind === 'rx' && num <= -35) ? _('No Signal') : _('Alert');
+			tone = (kind === 'tx' && num <= -35) ? 'muted' : 'err';
+			badge = (kind === 'rx' && num <= -35) ? _('No Signal') : ((kind === 'tx' && num <= -35) ? _('OFF') : _('Alert'));
 		}
 	}
 

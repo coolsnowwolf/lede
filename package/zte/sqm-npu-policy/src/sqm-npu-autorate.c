@@ -35,6 +35,7 @@
 #include <unistd.h>
 
 #define NPU_CTL_DEV_PATH		"/dev/zx279133-ctl"
+#define AUTORATE_ARGS_PATH		"/var/run/sqm-npu-autorate.args"
 #define STATE_OUT_PATH			"/var/run/sqm-npu-autorate.state"
 #define STATE_TMP_PATH			"/var/run/sqm-npu-autorate.state.tmp"
 #define GUARD_FLAG_PATH			"/var/run/sqm-npu-mac-guard.enable"
@@ -452,7 +453,7 @@ static int autorate_ctl_ioctl(int ctl_fd, unsigned long req, void *arg)
 static int write_npu_qos_rate(int ctl_fd, const struct port_set *ps,
 			      uint32_t target_kbps, uint32_t current_kbps,
 			      uint32_t base_kbps, uint32_t min_kbps,
-			      uint32_t max_kbps, uint32_t q0_pct)
+			      uint32_t max_kbps, const uint32_t q_caps[8])
 {
 	uint32_t diff, thresh;
 	bool force_edge;
@@ -475,14 +476,6 @@ static int write_npu_qos_rate(int ctl_fd, const struct port_set *ps,
 			return 0;
 	}
 
-	uint32_t q0_kbps = 0U;
-	if (q0_pct > 0U && base_kbps > 0U &&
-	    (((uint64_t)base_kbps * (uint64_t)q0_pct) / 100ULL) >= 64ULL) {
-		q0_kbps = (uint32_t)(((uint64_t)target_kbps * (uint64_t)q0_pct) / 100ULL);
-		if (q0_kbps < 64U)
-			q0_kbps = 64U;
-	}
-
 	for (int i = 0; i < ps->count; i++) {
 		struct zte_npu_qos_op_req req;
 
@@ -495,10 +488,25 @@ static int write_npu_qos_rate(int ctl_fd, const struct port_set *ps,
 		req.cap_raw = 0U;
 		if (autorate_ctl_ioctl(ctl_fd, ZTE_NPU_CTL_IOC_QOS_OP, &req) == 0) {
 			any_ok = true;
-			if (q0_kbps >= 64U) {
-				req.queue = 0U;
-				req.rate_kbps = q0_kbps;
-				(void)autorate_ctl_ioctl(ctl_fd, ZTE_NPU_CTL_IOC_QOS_OP, &req);
+			if (q_caps && base_kbps > 0U) {
+				for (uint32_t q = 0; q < 8U; q++) {
+					uint32_t pct = q_caps[q];
+					uint32_t cap_kbps;
+
+					if (pct == 0U)
+						continue;
+					if (pct > 100U)
+						pct = 100U;
+					if ((((uint64_t)base_kbps * (uint64_t)pct) / 100ULL) < 64ULL)
+						continue;
+					cap_kbps = (uint32_t)(((uint64_t)target_kbps * (uint64_t)pct) / 100ULL);
+					if (cap_kbps < 64U)
+						cap_kbps = 64U;
+					req.op = ZTE_NPU_QOS_OP_SET_SHAPER;
+					req.queue = (uint8_t)q;
+					req.rate_kbps = cap_kbps;
+					(void)autorate_ctl_ioctl(ctl_fd, ZTE_NPU_CTL_IOC_QOS_OP, &req);
+				}
 			}
 		}
 	}
@@ -629,7 +637,7 @@ static void autorate_idle_recover_step(int ctl_fd,
 				       uint32_t base_up, uint32_t base_down,
 				       uint32_t min_up, uint32_t max_up,
 				       uint32_t min_down, uint32_t max_down,
-				       uint32_t q0_pct, bool dl_use_plcr,
+				       const uint32_t q_caps[8], bool dl_use_plcr,
 				       bool ecn_ce_mark, uint32_t ecn_cir_pct,
 				       uint32_t *cur_up, uint32_t *cur_down,
 				       uint32_t *applied_up, uint32_t *applied_down)
@@ -646,7 +654,7 @@ static void autorate_idle_recover_step(int ctl_fd,
 		}
 		int wr = write_npu_qos_rate(ctl_fd, wan_ports, next_up,
 					    *applied_up, base_up, min_up,
-					    max_up, q0_pct);
+					    max_up, q_caps);
 		if (wr >= 0) {
 			*cur_up = next_up;
 			if (wr > 0)
@@ -669,7 +677,7 @@ static void autorate_idle_recover_step(int ctl_fd,
 						ecn_ce_mark, ecn_cir_pct) :
 			 write_npu_qos_rate(ctl_fd, lan_ports, next_down,
 					    *applied_down, base_down, min_down,
-					    max_down, 0U);
+					    max_down, NULL);
 		if (wr >= 0) {
 			*cur_down = next_down;
 			if (wr > 0)
@@ -902,13 +910,13 @@ static void write_state_file(const char *zone, uint32_t load_pct,
 	len = snprintf(line, sizeof(line),
 		       "running=1 state=%s load_pct=%u ach_kbps=%u ul_kbps=%u dl_kbps=%u "
 		       "rtt_ms=%.1f base_ms=%.1f delta_ms=%.1f "
-		       "ul_load_pct=%u dl_load_pct=%u ul_qlen=%u dl_qlen=%u seddr=%d\n",
+		       "ul_load_pct=%u dl_load_pct=%u ul_qlen=%u dl_qlen=%u seddr=%d pid=%d\n",
 		       zone, load_pct, ach_kbps, ul_kbps, dl_kbps,
 		       (double)rtt_us / 1000.0,
 		       (double)base_us / 1000.0,
 		       (double)delta_us / 1000.0,
 		       ul_load_pct, dl_load_pct, ul_qlen, dl_qlen,
-		       seddr_ok ? 1 : 0);
+		       seddr_ok ? 1 : 0, (int)getpid());
 	if (len > 0) {
 		ssize_t wr = write(fd, line, (size_t)len);
 		(void)wr;
@@ -947,12 +955,13 @@ void zte_autorate_test_idle_step(int ctl_fd, const char *wan_if, const char *lan
 				 uint32_t *applied_up, uint32_t *applied_down)
 {
 	struct port_set wp, lp;
+	uint32_t q_caps[8] = { q0_pct };
 
 	init_port_set(&wp, wan_if);
 	init_port_set(&lp, lan_if);
 	autorate_idle_recover_step(ctl_fd, &wp, &lp, base_up, base_down,
 				   min_up, max_up, min_down, max_down,
-				   q0_pct, false, false, 85U,
+				   q_caps, false, false, 85U,
 				   cur_up, cur_down,
 				   applied_up, applied_down);
 	close_port_set(&wp);
@@ -1073,6 +1082,22 @@ int main(int argc, char **argv)
 	uint32_t q0_pct = argc > 13 ? (uint32_t)strtoul(argv[13], NULL, 10) : 0U;
 	if (q0_pct > 100U)
 		q0_pct = 100U;
+	uint32_t q_caps[8] = { 0 };
+	q_caps[0] = q0_pct;
+	if (argc > 17 && argv[17] && argv[17][0]) {
+		char cbuf[128], *csave = NULL;
+		int cidx = 0;
+
+		memset(q_caps, 0, sizeof(q_caps));
+		snprintf(cbuf, sizeof(cbuf), "%s", argv[17]);
+		for (char *ct = strtok_r(cbuf, " \t,;", &csave);
+		     ct && cidx < 8;
+		     ct = strtok_r(NULL, " \t,;", &csave), cidx++) {
+			unsigned long cv = strtoul(ct, NULL, 10);
+
+			q_caps[cidx] = (uint32_t)(cv > 100UL ? 100UL : cv);
+		}
+	}
 	bool dl_use_plcr = argc > 14 ? (strtoul(argv[14], NULL, 10) != 0UL) : false;
 	bool ecn_ce_mark = argc > 15 ? (strtoul(argv[15], NULL, 10) != 0UL) : true;
 	uint32_t ecn_cir_pct = argc > 16 ? (uint32_t)strtoul(argv[16], NULL, 10) : 85U;
@@ -1137,6 +1162,8 @@ int main(int argc, char **argv)
 	sleep_ms_interruptible(1000);
 
 	while (!g_stop) {
+		if (access(AUTORATE_ARGS_PATH, F_OK) != 0)
+			break;
 		maybe_sync_mac_policies(&last_min_stamp);
 		maybe_flush_mac_history(&hs, false);
 
@@ -1186,7 +1213,7 @@ int main(int argc, char **argv)
 			autorate_idle_recover_step(ctl_fd, &wan_ports, &lan_ports,
 						   base_up, base_down,
 						   min_up, max_up, min_down, max_down,
-						   q0_pct, dl_use_plcr,
+						   q_caps, dl_use_plcr,
 						   ecn_ce_mark, ecn_cir_pct,
 						   &cur_up, &cur_down,
 						   &applied_up, &applied_down);
@@ -1330,7 +1357,7 @@ int main(int argc, char **argv)
 						next_up = min_up;
 					int wr = write_npu_qos_rate(ctl_fd, &wan_ports, next_up,
 								    applied_up, base_up,
-								    min_up, max_up, q0_pct);
+								    min_up, max_up, q_caps);
 					if (wr >= 0) {
 						cur_up = next_up;
 						if (wr > 0)
@@ -1348,7 +1375,7 @@ int main(int argc, char **argv)
 									ecn_ce_mark, ecn_cir_pct) :
 						 write_npu_qos_rate(ctl_fd, &lan_ports, next_down,
 								    applied_down, base_down,
-								    min_down, max_down, 0U);
+								    min_down, max_down, NULL);
 					if (wr >= 0) {
 						cur_down = next_down;
 						if (wr > 0)
@@ -1383,7 +1410,7 @@ int main(int argc, char **argv)
 						next_up = cap_up;
 					int wr = write_npu_qos_rate(ctl_fd, &wan_ports, next_up,
 								    applied_up, base_up,
-								    min_up, max_up, q0_pct);
+								    min_up, max_up, q_caps);
 					if (wr >= 0) {
 						cur_up = next_up;
 						if (wr > 0)
@@ -1418,7 +1445,7 @@ int main(int argc, char **argv)
 									ecn_ce_mark, ecn_cir_pct) :
 						 write_npu_qos_rate(ctl_fd, &lan_ports, next_down,
 								    applied_down, base_down,
-								    min_down, max_down, 0U);
+								    min_down, max_down, NULL);
 					if (wr >= 0) {
 						cur_down = next_down;
 						if (wr > 0)

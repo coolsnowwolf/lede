@@ -461,6 +461,74 @@ static void test_m2_multi(void)
 	printf("[PASS] multi-BSS M2: one WSC TLV per BSS in table order, each verifies\n");
 }
 
+/* zmesh-agent, one M1 for 2.4G and 5G: one WSC TLV per band if it takes them */
+static void test_m2_split(void)
+{
+	struct zmeshd_state *st = zmeshd_state_alloc();
+	struct zmesh_wsc_session *enr = calloc(1U, sizeof(*enr));
+	const uint8_t al[6] = { 0x02, 0x00, 0x00, 0x00, 0x16, 0x25 };
+	const uint8_t ruid[6] = { 0x02, 0x00, 0x00, 0x00, 0x16, 0x26 };
+	const char *want[2] = { "Home", "Home-5G" }, *key[2] = { "home-pass-2g", "home-pass-5g" };
+	struct zmesh_ext_caps_msg caps;
+	struct zmesh_cmdu_hdr hdr;
+	struct zmesh_tlv_index tlvs;
+	const struct zmesh_tlv_span *wsc;
+	struct zmesh_intent_ir out;
+	uint8_t m1[1536], rf[2], *m2 = malloc(4096U);
+	size_t len = 0U;
+	unsigned int per_band, n = 0U;
+	uint16_t i;
+
+	assert(st && enr && m2);
+	st->intent.split_band = true;
+	st->intent.akm_mask = ZMESH_AKM_PSK2;
+	(void)snprintf(st->intent.ssid, sizeof(st->intent.ssid), "%s", want[0]);
+	(void)snprintf(st->intent.passphrase, sizeof(st->intent.passphrase), "%s", key[0]);
+	(void)snprintf(st->intent.ssid_5g, sizeof(st->intent.ssid_5g), "%s", want[1]);
+	(void)snprintf(st->intent.passphrase_5g, sizeof(st->intent.passphrase_5g), "%s", key[1]);
+	memset(&caps, 0, sizeof(caps));
+	for (per_band = 0U; per_band < 2U; ++per_band) {
+		caps.caps_bitmap = ZMESH_EXT_CAP_WSC_M1M2 |
+				   (per_band ? ZMESH_EXT_CAP_WSC_PER_BAND : 0U);
+		assert(zmesh_wsc_build_m1_cmdu(enr, al, ruid, 31U, &caps, m1, sizeof(m1),
+					       &len) == ZMESH_OK);
+		assert(zmesh_cmdu_parse(m1, len, &hdr, &tlvs) == ZMESH_OK);
+		wsc = zmesh_tlv_find(&tlvs, ZMESH_TLV_WSC);
+		assert(wsc && zmesh_wsc_parse_m1_tlv(wsc->val, wsc->len, &st->wsc_sess) == ZMESH_OK);
+		assert(wsc_m2_split(st, &tlvs, st->m2_intents, rf) == (per_band != 0U));
+	}
+	/* Same names on both bands: one TLV */
+	st->intent.split_band = false;
+	assert(!wsc_m2_split(st, &tlvs, st->m2_intents, rf));
+	st->intent.split_band = true;
+	assert(wsc_m2_split(st, &tlvs, st->m2_intents, rf));
+	assert(rf[0] == 0x01U && rf[1] == 0x02U);
+	assert(zmesh_wsc_build_m2_multi_cmdu(&st->wsc_sess, ruid, st->m2_intents, rf, 2U, 31U,
+					     NULL, m2, 4096U, &len) == ZMESH_OK);
+	assert(len <= 1500U && zmesh_cmdu_parse(m2, len, &hdr, &tlvs) == ZMESH_OK);
+	for (i = 0U; i < tlvs.count; ++i) {
+		const uint8_t *b;
+		uint16_t bl = 0U;
+
+		if (tlvs.items[i].type != ZMESH_TLV_WSC)
+			continue;
+		assert(n < 2U);
+		b = m2_attr(tlvs.items[i].val, tlvs.items[i].len, 0x103CU, &bl);
+		assert(b && bl == 1U && b[0] == rf[n]);
+		memset(&out, 0, sizeof(out));
+		assert(zmesh_wsc_parse_m2_tlv(enr, tlvs.items[i].val, tlvs.items[i].len,
+					      &out) == ZMESH_OK);
+		assert(strcmp(out.ssid, want[n]) == 0 && strcmp(out.passphrase, key[n]) == 0);
+		n++;
+	}
+	assert(n == 2U);
+	zmesh_wsc_session_clear(enr);
+	free(enr);
+	free(m2);
+	zmeshd_state_free(st);
+	printf("[PASS] M2 for zmesh-agent: one WSC TLV per band with different names\n");
+}
+
 int main(void)
 {
 	char root[128], conf_path[180];
@@ -472,6 +540,7 @@ int main(void)
 	test_config(conf_path);
 	test_acd_gate(conf_path);
 	test_m2_multi();
+	test_m2_split();
 	(void)unlink(conf_path);
 	(void)snprintf(conf_path, sizeof(conf_path), "%s/enrolled", root);
 	(void)unlink(conf_path);

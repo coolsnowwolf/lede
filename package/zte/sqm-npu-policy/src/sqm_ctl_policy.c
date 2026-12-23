@@ -74,6 +74,63 @@ static size_t collect_dnsmasq_confdirs(char dirs[][256], size_t cap)
 	return n;
 }
 
+/* Set by the init script's shutdown hook; an old mark is not a shutdown. */
+static bool system_is_shutting_down(void)
+{
+	char rel[384];
+	struct stat st;
+
+	if (stat(zc_rel_path(SQM_SHUTDOWN_PATH, rel, sizeof(rel)), &st) != 0)
+		return false;
+	time_t age = time(NULL) - st.st_mtime;
+	return age > -SQM_SHUTDOWN_MAX_S && age < SQM_SHUTDOWN_MAX_S;
+}
+
+/*
+ * Wait for the command for a limited time only: the caller holds the SQM lock.
+ * The child gets none of our descriptors, because the procd lock of the init
+ * script (fd 1000) would stay held for as long as the command hangs. A late
+ * command is left running: killing a restart would leave the service stopped.
+ */
+static int run_detached_wait(char *const argv[], unsigned int timeout_s)
+{
+	pid_t pid = fork();
+
+	if (pid < 0)
+		return -errno;
+	if (pid == 0) {
+		long maxfd = sysconf(_SC_OPEN_MAX);
+		int nullfd = open("/dev/null", O_RDWR);
+
+		(void)setsid();
+		if (nullfd >= 0) {
+			(void)dup2(nullfd, STDIN_FILENO);
+			(void)dup2(nullfd, STDOUT_FILENO);
+			(void)dup2(nullfd, STDERR_FILENO);
+		}
+		if (maxfd < 1024 || maxfd > 65536)
+			maxfd = 65536;
+		for (int fd = 3; fd < maxfd; fd++)
+			(void)close(fd);
+		execvp(argv[0], argv);
+		_exit(127);
+	}
+
+	for (unsigned int i = 0; ; i++) {
+		const struct timespec ts = { .tv_nsec = 100000000L };
+		int st = 0;
+		pid_t wr = waitpid(pid, &st, WNOHANG);
+
+		if (wr == pid)
+			return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -EIO;
+		if (wr < 0 && errno != EINTR)
+			return -errno;
+		if (i >= timeout_s * 10U)
+			return -ETIMEDOUT;
+		(void)nanosleep(&ts, NULL);
+	}
+}
+
 static void restart_dnsmasq_if_live(void)
 {
 	if (!zc_root_prefix()[0] && access("/etc/init.d/dnsmasq", X_OK) == 0) {
@@ -82,10 +139,12 @@ static void restart_dnsmasq_if_live(void)
 		 * nftset= rules; a restart is required only when files changed.
 		 */
 		char *av[] = { "/etc/init.d/dnsmasq", "restart", NULL };
-		struct zc_buf dummy;
-		zc_buf_init(&dummy, 128);
-		(void)zc_exec_capture(av, &dummy);
-		zc_buf_free(&dummy);
+
+		if (system_is_shutting_down())
+			return;
+		if (run_detached_wait(av, DNSMASQ_RESTART_WAIT_S) == -ETIMEDOUT)
+			fprintf(stderr, "sqm-npu-ctl: dnsmasq restart still running after %u s, not waiting\n",
+				DNSMASQ_RESTART_WAIT_S);
 	}
 }
 
@@ -884,7 +943,7 @@ static uint8_t resolve_strict_mask_uci(const struct zc_uci_sec *wan, bool is_sma
 	sm = zc_uci_get(wan, "strict_mask", NULL);
 	if (sm && *sm) {
 		mask = parse_u8_mask_str(sm, 0U);
-		if (mask != 0U || strcmp(sm, "0") != 0)
+		if (mask != 0U)
 			return mask;
 	}
 	return zc_uci_get_bool(wan, "strict_q0", false) ? 0x01U : 0U;
@@ -1105,6 +1164,47 @@ static int cmd_stop_policy(void)
 	return 0;
 }
 
+/*
+ * The kernel refuses a scheduler whose registers no longer hold what it wrote
+ * (-ESTALE), and every later write to it (-EUCLEAN) until it is cleared.
+ */
+static int set_sched_retry(const struct zte_npu_qos_op_req *req)
+{
+	struct zte_npu_qos_op_req op = *req;
+	int rc = zc_npu_ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &op, true);
+
+	if (rc != -ESTALE && rc != -EUCLEAN)
+		return rc;
+	fprintf(stderr, "sqm-npu-ctl: sched %s: %s, clearing it and trying again\n",
+		req->ifname, strerror(-rc));
+	memset(&op, 0, sizeof(op));
+	op.version = ZTE_NPU_CTL_VERSION;
+	op.op = ZTE_NPU_QOS_OP_CLEAR_SCHED;
+	memcpy(op.ifname, req->ifname, sizeof(op.ifname));
+	(void)zc_npu_ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &op, true);
+	op = *req;
+	return zc_npu_ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &op, true);
+}
+
+/*
+ * cmd_stop_policy() leaves the shapers alone while the SQM flags are off. An
+ * apply that fails before it sets the flags has to take back what it staged.
+ */
+static void clear_staged_qos(const char *ifn, uint32_t first_queue)
+{
+	struct zte_npu_qos_op_req op;
+
+	for (uint32_t q = first_queue; q <= 9U; q++) {
+		memset(&op, 0, sizeof(op));
+		op.version = ZTE_NPU_CTL_VERSION;
+		op.op = (q <= 8U) ? ZTE_NPU_QOS_OP_CLEAR_SHAPER :
+				    ZTE_NPU_QOS_OP_CLEAR_SCHED;
+		op.queue = (q <= 8U) ? (uint8_t)q : 0U;
+		snprintf(op.ifname, sizeof(op.ifname), "%.15s", ifn);
+		(void)zc_npu_ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &op, true);
+	}
+}
+
 static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 {
 	struct zc_uci_doc doc;
@@ -1213,6 +1313,8 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 	uint32_t pcq_up_pir = zc_uci_get_u32(wan, "pcq_up_pir_kbps", 0U);
 	uint32_t pcq_dn_cir = zc_uci_get_u32(wan, "pcq_down_cir_kbps", 0U);
 	uint32_t pcq_dn_pir = zc_uci_get_u32(wan, "pcq_down_pir_kbps", 0U);
+	uint32_t q_caps_pct[8];
+	parse_q_caps_pct_uci(wan, q_caps_pct);
 
 	uint32_t ds_bt_mode_cfg = parse_ds_bt_mode_str(zc_uci_get(wan, "ds_bt_mode", "auto"));
 	uint32_t ds_bt_mode = is_smart ? ds_bt_mode_cfg : 0U;
@@ -1318,9 +1420,7 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 	/* 1. Stage/configure WAN upload shaper, Q0..Q7 per-queue caps, USCH scheduler & PON SECSCH */
 	if (wan_phys[0]) {
 		struct zte_npu_qos_op_req op;
-		uint32_t q_caps_pct[8];
 
-		parse_q_caps_pct_uci(wan, q_caps_pct);
 		memset(&op, 0, sizeof(op));
 		op.version = ZTE_NPU_CTL_VERSION;
 		snprintf(op.ifname, sizeof(op.ifname), "%s", wan_phys);
@@ -1375,7 +1475,7 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 				op.pipe_flags = ZTE_NPU_QOS_PIPE_F_USE_STRICT_MASK;
 				for (int q = 0; q < 8; q++)
 					op.weights[q] = weights[q];
-				rc = zc_npu_ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &op, true);
+				rc = set_sched_retry(&op);
 				if (rc < 0) {
 					fprintf(stderr, "sqm-npu-ctl: wan sched %s failed: %s\n",
 						wan_phys, strerror(-rc));
@@ -1388,7 +1488,8 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 		}
 
 		if (err == 0) {
-			if (is_smart && zc_uci_get_bool(wan, "pon_secsch_enable", false)) {
+			if (is_smart && strcmp(wan_phys, "pon") == 0 &&
+			    zc_uci_get_bool(wan, "pon_secsch_enable", false)) {
 				uint8_t sp_m = parse_u8_mask_str(
 					zc_uci_get(wan, "pon_sp_qmask", "0x03"), 0x03U);
 				uint32_t q_w[8];
@@ -1401,7 +1502,7 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 				op.op = ZTE_NPU_QOS_OP_SECSCH_SET;
 				snprintf(op.ifname, sizeof(op.ifname), "%s", wan_phys);
 				encode_pon_secsch_op(sp_m, q_w, &op);
-				/* Ignore -EOPNOTSUPP gracefully when WAN is Ethernet/USB */
+				/* Ignore -EOPNOTSUPP gracefully when PON USCH is absent/unprepared */
 				rc = zc_npu_ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &op, true);
 				if (rc < 0 && rc != -EOPNOTSUPP) {
 					fprintf(stderr, "sqm-npu-ctl: pon secsch %s failed: %s\n",
@@ -1409,7 +1510,7 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 					err = 1;
 				}
 			} else {
-				reset_pon_secsch_quiet(wan_phys);
+				reset_pon_secsch_quiet("pon");
 			}
 		}
 	}
@@ -1427,7 +1528,7 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 			op.pipe_flags = ZTE_NPU_QOS_PIPE_F_USE_STRICT_MASK;
 			for (int q = 0; q < 8; q++)
 				op.weights[q] = weights[q];
-			rc = zc_npu_ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &op, true);
+			rc = set_sched_retry(&op);
 			if (rc < 0) {
 				fprintf(stderr, "sqm-npu-ctl: lan sched %s failed: %s\n",
 					lan_ports[i], strerror(-rc));
@@ -1667,6 +1768,10 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 	if (err != 0) {
 		/* Roll back cleanly into pass-through whenever apply fails midway */
 		(void)cmd_stop_policy();
+		if (wan_phys[0])
+			clear_staged_qos(wan_phys, 0U);
+		for (size_t i = 0; i < n_lan; i++)
+			clear_staged_qos(lan_ports[i], 8U);
 		reapply_saved_host_limits(&doc);
 		zc_buf_free(&dns_buf);
 		zc_uci_free(&doc);
@@ -1750,12 +1855,35 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 		const char *safe_wan_phys = (wan_phys[0] &&
 					     zc_valid_ifname(wan_phys)) ?
 					    wan_phys : "none";
-		uint32_t ar_q0_pct = is_smart ? zc_uci_get_u32(wan, "q0_cap_percent", 25U) : 0U;
+		uint32_t ar_q0_pct = is_smart ? q_caps_pct[0] : 0U;
 		if (ar_q0_pct > 100U)
 			ar_q0_pct = 100U;
+		char ar_caps_csv[64] = "";
+		size_t ar_caps_len = 0U;
+		for (uint32_t q = 0; q < 8U; q++) {
+			uint32_t pct = is_smart ? q_caps_pct[q] : 0U;
+			if (pct > 100U)
+				pct = 100U;
+			int n = snprintf(ar_caps_csv + ar_caps_len,
+					 sizeof(ar_caps_csv) - ar_caps_len,
+					 "%s%u", q ? "," : "", pct);
+			if (n < 0 || (size_t)n >= sizeof(ar_caps_csv) - ar_caps_len)
+				break;
+			ar_caps_len += (size_t)n;
+		}
+		/*
+		 * Clear any stale state snapshot when (re)starting from no-args so
+		 * status cannot expose old rates before the new daemon writes.
+		 */
+		if (access(ar_path, F_OK) != 0) {
+			char rel_ar_st[384];
+
+			(void)unlink(zc_rel_path(AUTORATE_STATE_PATH, rel_ar_st,
+						 sizeof(rel_ar_st)));
+		}
 		FILE *af = fopen(ar_path, "w");
 		if (af) {
-			fprintf(af, "%s\n%s\n%u\n%u\n%s\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n",
+			fprintf(af, "%s\n%s\n%u\n%u\n%s\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%s\n",
 				safe_wan_phys,
 				(download > 0 && lan_csv[0]) ? lan_csv : "none",
 				upload, download,
@@ -1770,11 +1898,16 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 				ar_q0_pct,
 				dl_use_plcr ? 1U : 0U,
 				ecn_ce_mark ? 1U : 0U,
-				ecn_cir_pct);
+				ecn_cir_pct,
+				ar_caps_csv);
 			fclose(af);
 		}
 	} else {
+		char rel_ar_st[384];
+
 		(void)unlink(ar_path);
+		(void)unlink(zc_rel_path(AUTORATE_STATE_PATH, rel_ar_st,
+					 sizeof(rel_ar_st)));
 	}
 
 	zc_uci_free(&doc);
@@ -1836,7 +1969,7 @@ static int cmd_set_weights(int argc, char **argv)
 	}
 
 	if (!zc_root_prefix()[0] && access("/sbin/uci", X_OK) == 0) {
-		char w_cmd[160], m_cmd[64], s_cmd[64];
+		char w_cmd[160], m_cmd[64];
 		int nw = snprintf(w_cmd, sizeof(w_cmd),
 				  "set sqm-npu.wan.wan_weights='%u %u %u %u %u %u %u %u'",
 				  w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
@@ -1846,13 +1979,11 @@ static int cmd_set_weights(int argc, char **argv)
 			int nm = snprintf(m_cmd, sizeof(m_cmd),
 					  "set sqm-npu.wan.strict_mask='%u'",
 					  (unsigned int)strict_mask);
-			int ns = snprintf(s_cmd, sizeof(s_cmd),
-					  "set sqm-npu.wan.strict_q0='%u'",
-					  (strict_mask & 1U) ? 1U : 0U);
-			if (nm < 0 || (size_t)nm >= sizeof(m_cmd) ||
-			    ns < 0 || (size_t)ns >= sizeof(s_cmd))
+			if (nm < 0 || (size_t)nm >= sizeof(m_cmd))
 				return 1;
-			const char *cmds[] = { w_cmd, m_cmd, s_cmd, "commit sqm-npu" };
+			const char *cmds[] = { w_cmd, m_cmd,
+					       "delete sqm-npu.wan.strict_q0",
+					       "commit sqm-npu" };
 			(void)zc_uci_run_batch(cmds, 4);
 		} else {
 			const char *cmds[] = { w_cmd, "commit sqm-npu" };
@@ -1885,7 +2016,7 @@ static int cmd_set_weights(int argc, char **argv)
 				op.pipe_flags = ZTE_NPU_QOS_PIPE_F_USE_STRICT_MASK;
 			}
 			memcpy(op.weights, w, sizeof(w));
-			(void)zc_npu_ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &op, true);
+			(void)set_sched_retry(&op);
 		}
 	}
 	free(qst);
@@ -2533,6 +2664,8 @@ int sqm_npu_ctl_main(int argc, char **argv)
 	int lock_fd = -1;
 	int rc = 2;
 	bool need_procd_notify = false;
+	const char *from_init_env = getenv("SQM_NPU_FROM_INIT");
+	bool from_init = (from_init_env && !strcmp(from_init_env, "1"));
 
 	if (sqm_ctl_cmd_is_mutating(sub, argc, argv)) {
 		lock_fd = sqm_ctl_lock_acquire();
@@ -2568,13 +2701,16 @@ int sqm_npu_ctl_main(int argc, char **argv)
 		rc = cmd_connections_json();
 	} else if (!strcmp(sub, "apply")) {
 		rc = cmd_apply_policy(true, false);
-		need_procd_notify = (rc == 0);
+		need_procd_notify = !from_init;
 	} else if (!strcmp(sub, "start")) {
 		rc = cmd_apply_policy(true, true);
+		need_procd_notify = !from_init;
 	} else if (!strcmp(sub, "reload")) {
 		rc = cmd_apply_policy(false, false);
+		need_procd_notify = !from_init;
 	} else if (!strcmp(sub, "stop")) {
 		rc = cmd_stop_policy();
+		need_procd_notify = !from_init;
 	} else if (!strcmp(sub, "oaf-reload")) {
 		rc = cmd_oaf_reload();
 		need_procd_notify = (rc == 0);

@@ -10,7 +10,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 
 --- a/drivers/net/ethernet/zte/zx279133-mcast.h
 +++ b/drivers/net/ethernet/zte/zx279133-mcast.h
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,52 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef _ZX279133_MCAST_H
 +#define _ZX279133_MCAST_H
@@ -20,6 +20,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +struct device;
 +struct net_device;
 +struct seq_file;
++struct sk_buff;
 +struct zx279133_eth;
 +struct zte_nppt;
 +struct zx279133_mcast_manager;
@@ -38,6 +39,13 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +void zx279133_mcast_quiesce(struct zx279133_mcast_manager *mcast);
 +void zx279133_mcast_destroy(struct zx279133_mcast_manager *mcast);
 +void zx279133_mcast_schedule_sync(struct zx279133_mcast_manager *mcast);
++void zx279133_mcast_kick(void);
++
++/* RX: consume a CPU-member copy of an offloaded group (true: consumed) */
++extern bool zx279133_mcast_rx_on;
++struct net_device;
++bool zx279133_mcast_rx_cpu_copy(struct sk_buff *skb,
++				const struct net_device *rx_dev);
 +int zx279133_mcast_reap_locked(struct zx279133_mcast_manager *mcast, bool ready);
 +void zx279133_mcast_show(struct zx279133_mcast_manager *mcast, struct seq_file *s);
 +void zx279133_nppt_mcast_show(struct zx279133_eth *eth, struct seq_file *s);
@@ -57,7 +65,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +#endif /* _ZX279133_MCAST_H */
 --- a/drivers/net/ethernet/zte/zx279133-mcast.c
 +++ b/drivers/net/ethernet/zte/zx279133-mcast.c
-@@ -0,0 +1,1312 @@
+@@ -0,0 +1,1853 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * ZX279133 / ZX279132 native L2 bridge multicast NPU hardware offload (Route 2A).
@@ -78,8 +86,9 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 + *   - Control / link-local groups, local host joins (host_joined or dev->mc for
 + *     zte-iptv-msd / udpxy), IGMPv3/MLDv2 source-filtered groups, bridges with
 + *     downstream multicast routers, bridges with igmp_snooping=0, and groups
-+ *     with non-wired or ZX279201 companion (56/57) ports cleanly miss SDT 0x0a/0x0b
-+ *     and fall back to the Linux bridge on CPU.
++ *     with non-wired ports cleanly miss SDT 0x0a/0x0b and fall back to the Linux
++ *     bridge on CPU. The ZX279201 companion ports (56/57) are targets: their
++ *     copies leave through the zfp-x2g5 / zfp-fttr encapsulation.
 + */
 +
 +#include <linux/delay.h>
@@ -110,6 +119,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +#define ZX279133_MCAST_MAX_ACLS		128U
 +#define ZX279133_MCAST_SYNC_DELAY_MS	25U
 +#define ZX279133_MCAST_AUDIT_DELAY_MS	2000U
++#define ZX279133_MCAST_RETRY_DELAY_MS	5000U
++#define ZX279133_MCAST_MAX_RTR_PORTS	8U
 +
 +/* Width-2 (256b) table IDs 2/3 for IPv4 (*,G)/(S,G); Width-3 (512b) 1/2/3 for IPv6 & ACL */
 +#define ZX279133_MCAST_TID_V4_STAR	2U
@@ -132,15 +143,40 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	} src;
 +};
 +
++/*
++ * SDT 0x03 member word: a wired hardware port, the CPU (15), or a Wi-Fi
++ * station as stock wltbl builds it, vport | wcid << 8 (the SDT 0x6f
++ * tm_wifi_mul key, so the copy is sent to that station as unicast).
++ * The low 8 bits are the egress port in every case.
++ */
 +struct zx279133_mcast_target {
-+	u8 hw_port;
++	u32 hw_port;
 +	u16 out_vid;
++};
++
++#define ZX279133_MCAST_PORT(member)	((u8)((member) & 0xffU))
++/* SDT 0x03 member that hands one copy to the CPU (stock devname "CPU") */
++#define ZX279133_MCAST_CPU_PORT		15U
++#define ZX279133_MCAST_MAX_SOFT		8U
++
++/*
++ * A bridge port the hardware cannot reach (Wi-Fi without WOE, USB, veth):
++ * served from the one CPU copy of the group. mac is the station of a
++ * multicast_to_unicast port group, as the bridge would address it.
++ */
++struct zx279133_mcast_soft_member {
++	int ifindex;
++	bool has_mac;
++	u8 mac[ETH_ALEN];
 +};
 +
 +struct zx279133_mcast_desired {
 +	struct zx279133_mcast_key key;
 +	u8 port_count;
 +	struct zx279133_mcast_target targets[ZX279133_MCAST_MAX_PORTS];
++	u8 soft_count;
++	int in_ifindex;	/* real netdev the group enters on */
++	struct zx279133_mcast_soft_member soft[ZX279133_MCAST_MAX_SOFT];
 +};
 +
 +struct zx279133_mcast_acl_entry {
@@ -164,6 +200,23 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	u8 zblock;
 +	u8 zcell;
 +	u8 zaddr;
++	u8 soft_count;
++	int in_ifindex;	/* real netdev the group enters on */
++	struct zx279133_mcast_soft_member soft[ZX279133_MCAST_MAX_SOFT];
++};
++
++/* RCU snapshot of the installed groups that carry a CPU member */
++struct zx279133_mcast_rx_entry {
++	struct zx279133_mcast_key key;
++	u8 soft_count;
++	int in_ifindex;	/* real netdev the group enters on */
++	struct zx279133_mcast_soft_member soft[ZX279133_MCAST_MAX_SOFT];
++};
++
++struct zx279133_mcast_rx_tbl {
++	struct rcu_head rcu;
++	unsigned int count;
++	struct zx279133_mcast_rx_entry e[];
 +};
 +
 +struct zx279133_mcast_manager {
@@ -188,7 +241,14 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	u64 skipped_ctrl;
 +	u64 skipped_host;
 +	u64 skipped_topo;
++	u64 skipped_querier;
++	u64 skipped_router;
++	u64 skipped_member;
 +	u64 hw_errors;
++	/* set by a sync that skipped a group for a state that can change
++	 * without a bridge/switchdev event (querier, WOE mode): keep polling
++	 */
++	bool retry_pending;
 +};
 +
 +static bool mcast_offload = true;
@@ -208,6 +268,15 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	return ret;
 +}
 +
++/* Resync from another part of the driver (Wi-Fi station table); may sleep */
++void zx279133_mcast_kick(void)
++{
++	mutex_lock(&zx279133_mcast_global_lock);
++	if (zx279133_mcast_global)
++		zx279133_mcast_schedule_sync(zx279133_mcast_global);
++	mutex_unlock(&zx279133_mcast_global_lock);
++}
++
 +static const struct kernel_param_ops zx279133_mcast_param_ops = {
 +	.set = zx279133_mcast_param_set,
 +	.get = param_get_bool,
@@ -223,6 +292,34 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +bool zx279133_mcast_x2g5 = true;
 +module_param_cb(mcast_x2g5, &zx279133_mcast_param_ops, &zx279133_mcast_x2g5, 0644);
++
++/*
++ * Wi-Fi members as native DUP targets: a copy for Wi-Fi vport 16..46 leaves
++ * the replication through the PC 921/344 egress dispatch into the vport
++ * path at PC 4842 and the multicast TX at PC 4902, which zfp-woe-mtk-tx
++ * takes over while the MTK WOE is in hardware mode.
++ */
++static bool zx279133_mcast_wifi = true;
++module_param_cb(mcast_wifi, &zx279133_mcast_param_ops, &zx279133_mcast_wifi, 0644);
++MODULE_PARM_DESC(mcast_wifi,
++		 "Replicate bridged multicast to MTK WOE Wi-Fi vports in hardware (default 1)");
++
++/*
++ * Groups with members the hardware cannot reach: replicate the wired/FTTR
++ * part in hardware plus one copy to the CPU (member 15), which the driver
++ * hands only to those members instead of the bridge. On by default;
++ * 0 keeps such groups entirely on the CPU.
++ */
++static bool zx279133_mcast_cpu_copy = true;
++module_param_cb(mcast_cpu_copy, &zx279133_mcast_param_ops, &zx279133_mcast_cpu_copy, 0644);
++MODULE_PARM_DESC(mcast_cpu_copy,
++		 "Offload groups with non-hardware members via one CPU copy (default 1)");
++
++static struct zx279133_mcast_rx_tbl __rcu *zx279133_mcast_rx_tbl;
++bool zx279133_mcast_rx_on;
++static atomic64_t zx279133_mcast_rx_hits = ATOMIC64_INIT(0);
++static atomic64_t zx279133_mcast_rx_tx = ATOMIC64_INIT(0);
++static atomic64_t zx279133_mcast_rx_other_dev = ATOMIC64_INIT(0);
 +MODULE_PARM_DESC(mcast_x2g5,
 +		 "Include the companion LAN port (UNI 57) in hardware multicast replication (default: 1)");
 +
@@ -256,6 +353,212 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		return false;
 +	return memcmp(g->targets, d->targets,
 +		      g->port_count * sizeof(g->targets[0])) == 0;
++}
++
++static bool zx279133_mcast_soft_equal(const struct zx279133_mcast_hw_group *g,
++				      const struct zx279133_mcast_desired *d)
++{
++	return g->soft_count == d->soft_count &&
++	       g->in_ifindex == d->in_ifindex &&
++	       !memcmp(g->soft, d->soft, g->soft_count * sizeof(g->soft[0]));
++}
++
++static void zx279133_mcast_set_soft(struct zx279133_mcast_hw_group *g,
++				    const struct zx279133_mcast_desired *d)
++{
++	g->soft_count = d->soft_count;
++	g->in_ifindex = d->in_ifindex;
++	memcpy(g->soft, d->soft, d->soft_count * sizeof(g->soft[0]));
++}
++
++/* Drop the CPU-copy RX table at once (hardware reset, teardown) */
++static void zx279133_mcast_rx_clear(void)
++{
++	struct zx279133_mcast_rx_tbl *ot;
++
++	WRITE_ONCE(zx279133_mcast_rx_on, false);
++	ot = rcu_replace_pointer(zx279133_mcast_rx_tbl, NULL, true);
++	if (ot) {
++		synchronize_rcu();
++		kfree(ot);
++	}
++}
++
++/*
++ * Publish the groups with a CPU member for the RX path. With keep set, only
++ * the active groups the coming reconcile leaves alone are published: a
++ * group about to change or go is taken off first, so its CPU copy reaches
++ * the bridge (a brief duplicate on wired members) rather than being sent
++ * only to the soft members while the hardware no longer serves the rest.
++ */
++static void zx279133_mcast_rx_publish(struct zx279133_mcast_manager *mcast,
++				      const struct zx279133_mcast_desired *keep,
++				      unsigned int keep_cnt, bool filter)
++{
++	struct zx279133_mcast_rx_tbl *nt = NULL, *ot;
++	unsigned int i, j, n = 0;
++
++	for (i = 0; i < ZX279133_MCAST_MAX_GROUPS; i++)
++		if (mcast->groups[i].active && mcast->groups[i].soft_count)
++			n++;
++	if (n)
++		nt = kzalloc(struct_size(nt, e, n), GFP_KERNEL);
++	if (nt) {
++		for (i = 0; i < ZX279133_MCAST_MAX_GROUPS; i++) {
++			const struct zx279133_mcast_hw_group *g = &mcast->groups[i];
++			bool ok = !filter;
++
++			if (!g->active || !g->soft_count)
++				continue;
++			for (j = 0; filter && j < keep_cnt; j++) {
++				if (zx279133_mcast_key_equal(&g->key, &keep[j].key)) {
++					ok = zx279133_mcast_targets_equal(g, &keep[j]) &&
++					     zx279133_mcast_soft_equal(g, &keep[j]);
++					break;
++				}
++			}
++			if (!ok)
++				continue;
++			nt->e[nt->count].key = g->key;
++			nt->e[nt->count].in_ifindex = g->in_ifindex;
++			nt->e[nt->count].soft_count = g->soft_count;
++			memcpy(nt->e[nt->count].soft, g->soft,
++			       g->soft_count * sizeof(g->soft[0]));
++			nt->count++;
++		}
++		if (!nt->count) {
++			kfree(nt);
++			nt = NULL;
++		}
++	}
++	ot = rcu_replace_pointer(zx279133_mcast_rx_tbl, nt,
++				 lockdep_is_held(&mcast->lock));
++	WRITE_ONCE(zx279133_mcast_rx_on, !!nt);
++	if (ot) {
++		synchronize_rcu();
++		kfree(ot);
++	}
++}
++
++static bool zx279133_mcast_rx_match(const struct zx279133_mcast_key *k, u16 vid,
++				    const u8 *l3, unsigned int l3_len, __be16 proto)
++{
++	if (k->in_vid != vid)
++		return false;
++	if (proto == htons(ETH_P_IP)) {
++		const struct iphdr *iph = (const struct iphdr *)l3;
++
++		if (k->is_ipv6 || l3_len < sizeof(*iph) || iph->version != 4 ||
++		    iph->ihl < 5 || l3_len < iph->ihl * 4U ||
++		    iph->daddr != k->dst.ip4)
++			return false;
++		/* reports and queries to G belong to the bridge */
++		if (iph->protocol == IPPROTO_IGMP)
++			return false;
++		return !k->is_sg || iph->saddr == k->src.ip4;
++	}
++#if IS_ENABLED(CONFIG_IPV6)
++	if (proto == htons(ETH_P_IPV6)) {
++		const struct ipv6hdr *ip6h = (const struct ipv6hdr *)l3;
++
++		if (!k->is_ipv6 || l3_len < sizeof(*ip6h) || ip6h->version != 6 ||
++		    !ipv6_addr_equal(&ip6h->daddr, &k->dst.ip6))
++			return false;
++		/* MLD rides in hop-by-hop + ICMPv6 */
++		if (ip6h->nexthdr == NEXTHDR_HOP || ip6h->nexthdr == NEXTHDR_ICMP)
++			return false;
++		return !k->is_sg || ipv6_addr_equal(&ip6h->saddr, &k->src.ip6);
++	}
++#endif
++	return false;
++}
++
++/*
++ * RX: a frame of a group that has a CPU member is that member's copy; the
++ * hardware already served the wired and FTTR members. Send it to the soft
++ * members only, the way br_multicast_flood() would (untagged, unicast DA
++ * for a multicast_to_unicast station), and consume it.
++ */
++bool zx279133_mcast_rx_cpu_copy(struct sk_buff *skb,
++				const struct net_device *rx_dev)
++{
++	const struct zx279133_mcast_rx_entry *hit = NULL;
++	const struct zx279133_mcast_rx_tbl *t;
++	unsigned int hlen = ETH_HLEN, i;
++	bool other_dev = false;
++	__be16 proto;
++	u16 vid = 0;
++
++	if (skb->len < ETH_HLEN + 20 || !is_multicast_ether_addr(skb->data))
++		return false;
++	proto = get_unaligned((__be16 *)(skb->data + 2 * ETH_ALEN));
++	if (proto == htons(ETH_P_8021Q)) {
++		if (skb->len < VLAN_ETH_HLEN + 20)
++			return false;
++		vid = get_unaligned_be16(skb->data + ETH_HLEN) & VLAN_VID_MASK;
++		proto = get_unaligned((__be16 *)(skb->data + ETH_HLEN + 2));
++		hlen = VLAN_ETH_HLEN;
++	}
++	/* the IP header is read from the linear part below */
++	if (skb_headlen(skb) < hlen + 20)
++		return false;
++
++	rcu_read_lock();
++	t = rcu_dereference(zx279133_mcast_rx_tbl);
++	/*
++	 * Only frames from the group's own ingress (not LAN, Wi-Fi, DSA). The
++	 * ingress is part of the match, so another entry of the same (vid, G)
++	 * with a different ingress does not hide this one, and an (S,G) entry
++	 * wins over a (*,G) one whatever their order in the table.
++	 */
++	for (i = 0; t && i < t->count; i++) {
++		if (!zx279133_mcast_rx_match(&t->e[i].key, vid,
++					     skb->data + hlen,
++					     skb_headlen(skb) - hlen, proto))
++			continue;
++		if (t->e[i].in_ifindex != rx_dev->ifindex) {
++			other_dev = true;
++			continue;
++		}
++		if (!hit || (t->e[i].key.is_sg && !hit->key.is_sg))
++			hit = &t->e[i];
++		if (hit->key.is_sg)
++			break;
++	}
++	if (!hit) {
++		if (other_dev)
++			atomic64_inc(&zx279133_mcast_rx_other_dev);
++		rcu_read_unlock();
++		return false;
++	}
++	atomic64_inc(&zx279133_mcast_rx_hits);
++	for (i = 0; i < hit->soft_count; i++) {
++		struct net_device *dev = dev_get_by_index_rcu(&init_net,
++							      hit->soft[i].ifindex);
++		struct sk_buff *nskb;
++
++		if (!dev || !netif_running(dev))
++			continue;
++		nskb = skb_copy(skb, GFP_ATOMIC);
++		if (!nskb)
++			continue;
++		if (hlen == VLAN_ETH_HLEN) {
++			memmove(nskb->data + VLAN_HLEN, nskb->data, 2 * ETH_ALEN);
++			skb_pull(nskb, VLAN_HLEN);
++		}
++		if (hit->soft[i].has_mac)
++			ether_addr_copy(nskb->data, hit->soft[i].mac);
++		nskb->dev = dev;
++		skb_reset_mac_header(nskb);
++		skb_set_network_header(nskb, ETH_HLEN);
++		nskb->protocol = proto;
++		nskb->pkt_type = PACKET_OUTGOING;
++		if (dev_queue_xmit(nskb) == NET_XMIT_SUCCESS)
++			atomic64_inc(&zx279133_mcast_rx_tx);
++	}
++	rcu_read_unlock();
++	consume_skb(skb);
++	return true;
 +}
 +
 +static bool zx279133_mcast_v4_allowed(__be32 dip)
@@ -554,7 +857,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	}
 +	zte_nppt_zcam_release(mcast->np, g->zblock, g->zcell, g->zaddr);
 +	for (i = 0; i < g->port_count; i++)
-+		zx279133_mcast_acl_put_locked(mcast, g->targets[i].hw_port,
++		zx279133_mcast_acl_put_locked(mcast, ZX279133_MCAST_PORT(g->targets[i].hw_port),
 +					      g->key.in_vid, hw_ready);
 +	memset(g, 0, sizeof(*g));
 +	if (mcast->active_groups > 0)
@@ -587,7 +890,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	for (i = 0; i < d->port_count; i++) {
 +		struct zx279133_mcast_acl_entry *acl;
 +
-+		acl = zx279133_mcast_acl_get_locked(mcast, d->targets[i].hw_port,
++		acl = zx279133_mcast_acl_get_locked(mcast, ZX279133_MCAST_PORT(d->targets[i].hw_port),
 +						    d->key.in_vid,
 +						    d->targets[i].out_vid);
 +		if (IS_ERR(acl)) {
@@ -625,6 +928,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	g->key = d->key;
 +	g->port_count = d->port_count;
 +	memcpy(g->targets, d->targets, d->port_count * sizeof(g->targets[0]));
++	zx279133_mcast_set_soft(g, d);
 +	g->bank = 0;
 +	g->group_id_start = gid_start;
 +	g->zblock = zb;
@@ -648,7 +952,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	(void)zx279133_np_mcast_group_clear(eth, gid_start);
 +err_acls:
 +	while (acl_ok--)
-+		zx279133_mcast_acl_put_locked(mcast, d->targets[acl_ok].hw_port,
++		zx279133_mcast_acl_put_locked(mcast, ZX279133_MCAST_PORT(d->targets[acl_ok].hw_port),
 +					      d->key.in_vid, true);
 +	return ret;
 +}
@@ -673,7 +977,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	for (i = 0; i < d->port_count; i++) {
 +		struct zx279133_mcast_acl_entry *acl;
 +
-+		acl = zx279133_mcast_acl_get_locked(mcast, d->targets[i].hw_port,
++		acl = zx279133_mcast_acl_get_locked(mcast, ZX279133_MCAST_PORT(d->targets[i].hw_port),
 +						    d->key.in_vid,
 +						    d->targets[i].out_vid);
 +		if (IS_ERR(acl)) {
@@ -707,14 +1011,14 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	usleep_range(10, 20);
 +	(void)zx279133_np_mcast_group_clear(eth, old_gid);
 +	for (i = 0; i < old_cnt; i++)
-+		zx279133_mcast_acl_put_locked(mcast, old_targets[i].hw_port,
++		zx279133_mcast_acl_put_locked(mcast, ZX279133_MCAST_PORT(old_targets[i].hw_port),
 +					      g->key.in_vid, true);
 +	mcast->updates++;
 +	return 0;
 +
 +err_acls:
 +	while (acl_ok--)
-+		zx279133_mcast_acl_put_locked(mcast, d->targets[acl_ok].hw_port,
++		zx279133_mcast_acl_put_locked(mcast, ZX279133_MCAST_PORT(d->targets[acl_ok].hw_port),
 +					      d->key.in_vid, true);
 +	return ret;
 +}
@@ -743,10 +1047,117 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		if (list[i].key.in_vid != in_vid)
 +			continue;
 +		for (j = 0; j < list[i].port_count; j++) {
-+			if (list[i].targets[j].hw_port == out_port &&
++			if (ZX279133_MCAST_PORT(list[i].targets[j].hw_port) == out_port &&
 +			    list[i].targets[j].out_vid != out_vid)
 +				return true;
 +		}
++	}
++	return false;
++}
++
++/*
++ * A Wi-Fi bridge port can be a hardware replication target only while the
++ * MTK WOE runs in hardware mode with the zfp-woe-mtk-tx hooks at PC 4899 /
++ * 4902 armed. In any other mode PC 4842 traps vport traffic to the CPU, so
++ * a group left installed across a mode change still reaches the station
++ * through the IDM Wi-Fi xmit path; the next sync then drops the member.
++ */
++static int zx279133_mcast_wifi_member(struct zx279133_eth *eth,
++				      struct net_device *dev, const u8 *mac,
++				      u32 *member)
++{
++	if (!READ_ONCE(zx279133_mcast_wifi) || is_vlan_dev(dev))
++		return -EOPNOTSUPP;
++	if (!READ_ONCE(eth->wifi_woe_hw_active) || !eth->ppu_wifi_d16_loaded)
++		return -EOPNOTSUPP;
++	/* stock wltbl only ever adds per-station (mc2uc) Wi-Fi members */
++	return zx279133_wifi_mcast_sta_member(eth, dev, mac, member);
++}
++
++/*
++ * Bridge ports with a WAN role that zx279133_mcast_classify_netdev() does
++ * not place, so is_wan cannot catch them: the USB WAN netdev bound to the
++ * NPU and tunnel netdevs (an L2 tunnel such as vxlan or gretap carries the
++ * stream out over the WAN). A CPU copy leaves by dev_queue_xmit() and skips
++ * the bridge forward hook and its nft bridge tables (zte-pon-mcast-iso,
++ * zte-iptv-mcast-iso), so such a member keeps the group on the software
++ * bridge, which applies them. Same kinds as the flow offload refuses.
++ */
++static const char * const zx279133_mcast_wan_kinds[] = {
++	"wireguard", "xfrm", "tun", "ovpn", "vti", "vti6",
++	"sit", "ipip", "gre", "gretap", "erspan",
++	"ip6tnl", "ip6gre", "ip6gretap", "ip6erspan",
++	"vxlan", "geneve",
++};
++
++static bool zx279133_mcast_soft_wan_role(struct zx279133_eth *eth,
++					 struct net_device *dev)
++{
++	const struct rtnl_link_ops *ops = READ_ONCE(dev->rtnl_link_ops);
++
++	if (zx279133_usb_dev_owned(eth, dev))
++		return true;
++	return ops && ops->kind &&
++	       match_string(zx279133_mcast_wan_kinds,
++			    ARRAY_SIZE(zx279133_mcast_wan_kinds), ops->kind) >= 0;
++}
++
++static int zx279133_mcast_add_soft(struct zx279133_mcast_desired *cand,
++				   struct net_device *dev, const u8 *mac)
++{
++	struct zx279133_mcast_soft_member m;
++	unsigned int k;
++
++	memset(&m, 0, sizeof(m));	/* compared and copied with memcmp */
++	m.ifindex = dev->ifindex;
++	if (!netif_running(dev))
++		return -ENETDOWN;
++	if (br_port_flag_is_set(dev, BR_MULTICAST_TO_UNICAST)) {
++		if (!is_valid_ether_addr(mac))
++			return -EINVAL;
++		m.has_mac = true;
++		ether_addr_copy(m.mac, mac);
++	}
++	for (k = 0; k < cand->soft_count; k++)
++		if (!memcmp(&cand->soft[k], &m, sizeof(m)))
++			return 0;
++	if (cand->soft_count >= ZX279133_MCAST_MAX_SOFT)
++		return -ENOSPC;
++	cand->soft[cand->soft_count++] = m;
++	return 0;
++}
++
++/*
++ * The Linux bridge also floods a group to every multicast router port. A
++ * router port on the LAN side (a downstream multicast router) needs that
++ * copy, so the group stays on the CPU. A router port that is itself a
++ * WAN/PON port only gets the downstream stream sent back up, which the
++ * hardware path drops on purpose: zte-iptv-ctl pins the unicast pon.<vid>
++ * of a dual-VLAN IPTV bridge as multicast_router=2.
++ */
++static bool zx279133_mcast_router_blocks(struct zx279133_eth *eth,
++					 struct net_device *ingress_dev,
++					 int proto)
++{
++	int ifidx[ZX279133_MCAST_MAX_RTR_PORTS];
++	int cnt, i;
++
++	cnt = br_multicast_deliverable_router_ports(ingress_dev, proto, ifidx,
++						    ARRAY_SIZE(ifidx));
++	if (cnt < 0)
++		return true;
++	for (i = 0; i < cnt; i++) {
++		struct net_device *rdev = __dev_get_by_index(&init_net, ifidx[i]);
++		struct net_device *base_dev = NULL;
++		bool is_wan = false, is_pon = false;
++		u8 hw_port = 0;
++
++		if (!rdev)
++			continue;
++		if (zx279133_mcast_classify_netdev(eth, rdev, &hw_port, &is_wan,
++						   &is_pon, &base_dev) ||
++		    !(is_wan || is_pon))
++			return true;
 +	}
 +	return false;
 +}
@@ -764,7 +1175,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	bool uc_wan_is_pon = false, mc_wan_is_pon = false, ingress_is_pon;
 +	u16 uc_wan_vid = 0, mc_wan_vid = 0, unfiltered_in_vid;
 +	unsigned int uc_wan_cnt = 0, mc_wan_cnt = 0;
-+	bool vlan_filt;
++	bool vlan_filt, q4, q6;
 +	int snap_cnt, idx;
 +
 +	if (!netif_running(br) || !br_multicast_enabled(br))
@@ -849,6 +1260,17 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	if (snap_cnt <= 0)
 +		return;
 +
++	/*
++	 * Without a querier the bridge floods every group to all ports
++	 * (br_multicast_querier_exists() in br_handle_frame_finish()), while
++	 * the hardware would copy only to MDB members and miss a listener
++	 * whose report was suppressed or lost. Install hardware groups only
++	 * while the bridge has a querier for that family; re-check later.
++	 */
++	q4 = br_multicast_has_querier_anywhere(ingress_dev, ETH_P_IP);
++	q6 = IS_ENABLED(CONFIG_IPV6) &&
++	     br_multicast_has_querier_anywhere(ingress_dev, ETH_P_IPV6);
++
 +	for (idx = 0; idx < snap_cnt && *desired_cnt < ZX279133_MCAST_MAX_GROUPS; idx++) {
 +		const struct br_mdb_snapshot_entry *e = &snap[idx];
 +		struct zx279133_mcast_desired cand = {};
@@ -862,8 +1284,13 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +				mcast->skipped_ctrl++;
 +				continue;
 +			}
-+			if (br_multicast_has_deliverable_router_adjacent(ingress_dev, ETH_P_IP)) {
-+				mcast->skipped_topo++;
++			if (!q4) {
++				mcast->skipped_querier++;
++				mcast->retry_pending = true;
++				continue;
++			}
++			if (zx279133_mcast_router_blocks(eth, ingress_dev, ETH_P_IP)) {
++				mcast->skipped_router++;
 +				continue;
 +			}
 +			cand.key.is_ipv6 = false;
@@ -880,8 +1307,13 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +				mcast->skipped_ctrl++;
 +				continue;
 +			}
-+			if (br_multicast_has_deliverable_router_adjacent(ingress_dev, ETH_P_IPV6)) {
-+				mcast->skipped_topo++;
++			if (!q6) {
++				mcast->skipped_querier++;
++				mcast->retry_pending = true;
++				continue;
++			}
++			if (zx279133_mcast_router_blocks(eth, ingress_dev, ETH_P_IPV6)) {
++				mcast->skipped_router++;
 +				continue;
 +			}
 +			cand.key.is_ipv6 = true;
@@ -950,7 +1382,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +			struct net_device *pdev = __dev_get_by_index(&init_net,
 +								     e->port_ifindexes[p]);
 +			struct net_device *base_dev = NULL;
-+			u8 hw_port = 0;
++			u8 wired_port = 0;
++			u32 hw_port;
 +			bool is_wan = false, is_pon = false;
 +			u16 out_vid = 0;
 +			bool dup = false;
@@ -964,12 +1397,43 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +				bad = true;
 +				break;
 +			}
-+			if (zx279133_mcast_classify_netdev(eth, pdev, &hw_port,
-+							   &is_wan, &is_pon,
-+							   &base_dev)) {
-+				/* Non-wired (Wi-Fi / USB / ZX279201 56/57 / veth): fallback */
-+				bad = true;
-+				break;
++			if (!zx279133_mcast_classify_netdev(eth, pdev, &wired_port,
++							    &is_wan, &is_pon,
++							    &base_dev)) {
++				/*
++				 * Never send a stream back up a WAN/PON port. The
++				 * dual-VLAN IPTV bridge isolates pon.<vid> from
++				 * pon.<mvid> in an nft bridge table (zte-pon-mcast-iso,
++				 * zte-iptv-mcast-iso), which the hardware copies do not
++				 * pass: the software path drops that copy there.
++				 */
++				if (is_wan || is_pon)
++					continue;
++				hw_port = wired_port;
++			} else {
++				int wret = zx279133_mcast_wifi_member(eth, pdev,
++								e->port_eth_addr[p],
++								&hw_port);
++
++				/* left the VAP, MDB entry not aged out yet */
++				if (wret == -ENOENT)
++					continue;
++				if (wret) {
++					/* USB / veth / Wi-Fi without WOE or mc2uc */
++					if (zx279133_wifi_dev_owned(eth, pdev))
++						mcast->retry_pending = true;
++					if (!vlan_filt && !is_vlan_dev(pdev) &&
++					    READ_ONCE(zx279133_mcast_cpu_copy) &&
++					    !zx279133_mcast_soft_wan_role(eth, pdev) &&
++					    !zx279133_mcast_add_soft(&cand, pdev,
++								     e->port_eth_addr[p]))
++						continue;
++					mcast->skipped_member++;
++					bad = true;
++					break;
++				}
++				is_wan = false;
++				is_pon = false;
 +			}
 +			if (is_wan || is_pon) {
 +				/* Do not hairpin back to another WAN/PON port */
@@ -999,6 +1463,14 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +				}
 +			}
 +
++			/* Wi-Fi vports take untagged frames only */
++			if (ZX279133_MCAST_PORT(hw_port) >= ZX279133_WIFI_VPORT_BASE &&
++			    ZX279133_MCAST_PORT(hw_port) <= ZX279133_WIFI_VPORT_MAX &&
++			    out_vid) {
++				bad = true;
++				break;
++			}
++
 +			for (k = 0; k < cand.port_count; k++) {
 +				if (cand.targets[k].hw_port == hw_port) {
 +					if (cand.targets[k].out_vid != out_vid)
@@ -1013,7 +1485,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +				continue;
 +
 +			if (zx279133_mcast_acl_conflicts_desired(desired, *desired_cnt,
-+								 hw_port, in_vid,
++								 ZX279133_MCAST_PORT(hw_port),
++								 in_vid,
 +								 out_vid)) {
 +				bad = true;
 +				break;
@@ -1022,6 +1495,41 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +			cand.targets[cand.port_count].hw_port = hw_port;
 +			cand.targets[cand.port_count].out_vid = out_vid;
 +			cand.port_count++;
++		}
++
++		/* one copy to the CPU for the soft members */
++		if (!bad && cand.soft_count) {
++			struct net_device *real = ingress_dev;
++			bool direct_rx;
++
++			while (is_vlan_dev(real))
++				real = vlan_dev_real_dev(real);
++			/*
++			 * rx_cpu_copy runs in IDM RX before DSA tag demux, so
++			 * only direct ZTE netdevs match rx_ndev->ifindex and
++			 * carry untagged Ethernet frames there.
++			 */
++			direct_rx = real == eth->pon_ndev ||
++				    real == eth->ndev ||
++				    real == eth->lan_ndev ||
++				    real == rcu_access_pointer(eth->companion_lan_ndev) ||
++				    real == rcu_access_pointer(eth->companion_fttr_ndev) ||
++				    (eth->ndev && real->netdev_ops == eth->ndev->netdev_ops);
++			cand.in_ifindex = real->ifindex;
++			if (!direct_rx || !cand.port_count ||
++			    cand.port_count >= ZX279133_MCAST_MAX_PORTS ||
++			    zx279133_mcast_acl_conflicts_desired(desired, *desired_cnt,
++								 ZX279133_MCAST_CPU_PORT,
++								 in_vid, in_vid)) {
++				/* nothing for the hardware to do, or no room */
++				bad = true;
++			} else {
++				cand.targets[cand.port_count].hw_port =
++					ZX279133_MCAST_CPU_PORT;
++				/* untouched, so the RX path sees the ingress key */
++				cand.targets[cand.port_count].out_vid = in_vid;
++				cand.port_count++;
++			}
 +		}
 +
 +		if (bad || cand.port_count == 0) {
@@ -1065,6 +1573,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		 * np->access / eth->datapath_lock never nest.
 +		 */
 +		rtnl_lock();
++		mcast->retry_pending = false;
 +		eth = zx279133_nppt_eth(mcast->np);
 +		if (eth && READ_ONCE(eth->hardware_prepared)) {
 +			struct net_device *dev;
@@ -1090,6 +1599,10 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +	if (READ_ONCE(mcast->stopping) || !READ_ONCE(mcast_offload))
 +		desired_cnt = 0;
++
++	/* Take groups that are about to change off the CPU-copy RX table */
++	if (rcu_access_pointer(zx279133_mcast_rx_tbl))
++		zx279133_mcast_rx_publish(mcast, desired, desired_cnt, true);
 +
 +	/* 2a. Remove obsolete groups first to free ZCAM/ACL slots */
 +	for (i = 0; i < ZX279133_MCAST_MAX_GROUPS; i++) {
@@ -1129,11 +1642,17 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +					zx279133_mcast_remove_group_locked(mcast, eth,
 +									   match, true);
 +			}
++			if (mcast->groups[match].active)
++				zx279133_mcast_set_soft(&mcast->groups[match],
++							&desired[j]);
 +		} else {
 +			(void)zx279133_mcast_install_group_locked(mcast, eth,
 +								  &desired[j]);
 +		}
 +	}
++
++	/* Hardware is final now: hand the CPU copies to the soft members */
++	zx279133_mcast_rx_publish(mcast, NULL, 0, false);
 +
 +	/*
 +	 * While groups are offloaded in hardware, periodically re-audit dev->mc
@@ -1143,6 +1662,11 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	if (mcast->active_groups > 0 && !READ_ONCE(mcast->stopping))
 +		mod_delayed_work(system_percpu_wq, &mcast->sync_work,
 +				 msecs_to_jiffies(ZX279133_MCAST_AUDIT_DELAY_MS));
++	else if (READ_ONCE(mcast->retry_pending) && desired_cnt == 0 &&
++		 !READ_ONCE(mcast->stopping))
++		/* a querier or the WOE may show up without any bridge event */
++		mod_delayed_work(system_percpu_wq, &mcast->sync_work,
++				 msecs_to_jiffies(ZX279133_MCAST_RETRY_DELAY_MS));
 +
 +	mutex_unlock(&mcast->lock);
 +	zte_nppt_end(mcast->np);
@@ -1168,6 +1692,12 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	if (!mcast)
 +		return 0;
 +	mutex_lock(&mcast->lock);
++	/* the hardware may be gone: no frame is a CPU copy any more */
++	zx279133_mcast_rx_clear();
++	for (i = 0; i < ZX279133_MCAST_MAX_GROUPS; i++) {
++		mcast->groups[i].soft_count = 0;
++		mcast->groups[i].in_ifindex = 0;
++	}
 +	if (!ready) {
 +		int ret = mcast->active_groups ? -EBUSY : 0;
 +
@@ -1317,6 +1847,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +{
 +	if (!mcast)
 +		return;
++	zx279133_mcast_rx_clear();
 +	mutex_destroy(&mcast->lock);
 +	kfree(mcast);
 +}
@@ -1337,8 +1868,17 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	seq_printf(s, "syncs=%llu installs=%llu updates=%llu removals=%llu errors=%llu\n",
 +		   mcast->sync_runs, mcast->installs, mcast->updates,
 +		   mcast->removals, mcast->hw_errors);
-+	seq_printf(s, "skipped: ctrl=%llu host=%llu topo=%llu\n",
-+		   mcast->skipped_ctrl, mcast->skipped_host, mcast->skipped_topo);
++	seq_printf(s, "skipped: ctrl=%llu host=%llu topo=%llu querier=%llu router=%llu member=%llu\n",
++		   mcast->skipped_ctrl, mcast->skipped_host, mcast->skipped_topo,
++		   mcast->skipped_querier, mcast->skipped_router,
++		   mcast->skipped_member);
++	seq_printf(s, "wifi=%u cpu_copy=%u retry_pending=%u cpu_copy_rx=%lld cpu_copy_tx=%lld cpu_copy_other_dev=%lld\n",
++		   READ_ONCE(zx279133_mcast_wifi) ? 1U : 0U,
++		   READ_ONCE(zx279133_mcast_cpu_copy) ? 1U : 0U,
++		   READ_ONCE(mcast->retry_pending) ? 1U : 0U,
++		   atomic64_read(&zx279133_mcast_rx_hits),
++		   atomic64_read(&zx279133_mcast_rx_tx),
++		   atomic64_read(&zx279133_mcast_rx_other_dev));
 +
 +	for (i = 0; i < ZX279133_MCAST_MAX_GROUPS; i++) {
 +		const struct zx279133_mcast_hw_group *g = &mcast->groups[i];
@@ -1363,9 +1903,18 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		seq_printf(s, " in_vid=%u gid=%u cnt=%u zcam=(%u,%u,%u) ports=[",
 +			   g->key.in_vid, g->group_id_start, g->port_count,
 +			   g->zblock, g->zcell, g->zaddr);
-+		for (j = 0; j < g->port_count; j++)
-+			seq_printf(s, "%s%u(v%u)", j ? "," : "",
-+				   g->targets[j].hw_port, g->targets[j].out_vid);
++		for (j = 0; j < g->port_count; j++) {
++			u32 m = g->targets[j].hw_port;
++
++			if (ZX279133_MCAST_PORT(m) >= ZX279133_WIFI_VPORT_BASE)
++				/* Wi-Fi station: <vport>w<wcid> */
++				seq_printf(s, "%s%uw%u(v%u)", j ? "," : "",
++					   ZX279133_MCAST_PORT(m), m >> 8,
++					   g->targets[j].out_vid);
++			else
++				seq_printf(s, "%s%u(v%u)", j ? "," : "", m,
++					   g->targets[j].out_vid);
++		}
 +		seq_puts(s, "]\n");
 +	}
 +	mutex_unlock(&mcast->lock);
@@ -1394,7 +1943,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	/* Serializes read-modify-write of shared WANID table entries. */
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -1728,6 +1728,7 @@
+@@ -1736,6 +1736,7 @@
  	mutex_init(&eth->datapath_lock);
  	mutex_init(&eth->np_ind_lock);
  	spin_lock_init(&eth->gate_lock);
@@ -1485,7 +2034,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  int zx279133_hosts_ready(struct zx279133_host_manager *manager)
 --- a/include/linux/zte_nppt_offload.h
 +++ b/include/linux/zte_nppt_offload.h
-@@ -152,6 +152,8 @@
+@@ -155,6 +155,8 @@
  struct zte_nppt_host *zte_nppt_host_get(struct zte_nppt *np, const u8 *mac, u16 port);
  int zte_nppt_host_put(struct zte_nppt *np, struct zte_nppt_host *host);
  void zte_nppt_hosts_show(struct zte_nppt *np, struct seq_file *s);
@@ -1906,7 +2455,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	zx279133_pps_agclk_put(eth, agclk);
  
  	return ret;
-@@ -4439,6 +4598,7 @@
+@@ -4471,6 +4630,7 @@
  	int ret;
  
  	/* Stop event producers before taking locks needed by the event worker. */
@@ -1914,7 +2463,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	zx279133_hosts_quiesce(np->hosts);
  	down_write(&np->eth_lock);
  	mutex_lock(&zte_nppt_devices_lock);
-@@ -4492,6 +4652,18 @@
+@@ -4524,6 +4684,18 @@
  	ret = zx279133_hosts_start(np->hosts);
  	if (ret)
  		goto fail;
@@ -1933,7 +2482,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	mutex_lock(&zte_nppt_devices_lock);
  	list_for_each_entry(quarantined, &zte_nppt_quarantined, list) {
  		if (dev_fwnode(quarantined->dev) == dev_fwnode(eth->dev)) {
-@@ -4514,6 +4686,7 @@
+@@ -4546,6 +4718,7 @@
  out_unlock:
  	mutex_unlock(&zte_nppt_devices_lock);
  	if (ret) {

@@ -18,7 +18,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 
 --- a/include/linux/if_bridge.h
 +++ b/include/linux/if_bridge.h
-@@ -229,6 +229,8 @@
+@@ -238,6 +238,8 @@
  struct net_device *br_fdb_find_port(const struct net_device *br_dev,
  				    const unsigned char *addr,
  				    __u16 vid);
@@ -27,7 +27,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  void br_fdb_clear_offload(const struct net_device *dev, u16 vid);
  bool br_port_flag_is_set(const struct net_device *dev, unsigned long flag);
  u8 br_port_get_stp_state(const struct net_device *dev);
-@@ -273,6 +275,13 @@
+@@ -284,6 +286,13 @@
  	return NULL;
  }
  
@@ -105,7 +105,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
 --- a/include/linux/zte_woe.h
 +++ b/include/linux/zte_woe.h
-@@ -0,0 +1,556 @@
+@@ -0,0 +1,590 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _LINUX_ZTE_WOE_H
 +#define _LINUX_ZTE_WOE_H
@@ -596,6 +596,21 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +				   struct zte_woe_tx_stall_snap *snap);
 +
 +/* Direct-mapped coherent RX slab + lockless SPSC recycle pool */
++struct zte_woe_rx_slab_stats {
++	u32 num_chunks;
++	u32 num_slots;
++	u32 avail_slots;
++	u32 quarantined_chunks;
++	u32 quarantined_slots;
++	u64 pop_cnt;
++	u64 recycle_cnt;
++	u64 dup_recycle_cnt;
++	u64 unknown_pa_cnt;
++	u64 quarantine_events;
++	u64 quarantine_reclaimed;
++	bool active;
++};
++
 +int zte_woe_rx_slab_init(u32 woe_id, u32 num_slots);
 +void zte_woe_rx_slab_exit(u32 woe_id);
 +void zte_woe_rx_slab_reset(u32 woe_id);
@@ -608,6 +623,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +void zte_woe_rx_slab_poll_recycle(u32 woe_id);
 +u32 zte_woe_rx_slab_avail(u32 woe_id);
 +bool zte_woe_rx_slab_any_active(void);
++bool zte_woe_rx_slab_get_stats(u32 woe_id, struct zte_woe_rx_slab_stats *st);
 +
 +/* Explicit WLAN vport, WLTBL, BA Reorder & IDM trap/recycle hooks */
 +int zte_wifi_vport_register(struct net_device *dev, u8 bss_idx, u8 band_idx);
@@ -617,8 +633,23 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +int zte_wifi_vport_set_hairpin_cpu(struct net_device *dev, bool cpu_punt);
 +int zte_wifi_vport_set_mc2uc(struct net_device *dev, bool enable);
 +int zte_wltbl_bssid_update(u8 vport, const u8 *bssid, u8 band_idx, bool valid);
++struct zte_wltbl_audit_snap {
++	u32 sta_logical_valid;
++	u32 sdt_0x6e_active;
++	u32 active_hw_baids;
++	u32 phys_hw_baids;
++	u32 max_hw_baids;
++	u32 baid_valid_mask;
++	u16 baid_wcids[ZTE_WOE_REORDER_MAX_BAIDS];
++	bool reorder_enabled;
++	bool is_zx279132;
++};
++
 +int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid);
++void zte_wltbl_woe_detach_sync(void);
++bool zte_wltbl_get_audit_snapshot(struct zte_wltbl_audit_snap *snap);
 +int zte_wltbl_sta_set_dl_plcr(u16 wcid, u8 vport, u8 plcr_bucket, bool enable);
++int zte_wltbl_sta_set_aql_kbps(u16 wcid, u8 vport, u32 rate_kbps);
 +int zte_wltbl_baid_update(u8 baid, u16 wcid, u8 vport, u8 tid, bool valid);
 +int zte_woe_ba_alloc_and_setup(u16 wcid, u8 vport, u8 tid, u16 win_size,
 +			       u16 ssn, u8 max_amsdu);
@@ -644,6 +675,9 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +u32 woe_get_ser_rx_ready(u32 woe_id);
 +int woe_ser_reset_tx(u32 woe_id);
 +int woe_ser_reset_rx(u32 woe_id);
++int zte_woe_sync_rx_ring_idx(u32 woe_id, u32 start_idx);
++void zte_woe_rx_slab_recycle_ser_batch(u32 hint_woe_id, const u32 *pas,
++				       u32 count);
 +int woe_set_phyaddr_of_wifi_rx_ring_wr(u32 woe_id, u32 phyaddr);
 +int woe_set_phyaddr_of_wifi_tx_ring_rd(u32 woe_id, u32 phyaddr);
 +u32 woe_get_phyaddr_of_woe_rx_dmadring_wr(u32 woe_id);
@@ -664,7 +698,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +#endif /* _LINUX_ZTE_WOE_H */
 --- a/drivers/net/ethernet/zte/zx279133-wifi.h
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.h
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,267 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _ZX279133_WIFI_H
 +#define _ZX279133_WIFI_H
@@ -913,6 +947,9 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +};
 +
 +bool zx279133_wifi_wmm_qos_enabled(void);
++bool zx279133_wifi_hairpin_cpu_enabled(void);
++bool zx279133_wifi_hairpin_punt(bool hairpin_mode, bool mc2uc, bool isolated);
++bool zx279133_wifi_d21_tagged_enabled(void);
 +bool zx279133_wifi_compute_is_wan(struct net_device *dev);
 +void zx279133_wifi_hw_quiesce_locked(struct zx279133_eth *eth);
 +bool zx279133_wifi_sta_present(const struct zx279133_eth *eth,
@@ -931,7 +968,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +#endif /* _ZX279133_WIFI_H */
 --- a/drivers/net/ethernet/zte/zx279133-wifi.c
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
-@@ -0,0 +1,3167 @@
+@@ -0,0 +1,3208 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 / ZX279132 unified WLAN vport & WLTBL hardware offload manager
@@ -1166,14 +1203,25 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +#endif
 +		/*
 +		 * Distinguish 5GHz/6GHz secondary band on mac80211/mt76 across
-+		 * multi-phy (phy1-ap*, wlan1*), single-wiphy multi-radio
-+		 * (phy0.1-ap*, dev_port & 1), and multi-BSS (wlan1-1) naming.
++		 * multi-phy (phy1-ap*, phy3-ap* after module reload -> odd phy),
++		 * single-wiphy multi-radio (phy0.1-ap*, dev_port & 1), and
++		 * multi-BSS (wlan1-1) naming.
 +		 */
-+		if (strstr(n, "phy1") || strstr(n, "phy2") ||
-+		    strstr(n, ".1-") || strstr(n, ".2-") ||
-+		    !strncmp(n, "wlan1", 5) || !strncmp(n, "wlan2", 5) ||
-+		    (dev->dev_port & 1U))
++		if (!strncmp(n, "phy", 3) && isdigit(n[3])) {
++			unsigned int phy_idx = 0;
++			const char *q = n + 3;
++
++			while (isdigit(*q)) {
++				phy_idx = phy_idx * 10U + (unsigned int)(*q - '0');
++				q++;
++			}
++			if (strstr(q, ".1-") || strstr(q, ".2-") || (phy_idx & 1U))
++				b = 1U;
++		} else if (strstr(n, ".1-") || strstr(n, ".2-") ||
++			   !strncmp(n, "wlan1", 5) || !strncmp(n, "wlan2", 5) ||
++			   (dev->dev_port & 1U)) {
 +			b = 1U;
++		}
 +		if (band_hint)
 +			*band_hint = b;
 +		if (bss_hint)
@@ -2224,6 +2272,10 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +			WRITE_ONCE(slot->mc2uc,
 +				   br_port_flag_is_set(dev,
 +						       BR_MULTICAST_TO_UNICAST));
++		} else {
++			WRITE_ONCE(slot->isolate, false);
++			WRITE_ONCE(slot->hairpin_cpu, false);
++			WRITE_ONCE(slot->mc2uc, false);
 +		}
 +		if (!was_up && now_up &&
 +		    atomic_inc_return(&zx279133_wifi_static_key_refs) == 1)
@@ -3780,8 +3832,17 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		return;
 +
 +	dev = switchdev_notifier_info_to_dev(&attr->info);
-+	if (!dev || zx279133_mtk_slot_dev_vport(eth, dev, NULL, NULL))
++	if (!dev)
 +		return;
++
++	/*
++	 * mt76 also calls zx279133_wifi_bind_dev() without RTNL. Under this
++	 * lock a bind cannot store flags it read before this change on top of
++	 * the new ones, nor add the slot unseen.
++	 */
++	mutex_lock(&zx279133_wifi_reg_lock);
++	if (zx279133_mtk_slot_dev_vport(eth, dev, NULL, NULL))
++		goto unlock;
 +
 +	if (attr->attr->u.brport_flags.mask & BR_ISOLATED)
 +		(void)zte_wifi_vport_set_isolate(
@@ -3794,8 +3855,15 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		(void)zte_wifi_vport_set_mc2uc(
 +			dev, !!(attr->attr->u.brport_flags.val &
 +				BR_MULTICAST_TO_UNICAST));
++unlock:
++	mutex_unlock(&zx279133_wifi_reg_lock);
 +}
 +
++/*
++ * On the blocking chain, RTNL held: the bridge sends PORT_BRIDGE_FLAGS only
++ * there (the atomic chain gets PORT_PRE_BRIDGE_FLAGS and the FDB events), and
++ * the backends sleep here.
++ */
 +static int zx279133_wifi_switchdev_event(struct notifier_block *nb,
 +					 unsigned long event, void *ptr)
 +{
@@ -3986,7 +4054,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	struct zx279133_eth *eth = data;
 +	unsigned int i;
 +
-+	unregister_switchdev_notifier(&eth->wifi_switchdev_nb);
++	unregister_switchdev_blocking_notifier(&eth->wifi_switchdev_nb);
 +	unregister_netdevice_notifier(&eth->wifi_netdev_nb);
 +	zte_wifi_offload_clear_rx_hook(zx279133_wifi_offload_rx_cb);
 +	if (rcu_access_pointer(zx279133_wifi_primary_eth) == eth) {
@@ -4074,22 +4142,25 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		return ret;
 +	}
 +
-+	eth->wifi_netdev_nb.notifier_call = zx279133_wifi_netdev_event;
-+	ret = register_netdevice_notifier(&eth->wifi_netdev_nb);
-+	if (ret) {
-+		zte_wifi_offload_clear_rx_hook(zx279133_wifi_offload_rx_cb);
-+		RCU_INIT_POINTER(zx279133_wifi_primary_eth, NULL);
-+		return ret;
-+	}
-+
++	/*
++	 * Before the netdev notifier: that one binds the VAPs that already
++	 * exist, and no flag change may be missed after a bind.
++	 */
 +	eth->wifi_switchdev_nb.notifier_call = zx279133_wifi_switchdev_event;
-+	ret = register_switchdev_notifier(&eth->wifi_switchdev_nb);
-+	if (ret) {
-+		unregister_netdevice_notifier(&eth->wifi_netdev_nb);
-+		zte_wifi_offload_clear_rx_hook(zx279133_wifi_offload_rx_cb);
-+		RCU_INIT_POINTER(zx279133_wifi_primary_eth, NULL);
-+		return ret;
-+	}
++	ret = register_switchdev_blocking_notifier(&eth->wifi_switchdev_nb);
++	if (ret)
++		goto err_rx_hook;
++
++	/*
++	 * Must run ahead of nf_tables_flowtable_notifier (priority 0) on
++	 * NETDEV_REGISTER so recreated Wi-Fi VAPs bind their NPPT vport before
++	 * dormant fw4 hardware flowtable hooks call flow_indr_dev_setup_offload.
++	 */
++	eth->wifi_netdev_nb.notifier_call = zx279133_wifi_netdev_event;
++	eth->wifi_netdev_nb.priority = 10;
++	ret = register_netdevice_notifier(&eth->wifi_netdev_nb);
++	if (ret)
++		goto err_switchdev;
 +
 +#ifdef CONFIG_DEBUG_FS
 +	eth->wifi_debugfs = debugfs_create_file(
@@ -4098,10 +4169,17 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +	return devm_add_action_or_reset(eth->dev, zx279133_wifi_cleanup_action,
 +					eth);
++
++err_switchdev:
++	unregister_switchdev_blocking_notifier(&eth->wifi_switchdev_nb);
++err_rx_hook:
++	zte_wifi_offload_clear_rx_hook(zx279133_wifi_offload_rx_cb);
++	RCU_INIT_POINTER(zx279133_wifi_primary_eth, NULL);
++	return ret;
 +}
 --- a/drivers/net/ethernet/zte/zx279133-woe.c
 +++ b/drivers/net/ethernet/zte/zx279133-woe.c
-@@ -0,0 +1,4257 @@
+@@ -0,0 +1,4584 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279132 / ZX279133 Hardware Wi-Fi Offload Engine (WOE) Backend
@@ -4127,6 +4205,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +#include <linux/interrupt.h>
 +#include <linux/io.h>
 +#include <linux/iopoll.h>
++#include <linux/list.h>
 +#include <linux/module.h>
 +#include <linux/mutex.h>
 +#include <linux/of.h>
@@ -4210,6 +4289,20 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +struct zte_woe_dev;
 +
++/*
++ * Per-256KiB coherent RX slab chunk quarantine node (FG-FUS-04/09/10/11):
++ * prevents dma_free_coherent() while IDM / 38-BAID HW Reorder still holds
++ * in-flight 2 KiB slots across SER fallback or mt7915e unload.
++ */
++struct zte_woe_quarantine_chunk {
++	struct list_head node;
++	u32 woe_id;
++	u32 chunk_pa;
++	void *chunk_va;
++	u32 in_flight_cnt;
++	DECLARE_BITMAP(in_flight_slots, ZTE_WOE_RX_SLAB_SLOTS_PER_CHUNK);
++};
++
 +/* Direct-mapped coherent RX slab + O(1) lockless-consumer SPSC slot pool */
 +struct zte_woe_rx_slab {
 +	u32 chunk_pa[ZTE_WOE_RX_SLAB_MAX_CHUNKS];
@@ -4226,6 +4319,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	struct zte_woe_spsc_pa_ring free_ring;
 +	spinlock_t prod_lock;
 +	bool active;
++	bool seeded;
 +	atomic64_t pop_cnt;
 +	atomic64_t recycle_cnt;
 +	atomic64_t dup_recycle_cnt;
@@ -4301,6 +4395,10 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +	/* Shared direct-mapped coherent RX slab + SPSC pool (Phase B) */
 +	struct zte_woe_rx_slab rx_slab;
++	atomic_t quarantine_chunk_cnt;
++	atomic_t quarantine_slot_cnt;
++	atomic64_t quarantine_events;
++	atomic64_t quarantine_reclaimed;
 +
 +	/* IRQ telemetry and storm self-heal circuit-breaker */
 +	atomic64_t tx_irq_count;
@@ -4354,6 +4452,12 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +	struct mutex lock;
 +	atomic_t rx_slab_active_cnt;
++	spinlock_t quarantine_lock;
++	struct list_head quarantine_chunks;
++	struct list_head quarantine_reap_list;
++	struct work_struct quarantine_reap_work;
++	atomic_t quarantine_chunk_cnt;
++	atomic_t quarantine_slot_cnt;
 +	struct zte_woe_port_ctx ports[ZTE_WOE_MAX_PORTS];
 +#ifdef CONFIG_DEBUG_FS
 +	struct dentry *debugfs;
@@ -6321,6 +6425,9 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	p->woe_txd_rd = 0;
 +	p->last_notified_wr = 0;
 +	p->last_txd_rd = 0;
++	p->deferred_head = 0;
++	p->deferred_tail = 0;
++	p->deferred_free_cnt = 0;
 +
 +	base_pa = lower_32_bits(p->ddr_phys);
 +	if (zte_woe_is_132(w)) {
@@ -6368,10 +6475,45 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		u32 band = zte_woe_133_band(woe_id);
 +		u32 ring = zte_woe_133_ring(woe_id);
 +		void __iomem *nppt = zx279133_wifi_get_nppt_base();
++		void __iomem *idm = zte_woe_idm_base();
++		u32 clr_bits = BIT(6U + ring) | BIT(12U + band) |
++			       BIT(17U + band);
++		unsigned long hflags;
 +		u32 v;
 +
 +		zte_woe_133_program_mt7916_fmt(w);
++		if (p->initialized && w->tkpla_initialized) {
++			unsigned long tflags;
++			u32 raw_wrp;
++
++			(void)zte_woe_133_drain_tkpla(w);
++			spin_lock_irqsave(&w->tkpla_lock, tflags);
++			raw_wrp = readl(w->base + ZX133_WOE_TKPLA_WRP);
++			if (likely(raw_wrp < ZTE_WOE_TKPLA_DEPTH)) {
++				w->tkpla_rdp = raw_wrp;
++				writel(w->tkpla_rdp,
++				       w->base + ZX133_WOE_TKPLA_RDP);
++			}
++			spin_unlock_irqrestore(&w->tkpla_lock, tflags);
++		}
++
++		spin_lock_irqsave(&w->hw_reg_lock, hflags);
++		writel(readl(w->base + ZX133_WOE_PTR_SET_EN) | BIT(6U + ring),
++		       w->base + ZX133_WOE_PTR_SET_EN);
++		writel(clr_bits, w->base + ZX133_WOE_TX_PTR_CLR_RDY);
++		udelay(10);
++		writel(0U, w->base + ZX133_WOE_TX_PTR_CLR_RDY);
++		if (idm) {
++			writel(readl(idm + ZX133_IDM_WOE_BP_SER) | BIT(band),
++			       idm + ZX133_IDM_WOE_BP_SER);
++			writel(1U, idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
++			udelay(5);
++			writel(0U, idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
++		}
 +		zte_woe_seed_tx_rings_locked(p);
++		if (idm)
++			writel(readl(idm + ZX133_IDM_WOE_BP_SER) & ~BIT(band),
++			       idm + ZX133_IDM_WOE_BP_SER);
 +
 +		writel(base_pa + ZTE_WOE_TX_TXDRING_OFFSET,
 +		       w->base + ZX133_WOE_TX_TXD_RING_BASE(ring));
@@ -6392,6 +6534,9 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		writel(0U, w->base + ZX133_WOE_TX_DMAD_RING_RD(ring));
 +		writel(0U, w->base + ZX133_WOE_TX_DMAD_RING_CPU_WR(ring));
 +		writel(tx_depth, w->base + ZX133_WOE_TX_DMAD_RING_DEPTH(ring));
++		writel(readl(w->base + ZX133_WOE_PTR_SET_EN) & ~BIT(6U + ring),
++		       w->base + ZX133_WOE_PTR_SET_EN);
++		spin_unlock_irqrestore(&w->hw_reg_lock, hflags);
 +
 +		/*
 +		 * Route CPU DMAD band -> TX DMAD ring & TX ring -> band.
@@ -6677,6 +6822,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +			(void)readl(w->base + ZX133_WOE_RX_SER_CTRL);
 +		}
 +		spin_unlock_irqrestore(&w->hw_reg_lock, hflags);
++		if (mode)
++			udelay(20);
 +	}
 +	return 0;
 +}
@@ -6685,14 +6832,16 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +u32 woe_get_ser_tx_ready(u32 woe_id)
 +{
 +	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
++	u32 ring;
 +
 +	if (!zte_woe_port_valid(w, woe_id))
 +		return 0;
 +	if (zte_woe_is_132(w))
 +		return !!(zte_woe_readl(&w->ports[woe_id], ZX132_WOE_SER_CTRL) &
 +			  ZX132_WOE_SER_TX_IDLE);
-+	return !!(readl(w->base + ZX133_WOE_TX_PTR_CLR_RDY) &
-+		  BIT(zte_woe_133_ring(woe_id)));
++	ring = zte_woe_133_ring(woe_id);
++	return !!((readl(w->base + ZX133_WOE_TX_PTR_CLR_RDY) |
++		   readl(w->base + ZX133_WOE_TX_SER_MODE)) & BIT(ring));
 +}
 +EXPORT_SYMBOL_GPL(woe_get_ser_tx_ready);
 +
@@ -6819,6 +6968,9 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	p->woe_txd_rd = 0;
 +	p->last_notified_wr = 0;
 +	p->last_txd_rd = 0;
++	p->deferred_head = 0;
++	p->deferred_tail = 0;
++	p->deferred_free_cnt = 0;
 +	p->consec_empty_tx_irqs = 0;
 +	spin_unlock_irqrestore(&p->tx_lock, flags);
 +	return 0;
@@ -7071,6 +7223,44 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	return 0;
 +}
 +EXPORT_SYMBOL_GPL(zte_woe_bind_rx_ring);
++
++int zte_woe_sync_rx_ring_idx(u32 woe_id, u32 start_idx)
++{
++	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
++	struct zte_woe_port_ctx *p;
++	unsigned long flags;
++
++	if (!zte_woe_port_valid(w, woe_id))
++		return -ENODEV;
++	p = &w->ports[woe_id];
++	if (!p->rx_ring_depth || start_idx >= p->rx_ring_depth)
++		start_idx = 0U;
++
++	spin_lock_irqsave(&p->tx_lock, flags);
++	if (zte_woe_is_132(w)) {
++		zte_woe_writel(p, ZX132_WOE_RX_DESC_Q_WR, start_idx);
++		zte_woe_writel(p, ZX132_WOE_RX_DESC_Q_CPU_RD_PTR, start_idx);
++	} else {
++		u32 ring = zte_woe_133_ring(woe_id);
++		unsigned long hflags;
++		u32 ptr_en;
++
++		spin_lock_irqsave(&w->hw_reg_lock, hflags);
++		ptr_en = readl(w->base + ZX133_WOE_PTR_SET_EN);
++		writel(ptr_en | BIT(ring), w->base + ZX133_WOE_PTR_SET_EN);
++		writel(start_idx, w->base + ZX133_WOE_RX_CPU_RD_SOFT(ring));
++		writel(start_idx, w->base + ZX133_WOE_RX_RD_UPD_WOE(ring));
++		writel(start_idx, w->base + ZX133_WOE_RX_DESC_Q_WR(ring));
++		writel(start_idx, w->base + ZX133_WOE_RX_DESC_Q_RD(ring));
++		writel(start_idx, w->base + ZX133_WOE_RX_CUR_PTR(ring));
++		(void)readl(w->base + ZX133_WOE_RX_CUR_PTR(ring));
++		writel(ptr_en & ~BIT(ring), w->base + ZX133_WOE_PTR_SET_EN);
++		spin_unlock_irqrestore(&w->hw_reg_lock, hflags);
++	}
++	spin_unlock_irqrestore(&p->tx_lock, flags);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zte_woe_sync_rx_ring_idx);
 +
 +u32 zte_woe_get_rx_rd_idx(u32 woe_id)
 +{
@@ -7454,20 +7644,134 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +			slab->free_ring.entries[idx] = idx;
 +		}
 +	}
++	slab->seeded = true;
 +	smp_store_release(&slab->free_ring.prod,
 +			  slab->num_slots & slab->free_ring.mask);
++}
++
++static void zte_woe_quarantine_reap_work_fn(struct work_struct *work)
++{
++	struct zte_woe_dev *w = container_of(work, struct zte_woe_dev,
++					     quarantine_reap_work);
++	struct zte_woe_quarantine_chunk *qc, *tmp;
++	LIST_HEAD(reap);
++	unsigned long flags;
++
++	spin_lock_irqsave(&w->quarantine_lock, flags);
++	list_splice_init(&w->quarantine_reap_list, &reap);
++	spin_unlock_irqrestore(&w->quarantine_lock, flags);
++
++	list_for_each_entry_safe(qc, tmp, &reap, node) {
++		u32 wid = qc->woe_id;
++
++		list_del(&qc->node);
++		dma_free_coherent(w->dev, ZTE_WOE_RX_SLAB_CHUNK_SIZE,
++				  qc->chunk_va, qc->chunk_pa);
++		if (wid < w->soc->num_ports)
++			atomic64_inc(&w->ports[wid].quarantine_reclaimed);
++		kfree(qc);
++	}
++}
++
++static void zte_woe_quarantine_purge_all(struct zte_woe_dev *w)
++{
++	struct zte_woe_quarantine_chunk *qc, *tmp;
++	LIST_HEAD(purge);
++	unsigned long flags;
++
++	cancel_work_sync(&w->quarantine_reap_work);
++	spin_lock_irqsave(&w->quarantine_lock, flags);
++	list_splice_init(&w->quarantine_reap_list, &purge);
++	list_splice_tail_init(&w->quarantine_chunks, &purge);
++	atomic_set(&w->quarantine_chunk_cnt, 0);
++	atomic_set(&w->quarantine_slot_cnt, 0);
++	spin_unlock_irqrestore(&w->quarantine_lock, flags);
++
++	list_for_each_entry_safe(qc, tmp, &purge, node) {
++		u32 wid = qc->woe_id;
++
++		list_del(&qc->node);
++		dma_free_coherent(w->dev, ZTE_WOE_RX_SLAB_CHUNK_SIZE,
++				  qc->chunk_va, qc->chunk_pa);
++		if (wid < w->soc->num_ports) {
++			atomic_set(&w->ports[wid].quarantine_chunk_cnt, 0);
++			atomic_set(&w->ports[wid].quarantine_slot_cnt, 0);
++		}
++		kfree(qc);
++	}
++}
++
++static u32 zte_woe_quarantine_recycle_pas(struct zte_woe_dev *w,
++					  const u32 *pas, u32 count)
++{
++	struct zte_woe_quarantine_chunk *qc, *tmp;
++	unsigned long flags;
++	bool need_reap = false;
++	u32 i, still_miss = 0;
++
++	if (likely(atomic_read(&w->quarantine_chunk_cnt) == 0)) {
++		for (i = 0; i < count; i++) {
++			if (pas[i])
++				still_miss++;
++		}
++		return still_miss;
++	}
++
++	spin_lock_irqsave(&w->quarantine_lock, flags);
++	for (i = 0; i < count; i++) {
++		u32 pa = pas[i];
++		bool matched = false;
++
++		if (unlikely(!pa))
++			continue;
++		list_for_each_entry_safe(qc, tmp, &w->quarantine_chunks, node) {
++			u32 slot;
++
++			if (pa < qc->chunk_pa ||
++			    (pa - qc->chunk_pa) >= ZTE_WOE_RX_SLAB_CHUNK_SIZE)
++				continue;
++			matched = true;
++			slot = (pa - qc->chunk_pa) >> ZTE_WOE_RX_SLAB_SLOT_SHIFT;
++			if (slot < ZTE_WOE_RX_SLAB_SLOTS_PER_CHUNK &&
++			    __test_and_clear_bit(slot, qc->in_flight_slots)) {
++				atomic_dec(&w->quarantine_slot_cnt);
++				if (qc->woe_id < w->soc->num_ports)
++					atomic_dec(&w->ports[qc->woe_id].quarantine_slot_cnt);
++				if (--qc->in_flight_cnt == 0) {
++					list_move_tail(&qc->node,
++						       &w->quarantine_reap_list);
++					atomic_dec(&w->quarantine_chunk_cnt);
++					if (qc->woe_id < w->soc->num_ports)
++						atomic_dec(&w->ports[qc->woe_id].quarantine_chunk_cnt);
++					need_reap = true;
++				}
++			}
++			break;
++		}
++		if (!matched)
++			still_miss++;
++	}
++	spin_unlock_irqrestore(&w->quarantine_lock, flags);
++
++	if (need_reap)
++		schedule_work(&w->quarantine_reap_work);
++	return still_miss;
 +}
 +
 +static void zte_woe_rx_slab_exit_locked(struct zte_woe_dev *w,
 +					struct zte_woe_port_ctx *p)
 +{
 +	struct zte_woe_rx_slab *slab = &p->rx_slab;
++	bool had_quarantine = false;
 +	unsigned long flags;
 +	u32 c;
 +
 +	if (!slab->active && !slab->num_chunks && !slab->free_ring.entries &&
 +	    !slab->slot_pa && !slab->slot_in_pool && !slab->chunk_lut)
 +		return;
++
++	if (slab->active)
++		zte_woe_rx_slab_poll_recycle(p->woe_id);
 +
 +	spin_lock_irqsave(&slab->prod_lock, flags);
 +	if (slab->active) {
@@ -7480,12 +7784,54 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	synchronize_rcu();
 +
 +	for (c = 0; c < slab->num_chunks; c++) {
-+		if (slab->chunk_va[c]) {
-+			dma_free_coherent(w->dev, ZTE_WOE_RX_SLAB_CHUNK_SIZE,
-+					  slab->chunk_va[c], slab->chunk_pa[c]);
-+			slab->chunk_va[c] = NULL;
-+			slab->chunk_pa[c] = 0;
++		DECLARE_BITMAP(in_flight_bm, ZTE_WOE_RX_SLAB_SLOTS_PER_CHUNK);
++		u32 s, in_flight = 0;
++
++		if (!slab->chunk_va[c])
++			continue;
++		bitmap_zero(in_flight_bm, ZTE_WOE_RX_SLAB_SLOTS_PER_CHUNK);
++		if (slab->seeded && slab->slot_in_pool) {
++			for (s = 0; s < ZTE_WOE_RX_SLAB_SLOTS_PER_CHUNK; s++) {
++				u32 idx = (c << ZTE_WOE_RX_SLAB_SLOTS_PER_CHUNK_SHIFT) + s;
++
++				if (idx < slab->num_slots &&
++				    !READ_ONCE(slab->slot_in_pool[idx])) {
++					__set_bit(s, in_flight_bm);
++					in_flight++;
++				}
++			}
 +		}
++		if (in_flight > 0) {
++			struct zte_woe_quarantine_chunk *qc;
++
++			qc = kzalloc(sizeof(*qc), GFP_KERNEL);
++			if (qc) {
++				unsigned long qflags;
++
++				qc->woe_id = p->woe_id;
++				qc->chunk_pa = slab->chunk_pa[c];
++				qc->chunk_va = slab->chunk_va[c];
++				qc->in_flight_cnt = in_flight;
++				bitmap_copy(qc->in_flight_slots, in_flight_bm,
++					    ZTE_WOE_RX_SLAB_SLOTS_PER_CHUNK);
++				spin_lock_irqsave(&w->quarantine_lock, qflags);
++				list_add_tail(&qc->node, &w->quarantine_chunks);
++				atomic_inc(&w->quarantine_chunk_cnt);
++				atomic_add(in_flight, &w->quarantine_slot_cnt);
++				atomic_inc(&p->quarantine_chunk_cnt);
++				atomic_add(in_flight, &p->quarantine_slot_cnt);
++				atomic64_inc(&p->quarantine_events);
++				spin_unlock_irqrestore(&w->quarantine_lock, qflags);
++				slab->chunk_va[c] = NULL;
++				slab->chunk_pa[c] = 0;
++				had_quarantine = true;
++				continue;
++			}
++		}
++		dma_free_coherent(w->dev, ZTE_WOE_RX_SLAB_CHUNK_SIZE,
++				  slab->chunk_va[c], slab->chunk_pa[c]);
++		slab->chunk_va[c] = NULL;
++		slab->chunk_pa[c] = 0;
 +	}
 +	kfree(slab->chunk_lut);
 +	slab->chunk_lut = NULL;
@@ -7504,6 +7850,10 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	slab->num_slots = 0;
 +	slab->pa_min = 0;
 +	slab->pa_max = 0;
++	slab->seeded = false;
++
++	if (had_quarantine)
++		zte_woe_rx_slab_poll_recycle(p->woe_id);
 +}
 +
 +int zte_woe_rx_slab_init(u32 woe_id, u32 num_slots)
@@ -7773,7 +8123,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +static u32 zte_woe_rx_slab_recycle_port_batch(struct zte_woe_port_ctx *p,
 +					      const u32 *pas, u32 count,
-+					      u32 *miss_pas)
++					      u32 *miss_pas, bool ser_drain)
 +{
 +	struct zte_woe_rx_slab *slab = &p->rx_slab;
 +	struct zte_woe_spsc_pa_ring *r = &slab->free_ring;
@@ -7812,7 +8162,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +			continue;
 +		}
 +		if (unlikely(READ_ONCE(slab->slot_in_pool[slot_idx]))) {
-+			dups++;
++			if (!ser_drain)
++				dups++;
 +			continue;
 +		}
 +		next = (prod + 1U) & r->mask;
@@ -7844,7 +8195,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +{
 +	u32 miss;
 +
-+	return zte_woe_rx_slab_recycle_port_batch(p, &pa, 1U, &miss) == 0U;
++	return zte_woe_rx_slab_recycle_port_batch(p, &pa, 1U, &miss, false) == 0U;
 +}
 +
 +bool zte_woe_rx_slab_recycle_pa(u32 woe_id, u32 pa)
@@ -7855,12 +8206,15 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		return false;
 +	if (likely(zte_woe_rx_slab_recycle_port(&w->ports[woe_id], pa)))
 +		return true;
++	if (zte_woe_quarantine_recycle_pas(w, &pa, 1U) == 0U)
++		return true;
 +	atomic64_inc(&w->ports[woe_id].rx_slab.unknown_pa_cnt);
 +	return false;
 +}
 +EXPORT_SYMBOL_GPL(zte_woe_rx_slab_recycle_pa);
 +
-+void zte_woe_rx_slab_recycle_batch(u32 hint_woe_id, const u32 *pas, u32 count)
++static void zte_woe_rx_slab_recycle_batch_ext(u32 hint_woe_id, const u32 *pas,
++					      u32 count, bool ser_drain)
 +{
 +	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
 +	u32 rem[ZTE_WOE_RX_SLAB_RECYCLE_BATCH_MAX];
@@ -7880,20 +8234,34 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +		misses = zte_woe_rx_slab_recycle_port_batch(&w->ports[start],
 +							    pas + off, chunk,
-+							    rem);
++							    rem, ser_drain);
 +		for (i = 0; misses && i < w->soc->num_ports; i++) {
 +			if (i == start)
 +				continue;
 +			misses = zte_woe_rx_slab_recycle_port_batch(
-+				&w->ports[i], rem, misses, rem);
++				&w->ports[i], rem, misses, rem, ser_drain);
 +		}
++		if (unlikely(misses))
++			misses = zte_woe_quarantine_recycle_pas(w, rem, misses);
 +		if (unlikely(misses))
 +			atomic64_add(misses,
 +				     &w->ports[start].rx_slab.unknown_pa_cnt);
 +		off += chunk;
 +	}
 +}
++
++void zte_woe_rx_slab_recycle_batch(u32 hint_woe_id, const u32 *pas, u32 count)
++{
++	zte_woe_rx_slab_recycle_batch_ext(hint_woe_id, pas, count, false);
++}
 +EXPORT_SYMBOL_GPL(zte_woe_rx_slab_recycle_batch);
++
++void zte_woe_rx_slab_recycle_ser_batch(u32 hint_woe_id, const u32 *pas,
++				       u32 count)
++{
++	zte_woe_rx_slab_recycle_batch_ext(hint_woe_id, pas, count, true);
++}
++EXPORT_SYMBOL_GPL(zte_woe_rx_slab_recycle_ser_batch);
 +
 +bool zte_woe_rx_slab_recycle_any(u32 hint_woe_id, u32 pa)
 +{
@@ -7913,6 +8281,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		if (zte_woe_rx_slab_recycle_port(&w->ports[i], pa))
 +			return true;
 +	}
++	if (zte_woe_quarantine_recycle_pas(w, &pa, 1U) == 0U)
++		return true;
 +	atomic64_inc(&w->ports[start].rx_slab.unknown_pa_cnt);
 +	return false;
 +}
@@ -7987,9 +8357,37 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +{
 +	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
 +
-+	return w && atomic_read(&w->rx_slab_active_cnt) > 0;
++	return w && (atomic_read(&w->rx_slab_active_cnt) > 0 ||
++		     atomic_read(&w->quarantine_chunk_cnt) > 0);
 +}
 +EXPORT_SYMBOL_GPL(zte_woe_rx_slab_any_active);
++
++bool zte_woe_rx_slab_get_stats(u32 woe_id, struct zte_woe_rx_slab_stats *st)
++{
++	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
++	struct zte_woe_port_ctx *p;
++	struct zte_woe_rx_slab *slab;
++
++	if (!st || !zte_woe_port_valid(w, woe_id))
++		return false;
++	p = &w->ports[woe_id];
++	slab = &p->rx_slab;
++	memset(st, 0, sizeof(*st));
++	st->active = smp_load_acquire(&slab->active);
++	if (st->active) {
++		st->num_chunks = READ_ONCE(slab->num_chunks);
++		st->num_slots = READ_ONCE(slab->num_slots);
++		st->avail_slots = zte_woe_rx_slab_avail(woe_id);
++	}
++	st->quarantined_chunks = (u32)atomic_read(&p->quarantine_chunk_cnt);
++	st->quarantined_slots = (u32)atomic_read(&p->quarantine_slot_cnt);
++	st->pop_cnt = (u64)atomic64_read(&slab->pop_cnt);
++	st->recycle_cnt = (u64)atomic64_read(&slab->recycle_cnt);
++	st->quarantine_events = (u64)atomic64_read(&p->quarantine_events);
++	st->quarantine_reclaimed = (u64)atomic64_read(&p->quarantine_reclaimed);
++	return true;
++}
++EXPORT_SYMBOL_GPL(zte_woe_rx_slab_get_stats);
 +
 +bool zte_woe_get_tx_stall_snapshot(u32 woe_id,
 +				   struct zte_woe_tx_stall_snap *snap)
@@ -8173,6 +8571,12 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +					     "failed to set 32-bit DMA mask\n");
 +	}
 +	atomic_set(&w->rx_slab_active_cnt, 0);
++	spin_lock_init(&w->quarantine_lock);
++	INIT_LIST_HEAD(&w->quarantine_chunks);
++	INIT_LIST_HEAD(&w->quarantine_reap_list);
++	INIT_WORK(&w->quarantine_reap_work, zte_woe_quarantine_reap_work_fn);
++	atomic_set(&w->quarantine_chunk_cnt, 0);
++	atomic_set(&w->quarantine_slot_cnt, 0);
 +
 +	mem_np = of_parse_phandle(dev->of_node, "memory-region", 0);
 +	if (mem_np) {
@@ -8326,6 +8730,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +			p->dyn_alloc = false;
 +		}
 +	}
++	zte_woe_quarantine_purge_all(w);
 +	mutex_lock(&g_zte_woe_singleton_lock);
 +	if (READ_ONCE(g_zte_woe) == w)
 +		WRITE_ONCE(g_zte_woe, NULL);
@@ -11112,7 +11517,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
   * matching OEM plat_132.ko:cpu_net_tx() + idm_omci_tx():
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -119,6 +119,8 @@
+@@ -127,6 +127,8 @@
  	struct zx279133_eth *eth = data;
  
  	irq_update_affinity_hint(eth->irqs[1], NULL);
@@ -11121,7 +11526,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	irq_update_affinity_hint(eth->irqs[4], NULL);
  }
  
-@@ -256,6 +258,7 @@
+@@ -264,6 +266,7 @@
  	eth->serdes_interface = eth->host_interface;
  	usleep_range(2000, 2500);
  	eth->hardware_prepared = true;
@@ -11129,7 +11534,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	if (eth->multi_port_mode) {
  		int p;
  		u32 val;
-@@ -328,6 +331,7 @@
+@@ -336,6 +339,7 @@
  		eth->serdes_powered = false;
  		eth->serdes_interface = PHY_INTERFACE_MODE_NA;
  	}
@@ -11137,7 +11542,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	zx279133_route_set(eth, false);
  	zx279133_np_restore(eth);
  	zx279133_tm_restore(eth);
-@@ -893,49 +897,99 @@
+@@ -901,49 +905,99 @@
  					}
  					next->lan_port_mask |= BIT_ULL(hwp);
  				}
@@ -11273,7 +11678,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			}
  		}
  	}
-@@ -975,6 +1029,8 @@
+@@ -983,6 +1037,8 @@
  		if (READ_ONCE(eth->phys_ports[i].ndev) == base)
  			return true;
  	}
@@ -11282,7 +11687,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  #if IS_REACHABLE(CONFIG_NET_DSA)
  	if (!eth->multi_port_mode && eth->lan_ndev) {
  		struct dsa_port *dp = dsa_port_from_netdev(base);
-@@ -1598,6 +1654,7 @@
+@@ -1606,6 +1662,7 @@
  	mutex_init(&eth->xmac_lock);
  	mutex_init(&eth->datapath_lock);
  	mutex_init(&eth->np_ind_lock);
@@ -11290,7 +11695,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	mutex_init(&eth->wanid_lock);
  	for (i = 0; i < ARRAY_SIZE(eth->clocks); i++)
  		eth->clocks[i].id = zx279133_clock_names[i];
-@@ -1903,6 +1960,9 @@
+@@ -1911,6 +1968,9 @@
  	ret = zx279133_wanid_debugfs_init(eth);
  	if (ret)
  		return ret;
@@ -11300,7 +11705,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	ret = zx279133_ptp_init(eth);
  	if (ret)
  		return dev_err_probe(dev, ret, "failed to register PHC\n");
-@@ -1951,6 +2011,11 @@
+@@ -1960,6 +2020,11 @@
  	if (ret)
  		return ret;
  
@@ -11312,7 +11717,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	{
  		struct page_pool_params params = {
  			.order = ZX279133_RX_PAGE_ORDER,
-@@ -2032,17 +2097,35 @@
+@@ -2041,17 +2106,35 @@
  	if (ret)
  		return dev_err_probe(dev, ret, "failed to request RX IRQ\n");
  
@@ -11350,8 +11755,15 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	irq_set_affinity_and_hint(eth->irqs[4],
  				  cpumask_of(cpumask_local_spread(1, dev_to_node(dev))));
  	ret = devm_add_action_or_reset(dev, zx279133_rx_affinity_clear, eth);
-@@ -2102,7 +2185,25 @@
+@@ -2112,9 +2195,32 @@
+ 	.driver = {
+ 		.name = "zx279133-eth",
  		.of_match_table = zx279133_eth_of_match,
++		/*
++		 * No .remove: Wi-Fi/WOE/PON/FTTR exports keep using the eth
++		 * pointer and MMIO base after probe, so sysfs unbind would UAF.
++		 */
++		.suppress_bind_attrs = true,
  	},
  };
 -module_platform_driver(zx279133_eth_driver);

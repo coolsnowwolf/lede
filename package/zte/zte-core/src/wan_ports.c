@@ -729,13 +729,17 @@ static void collect_uci_network_devs(const struct zc_uci_doc *net_doc,
 		}
 	}
 
-	/* Query live netifd ubus status if not running under mock root */
+	/*
+	 * Query live netifd ubus status if not running under mock root. When
+	 * netifd removes the interface during the call no reply comes: give up
+	 * after 2 s (ubus waits 30 s) and take the interface as gone.
+	 */
 	if (!zc_root_prefix()[0] && access("/bin/ubus", X_OK) == 0) {
 		char obj[64];
 		struct zc_buf jb;
 
 		snprintf(obj, sizeof(obj), "network.interface.%s", net_name);
-		char *uargv[] = { "/bin/ubus", "call", obj, "status", NULL };
+		char *uargv[] = { "/bin/ubus", "-t", "2", "call", obj, "status", NULL };
 		zc_buf_init(&jb, 512);
 		if (zc_exec_capture(uargv, &jb) == 0 && jb.data) {
 			extract_json_string_field(jb.data, "device", cand_devs);
@@ -828,6 +832,30 @@ static bool is_reserved_non_wan_net_name(const char *name)
 	return false;
 }
 
+/*
+ * A PPPoE client interface is an uplink whatever its firewall zone, name or
+ * defaultroute say. Its Ethernet port must be in the WAN role: the NPU adds
+ * the PPPoE header only on WAN egress, and a LAN-to-LAN routed flow with a
+ * PPPoE session is refused ("PPPoE LAN route is unsupported") and stays on
+ * the CPU. A port that is still a bridge member is left alone by
+ * resolve_phys_ports_recursive(), so br-lan never loses a port here.
+ */
+static void collect_pppoe_nets(const struct zc_uci_doc *net_doc,
+			       struct str_set *wan_nets)
+{
+	if (!net_doc)
+		return;
+	for (const struct zc_uci_sec *s = net_doc->secs; s; s = s->next) {
+		if (!s->type || strcmp(s->type, "interface") != 0 ||
+		    !s->name || !*s->name)
+			continue;
+		if (strcmp(zc_uci_get(s, "proto", ""), "pppoe") != 0 ||
+		    zc_uci_get_bool(s, "disabled", false))
+			continue;
+		set_add(wan_nets, s->name);
+	}
+}
+
 static void collect_unzoned_l3_wan_nets(const struct zc_uci_doc *net_doc,
 					const struct str_set *zoned_non_wan_nets,
 					struct str_set *wan_nets)
@@ -910,6 +938,7 @@ void zc_collect_wan_phys_ports(struct zte_npu_wan_ports_req *req_out)
 		collect_uci_bridge_ports(&net_doc, &uci_br_ports);
 		collect_unzoned_l3_wan_nets(&net_doc, &zoned_non_wan_nets,
 					    &wan_nets);
+		collect_pppoe_nets(&net_doc, &wan_nets);
 		for (size_t i = 0; i < wan_nets.count; i++)
 			collect_uci_network_devs(&net_doc, wan_nets.items[i], &cand_devs);
 	}

@@ -50,8 +50,13 @@
 
 #define TP_CAPS_BASE \
 	(ZMESH_CAP_UPGRADE | ZMESH_CAP_STEER | ZMESH_CAP_KICK)
+/* ZMESH_CAP_REBOOT is deliberately not advertised: a TPDS reboot makes
+ * the TL-7DR6430 drop out of its agent/bridge state (it comes back as a
+ * standalone router with its own 192.168.1.0/24 DHCP) and it must be
+ * factory-reset and re-paired.  Do not offer that action until the agent
+ * state is durable across a node reboot. */
 #define TP_CAPS_READY \
-	(ZMESH_CAP_LED | ZMESH_CAP_REBOOT | ZMESH_CAP_RADIO_OVERRIDE | \
+	(ZMESH_CAP_LED | ZMESH_CAP_RADIO_OVERRIDE | \
 	 ZMESH_CAP_UPGRADE | ZMESH_CAP_STEER | ZMESH_CAP_KICK | ZMESH_CAP_PORTS)
 
 static const uint8_t TPDS_OUI[3] = { 0x00U, 0x0AU, 0xEBU };
@@ -454,6 +459,117 @@ static struct tp_peer_ctx *tp_find_or_alloc_peer(const uint8_t al_mac[6],
 		memcpy(p->src_mac, al_mac, 6U);
 	p->last_seen_ms = now_ms;
 	return p;
+}
+
+/*
+ * Sub 0x68 carries the CAP's AL MAC. A TP-Link RE puts its controller's AL
+ * there; a CAP (or any zmeshd, which emits the same CAP tail) puts its own.
+ * A sender whose 0x68 equals its own AL / source MAC is a controller, never
+ * an RE to adopt. zte-meshd made the same split with is_zwrt.
+ */
+static bool tp_sub68_is_self(const uint8_t *v, size_t l,
+			     const uint8_t al_mac[6], const uint8_t src_mac[6])
+{
+	if (!v || l < 12U || memcmp(v, TPDS_OUI, 3U) != 0 || v[3] != 0x68U ||
+	    tp_rd_be16(v + 4U) < 6U)
+		return false;
+	return (al_mac && memcmp(v + 6U, al_mac, 6U) == 0) ||
+	       (src_mac && memcmp(v + 6U, src_mac, 6U) == 0);
+}
+
+static bool tp_index_is_cap_announce(const struct zmesh_tlv_index *tlvs,
+				     const uint8_t src_mac[6])
+{
+	const struct zmesh_tlv_span *al;
+	const uint8_t *al_mac = src_mac;
+	uint16_t i;
+
+	if (!tlvs)
+		return false;
+	al = zmesh_tlv_find(tlvs, ZMESH_TLV_AL_MAC);
+	if (al && al->len >= 6U)
+		al_mac = al->val;
+	for (i = 0U; i < tlvs->count; ++i) {
+		const struct zmesh_tlv_span *t = &tlvs->items[i];
+
+		if (t->type == ZMESH_TLV_VENDOR_SPECIFIC &&
+		    tp_sub68_is_self(t->val, t->len, al_mac, src_mac))
+			return true;
+	}
+	return false;
+}
+
+static void tp_drop_peer(const uint8_t al_mac[6], const uint8_t src_mac[6])
+{
+	struct tp_peer_ctx *p;
+
+	while ((p = tp_find_peer(al_mac, src_mac)) != NULL)
+		memset(p, 0, sizeof(*p));
+}
+
+/*
+ * MACs that announced themselves as CAP recently. Such a sender also sends
+ * frames that carry no 0x68 (e.g. an older zmeshd's encrypted sub 0x59
+ * bh_info_inform, which we cannot decrypt), so every adoption point has to
+ * remember it, not only the frame that showed 0x68.
+ */
+#define TP_CAP_SEEN_TTL_MS 120000ULL
+
+struct tp_cap_seen {
+	bool     used;
+	uint8_t  mac[6];
+	uint64_t seen_ms;
+};
+
+static struct tp_cap_seen g_tp_caps[ZMESH_MAX_NODES];
+
+static void tp_cap_mark(const uint8_t mac[6], uint64_t now_ms)
+{
+	size_t i, slot = ZMESH_MAX_NODES, oldest = 0U;
+
+	if (!mac || zmesh_mac_is_zero(mac))
+		return;
+	for (i = 0U; i < ZMESH_MAX_NODES; ++i) {
+		if (g_tp_caps[i].used && memcmp(g_tp_caps[i].mac, mac, 6U) == 0) {
+			g_tp_caps[i].seen_ms = now_ms;
+			return;
+		}
+		if (!g_tp_caps[i].used && slot == ZMESH_MAX_NODES)
+			slot = i;
+		if (g_tp_caps[i].seen_ms < g_tp_caps[oldest].seen_ms)
+			oldest = i;
+	}
+	if (slot == ZMESH_MAX_NODES)
+		slot = oldest;
+	g_tp_caps[slot].used = true;
+	memcpy(g_tp_caps[slot].mac, mac, 6U);
+	g_tp_caps[slot].seen_ms = now_ms;
+}
+
+static bool tp_cap_known(const uint8_t mac[6], uint64_t now_ms)
+{
+	size_t i;
+
+	if (!mac || zmesh_mac_is_zero(mac))
+		return false;
+	for (i = 0U; i < ZMESH_MAX_NODES; ++i) {
+		if (!g_tp_caps[i].used || memcmp(g_tp_caps[i].mac, mac, 6U) != 0)
+			continue;
+		return now_ms < g_tp_caps[i].seen_ms ||
+		       now_ms - g_tp_caps[i].seen_ms <= TP_CAP_SEEN_TTL_MS;
+	}
+	return false;
+}
+
+static void tp_cap_forget(const uint8_t mac[6])
+{
+	size_t i;
+
+	if (!mac || zmesh_mac_is_zero(mac))
+		return;
+	for (i = 0U; i < ZMESH_MAX_NODES; ++i)
+		if (g_tp_caps[i].used && memcmp(g_tp_caps[i].mac, mac, 6U) == 0)
+			memset(&g_tp_caps[i], 0, sizeof(g_tp_caps[i]));
 }
 
 static struct zmesh_node_ir *tp_sync_node_ir(const struct zmesh_mod_host_api *host,
@@ -3947,6 +4063,10 @@ static int tplink_match(const struct zmesh_rx_frame *rx)
 {
 	if (!rx || rx->ethertype != ZMESH_ETH_P_1905)
 		return 0;
+	/* Another controller's CAP announce (e.g. a peer zmeshd), not an RE */
+	if (tp_index_is_cap_announce(rx->tlvs, rx->src_mac) ||
+	    tp_cap_known(rx->src_mac, zmesh_mono_ms()))
+		return 0;
 	if (rx->tlvs && zmesh_tlv_find_vendor(rx->tlvs, TPDS_OUI))
 		return 95;
 	if (rx->has_oui && memcmp(rx->oui, TPDS_OUI, 3U) == 0)
@@ -4071,6 +4191,8 @@ static int tp_process_tlvs(const struct zmesh_mod_host_api *host,
 	const uint8_t *wsc_ptr = NULL;
 	size_t wsc_len = 0U;
 	const uint8_t *ruid_ptr = NULL;
+	const uint8_t *sub68 = NULL;
+	size_t sub68_len = 0U;
 	uint8_t search_band = ZMESH_1905_BAND_5G;
 	size_t p = 0U;
 	struct tp_peer_ctx *peer;
@@ -4111,12 +4233,45 @@ static int tp_process_tlvs(const struct zmesh_mod_host_api *host,
 			   memcmp(v, TPDS_OUI, 3U) == 0) {
 			/* Note: sub=0x68 carries CAP's AL-MAC, never the RE's AL-MAC */
 			has_tp_oui = true;
+			if (v[3] == 0x68U) {
+				sub68 = v;
+				sub68_len = l;
+			}
 		}
 		p += 3U + (size_t)l;
 	}
 
 	if (memcmp(orig_al, host->local_al_mac, 6U) == 0)
 		return was_decrypted ? 1 : 0;
+
+	/*
+	 * Sender announces itself as CAP (its own AL in 0x68): another
+	 * controller or a zmeshd, never an RE. Do not adopt it, and forget a
+	 * peer adopted earlier, so its zmesh-agent's Search / WSC M1 reach the
+	 * standard 1905 registrar instead of the TP-Link engine.
+	 */
+	if (tp_sub68_is_self(sub68, sub68_len, orig_al, src_mac)) {
+		tp_cap_mark(orig_al, now_ms);
+		tp_cap_mark(src_mac, now_ms);
+	} else if (!was_decrypted && sub68 && sub68_len >= 12U &&
+		   tp_rd_be16(sub68 + 4U) >= 6U &&
+		   memcmp(sub68 + 6U, host->local_al_mac, 6U) == 0) {
+		/*
+		 * A plain frame whose 0x68 names this CAP: the former CAP
+		 * announcer now acts as our RE (e.g. a TP-Link unit switched
+		 * from CAP to RE). Adopt it now, not after the TTL.
+		 */
+		tp_cap_forget(orig_al);
+		tp_cap_forget(src_mac);
+	}
+	if (tp_cap_known(orig_al, now_ms) || tp_cap_known(src_mac, now_ms)) {
+		struct tp_wsc_sess *ws = tp_wsc_find_by_src(src_mac, now_ms);
+
+		if (ws)
+			tp_wsc_clear_sess(ws);
+		tp_drop_peer(orig_al, src_mac);
+		return was_decrypted ? 1 : 0;
+	}
 
 	/* Decide if this CMDU belongs to TP-Link module */
 	peer = tp_find_peer(orig_al, src_mac);
@@ -4276,6 +4431,9 @@ static int tplink_on_rx_cmdu(const struct zmesh_mod_host_api *host,
 
 	if (!host || !src_mac || !tlv_buf || tlv_len == 0U)
 		return 0;
+	/* CAP / registrar role only: a zmeshd in agent role is not a TP CAP */
+	if (!host->is_controller)
+		return 0;
 	if (memcmp(src_mac, host->local_al_mac, 6U) == 0)
 		return 0;
 
@@ -4310,7 +4468,11 @@ static int tplink_on_rx_cmdu(const struct zmesh_mod_host_api *host,
 		 * already-paired RE still encrypts with old keys): reset pw_ready
 		 * and kick RE immediately (2s rate limit) with 0x0000 + 0x4C so
 		 * RE initiates pairwise 0x53 4-way handshake!
+		 * Not for a sender known as CAP: an older zmeshd multicasts its
+		 * own encrypted bh_info_inform, which is not an RE's traffic.
 		 */
+		if (tp_cap_known(src_mac, now_ms))
+			return 1;
 		peer = tp_find_or_alloc_peer(src_mac, src_mac, now_ms);
 		if (peer) {
 			peer->pw_ready = false;
@@ -4343,14 +4505,20 @@ static void tplink_on_tick(const struct zmesh_mod_host_api *host,
 	size_t i;
 	bool has_active_tp = false;
 
-	if (!host)
+	/*
+	 * CAP discovery, bh_info_inform and RE polling are controller duties.
+	 * An agent-role zmeshd (e.g. on a Lite FTTR slave) sending them makes
+	 * its controller adopt it as a TP-Link RE.
+	 */
+	if (!host || !host->is_controller)
 		return;
 	now_ms = tp_now_ms(host);
 
 	/* Sync any TP-Link nodes present in host table into our peer table */
 	for (i = 0U; i < node_count && nodes; ++i) {
-		if (strcmp(nodes[i].proto_id, "tplink_tpds") == 0 ||
-		    tp_is_tplink_mac(nodes[i].al_mac)) {
+		if ((strcmp(nodes[i].proto_id, "tplink_tpds") == 0 ||
+		     tp_is_tplink_mac(nodes[i].al_mac)) &&
+		    !tp_cap_known(nodes[i].al_mac, now_ms)) {
 			struct tp_peer_ctx *p = tp_find_peer(nodes[i].al_mac, nodes[i].al_mac);
 			if (!p && nodes[i].online)
 				p = tp_find_or_alloc_peer(nodes[i].al_mac, nodes[i].al_mac,
@@ -4574,9 +4742,10 @@ static zmesh_err_t tplink_exec_action(const struct zmesh_mod_host_api *host,
 		return ZMESH_OK;
 	}
 	case ZMESH_ACT_REBOOT:
-		return (tp_send_passthrough_ds(host, peer->src_mac, "reboot",
-					       "{\"method\":\"do\",\"system\":{\"reboot\":null}}") >= 0)
-		       ? ZMESH_OK : ZMESH_ERR_IO;
+		/* TP-Link TPDS reboot loses the agent/bridge state and requires a
+		 * factory reset + re-pair.  Refuse until re-enrollment after boot is
+		 * implemented, even if the action is requested directly. */
+		return ZMESH_ERR_UNSUPPORTED;
 
 	case ZMESH_ACT_TXPOWER: {
 		int lv;

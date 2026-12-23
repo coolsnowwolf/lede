@@ -1,0 +1,126 @@
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/tx.c
++++ b/tx.c
+@@ -77,6 +77,31 @@
+ 	return sta;
+ }
+ 
++/* The TX worker drops the TXQ of a station in power save while the station has
++ * airtime pending. Call this after mac80211 took the airtime of a frame off.
++ */
++static void
++mt76_tx_ps_schedule(struct mt76_dev *dev, struct mt76_wcid *wcid)
++{
++	struct ieee80211_sta *sta;
++	struct ieee80211_hw *hw;
++	int i;
++
++	if (!wcid || !(dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING) ||
++	    !test_bit(MT_WCID_FLAG_PS, &wcid->flags))
++		return;
++
++	sta = wcid_to_sta(wcid);
++	if (!sta)
++		return;
++
++	hw = mt76_phy_hw(dev, wcid->phy_idx);
++	for (i = 0; i < ARRAY_SIZE(sta->txq); i++)
++		if (sta->txq[i])
++			ieee80211_schedule_txq(hw, sta->txq[i]);
++	mt76_worker_schedule(&dev->tx_worker);
++}
++
+ void
+ mt76_tx_status_unlock(struct mt76_dev *dev, struct sk_buff_head *list)
+ 		      __releases(&dev->status_lock)
+@@ -112,6 +137,8 @@
+ 		spin_lock_bh(&dev->rx_lock);
+ 		ieee80211_tx_status_ext(hw, &status);
+ 		spin_unlock_bh(&dev->rx_lock);
++
++		mt76_tx_ps_schedule(dev, wcid);
+ 	}
+ 	rcu_read_unlock();
+ }
+@@ -316,21 +343,6 @@
+ 	wcid = __mt76_wcid_ptr(dev, wcid_idx);
+ 	mt76_tx_check_non_aql(dev, wcid, skb);
+ 
+-	if (wcid && (dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING) &&
+-	    test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
+-		struct ieee80211_sta *sta = wcid_to_sta(wcid);
+-
+-		if (sta) {
+-			struct ieee80211_hw *hw = mt76_phy_hw(dev, wcid->phy_idx);
+-			int i;
+-
+-			for (i = 0; i < ARRAY_SIZE(sta->txq); i++)
+-				if (sta->txq[i])
+-					ieee80211_schedule_txq(hw, sta->txq[i]);
+-			mt76_worker_schedule(&dev->tx_worker);
+-		}
+-	}
+-
+ #ifdef CONFIG_NL80211_TESTMODE
+ 	if (mt76_is_testmode_skb(dev, skb, &hw)) {
+ 		struct mt76_phy *phy = hw->priv;
+@@ -367,6 +379,7 @@
+ 	mt76_tx_status_unlock(dev, &list);
+ 
+ out:
++	mt76_tx_ps_schedule(dev, wcid);
+ 	rcu_read_unlock();
+ }
+ EXPORT_SYMBOL_GPL(__mt76_tx_complete_skb);
+@@ -619,6 +632,13 @@
+ 	return n_frames;
+ }
+ 
++/* mac80211 gives out no frame while the driver has its queues stopped */
++static bool
++mt76_txq_sw_stopped(struct mt76_phy *phy, struct ieee80211_txq *txq)
++{
++	return ieee80211_queue_stopped(phy->hw, txq->vif->hw_queue[txq->ac]);
++}
++
+ static int
+ mt76_txq_schedule_list(struct mt76_phy *orig_phy, enum mt76_txq_id qid)
+ {
+@@ -666,15 +686,18 @@
+ 		q = tx_phy->q_tx[qid];
+ 
+ 		if (test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
++			bool stopped;
++
+ 			if (!(dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING))
+ 				continue;
+ 
++			/* look before the dequeue too: a wake after it does
++			 * not put the TXQ back, it only runs the worker again
++			 */
++			stopped = mt76_txq_sw_stopped(tx_phy, txq);
+ 			if (!mt76_txq_stopped(q))
+ 				n_frames = mt76_txq_send_burst(tx_phy, q, mtxq, wcid);
+ 
+-			if (unlikely(n_frames < 0))
+-				return n_frames;
+-
+ 			/*
+ 			 * Keep the station in the airtime scheduler only while it
+ 			 * makes progress or the shared queue is stopped. A PS
+@@ -685,9 +708,13 @@
+ 			 * unscheduled instead and let mt76_tx_complete_skb() re-arm
+ 			 * it once a buffered frame completes.
+ 			 */
+-			if (n_frames > 0 || mt76_txq_stopped(q))
++			if (n_frames || mt76_txq_stopped(q) || stopped ||
++			    mt76_txq_sw_stopped(tx_phy, txq))
+ 				ieee80211_return_txq(orig_phy->hw, txq, false);
+ 
++			if (unlikely(n_frames < 0))
++				return n_frames;
++
+ 			ret += n_frames;
+ 			continue;
+ 		}

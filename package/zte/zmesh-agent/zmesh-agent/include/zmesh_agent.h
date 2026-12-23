@@ -37,6 +37,9 @@ extern "C" {
  */
 #define ZMESH_AGENT_CTRL_PIN_TIMEOUT_MS 180000ULL
 
+/* How long a configured agent asks its own controller for the config again */
+#define ZMESH_AGENT_CONFIG_DUE_MS       120000ULL
+
 struct zmesh_acl_block_slot {
 	bool     active;
 	uint8_t  sta_mac[6];
@@ -83,6 +86,8 @@ struct zmesh_agent_ctx {
 	bool                                  controller_pin_stale; /* another MAC may take over */
 	uint64_t                              controller_seen_ms;   /* last frame from controller_mac */
 	bool                                  controller_new;       /* took over, no config from it yet */
+	bool                                  config_due;           /* our config may be old, ask again */
+	uint64_t                              config_due_ms;        /* since when */
 	bool                                  configured;
 	bool                                  verbose;
 	char                                  lan_bridge[16];
@@ -112,6 +117,8 @@ struct zmesh_agent_ctx {
 	uint16_t                              mid_seq;
 	uint64_t                              boot_ms;
 	struct zmesh_intent_ir                current_intent;
+	struct zmesh_intent_ir                band_intents[3];
+	bool                                  band_intent_valid[3];
 
 	/* 2PC Dead-Man's Switch & WSC inflight state */
 	bool                                  pending_2pc_armed;
@@ -179,8 +186,10 @@ void        zmesh_agent_tick(struct zmesh_agent_ctx *ag, uint64_t now_ms);
 void        zmesh_agent_expire_controller_pin(struct zmesh_agent_ctx *ag);
 /* No longer an agent (yield): expire the pin and forget that we are configured */
 void        zmesh_agent_release_controller(struct zmesh_agent_ctx *ag);
-/* Whether to send AP-Autoconfig Search: no config yet, or not from this controller */
+/* Whether to send AP-Autoconfig Search: no config yet, not from this controller, or maybe old */
 bool        zmesh_agent_needs_search(const struct zmesh_agent_ctx *ag);
+/* The same, but not while an M1 waits for its M2 */
+bool        zmesh_agent_search_due(const struct zmesh_agent_ctx *ag, uint64_t now_ms);
 
 /* Dual-mode EasyMesh R2 + ZMesh-Ext v1 wire protocol engine */
 uint32_t    zmesh_agent_local_ext_caps(const struct zmesh_agent_ctx *ag);

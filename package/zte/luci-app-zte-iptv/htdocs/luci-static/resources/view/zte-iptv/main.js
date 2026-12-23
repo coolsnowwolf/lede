@@ -900,7 +900,7 @@ return view.extend({
 				bridgeDesc += ' + ' + (st.wan_dev || 'pon') + '.' + st.mcast_vlan;
 			ipoeMainText = bridgeDesc;
 			ipoeSubNodes = [
-				E('div', {}, _('二层透明桥接 (proto=none)，双 VLAN 已自动开启端口环路隔离 (isolate=1)')),
+				E('div', {}, _('二层透明桥接 (proto=none)，双 VLAN 时组播与单播 VLAN 之间由 nftables 网桥规则互相隔离，单播仍由 NPU 硬件转发')),
 				E('div', {}, _('下挂机顶盒以自身物理 MAC 直连完成 Option 60 / Option 125 认证'))
 			];
 		} else {
@@ -1619,7 +1619,7 @@ return view.extend({
 		o.rmempty = true;
 
 		o = s.taboption('basic', form.Value, 'mcast_vlan', _('独立组播 VLAN ID（可选）'),
-			_('双 VLAN 地区（如单播 VLAN 45 + 独立组播 VLAN 85/4000）在此填入组播 VLAN；桥接模式下会自动将双 VLAN 同时接入 br-iptv 并开启 isolate=1 防环。'));
+			_('双 VLAN 地区（如单播 VLAN 45 + 独立组播 VLAN 85/4000）在此填入组播 VLAN；桥接模式下会自动将双 VLAN 同时接入 br-iptv，两个 VLAN 之间用 nftables 网桥规则防环（不用 isolate=1，以免整个网桥退出 NPU 硬件转发）。'));
 		o.datatype = 'range(1,4094)';
 		o.validate = makeVlanValidator(self, true);
 		o.placeholder = _('留空表示单 VLAN 混合承载');

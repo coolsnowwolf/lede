@@ -1,0 +1,41 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Check the FTTR management subnet again when another interface changes (LAN
+# readdressed, WAN lease): zte-fttr-mgmt keeps fttr_mgmtdn down while it
+# overlaps and brings it up when the overlap is gone. Only the helper runs;
+# zte-fttrd and the slaves' OMCI provisioning are left alone.
+
+fttr_mgmt_recheck() {
+	local p
+
+	case "$ACTION" in
+	ifup|ifupdate|ifdown) ;;
+	*) return ;;
+	esac
+	# The helper's own interface; pon_mgmt (from zte-pon-mgmt) is checked
+	[ "$INTERFACE" = fttr_mgmtdn ] && return
+	[ -x /usr/libexec/zte-fttr-mgmt ] || return
+	# The init script has synced once since boot (until then it is the one
+	# that syncs)
+	[ -d /var/run/zte-fttr-mgmt ] || return
+
+	if [ "$(uci -q get zte_fttr.global.enabled)" != 1 ] ||
+	   [ "$(uci -q get zte_fttr.mgmt.enabled)" != 1 ]; then
+		# Off, but switched off without a reload of zte-fttrd: sync
+		# once more to take the helper's leftovers away. It deletes
+		# only sections tagged zte_fttr_mgmt '1' and its own nft table.
+		for p in network dhcp firewall; do
+			uci -q -X show "$p" 2>/dev/null |
+				grep -q "^$p\.[^.=]*\.zte_fttr_mgmt='1'\$" && break
+			p=
+		done
+		[ -n "$p" ] || [ -e /var/run/zte-fttr-mgmt/bridge.nft ] || return
+	else
+		# FTTR hardware
+		[ -d /sys/class/net/fttr0 ] || return
+	fi
+
+	/usr/libexec/zte-fttr-mgmt sync >/dev/null 2>&1 &
+}
+
+fttr_mgmt_recheck

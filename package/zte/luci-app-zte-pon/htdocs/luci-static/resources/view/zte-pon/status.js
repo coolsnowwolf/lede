@@ -20,6 +20,24 @@ function renderKvRow(label, value) {
 	]);
 }
 
+/* pon_mgmt is created by zte-pond (zte-pon-mgmt) when the OLT provisions a management VLAN */
+function formatMgmtVlan(ifaces) {
+	var ifc = null;
+	(ifaces || []).forEach(function(i) {
+		if (i && i.interface === 'pon_mgmt')
+			ifc = i;
+	});
+	if (!ifc)
+		return (uci.get('pon', 'main', 'mgmt_vlan') === 'off') ? _('Disabled') : _('Not provisioned');
+
+	var m = String(ifc.l3_device || ifc.device || '').match(/\.(\d+)$/);
+	var addrs = Array.isArray(ifc['ipv4-address']) ? ifc['ipv4-address'] : [];
+	var addr = addrs.length && addrs[0].address
+		? addrs[0].address + '/' + addrs[0].mask
+		: (ifc.up ? _('No address') : _('Down'));
+	return (m ? m[1] : '-') + ' · ' + addr;
+}
+
 function renderSignalCell(label, ok, okText, badText, warnWhenBad) {
 	var tone = ok ? 'ok' : (warnWhenBad ? 'warn' : 'err');
 	return E('div', { 'class': 'zpon-signal-cell' }, [
@@ -93,6 +111,74 @@ function pillWithTitle(tone, text, title) {
 	if (title)
 		attrs.title = title;
 	return E('span', attrs, text);
+}
+
+/*
+ * PON optical master switch. Prefer what zte-ponctl reports (same rule as
+ * zte-pond.init: only an explicit 0/false/no/off/disabled is off, unset or
+ * empty means on); fall back to the cached UCI value with the same rule.
+ */
+function masterSwitchOn(st) {
+	var ms = st && st.master_switch;
+	if (ms && typeof ms.enabled === 'boolean')
+		return ms.enabled;
+	var v = uci.get('pon', 'main', 'enabled');
+	if (v == null)
+		return true;
+	return !/^(0|false|no|off|disabled)$/i.test(String(v).trim());
+}
+
+function masterSwitchRaw(st) {
+	var ms = st && st.master_switch;
+	if (ms && typeof ms.raw === 'string')
+		return ms.set ? ms.raw : _('unset');
+	var v = uci.get('pon', 'main', 'enabled');
+	return (v == null) ? _('unset') : String(v);
+}
+
+function snSourceLabel(src) {
+	switch (src) {
+	case 'uci': return _('UCI');
+	case 'factory': return _('factory');
+	case 'mac-derived': return _('derived from MAC');
+	case 'vendor-only': return _('vendor ID only, no MAC');
+	default: return src || '';
+	}
+}
+
+/* Reasons the PON laser is dark or the ONU cannot pass O3 (raw values). */
+function noLightReasons(st, masterOn) {
+	var drv = st.driver || {};
+	/* EPON registers by MAC and LOID, the SN plays no part there */
+	var isEpon = String(drv.mode || '').indexOf('epon') !== -1;
+	var sni = isEpon ? null : (st.sn_info || null);
+	var out = [];
+
+	if (!masterOn) {
+		if (api.flagOn(drv.tx_enabled))
+			out.push(_('PON optical master switch is set off (pon.main.enabled=%s) but not applied yet; the TX laser is still on.').format(masterSwitchRaw(st)));
+		else
+			out.push(_('PON optical master switch is off (pon.main.enabled=%s): the TX laser is kept dark and zte-pond is not started. Turn it on under PON Access → Parameters and click Save & Apply.').format(masterSwitchRaw(st)));
+		return out;
+	}
+	if (!drv.present) {
+		out.push(_('PON driver is not loaded (/dev/zte-pon missing); there is no optical link.'));
+		return out;
+	}
+	if (sni && sni.invalid) {
+		out.push(_('The %s SN "%s" is not a valid PON SN (4 letters/digits + 8 hex, or 16 hex). The driver does not accept it and keeps SN "%s"; OMCI uses SN "%s" (%s). The OLT may not recognise this ONU (stuck at O3).').format(
+			snSourceLabel(sni.rejected_from), sni.rejected, sni.driver || '-',
+			sni.omci || '-', snSourceLabel(sni.source)));
+	} else if (sni && sni.driver && sni.omci &&
+		   String(sni.driver).toUpperCase() !== String(sni.omci).toUpperCase()) {
+		out.push(_('Driver SN "%s" differs from OMCI SN "%s" (%s); the last PON config may have been rejected by the driver (see the system log). The OLT may not recognise this ONU.').format(
+			sni.driver, sni.omci, snSourceLabel(sni.source)));
+	}
+	if (drv.init_stage === 'disabled')
+		out.push(_('PON SerDes is disabled in the driver (Stop Laser, or the last apply failed). Use Apply or Re-init to bring it up.'));
+	else if (!api.flagOn(drv.tx_enabled))
+		out.push(_('Master switch is on but the TX laser is off (init_stage=%s). Use Apply or Re-init to bring it up.').format(drv.init_stage || '-'));
+	return out;
 }
 
 function isValidVidNum(v) {
@@ -429,11 +515,25 @@ return view.extend({
 		var fac = st.factory || {};
 		var pond = st.pond || null;
 
-		var ponEnabled = uci.get('pon', 'main', 'enabled') === '1';
+		var ponEnabled = masterSwitchOn(st);
 		var txOn = api.flagOn(drv.tx_enabled);
 		var drvInit = api.flagOn(drv.initialized);
 		var serdesInactive = !drv.present || !drvInit || drv.init_stage === 'disabled';
 		var masterOff = !ponEnabled && !txOn;
+		var sni = st.sn_info || null;
+		var reasons = noLightReasons(st, ponEnabled);
+		var snText;
+		if (sni) {
+			var srcLbl = snSourceLabel(sni.source);
+			if (sni.driver && sni.omci && String(sni.driver).toUpperCase() !== String(sni.omci).toUpperCase())
+				snText = 'SN: ' + sni.driver + ' · OMCI: ' + sni.omci + (srcLbl ? ' (' + srcLbl + ')' : '');
+			else if (sni.driver || sni.omci)
+				snText = 'SN: ' + (sni.driver || sni.omci) + (srcLbl ? ' (' + srcLbl + ')' : '');
+			else
+				snText = (drv.sn || fac.sn) ? 'SN: ' + (drv.sn || fac.sn) : '';
+		} else {
+			snText = (drv.sn || fac.sn) ? 'SN: ' + (drv.sn || fac.sn) : '';
+		}
 		var tone = (masterOff || (drv.present && serdesInactive)) ? 'muted' : api.stateTone(drv);
 		var headline = !drv.present
 			? _('Driver Unavailable')
@@ -491,8 +591,12 @@ return view.extend({
 								: api.pill(rxLos ? 'err' : 'ok', rxLos ? _('Optical LOS') : _('Signal Present')),
 							api.pill(txOn ? 'ok' : 'muted', txOn ? _('TX Laser ON') : _('TX Laser OFF')),
 							modelBadge ? api.pill('muted', modelBadge) : '',
-							(drv.sn || fac.sn) ? E('span', { 'class': 'zpon-mono' }, 'SN: ' + (drv.sn || fac.sn)) : ''
-						])
+							snText ? E('span', { 'class': 'zpon-mono' }, [ snText ]) : '',
+							(sni && sni.invalid) ? pillWithTitle(
+								String(drv.mode || '').indexOf('epon') !== -1 ? 'warn' : 'err', _('SN Invalid'), sni.rejected) : ''
+						]),
+						reasons.length ? E('div', { 'class': 'zpon-card-sub', 'style': 'margin-top:6px;color:var(--zpon-warn);' },
+							reasons.map(function(r) { return E('div', {}, [ r ]); })) : ''
 					])
 				]),
 				E('div', { 'class': 'zpon-actions' }, [
@@ -574,7 +678,7 @@ return view.extend({
 	buildOpticalCard: function(st) {
 		var drv = st.driver || {};
 		var opt = st.optical || {};
-		var ponEnabled = uci.get('pon', 'main', 'enabled') === '1';
+		var ponEnabled = masterSwitchOn(st);
 		var drvInit = api.flagOn(drv.initialized);
 		var txOn = api.flagOn(drv.tx_enabled);
 		var serdesInactive = !drv.present || !drvInit || drv.init_stage === 'disabled';
@@ -747,6 +851,7 @@ return view.extend({
 				(drv.omci_tx_mode !== undefined ? drv.omci_tx_mode : '-') + ' / ' +
 				(drv.omci_ik_mode !== undefined ? drv.omci_ik_mode : '-')));
 			physRows.push(renderKvRow(_('OMCC Version'), omccHex));
+			physRows.push(renderKvRow(_('Management VLAN'), formatMgmtVlan(this.wanIfaces)));
 		}
 
 		var physCard = E('section', { 'class': 'zpon-card' }, [

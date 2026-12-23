@@ -1,0 +1,140 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Keeps the multicast VLAN port and the unicast VLAN port of the dual-VLAN
+# IPTV bridge (br-iptv, mode ipoe_bridge with mcast_vlan, made by
+# zte-iptv-ctl) from forwarding to each other, without bridge port isolation.
+#
+# BR_ISOLATED on a pon / pon.<vid> port makes the NPU L2 bridge discovery
+# reject the whole bridge (ZX279133_L2BR_REJ_PON_PORT_INVALID in
+# zx279133-offload-api.c, "reject[..] dev=br-iptv .. reason=pon_port_invalid"
+# in /sys/kernel/debug/zx279133-l2br), so IPTV unicast and multicast both ran
+# on the software bridge. Instead, a bridge-family nftables table drops
+# <mcast port> <-> <unicast port> in the software bridge. Only frames the CPU
+# bridges are affected: the hardware L2 bridge forwards known unicast between
+# the unicast PON port and the LAN ports only, and the multicast port does not
+# learn (learning=0, unicast_flood=0, which is also how the kernel tells it is
+# the slot's mcast port).
+#
+# The bridge filter chain and iifname/oifname are part of nf_tables itself
+# (CONFIG_NF_TABLES_BRIDGE); no extra kmod is needed. Should nft still fail,
+# it falls back to isolate=1 on both ports (safe, but the bridge then stays in
+# software) and says so in the log.
+#
+# Usage: zte-iptv-mcast-iso [sync]
+# Exit status: 0 hardware-friendly isolation (or nothing to do), 1 fallback.
+
+TABLE="zte_iptv_mcast_iso"
+TAG="zte-iptv"
+BR="br-iptv"
+UC_SEC="zte_iptv_wan_dev"
+MC_SEC="zte_iptv_mcast_dev"
+
+log() {
+	logger -t "$TAG" -p "daemon.$1" "$2" 2>/dev/null || true
+}
+
+# A netdev name that is safe inside the nft script and the sysfs paths
+valid_ifname() {
+	case "$1" in
+	''|.|..|*[!A-Za-z0-9_.-]*) return 1 ;;
+	esac
+	[ "${#1}" -le 15 ]
+}
+
+# "uc_dev mc_dev" when br-iptv carries both VLAN ports, else nothing
+collect_pair() {
+	local uc mc ports
+
+	uc="$(uci -q get "network.${UC_SEC}.name")"
+	mc="$(uci -q get "network.${MC_SEC}.name")"
+	[ -n "$uc" ] && [ -n "$mc" ] && [ "$uc" != "$mc" ] || return 0
+	if ! valid_ifname "$uc" || ! valid_ifname "$mc"; then
+		log err "${BR}: invalid port name in network.${UC_SEC} / network.${MC_SEC}, not isolating"
+		return 0
+	fi
+	ports=" $(uci -q get network.zte_iptv_br.ports) "
+	case "$ports" in
+	*" $uc "*) ;;
+	*) return 0 ;;
+	esac
+	case "$ports" in
+	*" $mc "*) ;;
+	*) return 0 ;;
+	esac
+	printf '%s %s\n' "$uc" "$mc"
+}
+
+set_live_isolated() {
+	local dev="$1" val="$2" f
+
+	f="/sys/class/net/${BR}/brif/${dev}/isolated"
+	[ -w "$f" ] || return 0
+	[ "$(cat "$f" 2>/dev/null)" = "$val" ] && return 0
+	echo "$val" > "$f" 2>/dev/null || true
+}
+
+apply_nft() {
+	local uc="$1" mc="$2"
+
+	command -v nft >/dev/null 2>&1 || return 1
+	nft -f - 2>/dev/null <<EOT
+table bridge ${TABLE}
+delete table bridge ${TABLE}
+table bridge ${TABLE} {
+	chain forward {
+		type filter hook forward priority 0; policy accept;
+		iifname "${mc}" oifname "${uc}" drop
+		iifname "${uc}" oifname "${mc}" drop
+	}
+}
+EOT
+}
+
+sync_iso() {
+	local pair uc mc s changed=0 rc=0
+
+	pair="$(collect_pair)"
+	if [ -z "$pair" ]; then
+		command -v nft >/dev/null 2>&1 &&
+			nft delete table bridge "$TABLE" 2>/dev/null
+		return 0
+	fi
+	uc="${pair% *}"
+	mc="${pair#* }"
+
+	if apply_nft "$uc" "$mc"; then
+		# The drop rules are in place: now let go of port isolation
+		for s in "$UC_SEC" "$MC_SEC"; do
+			if [ -n "$(uci -q get "network.${s}.isolate")" ]; then
+				uci -q delete "network.${s}.isolate"
+				changed=1
+			fi
+		done
+		set_live_isolated "$uc" 0
+		set_live_isolated "$mc" 0
+	else
+		rc=1
+		for s in "$UC_SEC" "$MC_SEC"; do
+			if [ "$(uci -q get "network.${s}.isolate")" != "1" ]; then
+				uci -q set "network.${s}.isolate=1"
+				changed=1
+			fi
+		done
+		set_live_isolated "$uc" 1
+		set_live_isolated "$mc" 1
+		log warn "${BR}: cannot load the nftables bridge rules; ${uc} and ${mc} are isolated instead, and the NPU leaves this bridge to the CPU"
+	fi
+	[ "$changed" -eq 1 ] && uci -q commit network
+	return "$rc"
+}
+
+case "${1:-sync}" in
+sync)
+	sync_iso
+	;;
+*)
+	echo "Usage: $0 [sync]" >&2
+	exit 2
+	;;
+esac

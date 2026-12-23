@@ -55,6 +55,15 @@ fttr_set_kdat_enable() {
 	[ -w "$p" ] && printf '%s\n' "$want" > "$p" 2>/dev/null || true
 }
 
+# Management VLAN interface, DHCP, firewall and bridge isolation; also takes
+# them away when FTTR or the management VLAN is off. Never fails the caller.
+fttr_mgmt_sync() {
+	[ -x /usr/libexec/zte-fttr-mgmt ] || return 0
+	/usr/libexec/zte-fttr-mgmt sync >/dev/null 2>&1 || \
+		logger -t zte-fttrd -p daemon.warn "zte-fttr-mgmt sync failed"
+	return 0
+}
+
 fttr_quiesce_hw() {
 	local p cur
 	p="$(fttr_miniolt_power_path || true)"
@@ -77,6 +86,7 @@ start_service() {
 
 	[ -d /proc/device-tree ] || return 0
 	fttr_hw_present || return 0
+	fttr_mgmt_sync
 
 	enabled="$(uci -q get zte_fttr.global.enabled || echo 0)"
 	if [ "$enabled" != "1" ]; then
@@ -107,9 +117,29 @@ start_service() {
 
 stop_service() {
 	fttr_hw_present || return 0
+	# procd only sends SIGTERM after this. Have the daemon switch the laser
+	# off itself first, so a relock cannot switch it on again in between.
+	ubus -t 2 call zte.fttr action '{"cmd":"laser_off"}' >/dev/null 2>&1 || true
 	fttr_lock
 	fttr_quiesce_hw
 	fttr_unlock
+	# FTTR switched off without a reload (zte-meshd does that on a slave it
+	# enrolled: it commits global.enabled=0, then calls stop): take the
+	# management VLAN away now (only what zte-fttr-mgmt tagged), not at the
+	# next start. A stop or restart with FTTR on leaves it alone.
+	[ "$(uci -q get zte_fttr.global.enabled)" = 1 ] || fttr_mgmt_sync
+}
+
+# stop takes the service out of procd together with its reload trigger. With
+# FTTR switched off keep it registered, without an instance: switching it on
+# through uci and reload_config alone then starts it again. Not with the init
+# script disabled or on a board without the FTTR hardware.
+service_stopped() {
+	enabled || return 0
+	fttr_hw_present || return 0
+	[ "$(uci -q get zte_fttr.global.enabled)" = 1 ] && return 0
+	procd_open_service "$(basename "${basescript:-$initscript}")" "$initscript"
+	procd_close_service
 }
 
 service_triggers() {
@@ -120,6 +150,7 @@ reload_service() {
 	local enabled
 
 	fttr_hw_present || return 0
+	fttr_mgmt_sync
 	enabled="$(uci -q get zte_fttr.global.enabled || echo 0)"
 	if [ "$enabled" != "1" ]; then
 		stop

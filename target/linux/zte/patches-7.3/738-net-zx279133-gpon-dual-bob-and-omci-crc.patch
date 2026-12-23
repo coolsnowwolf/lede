@@ -67,7 +67,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	bool stopping;
  #ifdef CONFIG_DEBUG_FS
  	struct dentry *pon_debugfs;
-@@ -104,6 +119,34 @@
+@@ -104,6 +119,42 @@
  	bool defer_tx_until_configured;
  	bool has_gpon_serdes_a0;
  	u32 gpon_serdes_a0;
@@ -99,10 +99,18 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	u8 gpon_key_index;
 +	u8 gpon_aes_key[16];
 +	DECLARE_BITMAP(gpon_aes_ports, 4096);
++	/*
++	 * GEM ports the receive table may hold, whatever flows[] says: set when
++	 * the entry is written, cleared only when it is seen to be gone. Under
++	 * eth->datapath_lock.
++	 */
++	DECLARE_BITMAP(gpon_gem_hw, 4096);
++	DECLARE_BITMAP(xgem_hw, 65536);
++	bool flows_stale;
  	bool tx_enabled;
  	bool tx_power_configured;
  	bool emergency_stop;
-@@ -126,6 +169,13 @@
+@@ -126,6 +177,13 @@
  	u32 pon_ploam_rx_cnt;
  	u32 pon_ploam_tx_cnt;
  	u8 pon_last_ploam_id;
@@ -283,7 +291,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  #include <linux/if_bridge.h>
  #include <linux/if_vlan.h>
  #include <linux/interrupt.h>
-@@ -165,6 +169,11 @@
+@@ -255,6 +259,11 @@
  MODULE_PARM_DESC(epon_stall_recovery,
  		 "Enable EPON/10G-EPON offline MPCP stall L1/L2 auto-recovery (default true)");
  
@@ -295,7 +303,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  static __maybe_unused const char *zx279133_pon_rx_mode_name(uint mode)
  {
  	return mode ? "pon_lp_legacy" : "idm_native";
-@@ -656,8 +665,15 @@
+@@ -746,8 +755,15 @@
  		 *  - 0x00068 BIT(2) = GPON TX BEN enable
  		 *  - 0x00068 BIT(3) = Optical power disable (0 = normal)
  		 */
@@ -312,7 +320,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  		val = readl(pon->pon_base + 0x980e8);
  		writel((val & ~0xffffU) | tx_cfg, pon->pon_base + 0x980e8);
-@@ -704,14 +720,272 @@
+@@ -794,14 +810,272 @@
  	}
  }
  
@@ -577,18 +585,18 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 -			 zx279133_pon_activation_allowed(pon);
 +			 (!pon->defer_tx_until_configured ||
 +			  zx279133_pon_activation_allowed(pon));
-+
-+	pri_enable = enable && !use_aux_gpon;
-+	aux_enable = enable && use_aux_gpon;
  
 -	if (pon->tx_power_configured && pon->tx_enabled == enable)
++	pri_enable = enable && !use_aux_gpon;
++	aux_enable = enable && use_aux_gpon;
++
 +	if (pon->tx_power_configured && pon->tx_enabled == enable &&
 +	    pon->tx_power_mode == pon->pon_mode &&
 +	    (!pon->has_aux_gpon_bob || pon->aux_gpon_tx_synced))
  		return;
  
  	if (pon->is_zx279132) {
-@@ -725,10 +999,10 @@
+@@ -815,10 +1089,10 @@
  		 *  - p2-8 (+0x08 bit 11): mux 1 = gpio2.1 (opsd-gpios).
  		 *  - p2-9 (+0x08 bit 12): mux 1 = gpio2.2 (txp-gpios, active-low).
  		 */
@@ -601,7 +609,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				val = readl(pon->pinctrl_base + 0x00);
  				next = val & ~(BIT(17) | BIT(18));
  				if (next != val)
-@@ -736,17 +1010,29 @@
+@@ -826,17 +1100,29 @@
  			}
  
  			val = readl(pon->pinctrl_base + 0x08);
@@ -637,7 +645,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		pon->tx_power_configured = true;
  		return;
  	}
-@@ -760,8 +1046,13 @@
+@@ -850,8 +1136,13 @@
  			writel(val & ~BIT(4), pon->pinctrl_base + 0x08);
  	}
  	if (pon->txp)
@@ -652,7 +660,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	pon->tx_power_configured = true;
  }
  
-@@ -774,33 +1065,25 @@
+@@ -864,33 +1155,25 @@
  		zx279133_pon_set_tx_power(pon, true);
  
  	if (pon->is_zx279132) {
@@ -694,7 +702,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  	val = readl(pon->topcrm_base + 0x60);
  	if (!(val & BIT(9))) {
-@@ -816,6 +1099,22 @@
+@@ -906,6 +1189,22 @@
  
  	if (changed)
  		udelay(20);
@@ -717,7 +725,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static void zx279133_pon_update_sn_mic(struct zx279133_pon *pon)
-@@ -1159,6 +1458,142 @@
+@@ -1249,6 +1548,142 @@
  	writel(val, pon->pon_base + 0x59800);
  }
  
@@ -860,7 +868,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  static void zx279133_pon_set_state(struct zx279133_pon *pon, u8 state, u16 onu_id)
  {
  	bool o5_ready = (state >= 4 && state <= 5 &&
-@@ -1191,6 +1626,7 @@
+@@ -1281,6 +1716,7 @@
  		val &= ~((0xffU << 16) | 0x7U);
  		val |= (gpon_id << 16) | (state & 0x7U);
  		writel(val, pon->pon_base + 0x94000);
@@ -868,7 +876,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	}
  
  	if (state == 5) {
-@@ -1225,6 +1661,11 @@
+@@ -1315,6 +1751,11 @@
  				     u16 alloc_id, bool enable);
  static void zx279133_pon_read_ugem_tx_cnt(struct zx279133_pon *pon,
  					  u16 gem_port, u32 *bytes, u32 *pkts);
@@ -880,7 +888,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  static inline bool zx279133_pon_mode_is_lp(uint mode)
  {
-@@ -1244,10 +1685,45 @@
+@@ -1334,10 +1775,78 @@
  	}
  }
  
@@ -918,6 +926,39 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	return false;
 +}
 +
++static void zx279133_pon_clear_tconts(struct zx279133_pon *pon);
++
++/*
++ * Take GEM ports out of the receive table: all, or all but the OMCC and flows[].
++ * Goes by what was written there, so an entry that an earlier clear missed (no
++ * downstream, MMIO not ready) goes as well. XG(S)-PON broadcast ports stay on.
++ */
++static void zx279133_pon_clear_gems(struct zx279133_pon *pon, bool all)
++{
++	bool xgmac = (pon->pon_mode == ZTE_PON_MODE_XGPON ||
++		      pon->pon_mode == ZTE_PON_MODE_XGSPON);
++	u16 omcc = zx279133_pon_get_omcc_gem_id(pon);
++	bool have_omcc = pon->pon_onu_id < 0x3fe ||
++			 (!xgmac && pon->gpon_omcc_port < 4096U);
++	unsigned long *map = xgmac ? pon->xgem_hw : pon->gpon_gem_hw;
++	unsigned int gem, size = xgmac ? 65536U : 4096U;
++
++	if (!xgmac && pon->pon_mode != ZTE_PON_MODE_GPON)
++		return;
++
++	for_each_set_bit(gem, map, size) {
++		if (xgmac && (gem == 0x3fe || gem == 0x3ff))
++			continue;
++		if (!all && ((have_omcc && gem == omcc) ||
++			     (!pon->flows_stale &&
++			      zx279133_pon_gem_in_flows(pon, gem))))
++			continue;
++		zx279133_pon_cam_write(pon, gem, 0);
++		if (xgmac) /* on GPON the AES bit went with the entry */
++			zx279133_pon_ugem_write(pon, gem, false);
++	}
++}
++
  static void zx279133_pon_reset_activation(struct zx279133_pon *pon)
  {
  	bool xgmac = (pon->pon_mode == ZTE_PON_MODE_XGPON ||
@@ -926,7 +967,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	unsigned int idx;
  
  	if (!READ_ONCE(pon->reinit_in_progress) &&
-@@ -1259,15 +1735,27 @@
+@@ -1349,33 +1858,48 @@
  					     !pon->emergency_stop &&
  					     !!pon->pon_sn[0]);
  	}
@@ -946,6 +987,13 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  						      &pon->last_ugem_c8);
 -		zx279133_pon_cam_write(pon, pon->pon_onu_id, 0);
 -		zx279133_pon_ugem_write(pon, pon->pon_onu_id, false);
+-	}
+-	for (idx = 0; idx < pon->flow_count; idx++) {
+-		u16 old_gem = pon->flows[idx].gem_id;
+-
+-		if (!xgmac || (old_gem != 0x3fe && old_gem != 0x3ff)) {
+-			zx279133_pon_cam_write(pon, old_gem, 0);
+-			zx279133_pon_ugem_write(pon, old_gem, false);
 +		if (old_omcc < 4096U) {
 +			zx279133_pon_cam_write(pon, old_omcc, 0);
 +			zx279133_pon_ugem_write(pon, old_omcc, false);
@@ -953,14 +1001,14 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		if (pon->pon_onu_id < 0x3fe && pon->pon_onu_id != old_omcc) {
 +			zx279133_pon_cam_write(pon, pon->pon_onu_id, 0);
 +			zx279133_pon_ugem_write(pon, pon->pon_onu_id, false);
-+		}
+ 		}
  	}
 +	pon->gpon_omcc_port = 0xffffU;
 +	bitmap_zero(pon->gpon_aes_ports, 4096);
- 	for (idx = 0; idx < pon->flow_count; idx++) {
- 		u16 old_gem = pon->flows[idx].gem_id;
- 
-@@ -1282,10 +1770,20 @@
++	zx279133_pon_clear_gems(pon, true);
+ 	if (xgmac) {
+ 		writel(0, pon->pon_base + 0x59200);
+ 		writel(readl(pon->pon_base + 0x5a040) & ~BIT(2),
  		       pon->pon_base + 0x5a040);
  		writel(0, pon->pon_base + 0x59410);
  	} else if (pon->pon_mode == ZTE_PON_MODE_GPON) {
@@ -981,7 +1029,15 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		if (pon->disabled || pon->emergency_stop ||
  		    !zx279133_pon_activation_allowed(pon))
  			zx279133_pon_gpon_set_tx_enable(pon, false);
-@@ -1426,8 +1924,14 @@
+@@ -1427,6 +1951,7 @@
+ 	WRITE_ONCE(pon->last_loid_auth_status, 0xff);
+ 	memset(pon->uc_key_valid, 0, sizeof(pon->uc_key_valid));
+ 	WRITE_ONCE(pon->service_ready, false);
++	pon->flows_stale = true;
+ 	pon->last_assigned_alloc_id = 0;
+ 	memset(pon->ploam_alloc_ids, 0, sizeof(pon->ploam_alloc_ids));
+ 	WRITE_ONCE(pon->last_tx_ctrl, 0);
+@@ -1516,8 +2041,14 @@
  	if (!ds_synced) {
  		if (pon->pon_onu_state > 1 && !pon->emergency_stop)
  			zx279133_pon_reset_activation(pon);
@@ -996,7 +1052,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  	irq_stat = readl(pon->pon_base + 0x58010);
  	if (irq_stat) {
-@@ -1480,7 +1984,21 @@
+@@ -1570,7 +2101,21 @@
  		writel(val | BIT(0), pon->pon_base + 0x58400);
  		zx279133_pon_set_state(pon, 3, 0x3ff);
  		zx279133_pon_update_sn_mic(pon);
@@ -1019,7 +1075,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			zx279133_pon_set_tx_power(pon, true);
  			zx279133_pon_set_upstream(pon, true);
  			zx279133_pon_set_sn_alloc_en(pon, true);
-@@ -1509,6 +2027,26 @@
+@@ -1599,6 +2144,26 @@
  		seq_no = msg[3];
  		pon->pon_ploam_rx_cnt++;
  		pon->pon_last_ploam_id = msg_id;
@@ -1046,7 +1102,12 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  		if (pon->emergency_stop && msg_id != 0x06)
  			continue;
-@@ -1548,6 +2086,7 @@
+@@ -1634,10 +2199,12 @@
+ 				zx279133_pon_update_ack_mic(pon, 0);
+ 
+ 				zx279133_pon_write_tcont(pon, 0, new_id, true);
++				zx279133_pon_clear_tconts(pon);
+ 				zx279133_pon_cam_write(pon, new_id, 2);
  				zx279133_pon_ugem_write(pon, new_id, false);
  				writel(new_id, pon->pon_base + 0x59200);
  				WRITE_ONCE(zx279133_omcc_gem_id, new_id);
@@ -1054,7 +1115,16 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  				zx279133_pon_set_sn_alloc_en(pon, false);
  				zx279133_pon_set_state(pon, 4, new_id);
-@@ -1571,6 +2110,7 @@
+@@ -1645,6 +2212,8 @@
+ 				dev_info(pon->dev,
+ 					 "ZTE PON: Assigned ONU-ID %u, state -> O4\n",
+ 					 new_id);
++				/* What the reset could not clear without downstream */
++				zx279133_pon_clear_gems(pon, false);
+ 			}
+ 			break;
+ 
+@@ -1661,6 +2230,7 @@
  					zx279133_pon_init_omci_fifo(pon);
  					zx279133_pon_set_state(pon, 5,
  							       pon->pon_onu_id);
@@ -1062,7 +1132,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  					dev_info(pon->dev,
  						 "ZTE PON: Ranging EqD=%u complete, state -> O5\n",
  						 eqd);
-@@ -1725,8 +2265,14 @@
+@@ -1815,8 +2385,14 @@
  	memcpy(pon->pon_sn_bytes, sn_bytes, sizeof(pon->pon_sn_bytes));
  
  	if (pon->pon_mode == ZTE_PON_MODE_GPON) {
@@ -1077,7 +1147,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		zx279133_pon_bump_state_seq(pon);
  		return;
  	}
-@@ -2302,7 +2848,8 @@
+@@ -2392,7 +2968,8 @@
  {
  	u32 val;
  
@@ -1087,7 +1157,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	pon->epon_assigned_llid = 0xffffU;
  	pon->epon_connected = false;
  	pon->epon_churning_active = false;
-@@ -2623,7 +3170,7 @@
+@@ -2713,7 +3290,7 @@
  	bool was_init = pon->pon_initialized;
  	bool runtime_reinit = was_init || pon->init_attempts > 0;
  	bool from_epon = zx279133_pon_mode_is_epon(prev_mode);
@@ -1096,7 +1166,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	unsigned int i;
  	int ret = 0;
  
-@@ -2637,7 +3184,9 @@
+@@ -2727,7 +3304,9 @@
  	pon->init_stage = "pll";
  	pon->init_errno = 0;
  	pon->first_pll_status = 0;
@@ -1107,7 +1177,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		zx279133_pon_set_tx_power(pon, false);
  	if ((was_init || runtime_reinit) && pon->eth &&
  	    pon->eth->hardware_prepared) {
-@@ -2650,12 +3199,18 @@
+@@ -2740,12 +3319,18 @@
  			writel(0U, pon->pon_base + 0x5800c);
  			writel(0xffffffffU, pon->pon_base + 0x58010);
  			zx279133_pon_reset_activation(pon);
@@ -1129,7 +1199,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		} else if (prev_mode == ZTE_PON_MODE_GPON) {
  			zx279133_pon_gpon_set_tx_enable(pon, false);
  			writel(0x1ffU, pon->pon_base + 0x80004);
-@@ -2665,6 +3220,15 @@
+@@ -2755,6 +3340,15 @@
  			val = readl(pon->pon_base + 0x84000);
  			writel(val & ~BIT(0), pon->pon_base + 0x84000);
  			(void)readl(pon->pon_base + 0x84000);
@@ -1145,7 +1215,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		} else {
  			zx279133_pon_reset_activation(pon);
  		}
-@@ -2682,6 +3246,12 @@
+@@ -2772,6 +3366,12 @@
  	zx279133_pon_apply_irq_mask(pon);
  	zx279133_pon_clk_enable(pon, !pon->defer_tx_until_configured &&
  				!runtime_reinit);
@@ -1158,7 +1228,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	if (runtime_reinit && prev_mode != mode) {
  		pon->pon_ploam_rx_cnt = 0;
  		pon->pon_ploam_tx_cnt = 0;
-@@ -2692,6 +3262,21 @@
+@@ -2782,6 +3382,21 @@
  		if (mode != ZTE_PON_MODE_XGPON &&
  		    mode != ZTE_PON_MODE_XGSPON)
  			pon->keys_derived = false;
@@ -1180,7 +1250,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	}
  	saved_mux = readl(pon->topcrm_base + 0x0c);
  	saved_cfg0 = readl(pon->topcrm_base + 0xc0);
-@@ -2708,17 +3293,27 @@
+@@ -2798,17 +3413,27 @@
  		readl(pon->pon_serdes_base + 0x94) == profile[0x94 / 4] &&
  		readl(pon->pon_serdes_base + 0xa0) == profile[0xa0 / 4];
  
@@ -1210,7 +1280,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		val = readl(pon->pon_base + 0x18);
  		writel((val & ~0x10fU) | (mac_mode & 0xfU),
  		       pon->pon_base + 0x18);
-@@ -2728,8 +3323,14 @@
+@@ -2818,8 +3443,14 @@
  	}
  
  	WRITE_ONCE(pon->pon_mode, mode);
@@ -1225,7 +1295,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	if (mode == ZTE_PON_MODE_XGPON || mode == ZTE_PON_MODE_XGSPON) {
  		u16 sn_alloc = (mode == ZTE_PON_MODE_XGSPON) ? 0x3fe : 0x3ff;
  
-@@ -2777,7 +3378,16 @@
+@@ -2867,7 +3498,16 @@
  		val = readl(pon->pon_base + 0x5a27c);
  		writel(val | BIT(0), pon->pon_base + 0x5a27c);
  
@@ -1243,7 +1313,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		writel(val & ~0xcU, pon->pon_base + 0x68);
  
  		val = readl(pon->pon_base + 0x24);
-@@ -2787,7 +3397,8 @@
+@@ -2877,7 +3517,8 @@
  		writel(val | BIT(0), pon->pon_base + 0x58004);
  
  		val = readl(pon->pon_base + 0x59404);
@@ -1253,7 +1323,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  		val = readl(pon->pon_base + 0x59008);
  		writel((val & ~0x3fffU) | 8U, pon->pon_base + 0x59008);
-@@ -2798,6 +3409,13 @@
+@@ -2888,6 +3529,13 @@
  		val = readl(pon->pon_base + 0x598d4);
  		writel(val | BIT(0), pon->pon_base + 0x598d4);
  
@@ -1267,7 +1337,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		val = readl(pon->pon_base + 0x84000);
  		writel(val | BIT(16), pon->pon_base + 0x84000);
  
-@@ -2819,13 +3437,11 @@
+@@ -2909,13 +3557,11 @@
  	} else if (mode == ZTE_PON_MODE_GPON) {
  		val = readl(pon->pon_base + 0x18);
  		writel((val & ~0x10fU) | (mac_mode & 0xfU), pon->pon_base + 0x18);
@@ -1283,7 +1353,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		/* OEM zteGponAsicAesAndReportTblInit: internal GPON RAM init */
  		val = readl(pon->pon_base + 0x1c);
  		writel(val | 0xfU, pon->pon_base + 0x1c);
-@@ -2838,17 +3454,31 @@
+@@ -2928,17 +3574,31 @@
  		val |= (5U << 8) | (2U << 4) | BIT(16) | BIT(1) | BIT(0);
  		writel(val, pon->pon_base + 0x84000);
  
@@ -1316,7 +1386,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		writel(0, pon->pon_base + 0x94014);
  		writel(0, pon->pon_base + 0x94024);
  		/* OEM zteGponAsicStarttimeChkResultInit */
-@@ -2857,23 +3487,40 @@
+@@ -2947,23 +3607,40 @@
  		writel(readl(pon->pon_base + 0x94034) | BIT(16),
  		       pon->pon_base + 0x94034);
  
@@ -1362,7 +1432,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		writel(0x1ffU, pon->pon_base + 0x80000);
  	} else {
  		zx279133_pon_epon_hw_init(pon, mode);
-@@ -2881,6 +3528,17 @@
+@@ -2971,6 +3648,17 @@
  
  	zx279133_np_set_pon_mode(pon->eth, mode);
  	zx279133_pon_epon_usch_quiesce(pon, false);
@@ -1380,7 +1450,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	zx279133_pon_reset_activation(pon);
  	if (zx279133_pon_mode_is_epon(mode)) {
  		zx279133_pon_epon_snapshot_stall(pon, mode);
-@@ -2888,15 +3546,6 @@
+@@ -2978,15 +3666,6 @@
  		pon->epon_recov_paused = false;
  	}
  	zx279133_pon_apply_credentials(pon);
@@ -1396,7 +1466,42 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	pon->sf_cnt_primed = false;
  	pon->init_stage = "ready";
  	WRITE_ONCE(pon->pon_initialized, true);
-@@ -2993,10 +3642,14 @@
+@@ -3074,6 +3753,34 @@
+ 	       (readl(pon->topcrm_base + 0x48) & BIT(2));
+ }
+ 
++/*
++ * The receive tables belong to the downstream receiver: a write without
++ * downstream sync is not known to arrive.
++ */
++static bool zx279133_pon_rx_table_live(struct zx279133_pon *pon)
++{
++	if (!pon->pon_serdes_base || READ_ONCE(pon->reinit_in_progress) ||
++	    (readl(pon->pon_serdes_base + 0xe4) & (BIT(1) | BIT(0))) != BIT(1))
++		return false;
++	if (pon->pon_mode == ZTE_PON_MODE_GPON)
++		return !(readl(pon->pon_base + 0x84014) & BIT(4));
++	return !(readl(pon->pon_base + 0x58414) & BIT(4));
++}
++
++/*
++ * Entry of the GPON receive table: BIT(0) valid, BIT(1) AES. A read of this
++ * table returns the entry the previous read of it asked for, so the first read
++ * only fetches. datapath_lock keeps other readers out in between.
++ */
++static u32 zx279133_pon_gem_entry(struct zx279133_pon *pon, u16 gem_port)
++{
++	void __iomem *entry = pon->pon_base + 0x8c000 + 4U * gem_port;
++
++	lockdep_assert_held(&pon->eth->datapath_lock);
++	(void)readl(entry);
++	return readl(entry);
++}
++
+ static void zx279133_pon_cam_write(struct zx279133_pon *pon, u16 gem_port, u32 attr)
+ {
+ 	u32 cur, next;
+@@ -3083,11 +3790,21 @@
  		return;
  
  	if (pon->pon_mode == ZTE_PON_MODE_GPON) {
@@ -1404,15 +1509,45 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
  		if (gem_port >= 4096U)
  			return;
-+		ploam_aes = test_bit(gem_port, pon->gpon_aes_ports);
- 		cur = readl(pon->pon_base + 0x8c000 + 4U * gem_port);
+-		cur = readl(pon->pon_base + 0x8c000 + 4U * gem_port);
 -		next = attr ? ((cur & BIT(1)) | BIT(0)) : 0U;
++		ploam_aes = test_bit(gem_port, pon->gpon_aes_ports);
++		cur = attr ? zx279133_pon_gem_entry(pon, gem_port) : 0U;
 +		next = attr ? (((cur & BIT(1)) | (ploam_aes ? BIT(1) : 0U)) |
 +			       BIT(0)) : 0U;
  		writel(next, pon->pon_base + 0x8c000 + 4U * gem_port);
++		if (attr)
++			__set_bit(gem_port, pon->gpon_gem_hw);
++		else if (zx279133_pon_rx_table_live(pon) &&
++			 !(zx279133_pon_gem_entry(pon, gem_port) &
++			   (BIT(1) | BIT(0))))
++			__clear_bit(gem_port, pon->gpon_gem_hw);
  		return;
  	}
-@@ -3058,7 +3711,8 @@
+ 	if (pon->pon_mode != ZTE_PON_MODE_XGPON &&
+@@ -3111,6 +3828,10 @@
+ 			break;
+ 		udelay(10);
+ 	}
++	if (attr & BIT(1))
++		__set_bit(gem_port, pon->xgem_hw);
++	else if (!attr && i < 100 && zx279133_pon_rx_table_live(pon))
++		__clear_bit(gem_port, pon->xgem_hw);
+ }
+ 
+ static void zx279133_pon_ugem_write(struct zx279133_pon *pon, u16 gem_port,
+@@ -3126,7 +3847,9 @@
+ 
+ 		if (gem_port >= 4096U)
+ 			return;
+-		cur = readl(pon->pon_base + 0x8c000 + 4U * gem_port);
++		cur = zx279133_pon_gem_entry(pon, gem_port);
++		/* callers that pass false do not know about Encrypted_Port-ID */
++		aes_en |= test_bit(gem_port, pon->gpon_aes_ports);
+ 		if (cur & BIT(0))
+ 			writel((cur & ~BIT(1)) | (aes_en ? BIT(1) : 0U),
+ 			       pon->pon_base + 0x8c000 + 4U * gem_port);
+@@ -3148,7 +3871,8 @@
  static void zx279133_pon_read_ugem_tx_cnt(struct zx279133_pon *pon, u16 gem_port,
  					  u32 *bytes, u32 *pkts)
  {
@@ -1422,7 +1557,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	if (!pon || !pon->pon_base) {
  		if (bytes)
  			*bytes = 0;
-@@ -3067,10 +3721,53 @@
+@@ -3157,10 +3881,53 @@
  		return;
  	}
  
@@ -1478,7 +1613,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static void zx279133_pon_mon_select_idempotent(void __iomem *reg,
-@@ -3096,7 +3793,8 @@
+@@ -3186,7 +3953,8 @@
  	unsigned int ngem = 0, ntcont = 0, i;
  
  	if (!zx279133_pon_mmio_ready(pon) ||
@@ -1488,7 +1623,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		return;
  
  	tconts[ntcont++] = 0;
-@@ -3127,7 +3825,7 @@
+@@ -3217,7 +3985,7 @@
  	if (pon->pon_onu_id < 0x3fe)
  		gems[ngem++] = pon->pon_onu_id;
  
@@ -1497,7 +1632,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	if (pon->eth) {
  		for (i = 0; i < ZX279133_MAX_L2_PON_BRIDGES &&
  			    ngem < ARRAY_SIZE(gems); i++) {
-@@ -3189,10 +3887,12 @@
+@@ -3279,10 +4047,12 @@
  	if (pon->pon_mode == ZTE_PON_MODE_GPON) {
  		u32 bw_off = 0x94180 + 4U * (tcont_idx / 5U);
  		u32 bw_shift = (tcont_idx % 5U) * 6U;
@@ -1511,7 +1646,41 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		writel(bw_val, pon->pon_base + bw_off);
  
  		entry = (alloc_id & 0xfffU) | (enable ? BIT(12) : 0U);
-@@ -3320,17 +4020,19 @@
+@@ -3316,6 +4086,33 @@
+ }
+ 
+ /*
++ * Switch off every data T-CONT slot that neither a PLOAM grant nor current-
++ * activation flows[] owns. The reset does this too, but without downstream,
++ * and a slot that stays on answers grants for an Alloc-ID that can belong to
++ * another ONU by now.
++ */
++static void zx279133_pon_clear_tconts(struct zx279133_pon *pon)
++{
++	unsigned int max_slots = zx279133_pon_max_data_tconts(pon->pon_mode);
++	unsigned int s, i;
++
++	if (max_slots > ARRAY_SIZE(pon->ploam_alloc_ids))
++		max_slots = ARRAY_SIZE(pon->ploam_alloc_ids);
++
++	for (s = 1; s <= max_slots; s++) {
++		bool used = pon->ploam_alloc_ids[s - 1] != 0;
++
++		if (!pon->flows_stale) {
++			for (i = 0; i < pon->flow_count && !used; i++)
++				used = !pon->flows[i].multicast &&
++				       pon->flows[i].tcont_idx == s;
++		}
++		if (!used)
++			zx279133_pon_write_tcont(pon, s, 0, false);
++	}
++}
++
++/*
+  * Drain & resynchronize PON_LP RX FIFO without gating 0x280000 off beforehand.
+  * Handles orphan mid-packet chunks (SOP == 0) cleanly by advancing 0x18..0x24
+  * until EOP (BIT(1)) and popping 0x280028 once per packet until pkt_cnt == 0.
+@@ -3410,17 +4207,19 @@
  	writel(0x000003ff, pon->pon_base + 0x140000);
  
  	if (pon->pon_onu_id < 0x3fe) {
@@ -1536,7 +1705,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		pon->omci_configured_onu_id = pon->pon_onu_id;
  	}
  	if (pon->pon_mode == ZTE_PON_MODE_XGPON ||
-@@ -3351,6 +4053,11 @@
+@@ -3441,6 +4240,11 @@
   * (word1 & BIT(15), matching OEM plat_132.ko cpu_net_rx -> cpu_omci_rx)
   * and legacy PON_LP FIFO fallback.
   */
@@ -1548,7 +1717,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  static bool zx279133_pon_ingest_omci_frame(struct zx279133_pon *pon,
  					   const u8 *frame, size_t desc_len,
  					   bool from_idm)
-@@ -3505,6 +4212,17 @@
+@@ -3595,6 +4399,17 @@
  					get_unaligned_be32(exp_mic));
  			}
  		}
@@ -1566,7 +1735,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	}
  
  	zx279133_pon_record_omci_cap(pon, frame, pdu_len, 1, mic_ok);
-@@ -3740,9 +4458,9 @@
+@@ -3830,9 +4645,9 @@
  	}
  
  	if (lp_mode == 3)
@@ -1578,7 +1747,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  	tx_ctrl = gem_field | BIT(16) | (wire_len & 0x7ffU);
  	WRITE_ONCE(pon->last_tx_ctrl, tx_ctrl);
-@@ -3786,7 +4504,9 @@
+@@ -3876,7 +4691,9 @@
  		return -ENETDOWN;
  
  	lp = pon->pon_base + 0x280000;
@@ -1589,7 +1758,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	wire_len = pdu_len + 4;
  
  	spin_lock_bh(&pon->omci_tx_lock);
-@@ -3806,11 +4526,22 @@
+@@ -3896,11 +4713,22 @@
  		}
  		zx279133_pon_calc_omci_mic_var(sign_key, pdu, pdu_len, 0x02,
  					       &pon->omci_tx_scratch[pdu_len]);
@@ -1613,7 +1782,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		ret = zx279133_pon_lp_send_omci(pon, pon->omci_tx_scratch,
  						wire_len, mode);
  	} else if (mode == 5) {
-@@ -4248,7 +4979,7 @@
+@@ -4358,7 +5186,7 @@
  			 * No PUSH_ANI rule for untagged UNI traffic: the CPU
  			 * slowpath sends/receives bare `pon` frames untagged on
  			 * the LLID, so offload the bridge with an untagged wire
@@ -1622,15 +1791,51 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			 */
  			out->uni_vid = 0;
  			out->wire_vid = 0;
-@@ -4619,6 +5350,7 @@
- 			bool keep = false;
+@@ -4736,28 +5564,8 @@
+ 			return -EINVAL;
+ 	}
  
- 			if (old_gem == pon->pon_onu_id ||
-+			    old_gem == zx279133_pon_get_omcc_gem_id(pon) ||
- 			    old_gem == 0x3fe || old_gem == 0x3ff)
- 				continue;
- 			for (j = 0; j < count; j++) {
-@@ -4735,14 +5467,16 @@
+-	if (zx279133_pon_mmio_ready(pon)) {
+-		for (i = 0; i < pon->flow_count; i++) {
+-			u16 old_gem = pon->flows[i].gem_id;
+-			bool keep = false;
+-
+-			if (old_gem == pon->pon_onu_id ||
+-			    old_gem == 0x3fe || old_gem == 0x3ff)
+-				continue;
+-			for (j = 0; j < count; j++) {
+-				if (uflows[j].gem_id == old_gem) {
+-					keep = true;
+-					break;
+-				}
+-			}
+-			if (!keep) {
+-				zx279133_pon_cam_write(pon, old_gem, 0);
+-				zx279133_pon_ugem_write(pon, old_gem, false);
+-			}
+-		}
+-	}
+-
+ 	memcpy(slot_allocs, pon->ploam_alloc_ids, sizeof(slot_allocs));
++	pon->flows_stale = false;
+ 
+ 	if (count == 0) {
+ 		spin_lock_bh(&pon->path_lock);
+@@ -4775,6 +5583,7 @@
+ 			WRITE_ONCE(zx279133_tx_pon_control, ZX279133_PON_TX_IDLE);
+ 		if (zx279133_pon_mmio_ready(pon) &&
+ 		    !zx279133_pon_mode_is_epon(pon->pon_mode)) {
++			zx279133_pon_clear_gems(pon, false);
+ 			for (i = 0; i < 15; i++)
+ 				zx279133_pon_write_tcont(pon, i + 1,
+ 							 slot_allocs[i],
+@@ -4854,18 +5663,22 @@
+ 		bool xgmac = (pon->pon_mode == ZTE_PON_MODE_XGPON ||
+ 			      pon->pon_mode == ZTE_PON_MODE_XGSPON);
+ 
++		/* GEM ports that stay in flows[] are not touched */
++		zx279133_pon_clear_gems(pon, false);
+ 		if (xgmac)
  			writel(readl(pon->pon_base + 0x58800) | 0x0000000d,
  			       pon->pon_base + 0x58800);
  		if (pon->pon_onu_id < 0x3fe) {
@@ -1650,7 +1855,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		}
  		if (xgmac) {
  			zx279133_pon_cam_write(pon, 0x3ff, 1);
-@@ -4785,10 +5519,11 @@
+@@ -4908,10 +5721,11 @@
  			zx279133_pon_cam_write(pon, resolved[i].gem_id,
  					       is_mc ? 3U : 2U);
  			if (has_uc) {
@@ -1666,7 +1871,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  				zx279133_pon_ugem_write(pon, resolved[i].gem_id,
  							ugem_aes);
-@@ -4886,10 +5621,11 @@
+@@ -5009,10 +5823,11 @@
  	return IRQ_HANDLED;
  }
  
@@ -1681,7 +1886,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	u32 w0, w1, w2;
  	int i;
  
-@@ -4905,11 +5641,61 @@
+@@ -5028,11 +5843,61 @@
  	     ((u32)content[0] << 8) | content[1];
  	w1 = get_unaligned_be32(&content[2]);
  	w2 = get_unaligned_be32(&content[6]);
@@ -1744,7 +1949,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static void zx279133_pon_gpon_set_eqd(struct zx279133_pon *pon, u32 eqd)
-@@ -4940,6 +5726,14 @@
+@@ -5063,6 +5928,14 @@
  	rx_stat = readl(pon->pon_serdes_base + 0xe4);
  	opt_ok = (rx_stat & (BIT(1) | BIT(0))) == BIT(1);
  
@@ -1759,7 +1964,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	if (zx279133_pon_mode_is_epon(pon->pon_mode)) {
  		u8 mode = pon->pon_mode;
  		u32 llid_reg_off = (mode == ZTE_PON_MODE_10GEPON_SYM) ?
-@@ -5298,8 +6092,14 @@
+@@ -5421,8 +6294,14 @@
  		if (!gpon_sync) {
  			if (pon->pon_onu_state > 1 && !pon->emergency_stop)
  				zx279133_pon_reset_activation(pon);
@@ -1774,7 +1979,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		if (pon->pon_onu_state == 1 && !pon->emergency_stop)
  			zx279133_pon_set_state(pon, 2, 0x3ff);
  	}
-@@ -5319,32 +6119,54 @@
+@@ -5442,32 +6321,54 @@
  			pon->pon_ploam_rx_cnt++;
  			pon->pon_last_ploam_id = msg_id;
  			if (dst_id != 0xffU &&
@@ -1847,7 +2052,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				if ((flags & 0x3U) != 0x3U) {
  					u32 pwr = readl(pon->pon_base + 0x98064);
  
-@@ -5360,24 +6182,58 @@
+@@ -5483,110 +6384,345 @@
  					writel(((pre_frames & 0x1fU) << 16) |
  					       (pre_rem & 0xffffU),
  					       pon->pon_base + 0x94024);
@@ -1884,11 +2089,14 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +					writel(((u32)new_id << 20) | BIT(0),
 +					       pon->pon_base + 0x90000);
 +					zx279133_pon_write_tcont(pon, 0, new_id, true);
++					zx279133_pon_clear_tconts(pon);
 +					zx279133_pon_cam_write(pon, new_id, 2);
 +					zx279133_pon_ugem_write(pon, new_id, false);
 +					writel(new_id, pon->pon_base + 0x140008);
 +					WRITE_ONCE(zx279133_omcc_gem_id, new_id);
 +					zx279133_pon_set_state(pon, 4, new_id);
++					/* What the reset could not clear without downstream */
++					zx279133_pon_clear_gems(pon, false);
 +				}
  				break;
 -			case 0x04: /* Ranging_Time */
@@ -1917,18 +2125,49 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				}
  				break;
  			case 0x05: /* Deactivate_ONU-ID */
-@@ -5395,75 +6251,258 @@
- 					} else if (content[0] == 0x0fU) {
- 						pon->emergency_stop = false;
- 						zx279133_pon_gpon_set_tx_enable(pon, true);
-+						zx279133_pon_set_tx_power(pon, true);
- 						zx279133_pon_reset_activation(pon);
- 					}
- 				}
+ 				pon->deactivate_cnt++;
+ 				zx279133_pon_reset_activation(pon);
  				break;
--			case 0x08: { /* Assign_Alloc-ID */
--				u16 alloc_id = get_unaligned_be16(&content[0]) &
--					       0xfffU;
+-			case 0x06: /* Disable_Serial_Number */
+-				if (!memcmp(&content[1], pon->pon_sn_bytes, 8)) {
+-					if (content[0] == 0xffU) {
+-						pon->disable_sn_cnt++;
+-						pon->emergency_stop = true;
+-						zx279133_pon_gpon_set_tx_enable(pon, false);
+-						zx279133_pon_set_tx_power(pon, false);
+-						zx279133_pon_reset_activation(pon);
+-					} else if (content[0] == 0x0fU) {
+-						pon->emergency_stop = false;
++			case 0x06: { /* Disable_Serial_Number (ITU-T G.984.3 §9.2.3.6) */
++				bool own_sn = pon->pon_sn[0] &&
++					      !memcmp(&content[1],
++						      pon->pon_sn_bytes, 8);
++
++				/*
++				 * 0xff = disable this SN, 0x00 = enable this SN,
++				 * 0x0f = enable all (SN ignored). Match OEM
++				 * zte_gpon.ko zteGponPonMngDisSnMsg(): both
++				 * enables count in O7 only.
++				 */
++				if (content[0] == 0xffU && own_sn) {
++					pon->disable_sn_cnt++;
++					pon->emergency_stop = true;
++					zx279133_pon_gpon_set_tx_enable(pon, false);
++					zx279133_pon_set_tx_power(pon, false);
++					zx279133_pon_reset_activation(pon);
++				} else if (pon->emergency_stop &&
++					   (content[0] == 0x0fU ||
++					    (content[0] == 0x00U && own_sn))) {
++					pon->emergency_stop = false;
++					if (!pon->disabled) {
+ 						zx279133_pon_gpon_set_tx_enable(pon, true);
+-						zx279133_pon_reset_activation(pon);
++						zx279133_pon_set_tx_power(pon, true);
+ 					}
++					zx279133_pon_reset_activation(pon);
++				}
++				break;
++			}
 +			case 0x08: { /* Encrypted_Port-ID (ITU-T G.984.3 §9.2.3.8; OEM: O5) */
 +				if (pon->pon_onu_state == 5 &&
 +				    (content[0] & BIT(1))) {
@@ -1937,16 +2176,18 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +						      (content[2] >> 4);
 +					u32 cur;
 +
++					cur = zx279133_pon_gem_entry(pon, port_id);
 +					if (aes_en)
 +						__set_bit(port_id, pon->gpon_aes_ports);
 +					else
 +						__clear_bit(port_id, pon->gpon_aes_ports);
-+					cur = readl(pon->pon_base + 0x8c000 +
-+						    4U * port_id);
-+					writel((cur & ~BIT(1)) |
-+					       (aes_en ? BIT(1) : 0U),
-+					       pon->pon_base + 0x8c000 +
-+					       4U * port_id);
++					if (cur & BIT(0)) {
++						__set_bit(port_id, pon->gpon_gem_hw);
++						writel((cur & ~BIT(1)) |
++						       (aes_en ? BIT(1) : 0U),
++						       pon->pon_base + 0x8c000 +
++						       4U * port_id);
++					}
 +					zx279133_pon_gpon_send_ack(pon, dst_id,
 +								   msg_id,
 +								   content);
@@ -1964,8 +2205,11 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +						pon, (u8)pon->pon_onu_id, 0x02,
 +						pwd, 3U);
 +					memzero_explicit(pwd, sizeof(pwd));
-+				}
-+				break;
+ 				}
+ 				break;
+-			case 0x08: { /* Assign_Alloc-ID */
+-				u16 alloc_id = get_unaligned_be16(&content[0]) &
+-					       0xfffU;
 +			case 0x0a: { /* Assign_Alloc-ID (ITU-T G.984.3 §9.2.3.10; OEM: O5) */
 +				u16 alloc_id = ((u16)content[0] << 4) |
 +					       (content[1] >> 4);
@@ -2153,7 +2397,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +					pon->gpon_omcc_port = 0xffffU;
 +					writel(BIT(0), pon->pon_base + 0x90000);
 +				}
- 				break;
++				break;
 +			}
 +			case 0x12: /* BER_Interval (ITU-T G.984.3 §9.2.3.18; OEM: O5) */
 +				if (pon->pon_onu_state == 5)
@@ -2178,7 +2422,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +				       pon->pon_base + 0x880e4);
 +				zx279133_pon_gpon_send_ack(pon, dst_id, msg_id,
 +							   content);
-+				break;
+ 				break;
 +			}
 +			case 0x14: { /* Extended_Burst_Length (ITU-T G.984.3 §9.2.3.20; OEM: O3-O5) */
 +				if (pon->pon_onu_state >= 3 &&
@@ -2223,7 +2467,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			default:
  				break;
  			}
-@@ -5484,6 +6523,31 @@
+@@ -5607,6 +6743,31 @@
  				zx279133_pon_init_omci_fifo(pon);
  		}
  	}
@@ -2255,7 +2499,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static void zx279133_pon_work_fn(struct work_struct *work)
-@@ -5511,6 +6575,9 @@
+@@ -5634,6 +6795,9 @@
  		unsigned long flags;
  		u32 target_mask, still_asserted = 0;
  
@@ -2265,7 +2509,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		zx279133_pon_poll_xgmac(pon);
  		zx279133_pon_poll_gpon_epon(pon);
  		if (!zx279133_pon_mode_is_epon(pon->pon_mode) &&
-@@ -5683,6 +6750,14 @@
+@@ -5806,6 +6970,14 @@
  		ret = zx279133_pon_hw_init(pon, target_mode, force);
  	WRITE_ONCE(pon->reinit_in_progress, false);
  	if (!ret) {
@@ -2280,7 +2524,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		zx279133_pon_apply_irq_mask(pon);
  		if (pon->ndev && netif_running(pon->ndev))
  			netif_tx_wake_all_queues(pon->ndev);
-@@ -6373,7 +7448,7 @@
+@@ -6506,7 +7678,7 @@
  	memcpy(info->pon_tag, pon->pon_tag, sizeof(info->pon_tag));
  
  	topcrm_ok = eth && eth->hardware_prepared;
@@ -2289,7 +2533,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	xgmac = pon->pon_mode == ZTE_PON_MODE_XGPON ||
  		pon->pon_mode == ZTE_PON_MODE_XGSPON;
  
-@@ -6381,7 +7456,13 @@
+@@ -6514,7 +7686,13 @@
  		gate44 = readl(pon->topcrm_base + 0x44);
  		gate48 = readl(pon->topcrm_base + 0x48);
  	}
@@ -2304,7 +2548,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		    (readl(pon->topcrm_base + 0x70) & GENMASK(1, 0)) == GENMASK(1, 0);
  	pon_ok = info->initialized && (gate48 & BIT(2));
  
-@@ -6416,11 +7497,13 @@
+@@ -6549,11 +7727,13 @@
  					!(sync_reg & BIT(4)) &&
  					((rx_stat & (BIT(1) | BIT(0))) == BIT(1)));
  			if (pon->pon_onu_id < 0x3fe) {
@@ -2320,7 +2564,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				pon->last_ugem_c4 = omcc_c4;
  				pon->last_ugem_c8 = omcc_c8;
  			} else {
-@@ -6434,6 +7517,20 @@
+@@ -6567,6 +7747,20 @@
  			info->ds_synced = (serdes_ok && !info->rx_los &&
  					   info->cdr_locked &&
  					   !(rx_st & BIT(4))) ? 1 : 0;
@@ -2341,7 +2585,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		} else if (pon->pon_mode == ZTE_PON_MODE_10GEPON_SYM ||
  			   pon->pon_mode == ZTE_PON_MODE_10GEPON_ASYM) {
  			u32 dn_sync = readl(pon->pon_base + 0x200804);
-@@ -6759,6 +7856,8 @@
+@@ -6892,6 +8086,8 @@
  	}
  
  	if (zx279133_pon_mmio_ready(pon)) {
@@ -2350,7 +2594,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		u32 omcc_c4 = pon->last_ugem_c4;
  		u32 omcc_c8 = pon->last_ugem_c8;
  		u16 omcc_id = pon->last_omcc_onu_id;
-@@ -6768,8 +7867,8 @@
+@@ -6901,8 +8097,8 @@
  		zx279133_pon_bind_stat_monitors(pon);
  		if (!zx279133_pon_mode_is_epon(pon->pon_mode) &&
  		    pon->pon_onu_id < 0x3fe) {
@@ -2361,7 +2605,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  						      &omcc_c4, &omcc_c8);
  			pon->last_omcc_onu_id = omcc_id;
  			pon->last_ugem_c4 = omcc_c4;
-@@ -6780,20 +7879,22 @@
+@@ -6913,20 +8109,22 @@
  		s[93] = readl(pon->pon_base + 0x44);
  		s[94] = readl(pon->pon_base + 0x80);
  
@@ -2398,7 +2642,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  		s[107] = readl(pon->pon_base + 0x140108);
  		s[108] = readl(pon->pon_base + 0x140140);
-@@ -6801,18 +7902,20 @@
+@@ -6934,18 +8132,20 @@
  		s[110] = readl(pon->pon_base + 0x140148);
  		s[111] = readl(pon->pon_base + 0x14014c);
  
@@ -2431,7 +2675,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  		s[123] = readl(pon->pon_base + 0x140308);
  		s[124] = readl(pon->pon_base + 0x140340);
-@@ -6824,17 +7927,19 @@
+@@ -6957,17 +8157,19 @@
  		s[129] = omcc_c8;
  		s[130] = omcc_id;
  
@@ -2459,7 +2703,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			int ts = zx279133_pon_find_gem_mon_slot(pon, 0x5a25c, omcc_id);
  			int rs = zx279133_pon_find_gem_mon_slot(pon, 0x59040, omcc_id);
  
-@@ -6851,18 +7956,24 @@
+@@ -6984,18 +8186,24 @@
  			s[146] = (u32)-1;
  		}
  
@@ -2490,7 +2734,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  			df->alloc_id = pon->flows[i].alloc_id;
  			df->gem_id = pon->flows[i].gem_id;
-@@ -7007,7 +8118,9 @@
+@@ -7140,7 +8348,9 @@
  		zx279133_format_l2br_lan_ports_rcu(eth, src, dst->lan_ports,
  						   sizeof(dst->lan_ports));
  
@@ -2501,7 +2745,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			int ts = zx279133_pon_find_gem_mon_slot(
  				pon, 0x5a25c, src->gem_id);
  			int rs = zx279133_pon_find_gem_mon_slot(
-@@ -7342,6 +8455,52 @@
+@@ -7475,6 +8685,52 @@
  		break;
  	}
  
@@ -2554,7 +2798,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	default:
  		ret = -ENOTTY;
  		break;
-@@ -7376,8 +8535,14 @@
+@@ -7509,8 +8765,14 @@
  	mutex_lock(&pon->eth->datapath_lock);
  	regid_set = pon->pon_regid[0] != '\0';
  	if (zx279133_pon_mmio_ready(pon)) {
@@ -2571,7 +2815,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	}
  	len = sysfs_emit(buf,
  			 "irq=%d\n"
-@@ -7509,6 +8674,17 @@
+@@ -7642,6 +8904,17 @@
  	seq_printf(m, "pon_tag=%08x%08x\n",
  		   get_unaligned_be32(&info.pon_tag[0]),
  		   get_unaligned_be32(&info.pon_tag[4]));
@@ -2589,7 +2833,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	mutex_unlock(&eth->datapath_lock);
  	return 0;
  }
-@@ -7654,21 +8830,28 @@
+@@ -7787,21 +9060,28 @@
  	}
  
  	if (zx279133_pon_mmio_ready(pon)) {
@@ -2621,7 +2865,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		seq_printf(m, "pon_top_040_044_080=%08x/%08x/%08x\n",
  			   readl(pon->pon_base + 0x40),
  			   readl(pon->pon_base + 0x44),
-@@ -7739,42 +8922,59 @@
+@@ -7872,42 +9152,59 @@
  				   readl(pon->pon_base + 0x98004),
  				   readl(pon->pon_base + 0x980e8),
  				   readl(pon->pon_base + 0x980f4));
@@ -2710,7 +2954,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		seq_printf(m, "pon_sta_rx_308_340_344_348_34c=%u/%u/%u/%u/%u\n",
  			   readl(pon->pon_base + 0x140308),
  			   readl(pon->pon_base + 0x140340),
-@@ -7783,40 +8983,46 @@
+@@ -7916,40 +9213,63 @@
  			   readl(pon->pon_base + 0x14034c));
  		seq_printf(m, "ugem_omcc_tx_raw=0x%08x/0x%08x (onu_id=%u)\n",
  			   omcc_c4, omcc_c8, omcc_id);
@@ -2768,6 +3012,23 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +				seq_printf(m, "tcont_reg[%02x]=%08x\n",
 +					   0x5943c + i * 4,
 +					   readl(pon->pon_base + 0x5943c + i * 4));
++		}
++		if (pon->pon_mode == ZTE_PON_MODE_GPON) {
++			unsigned int gem;
++
++			seq_puts(m, "gem_rx_table=");
++			for (gem = 0; gem < 4096U; gem++) {
++				u32 ent = zx279133_pon_gem_entry(pon, gem);
++
++				if (ent & (BIT(1) | BIT(0)))
++					seq_printf(m, "%#x:%u ", gem,
++						   ent & 0x3U);
++			}
++			seq_printf(m, "tracked=%*pbl\n", 4096,
++				   pon->gpon_gem_hw);
++		} else if (xgmac) {
++			seq_printf(m, "xgem_rx_tracked=%*pbl\n", 65536,
++				   pon->xgem_hw);
  		}
 -		for (i = 0; i < 8; i++)
 -			seq_printf(m, "tcont_reg[%02x]=%08x\n",
@@ -2789,7 +3050,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  			seq_printf(m, "flow[%u]=alloc:%u gem:%u uni:%u ani:%u act:%u tcont:%u mc:%u aes:%u ugem_tx[%d]:%u/%u/%u/%u drsmt_rx[%d]:%u/%u\n",
  				   i, pon->flows[i].alloc_id,
-@@ -8021,6 +9227,14 @@
+@@ -8154,6 +9474,14 @@
  		if (zx279133_pon_mmio_ready(pon)) {
  			if (pon->pon_mode == ZTE_PON_MODE_GPON)
  				zx279133_pon_gpon_set_tx_enable(pon, false);
@@ -2804,7 +3065,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			writel(0x000001ff, pon->pon_base + 0x280054);
  			writel(0x00000000, pon->pon_base + 0x280000);
  		}
-@@ -8047,6 +9261,28 @@
+@@ -8180,6 +9508,28 @@
  	mutex_unlock(&pon->config_lock);
  }
  
@@ -2833,7 +3094,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  static int zx279133_pon_probe(struct platform_device *pdev)
  {
  	struct device *dev = &pdev->dev;
-@@ -8054,6 +9290,7 @@
+@@ -8187,6 +9537,7 @@
  	struct zx279133_pon *pon;
  	struct net_device *ndev;
  	u8 addr[ETH_ALEN];
@@ -2841,7 +3102,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	int ret;
  
  	if (!service || !service->ops)
-@@ -8074,16 +9311,23 @@
+@@ -8207,16 +9558,23 @@
  	if (!pon->rx_ring)
  		return -ENOMEM;
  
@@ -2866,7 +3127,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	if (IS_ERR(pon->txp))
  		return dev_err_probe(dev, PTR_ERR(pon->txp),
  				     "cannot request TX power GPIO\n");
-@@ -8091,6 +9335,57 @@
+@@ -8224,6 +9582,57 @@
  	if (IS_ERR(pon->opsd))
  		return dev_err_probe(dev, PTR_ERR(pon->opsd),
  				     "cannot request signal detect GPIO\n");
@@ -2924,7 +3185,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  	pon->is_zx279132 = of_device_is_compatible(dev->of_node,
  						   "zte,zx279132-pon") ||
-@@ -8143,8 +9438,11 @@
+@@ -8276,8 +9685,11 @@
  	pon->last_loid_auth_status = 0xff;
  	INIT_DELAYED_WORK(&pon->pon_work, zx279133_pon_work_fn);
  
@@ -2938,7 +3199,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  	ndev = alloc_etherdev_mqs(sizeof(struct zx279133_pon *),
  				  ZX279133_CPU_TX_QUEUES,
-@@ -8224,9 +9522,9 @@
+@@ -8362,9 +9774,9 @@
  
  	pon->irq = platform_get_irq_optional(pdev, 0);
  	mutex_lock(&pon->eth->datapath_lock);
@@ -2950,7 +3211,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		zx279133_pon_hw_init(pon, pon->pon_mode, false);
  	if (pon->irq > 0) {
  		int irq_ret = request_irq(pon->irq, zx279133_pon_irq,
-@@ -8252,6 +9550,7 @@
+@@ -8390,6 +9802,7 @@
  	if (ret) {
  		dev_err(dev, "failed to register /dev/zte-pon (%d)\n", ret);
  		zx279133_pon_quiesce(pon);
@@ -2958,7 +3219,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		down_write(&g_zte_pon_rwsem);
  		WRITE_ONCE(g_zx279133_pon, NULL);
  		up_write(&g_zte_pon_rwsem);
-@@ -8281,8 +9580,8 @@
+@@ -8419,8 +9832,8 @@
  				    &zx279133_pon_control_fops);
  	}
  #endif
@@ -2969,7 +3230,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	return 0;
  }
  
-@@ -8290,8 +9589,10 @@
+@@ -8428,8 +9841,10 @@
  {
  	struct zx279133_pon *pon = platform_get_drvdata(pdev);
  
@@ -2981,7 +3242,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static void zx279133_pon_remove(struct platform_device *pdev)
-@@ -8302,6 +9603,7 @@
+@@ -8440,6 +9855,7 @@
  		return;
  
  	zx279133_pon_quiesce(pon);
@@ -2989,7 +3250,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	if (pon->misc_registered) {
  		misc_deregister(&pon->miscdev);
  		pon->misc_registered = false;
-@@ -8344,6 +9646,7 @@
+@@ -8482,6 +9898,7 @@
  		pon->wq = NULL;
  	}
  

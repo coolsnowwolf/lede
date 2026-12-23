@@ -1,0 +1,73 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Turn on multicast snooping on every bridge that holds a PON uplink port.
+# The NPU native multicast pipeline (kernel patches 740 and 750) installs groups
+# only from the bridge MDB, so a PON bridge with snooping off replicates
+# every IPTV packet on the CPU. Snooping without a querier keeps Linux
+# flooding (br_multicast_querier_exists), and the driver installs hardware
+# groups only while a querier is present, so turning it on is safe.
+#
+# Only runtime sysfs is written. The querier setting is left alone.
+
+. /lib/functions.sh
+
+UPLINKS=""
+
+is_uplink() {
+	local dev="$1" u lower
+
+	case "$dev" in
+	pon|pon.*) return 0 ;;
+	esac
+	for u in $UPLINKS; do
+		[ "$dev" = "$u" ] && return 0
+	done
+	# 802.1Q device stacked on pon under another name
+	for lower in /sys/class/net/"$dev"/lower_*; do
+		[ -e "$lower" ] || continue
+		case "${lower##*/lower_}" in
+		pon|pon.*) return 0 ;;
+		esac
+	done
+	return 1
+}
+
+scan_bridge() {
+	local br="$1" port snoop
+
+	[ -d "/sys/class/net/$br/bridge" ] || return 0
+	for port in /sys/class/net/"$br"/brif/*; do
+		[ -e "$port" ] || continue
+		is_uplink "${port##*/}" || continue
+		snoop="$(cat "/sys/class/net/$br/bridge/multicast_snooping" 2>/dev/null)"
+		if [ "$snoop" != "1" ]; then
+			echo 1 > "/sys/class/net/$br/bridge/multicast_snooping" 2>/dev/null &&
+				logger -t zte-mcast "multicast snooping on for $br (uplink ${port##*/})"
+		fi
+		return 0
+	done
+}
+
+add_uplink() {
+	UPLINKS="$UPLINKS $1"
+}
+
+config_load zte_mcast
+config_get_bool auto global auto_snooping 1
+[ "$auto" = "1" ] || exit 0
+config_list_foreach global uplink add_uplink
+
+if [ -n "$1" ] && [ "$1" != "all" ]; then
+	scan_bridge "$1"
+	# a port joined: scan the bridge it now belongs to
+	if [ -L "/sys/class/net/$1/brport/bridge" ]; then
+		br="$(readlink "/sys/class/net/$1/brport/bridge")"
+		scan_bridge "${br##*/}"
+	fi
+	exit 0
+fi
+
+for dev in /sys/class/net/*; do
+	scan_bridge "${dev##*/}"
+done

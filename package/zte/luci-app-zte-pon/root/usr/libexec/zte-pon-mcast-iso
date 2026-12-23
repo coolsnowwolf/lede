@@ -1,0 +1,164 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Keeps the IPTV multicast VLAN port and the unicast VLAN port of a
+# transparent PON bridge (br-pon-<vid>, made by zte-pon-mgr bind-bridge
+# with mcast_vid) from forwarding to each other, without bridge port
+# isolation.
+#
+# BR_ISOLATED on any pon / pon.<vid> port makes the NPU L2 bridge discovery
+# reject the whole bridge (ZX279133_L2BR_REJ_PON_PORT_INVALID in
+# zx279133-offload-api.c; in /sys/kernel/debug/zx279133-l2br it shows as
+# "reject[..] dev=br-pon-<vid> .. reason=pon_port_invalid"), so the unicast
+# traffic of the bridge ran on the software bridge. Instead, a bridge-family
+# nftables table drops pon.<mvid> <-> pon.<vid> in the software bridge. Only
+# frames the CPU bridges are affected: the hardware L2 bridge forwards known unicast
+# between the unicast PON port and the LAN ports only, and the multicast
+# port does not learn (learning=0, unicast_flood=0).
+#
+# The bridge filter chain and iifname/oifname are part of nf_tables itself
+# (CONFIG_NF_TABLES_BRIDGE); no extra kmod is needed. Should nft still fail,
+# it falls back to isolate=1 on both ports (safe, but the bridge then stays
+# in software) and says so in the log.
+#
+# Armed in hardware: in /sys/kernel/debug/zx279133-l2br the header line has
+# ppu_armed=1, a "slot[N] .. br=br-pon-<vid> pon=pon.<vid> mcast=pon.<mvid>"
+# line is there with fdb_hw close to fdb_sw (> 0), and there is no reject
+# line with dev=br-pon-<vid>.
+#
+# Usage: zte-pon-mcast-iso [sync]
+# Exit status: 0 hardware-friendly isolation (or nothing to do), 1 fallback.
+
+TABLE="zte_pon_mcast_iso"
+TAG="zte-pon"
+
+log() {
+	logger -t "$TAG" -p "daemon.$1" "$2" 2>/dev/null || true
+}
+
+# A netdev name that is safe inside the nft script and the sysfs paths
+valid_ifname() {
+	case "$1" in
+	''|.|..|*[!A-Za-z0-9_.-]*) return 1 ;;
+	esac
+	[ "${#1}" -le 15 ]
+}
+
+# "uc_dev mc_dev br_name uc_sec mc_sec" per managed bridge with a mcast port
+collect_pairs() {
+	local msec mname bsec bname ports vid ucsec ucname
+
+	for msec in $(uci -q show network 2>/dev/null |
+		      sed -n 's/^network\.\(zte_pon_m[0-9][0-9]*\)=device$/\1/p'); do
+		mname="$(uci -q get "network.${msec}.name")"
+		[ -n "$mname" ] || continue
+		for bsec in $(uci -q show network 2>/dev/null |
+			      sed -n 's/^network\.\(zte_pon_br_[0-9][0-9]*\)=device$/\1/p'); do
+			ports=" $(uci -q get "network.${bsec}.ports") "
+			case "$ports" in
+			*" $mname "*) ;;
+			*) continue ;;
+			esac
+			vid="${bsec#zte_pon_br_}"
+			ucsec="zte_pon_v${vid}"
+			ucname="$(uci -q get "network.${ucsec}.name")"
+			[ -n "$ucname" ] && [ "$ucname" != "$mname" ] || continue
+			bname="$(uci -q get "network.${bsec}.name")"
+			[ -n "$bname" ] || bname="br-pon-${vid}"
+			if ! valid_ifname "$ucname" || ! valid_ifname "$mname" ||
+			   ! valid_ifname "$bname"; then
+				log err "${bsec}: invalid device name, not isolating"
+				continue
+			fi
+			printf '%s %s %s %s %s\n' "$ucname" "$mname" "$bname" "$ucsec" "$msec"
+		done
+	done
+}
+
+set_live_isolated() {
+	local br="$1" dev="$2" val="$3" f
+
+	f="/sys/class/net/${br}/brif/${dev}/isolated"
+	[ -w "$f" ] || return 0
+	[ "$(cat "$f" 2>/dev/null)" = "$val" ] && return 0
+	echo "$val" > "$f" 2>/dev/null || true
+}
+
+apply_nft() {
+	local pairs="$1" uc mc br rest rules=""
+
+	command -v nft >/dev/null 2>&1 || return 1
+	while read -r uc mc br rest; do
+		[ -n "$uc" ] || continue
+		rules="${rules}		iifname \"${mc}\" oifname \"${uc}\" drop
+		iifname \"${uc}\" oifname \"${mc}\" drop
+"
+	done <<EOT
+$pairs
+EOT
+	nft -f - 2>/dev/null <<EOT
+table bridge ${TABLE}
+delete table bridge ${TABLE}
+table bridge ${TABLE} {
+	chain forward {
+		type filter hook forward priority 0; policy accept;
+${rules}	}
+}
+EOT
+}
+
+sync_iso() {
+	local pairs uc mc br ucsec mcsec changed=0 rc=0
+
+	pairs="$(collect_pairs)"
+	if [ -z "$pairs" ]; then
+		command -v nft >/dev/null 2>&1 &&
+			nft delete table bridge "$TABLE" 2>/dev/null
+		return 0
+	fi
+
+	if apply_nft "$pairs"; then
+		# The drop rules are in place: now let go of port isolation
+		while read -r uc mc br ucsec mcsec; do
+			[ -n "$uc" ] || continue
+			for s in "$ucsec" "$mcsec"; do
+				if [ -n "$(uci -q get "network.${s}.isolate")" ]; then
+					uci -q delete "network.${s}.isolate"
+					changed=1
+				fi
+			done
+			set_live_isolated "$br" "$uc" 0
+			set_live_isolated "$br" "$mc" 0
+		done <<EOT
+$pairs
+EOT
+	else
+		rc=1
+		while read -r uc mc br ucsec mcsec; do
+			[ -n "$uc" ] || continue
+			for s in "$ucsec" "$mcsec"; do
+				if [ "$(uci -q get "network.${s}.isolate")" != "1" ]; then
+					uci -q set "network.${s}.isolate=1"
+					changed=1
+				fi
+			done
+			set_live_isolated "$br" "$uc" 1
+			set_live_isolated "$br" "$mc" 1
+			log warn "${br}: cannot load the nftables bridge rules; ${uc} and ${mc} are isolated instead, and the NPU leaves this bridge to the CPU"
+		done <<EOT
+$pairs
+EOT
+	fi
+	[ "$changed" -eq 1 ] && uci -q commit network
+	return "$rc"
+}
+
+case "${1:-sync}" in
+sync)
+	sync_iso
+	;;
+*)
+	echo "Usage: $0 [sync]" >&2
+	exit 2
+	;;
+esac

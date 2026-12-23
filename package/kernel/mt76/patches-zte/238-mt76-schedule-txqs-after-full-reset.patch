@@ -1,0 +1,73 @@
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/mt76.h
++++ b/mt76.h
+@@ -1560,6 +1560,7 @@
+ void mt76_tx_check_agg_ssn(struct ieee80211_sta *sta, struct sk_buff *skb);
+ void mt76_txq_schedule(struct mt76_phy *phy, enum mt76_txq_id qid);
+ void mt76_txq_schedule_all(struct mt76_phy *phy);
++void mt76_txq_resume_all(struct ieee80211_hw *hw);
+ void mt76_txq_schedule_pending(struct mt76_phy *phy);
+ void mt76_tx_worker_run(struct mt76_dev *dev);
+ void mt76_tx_worker(struct mt76_worker *w);
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -2004,6 +2004,7 @@
+ 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
+ 
+ 	ieee80211_wake_queues(hw);
++	mt76_txq_resume_all(hw);
+ 	ieee80211_queue_delayed_work(hw, &phy->mt76->mac_work,
+ 				     MT7915_WATCHDOG_TIME);
+ }
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -2563,6 +2563,7 @@
+ 	struct mt7996_phy *phy;
+ 
+ 	ieee80211_wake_queues(hw);
++	mt76_txq_resume_all(hw);
+ 	mt7996_for_each_phy(dev, phy)
+ 		ieee80211_queue_delayed_work(hw, &phy->mt76->mac_work,
+ 					     MT7996_WATCHDOG_TIME);
+--- a/tx.c
++++ b/tx.c
+@@ -975,6 +975,38 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_wake_tx_queue);
+ 
++static void
++mt76_txq_resume_vif(void *data, u8 *mac, struct ieee80211_vif *vif)
++{
++	if (vif->txq)
++		ieee80211_schedule_txq(data, vif->txq);
++}
++
++static void
++mt76_txq_resume_sta(void *data, struct ieee80211_sta *sta)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(sta->txq); i++)
++		if (sta->txq[i])
++			ieee80211_schedule_txq(data, sta->txq[i]);
++}
++
++/* The TX worker drops the TXQs it finds while a full reset has the stations out
++ * of dev->wcid. Nothing else puts those back that still have frames.
++ */
++void mt76_txq_resume_all(struct ieee80211_hw *hw)
++{
++	struct mt76_phy *phy = hw->priv;
++
++	ieee80211_iterate_active_interfaces_atomic(hw,
++						   IEEE80211_IFACE_ITER_NORMAL,
++						   mt76_txq_resume_vif, hw);
++	ieee80211_iterate_stations_atomic(hw, mt76_txq_resume_sta, hw);
++	mt76_worker_schedule(&phy->dev->tx_worker);
++}
++EXPORT_SYMBOL_GPL(mt76_txq_resume_all);
++
+ u8 mt76_ac_to_hwq(u8 ac)
+ {
+ 	static const u8 wmm_queue_map[] = {

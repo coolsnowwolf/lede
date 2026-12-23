@@ -791,6 +791,24 @@ static void fill_radio_htmode(struct zmesh_radio_ir *r, uint16_t mtype)
 	(void)snprintf(r->htmode, sizeof(r->htmode), "%s%u", pfx, (unsigned)r->bw_mhz);
 }
 
+/* Stock ZTE agents put a name of the band in place of the radio's RUID */
+static bool zte_ruid_band(const uint8_t ruid[6], uint8_t *band)
+{
+	if (memcmp(ruid, "MAP24G", 6U) == 0) {
+		*band = 0U;
+		return true;
+	}
+	if (memcmp(ruid, "MAP5GL", 6U) == 0 || memcmp(ruid, "MAP5GH", 6U) == 0) {
+		*band = 1U;
+		return true;
+	}
+	if (memcmp(ruid, "MAP6EG", 6U) == 0) {
+		*band = 2U;
+		return true;
+	}
+	return false;
+}
+
 void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 				  struct zmesh_node_ir *node)
 {
@@ -815,8 +833,12 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 				uint8_t bi;
 				struct zmesh_radio_ir *r = find_or_add_radio(node, ruid);
 				pos += 7U;
-				if (r)
+				if (r) {
+					uint8_t ruid_band = 0U;
 					r->present = true;
+					if (zte_ruid_band(ruid, &ruid_band))
+						r->band = ruid_band;
+				}
 				for (bi = 0U; bi < nbss && pos + 7U <= t->len; ++bi) {
 					const uint8_t *bssid = t->val + pos;
 					uint8_t slen = t->val[pos + 6U];
@@ -879,6 +901,7 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 					break;
 				if (mtype >= 0x0100U && mtype <= 0x010FU) {
 					uint8_t det_band = 1U;
+					bool band_known = true;
 					uint8_t det_ch = 0U;
 					uint16_t det_bw = 0U;
 					struct zmesh_radio_ir *r = NULL;
@@ -889,6 +912,8 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 					else if (mtype == 0x0102U || mtype == 0x0104U ||
 						 mtype == 0x0105U)
 						det_band = 1U;
+					else /* 802.11ax and newer run on any band */
+						band_known = false;
 					if (mlen >= 10U) {
 						uint8_t bw_code = t->val[pos + 7U];
 						det_ch = t->val[pos + 8U];
@@ -897,8 +922,10 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 						else if (bw_code == 2U) det_bw = 80U;
 						else if (bw_code == 3U || bw_code == 4U) det_bw = 160U;
 						else if (bw_code >= 5U) det_bw = 320U;
-						if (det_ch > 0U && det_band != 2U)
+						if (det_ch > 0U && det_band != 2U) {
 							det_band = (det_ch <= 14U) ? 0U : 1U;
+							band_known = true;
+						}
 					}
 					/* Match canonical RUID (exact or LAA/multi-VAP base MAC) */
 					for (ri = 0U; ri < node->radio_count && ri < ZMESH_MAX_RADIOS; ++ri) {
@@ -928,8 +955,12 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 							r = find_or_add_radio(node, imac);
 					}
 					if (r) {
+						uint8_t ruid_band = 0U;
 						r->present = true;
-						r->band = det_band;
+						if (zte_ruid_band(r->ruid, &ruid_band))
+							r->band = ruid_band;
+						else if (band_known || r->band == 0U)
+							r->band = det_band;
 						if (mlen >= 10U) {
 							if (zmesh_mac_is_zero(r->bssid) &&
 							    (t->val[pos + 6U] & 0xF0U) == 0U &&
@@ -958,8 +989,12 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 				uint8_t bi;
 				struct zmesh_radio_ir *r = find_or_add_radio(node, ruid);
 				pos += 7U;
-				if (r)
+				if (r) {
+					uint8_t ruid_band = 0U;
 					r->present = true;
+					if (zte_ruid_band(ruid, &ruid_band))
+						r->band = ruid_band;
+				}
 				for (bi = 0U; bi < nbss && pos + 7U <= t->len; ++bi) {
 					const uint8_t *bssid = t->val + pos;
 					uint8_t slen = t->val[pos + 6U];
@@ -1100,7 +1135,9 @@ bool zmesh_1905_parse_sta_link_metrics(const uint8_t *val, size_t len,
 	if (!val || !out || len < 7U)
 		return false;
 	nbss = val[6];
-	if (nbss == 0U || len < 26U)
+	if (nbss == 0U || len < 7U + (size_t)nbss * 19U)
+		return false;
+	if (zmesh_mac_is_zero(val) || !zmesh_is_verified_unicast_bssid(val + 7U))
 		return false;
 
 	memset(out, 0, sizeof(*out));
@@ -1754,6 +1791,49 @@ zmesh_err_t zmesh_wsc_build_m2_tlvs(struct zmesh_wsc_session *sess,
 	buf[off++] = 0x00U;
 	*out_len = off;
 	return ZMESH_OK;
+}
+
+zmesh_err_t zmesh_wsc_build_m2_multi_cmdu(struct zmesh_wsc_session *sess,
+					  const uint8_t ruid[6],
+					  const struct zmesh_intent_ir *intents,
+					  const uint8_t *rf_bands, size_t n,
+					  uint16_t mid,
+					  const struct zmesh_ext_caps_msg *opt_ext,
+					  uint8_t *buf, size_t cap, size_t *out_len)
+{
+	struct zmesh_cmdu_writer w;
+	size_t i, room, m2_len = 0U;
+	zmesh_err_t rc;
+
+	if (!sess || !sess->active || !ruid || !intents || !rf_bands || !buf ||
+	    n == 0U || n > 2U)
+		return ZMESH_ERR_INVAL;
+
+	zmesh_cmdu_init(&w, buf, cap, ZMESH_CMDU_AP_AUTOCFG_WSC, mid, ZMESH_1905_FLAG_LAST_FRAG);
+	(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AP_RADIO_ID, ruid, 6U);
+	for (i = 0U; i < n; ++i) {
+		if (w.overflow)
+			return ZMESH_ERR_NOSPC;
+		if (w.len + 3U + 3U >= w.cap)
+			return ZMESH_ERR_NOSPC;
+		room = w.cap - w.len - 3U - 3U;  /* keep room for the EOM TLV */
+		if (room > 768U)
+			room = 768U;
+		rc = wsc_build_m2_attrs(sess, ruid, &intents[i], rf_bands[i], NULL,
+					w.buf + w.len + 3U, room, &m2_len);
+		if (rc != ZMESH_OK)
+			return rc;
+		w.buf[w.len] = ZMESH_TLV_WSC;
+		put_be16(w.buf + w.len + 1U, (uint16_t)m2_len);
+		w.len += 3U + m2_len;
+	}
+	if (opt_ext)
+		(void)zmesh_ext_put_caps(&w, opt_ext, 0U);
+	rc = zmesh_cmdu_finish(&w, out_len);
+	/* Sent unfragmented: must fit one 1905 frame */
+	if (rc == ZMESH_OK && out_len && *out_len > 1500U)
+		return ZMESH_ERR_NOSPC;
+	return rc;
 }
 
 zmesh_err_t zmesh_wsc_parse_m2_tlv(struct zmesh_wsc_session *sess,
@@ -2618,15 +2698,26 @@ int8_t zmesh_rcpi_to_dbm(uint8_t rcpi)
 	return zmesh_sanitize_rssi_dbm(dbm, 0);
 }
 
+/*
+ * Standard EasyMesh R2 TLV 0xC8 (Associated STA Extended Link Metrics, Multi-AP 17.2.62):
+ *   6B STA MAC + 1B num_bssid + N * (6B BSSID + 4B LastDataDLRate + 4B LastDataULRate + 8B Util)
+ * Rejects non-matching lengths (e.g. 34B TLV 0xA2 Associated STA Traffic Stats) and bogus BSSIDs.
+ */
 bool zmesh_1905_parse_ext_sta_link_metrics(const uint8_t *val, size_t len,
 					   uint8_t sta_mac_out[6],
 					   uint8_t bssid_out[6],
 					   uint16_t *dl_mbps_out,
 					   uint16_t *ul_mbps_out)
 {
+	uint8_t nbss;
 	uint32_t dl_kbps, ul_kbps, dl_m, ul_m;
 
-	if (!val || len < 7U || val[6] == 0U || len < 29U)
+	if (!val || len < 29U)
+		return false;
+	nbss = val[6];
+	if (nbss == 0U || len != 7U + (size_t)nbss * 22U)
+		return false;
+	if (zmesh_mac_is_zero(val) || !zmesh_is_verified_unicast_bssid(val + 7U))
 		return false;
 	if (sta_mac_out)
 		memcpy(sta_mac_out, val, 6U);

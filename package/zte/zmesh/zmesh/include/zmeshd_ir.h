@@ -14,6 +14,14 @@ extern "C" {
 
 #define ZMESHD_IR_MAX_MODULES   32U
 #define ZMESHD_IR_MAX_PROFILES  64U
+/* poll entries zmeshd keeps for module sockets (fill_pollfds) */
+#define ZMESHD_IR_MAX_MOD_PFDS  48U
+
+struct zmeshd_ir_pfd_span {
+	uint16_t mod;
+	uint16_t base;
+	uint16_t count;
+};
 
 struct zmeshd_ir_mod_entry {
 	const struct zmesh_mod_desc *desc;
@@ -30,6 +38,9 @@ struct zmeshd_ir_ctx {
 	size_t                      module_count;
 	struct zmesh_device_profile profiles[ZMESHD_IR_MAX_PROFILES];
 	size_t                      profile_count;
+	/* per-module poll entries handed out by the last fill_pollfds round */
+	struct zmeshd_ir_pfd_span   pfd_spans[ZMESHD_IR_MAX_MODULES];
+	size_t                      pfd_span_count;
 };
 
 void        zmeshd_ir_init(struct zmeshd_ir_ctx *ctx);
@@ -89,6 +100,26 @@ zmesh_err_t zmeshd_ir_exec_action(struct zmeshd_ir_ctx *ctx,
 				  const struct zmesh_mod_host_api *host,
 				  struct zmesh_node_ir *target,
 				  const struct zmesh_action_ir *act);
+
+/*
+ * Module RPC (zmesh.mod.call): hand req to the ipc_call of module_id.
+ * Returns the result length, ZMESH_ERR_NOENT when no enabled module has
+ * that id, ZMESH_ERR_UNSUPPORTED when it has no ipc_call.
+ */
+int         zmeshd_ir_mod_call(struct zmeshd_ir_ctx *ctx,
+			       const struct zmesh_mod_host_api *host,
+			       const char *module_id, const char *req, size_t req_len,
+			       char *resp, size_t resp_sz);
+
+/*
+ * Module sockets in the daemon poll: fill hands out up to max entries
+ * (and may lower *timeout_ms); dispatch gives each module its entries back.
+ */
+size_t      zmeshd_ir_fill_pollfds(struct zmeshd_ir_ctx *ctx, struct pollfd *pfds,
+				   size_t max, int *timeout_ms);
+void        zmeshd_ir_dispatch_pollfds(struct zmeshd_ir_ctx *ctx,
+				       const struct zmesh_mod_host_api *host,
+				       const struct pollfd *pfds, size_t n);
 
 /* Serialize loaded modules & profiles into JSON (for IPC/CLI/LuCI) */
 size_t      zmeshd_ir_dump_json(const struct zmeshd_ir_ctx *ctx, char *out, size_t out_sz);

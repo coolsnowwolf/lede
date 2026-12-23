@@ -8,6 +8,7 @@
  *     + 2PC rollback when talking to zmeshd
  */
 #include "zmesh_agent.h"
+#include "zmesh_crypto.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -431,6 +432,64 @@ static void test_controller_pin_timeout(void)
 	printf("[PASS] Controller pin: live pin rejects others, silent controller can be replaced\n");
 }
 
+#ifndef ZMESH_NO_WSC
+/* A Renew and its M2: one WSC run, and no Search during or after it */
+static void test_renew_one_wsc(void)
+{
+	struct zmesh_agent_ctx *ag = calloc(1U, sizeof(*ag));
+	struct zmesh_wsc_session *reg = calloc(1U, sizeof(*reg));
+	const uint8_t ctrl[6] = { 0x02, 0x00, 0x5E, 0x00, 0x00, 0x0A };
+	uint8_t tx[1536], reply[1536];
+	size_t tx_len = 0U, rep_len = 0U;
+	struct zmesh_intent_ir in;
+	struct zmesh_cmdu_hdr hdr;
+	struct zmesh_tlv_index tlvs;
+	const struct zmesh_tlv_span *wsc;
+	uint64_t applied;
+	char log_buf[128];
+
+	assert(ag != NULL && reg != NULL);
+	memset(&in, 0, sizeof(in));
+	(void)snprintf(in.ssid, sizeof(in.ssid), "Mesh-Test");
+	(void)snprintf(in.passphrase, sizeof(in.passphrase), "mesh-test-key");
+	in.akm_mask = ZMESH_AKM_PSK2;
+	zmesh_agent_init(ag, "br-lan", "/tmp/zmesh-agent");
+	assert(zmesh_agent_register_backend(ag, &g_mock_backend) == ZMESH_OK);
+	assert(zmesh_agent_apply_intent(ag, &in, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	applied = ag->intents_applied;
+
+	/* The first Renew of the pair gets the M1, the second one nothing */
+	assert(zmesh_1905_build_autocfg_renew(tx, sizeof(tx), &tx_len, 30U, ctrl,
+					      ZMESH_1905_BAND_24G) == ZMESH_OK);
+	assert(zmesh_agent_handle_cmdu(ag, ctrl, tx, tx_len, reply, sizeof(reply),
+				       &rep_len) == ZMESH_OK);
+	assert(zmesh_cmdu_parse(reply, rep_len, &hdr, &tlvs) == ZMESH_OK);
+	assert(hdr.msg_type == ZMESH_CMDU_AP_AUTOCFG_WSC);
+	wsc = zmesh_tlv_find(&tlvs, ZMESH_TLV_WSC);
+	assert(wsc && zmesh_wsc_parse_m1_tlv(wsc->val, wsc->len, reg) == ZMESH_OK);
+	assert(!zmesh_agent_search_due(ag, zmesh_mono_ms()));
+	assert(zmesh_1905_build_autocfg_renew(tx, sizeof(tx), &tx_len, 31U, ctrl,
+					      ZMESH_1905_BAND_5G) == ZMESH_OK);
+	assert(zmesh_agent_handle_cmdu(ag, ctrl, tx, tx_len, reply, sizeof(reply),
+				       &rep_len) == ZMESH_OK && rep_len == 0U);
+	assert(!zmesh_agent_search_due(ag, zmesh_mono_ms()));
+
+	(void)snprintf(in.ssid, sizeof(in.ssid), "Mesh-New");
+	assert(zmesh_wsc_build_m2_cmdu(reg, ctrl, &in, 32U, NULL, tx, sizeof(tx),
+				       &tx_len) == ZMESH_OK);
+	assert(zmesh_agent_handle_cmdu(ag, ctrl, tx, tx_len, reply, sizeof(reply),
+				       &rep_len) == ZMESH_OK && rep_len == 0U);
+	assert(ag->intents_applied == applied + 1U && strcmp(g_last_ssid, "Mesh-New") == 0);
+	assert(!zmesh_agent_needs_search(ag));
+	assert(!zmesh_agent_search_due(ag, zmesh_mono_ms() + 60000ULL));
+
+	zmesh_wsc_session_clear(reg);
+	free(reg);
+	free(ag);
+	printf("[PASS] Renew: one WSC run, no Search next to it\n");
+}
+#endif
+
 /*
  * Search goes on until a config arrived from the pinned controller. A
  * replacement that sent its only Renew while the old pin was live would never
@@ -467,8 +526,62 @@ static void test_needs_search(void)
 	zmesh_agent_tick(ag, ag->controller_seen_ms + T);
 	assert(zmesh_agent_needs_search(ag));
 
-	/* A back before anybody answered: nothing to ask for */
+	/* A back: its config may have changed meanwhile, ask until one arrived */
 	assert(feed_cmdu(ag, ctrl_a, ZMESH_CMDU_TOPO_DISCOVERY) == ZMESH_OK);
+	assert(!ag->controller_pin_stale && zmesh_agent_needs_search(ag));
+	assert(feed_cmdu(ag, ctrl_a, ZMESH_CMDU_TOPO_DISCOVERY) == ZMESH_OK);
+	assert(zmesh_agent_needs_search(ag));
+	assert_only_pinned(ag, ctrl_a, ctrl_b);
+	assert(zmesh_agent_apply_intent(ag, &in, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(!zmesh_agent_needs_search(ag));
+
+	/* The same, but A never hands out a config: given up after a while */
+	zmesh_agent_tick(ag, ag->controller_seen_ms + T);
+	assert(feed_cmdu(ag, ctrl_a, ZMESH_CMDU_TOPO_DISCOVERY) == ZMESH_OK);
+	zmesh_agent_tick(ag, ag->config_due_ms + ZMESH_AGENT_CONFIG_DUE_MS - 1ULL);
+	assert(zmesh_agent_needs_search(ag));
+	zmesh_agent_tick(ag, ag->config_due_ms + ZMESH_AGENT_CONFIG_DUE_MS);
+	assert(!ag->controller_pin_stale && !zmesh_agent_needs_search(ag));
+
+	/* A short gap (pin never stale) leaves nothing to ask for */
+	zmesh_agent_tick(ag, ag->controller_seen_ms + T - 1ULL);
+	assert(feed_cmdu(ag, ctrl_a, ZMESH_CMDU_TOPO_DISCOVERY) == ZMESH_OK);
+	assert(!zmesh_agent_needs_search(ag));
+
+	/* A Renew of A: the M1 or M2 after it may get lost */
+	assert(feed_cmdu(ag, ctrl_a, ZMESH_CMDU_AP_AUTOCFG_RENEW) == ZMESH_OK);
+	assert(zmesh_agent_needs_search(ag));
+#ifndef ZMESH_NO_WSC
+	/* ... but no Search while the M2 may still come */
+	assert(ag->wsc.active && ag->wsc_inflight_until_ms != 0ULL);
+	assert(!zmesh_agent_search_due(ag, ag->wsc_inflight_until_ms - 1ULL));
+	assert(zmesh_agent_search_due(ag, ag->wsc_inflight_until_ms));
+#else
+	assert(zmesh_agent_search_due(ag, zmesh_mono_ms()));
+#endif
+
+	/* An FT change re-applies the names we had: still waiting */
+	{
+		uint8_t tx[256], reply[256];
+		size_t tx_len = 0U, rep_len = 0U;
+		uint64_t applied = ag->intents_applied;
+		struct zmesh_ext_ft_config_msg ftc;
+		struct zmesh_cmdu_writer w;
+
+		(void)snprintf(ag->current_intent.ssid, sizeof(ag->current_intent.ssid), "Old");
+		memset(&ftc, 0, sizeof(ftc));
+		ftc.enable = true;
+		ftc.mdid = 0x1234U;
+		zmesh_cmdu_init(&w, tx, sizeof(tx), ZMESH_CMDU_VENDOR_SPECIFIC, 900U,
+				ZMESH_1905_FLAG_LAST_FRAG);
+		assert(zmesh_ext_put_ft_config(&w, &ftc, 0U) == ZMESH_OK);
+		assert(zmesh_cmdu_finish(&w, &tx_len) == ZMESH_OK);
+		assert(zmesh_agent_handle_cmdu(ag, ctrl_a, tx, tx_len, reply,
+					       sizeof(reply), &rep_len) == ZMESH_OK);
+		assert(ag->intents_applied == applied + 1U);
+		assert(zmesh_agent_needs_search(ag));
+	}
+	assert(zmesh_agent_apply_intent(ag, &in, log_buf, sizeof(log_buf)) == ZMESH_OK);
 	assert(!zmesh_agent_needs_search(ag));
 
 	/* B answers the Search: until its config is applied, go on asking */
@@ -491,6 +604,251 @@ static void test_needs_search(void)
 	printf("[PASS] Search until the pinned controller has sent a config\n");
 }
 
+static struct zmesh_intent_ir g_split_seen[4];
+static size_t g_split_seen_cnt = 0U;
+
+static zmesh_err_t split_mock_apply(const struct zmesh_intent_ir *in,
+				    char *log_buf, size_t log_sz)
+{
+	if (g_split_seen_cnt < 4U)
+		g_split_seen[g_split_seen_cnt++] = *in;
+	if (log_buf && log_sz > 0U)
+		(void)snprintf(log_buf, log_sz, "split-ok:%s", in->ssid);
+	return ZMESH_OK;
+}
+
+static zmesh_err_t split_mock_confirm(uint32_t tx_id, char *log_buf, size_t log_sz)
+{
+	(void)tx_id;
+	if (log_buf && log_sz > 0U)
+		(void)snprintf(log_buf, log_sz, "split-confirm");
+	return ZMESH_OK;
+}
+
+#ifndef ZMESH_NO_WSC
+static zmesh_err_t g_split_rc[2];
+
+static zmesh_err_t split_mock_apply_rc(const struct zmesh_intent_ir *in,
+				       char *log_buf, size_t log_sz)
+{
+	(void)split_mock_apply(in, log_buf, log_sz);
+	return g_split_rc[(in->band_mask == 0x02U) ? 1 : 0];
+}
+
+/* The M2 builder here names no band: add RF Bands and authenticate again */
+static uint16_t m2_add_band(const struct zmesh_wsc_session *reg, uint8_t band,
+			    const struct zmesh_tlv_span *m2, uint8_t *out, size_t cap)
+{
+	const uint8_t rf[5] = { 0x10, 0x3C, 0x00, 0x01, band };
+	size_t n = (size_t)m2->len - 12U;	/* the Authenticator is the last attribute */
+	struct zmesh_span spans[2];
+	uint8_t tag[ZMESH_HASH256_BYTES];
+
+	assert(m2->len > 12U && n + sizeof(rf) + 12U <= cap);
+	assert(m2->val[n] == 0x10U && m2->val[n + 1U] == 0x05U);
+	memcpy(out, m2->val, n);
+	memcpy(out + n, rf, sizeof(rf));
+	memcpy(out + n + sizeof(rf), m2->val + n, 4U);
+	n += sizeof(rf);
+	spans[0].ptr = reg->m1_raw;
+	spans[0].n   = reg->m1_len;
+	spans[1].ptr = out;
+	spans[1].n   = n;
+	zmesh_mac256_spans(reg->auth_key, sizeof(reg->auth_key), spans, 2U, tag);
+	memcpy(out + n + 4U, tag, 8U);
+	return (uint16_t)(n + 12U);
+}
+
+/* Renew, M1, and an M2 with one WSC TLV per band */
+static void split_renew(struct zmesh_agent_ctx *ag, const uint8_t ctrl[6],
+			const char *ssid_2g, const char *ssid_5g)
+{
+	static uint8_t tx[4096], m2[2048], band_m2[1024], reply[1536];
+	struct zmesh_wsc_session *reg = calloc(1U, sizeof(*reg));
+	size_t tx_len = 0U, m2_len = 0U, rep_len = 0U;
+	struct zmesh_tlv_index tlvs;
+	const struct zmesh_tlv_span *wsc;
+	struct zmesh_cmdu_writer w;
+	struct zmesh_cmdu_hdr hdr;
+	struct zmesh_intent_ir in;
+	uint8_t b;
+
+	assert(reg != NULL);
+	assert(zmesh_1905_build_autocfg_renew(tx, sizeof(tx), &tx_len, 40U, ctrl,
+					      ZMESH_1905_BAND_24G) == ZMESH_OK);
+	assert(zmesh_agent_handle_cmdu(ag, ctrl, tx, tx_len, reply, sizeof(reply),
+				       &rep_len) == ZMESH_OK);
+	assert(zmesh_cmdu_parse(reply, rep_len, &hdr, &tlvs) == ZMESH_OK);
+	wsc = zmesh_tlv_find(&tlvs, ZMESH_TLV_WSC);
+	assert(wsc && zmesh_wsc_parse_m1_tlv(wsc->val, wsc->len, reg) == ZMESH_OK);
+
+	zmesh_cmdu_init(&w, tx, sizeof(tx), ZMESH_CMDU_AP_AUTOCFG_WSC, 41U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	for (b = 0U; b < 2U; ++b) {
+		memset(&in, 0, sizeof(in));
+		(void)snprintf(in.ssid, sizeof(in.ssid), "%s", b ? ssid_5g : ssid_2g);
+		(void)snprintf(in.passphrase, sizeof(in.passphrase), "mesh-test-key");
+		in.akm_mask = ZMESH_AKM_PSK2;
+		assert(zmesh_wsc_build_m2_cmdu(reg, ctrl, &in, 41U, NULL, m2, sizeof(m2),
+					       &m2_len) == ZMESH_OK);
+		assert(zmesh_cmdu_parse(m2, m2_len, &hdr, &tlvs) == ZMESH_OK);
+		wsc = zmesh_tlv_find(&tlvs, ZMESH_TLV_WSC);
+		assert(wsc != NULL);
+		m2_len = m2_add_band(reg, (uint8_t)(1U << b), wsc, band_m2, sizeof(band_m2));
+		assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_WSC, band_m2,
+					  (uint16_t)m2_len) == ZMESH_OK);
+	}
+	assert(zmesh_cmdu_finish(&w, &tx_len) == ZMESH_OK);
+	g_split_seen_cnt = 0U;
+	assert(zmesh_agent_handle_cmdu(ag, ctrl, tx, tx_len, reply, sizeof(reply),
+				       &rep_len) == ZMESH_OK);
+	assert(g_split_seen_cnt == 2U);
+	assert(g_split_seen[0].band_mask == 0x01U && g_split_seen[1].band_mask == 0x02U);
+	assert(strcmp(g_split_seen[0].ssid, ssid_2g) == 0);
+	assert(strcmp(g_split_seen[1].ssid, ssid_5g) == 0);
+	zmesh_wsc_session_clear(reg);
+	free(reg);
+}
+
+/* The per-band state and "config fetched" agree after a repeated Renew */
+static void test_split_band_renew(void)
+{
+	struct zmesh_agent_ctx *ag = calloc(1U, sizeof(*ag));
+	struct zmesh_agent_backend_ops ops = g_mock_backend;
+	const uint8_t ctrl[6] = { 0x02, 0x00, 0x5E, 0x00, 0x00, 0x0A };
+	struct zmesh_intent_ir seen[2];
+	uint64_t due_ms;
+	size_t b;
+
+	assert(ag != NULL);
+	ops.apply_intent = split_mock_apply_rc;
+	ops.confirm_2pc = split_mock_confirm;
+	zmesh_agent_init(ag, "br-lan", "/tmp/zmesh-agent");
+	assert(zmesh_agent_register_backend(ag, &ops) == ZMESH_OK);
+
+	split_renew(ag, ctrl, "Home-2G", "Home-5G");
+	assert(ag->configured && !zmesh_agent_needs_search(ag));
+
+	/* The same again after an FT change: each band gets the very same config */
+	for (b = 0U; b < 2U; ++b) {
+		ag->band_intents[b].roam_11r = true;
+		ag->band_intents[b].mdid = 0x1234U;
+	}
+	ag->current_intent.roam_11r = true;
+	ag->current_intent.mdid = 0x1234U;
+	memcpy(seen, ag->band_intents, sizeof(seen));
+	split_renew(ag, ctrl, "Home-2G", "Home-5G");
+	assert(!zmesh_agent_needs_search(ag));
+	assert(ag->band_intent_valid[0] && ag->band_intent_valid[1] && !ag->band_intent_valid[2]);
+	for (b = 0U; b < 2U; ++b) {
+		seen[b].tx_id = ag->band_intents[b].tx_id;
+		assert(memcmp(&seen[b], &ag->band_intents[b], sizeof(seen[b])) == 0);
+		assert(memcmp(&seen[b], &g_split_seen[b], sizeof(seen[b])) == 0);
+	}
+
+	/* One band fails, first or last: not fetched, and the two minutes run on */
+	for (b = 0U; b < 2U; ++b) {
+		g_split_rc[b] = ZMESH_ERR_IO;
+		split_renew(ag, ctrl, "New-2G", "New-5G");
+		assert(zmesh_agent_needs_search(ag));
+		due_ms = ag->config_due_ms;
+		zmesh_agent_tick(ag, due_ms + ZMESH_AGENT_CONFIG_DUE_MS);
+		assert(!zmesh_agent_needs_search(ag));
+		g_split_rc[b] = ZMESH_OK;
+	}
+	split_renew(ag, ctrl, "New-2G", "New-5G");
+	assert(!zmesh_agent_needs_search(ag));
+
+	/* A band this unit has no radio for is nothing to ask for again */
+	g_split_rc[1] = ZMESH_ERR_NOENT;
+	split_renew(ag, ctrl, "New-2G", "New-5G");
+	assert(!zmesh_agent_needs_search(ag));
+	g_split_rc[1] = ZMESH_OK;
+
+	free(ag);
+	printf("[PASS] Split-band Renew: same config per band, a failed band is asked for again\n");
+}
+#endif
+
+static void test_split_band_ft_reapply(void)
+{
+	struct zmesh_agent_ctx *ag = calloc(1U, sizeof(*ag));
+	struct zmesh_agent_backend_ops ops;
+	const uint8_t ctrl_mac[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x66 };
+	const uint8_t nonce[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+	struct zmesh_cmdu_writer w;
+	struct zmesh_ext_ft_config_msg ftc;
+	uint8_t cmdu[512], reply[512];
+	size_t clen = 0U, rlen = 0U;
+	const uint8_t psk[] = "zmesh-split-ft-psk";
+
+	assert(ag != NULL);
+	ops = g_mock_backend;
+	ops.name = "split-mock";
+	ops.apply_intent = split_mock_apply;
+	ops.confirm_2pc = split_mock_confirm;
+
+	g_split_seen_cnt = 0U;
+	memset(g_split_seen, 0, sizeof(g_split_seen));
+
+	zmesh_agent_init(ag, "br-lan", "/tmp");
+	zmesh_agent_set_psk(ag, psk, sizeof(psk) - 1U);
+	assert(zmesh_agent_register_backend(ag, &ops) == ZMESH_OK);
+
+	/* Seed per-band intents (as populated by per-band WSC M2) */
+	ag->configured = true;
+	ag->band_intent_valid[0] = true;
+	ag->band_intents[0].band_mask = 0x01U;
+	(void)snprintf(ag->band_intents[0].ssid, sizeof(ag->band_intents[0].ssid), "Home-2G");
+	(void)snprintf(ag->band_intents[0].passphrase, sizeof(ag->band_intents[0].passphrase), "Pass2G12345");
+	ag->band_intents[0].akm_mask = ZMESH_AKM_PSK2_SAE;
+	ag->band_intents[0].mdid = 0x5A4DU;
+
+	ag->band_intent_valid[1] = true;
+	ag->band_intents[1].band_mask = 0x02U;
+	(void)snprintf(ag->band_intents[1].ssid, sizeof(ag->band_intents[1].ssid), "Home-5G");
+	(void)snprintf(ag->band_intents[1].passphrase, sizeof(ag->band_intents[1].passphrase), "Pass5G12345");
+	ag->band_intents[1].akm_mask = ZMESH_AKM_PSK2_SAE;
+	ag->band_intents[1].mdid = 0x5A4DU;
+	ag->current_intent = ag->band_intents[1];
+
+	/* Standalone 0x0B FT toggle must re-apply BOTH 2.4G and 5G with distinct SSIDs */
+	memset(&ftc, 0, sizeof(ftc));
+	ftc.enable = true;
+	ftc.mdid = 0x1234U;
+	zmesh_cmdu_init(&w, cmdu, sizeof(cmdu), ZMESH_CMDU_VENDOR_SPECIFIC,
+			103U, ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_ext_put_ft_config(&w, &ftc, 0U) == ZMESH_OK);
+	assert(zmesh_ext_sign_cmdu(&w, psk, sizeof(psk) - 1U, 3U, nonce) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &clen) == ZMESH_OK);
+	assert(zmesh_agent_handle_cmdu(ag, ctrl_mac, cmdu, clen,
+				       reply, sizeof(reply), &rlen) == ZMESH_OK);
+
+	assert(g_split_seen_cnt == 2U);
+	assert(g_split_seen[0].band_mask == 0x01U);
+	assert(strcmp(g_split_seen[0].ssid, "Home-2G") == 0);
+	assert(g_split_seen[0].roam_11r && g_split_seen[0].mdid == 0x1234U);
+	assert(g_split_seen[1].band_mask == 0x02U);
+	assert(strcmp(g_split_seen[1].ssid, "Home-5G") == 0);
+	assert(g_split_seen[1].roam_11r && g_split_seen[1].mdid == 0x1234U);
+
+	/* These are the names we had: a config that is due stays due */
+	ag->config_due = true;
+	ag->config_due_ms = zmesh_mono_ms();
+	ftc.mdid = 0x4321U;
+	zmesh_cmdu_init(&w, cmdu, sizeof(cmdu), ZMESH_CMDU_VENDOR_SPECIFIC,
+			104U, ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_ext_put_ft_config(&w, &ftc, 0U) == ZMESH_OK);
+	assert(zmesh_ext_sign_cmdu(&w, psk, sizeof(psk) - 1U, 4U, nonce) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &clen) == ZMESH_OK);
+	assert(zmesh_agent_handle_cmdu(ag, ctrl_mac, cmdu, clen,
+				       reply, sizeof(reply), &rlen) == ZMESH_OK);
+	assert(g_split_seen_cnt == 4U && zmesh_agent_needs_search(ag));
+
+	free(ag);
+	printf("[PASS] Split-band per-band intent tracking across 0x0B FT toggle\n");
+}
+
 int main(void)
 {
 	test_zero_backend_base();
@@ -498,6 +856,13 @@ int main(void)
 	test_zmesh_ext_auto_upgrade_and_2pc();
 	test_controller_pin_timeout();
 	test_needs_search();
+#ifndef ZMESH_NO_WSC
+	test_renew_one_wsc();
+#endif
+	test_split_band_ft_reapply();
+#ifndef ZMESH_NO_WSC
+	test_split_band_renew();
+#endif
 	printf("[PASS] All zmesh-agent tests passed!\n");
 	return 0;
 }

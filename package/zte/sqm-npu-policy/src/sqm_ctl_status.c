@@ -1,15 +1,39 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "sqm_ctl_internal.h"
+#include <signal.h>
+
+static bool parse_mask_str_strict(const char *s, uint8_t *out)
+{
+	char *end = NULL;
+	unsigned long v;
+
+	if (!s)
+		return false;
+	while (*s == ' ' || *s == '\t')
+		s++;
+	if (!*s)
+		return false;
+	errno = 0;
+	v = strtoul(s, &end, 0);
+	if (errno != 0 || !end || end == s)
+		return false;
+	while (*end == ' ' || *end == '\t')
+		end++;
+	if (*end != '\0' || v > 255UL)
+		return false;
+	*out = (uint8_t)v;
+	return true;
+}
 
 static void read_proc_sqm_v6_ext(uint64_t *quic_sni_out,
 				 uint64_t pcq_kbps_out[4])
 {
-	char rel[384], line[768];
+	char rel[384], line[2048];
 	FILE *fp;
 
 	*quic_sni_out = 0ULL;
 	memset(pcq_kbps_out, 0, sizeof(uint64_t) * 4U);
-	fp = fopen(zc_rel_path("/proc/net/nf_flowtable_sqm", rel, sizeof(rel)), "r");
+	fp = fopen(zc_rel_path("/proc/net/nf_sqm_learn", rel, sizeof(rel)), "r");
 	if (!fp)
 		return;
 	for (int ln = 0; ln < 4 && fgets(line, sizeof(line), fp); ln++) {
@@ -107,12 +131,18 @@ int cmd_status_json(void)
 		if (wan_sec) {
 			const char *dp = zc_uci_get(wan_sec, "dl_pipe_mode", "plcr");
 			const char *sm = zc_uci_get(wan_sec, "strict_mask", NULL);
+			uint8_t sm_val = 0U;
 			(void)parse_weights_str(zc_uci_get(wan_sec, "wan_weights", NULL), weights);
-			strict_q0 = zc_uci_get_bool(wan_sec, "strict_q0", false);
-			strict_mask = (sm && *sm) ? (uint8_t)(strtoul(sm, NULL, 0) & 0xffUL) :
-				      (strict_q0 ? 1U : 0U);
+			bool legacy_strict_q0 = zc_uci_get_bool(wan_sec, "strict_q0", false);
+			strict_mask = (parse_mask_str_strict(sm, &sm_val) && sm_val != 0U) ?
+				      sm_val : (legacy_strict_q0 ? 1U : 0U);
+			strict_q0 = (strict_mask & 1U) != 0U;
 			ecn_ce_mark = zc_uci_get_bool(wan_sec, "ecn_ce_mark", true);
 			ecn_cir_pct = zc_uci_get_u32(wan_sec, "ecn_cir_pct", 85U);
+			if (ecn_cir_pct < 50U)
+				ecn_cir_pct = 50U;
+			if (ecn_cir_pct > 100U)
+				ecn_cir_pct = 100U;
 			pon_secsch_en = zc_uci_get_bool(wan_sec, "pon_secsch_enable", false);
 			if (dp && !strcmp(dp, "ssch"))
 				snprintf(dl_pipe_mode, sizeof(dl_pipe_mode), "ssch");
@@ -120,6 +150,14 @@ int cmd_status_json(void)
 			profile_balanced = sqm_uci_profile_is_balanced(wan_sec);
 			uci_ds_bt_pct = zc_uci_get_u32(wan_sec, "ds_bt_percent", 65U);
 			uci_ds_bulk_pct = zc_uci_get_u32(wan_sec, "ds_bulk_percent", 85U);
+			if (uci_ds_bt_pct < 10U)
+				uci_ds_bt_pct = 10U;
+			if (uci_ds_bt_pct > 95U)
+				uci_ds_bt_pct = 95U;
+			if (uci_ds_bulk_pct < 20U)
+				uci_ds_bulk_pct = 20U;
+			if (uci_ds_bulk_pct > 98U)
+				uci_ds_bulk_pct = 98U;
 		}
 	}
 	sqm_ensure_oaf_icons_ready(en_oaf_db, &dbi);
@@ -179,12 +217,18 @@ int cmd_status_json(void)
 	uint32_t custom_lines = count_custom_oaf_lines(ZTE_CUSTOM_OAF_DEFAULT_PATH);
 
 	bool ar_run = false, ar_seddr = false;
+	bool ar_args_present = false;
+	int ar_pid = 0;
 	char ar_state[32] = "idle";
 	uint32_t ar_load = 0, ar_ul_load = 0, ar_dl_load = 0;
 	uint32_t ar_ach = 0, ar_ul = 0, ar_dl = 0, ar_uq = 0, ar_dq = 0;
 	double ar_rtt = 0.0, ar_base = 0.0, ar_delta = 0.0;
 	{
 		char rel[384], aline[384];
+		char rel_args[384];
+
+		ar_args_present = (access(zc_rel_path(AUTORATE_ARGS_PATH, rel_args,
+						      sizeof(rel_args)), F_OK) == 0);
 		FILE *af = fopen(zc_rel_path(AUTORATE_STATE_PATH, rel, sizeof(rel)), "r");
 		if (af) {
 			if (fgets(aline, sizeof(aline), af)) {
@@ -223,9 +267,28 @@ int cmd_status_json(void)
 						ar_dq = (uint32_t)strtoul(eq, NULL, 10);
 					else if (!strcmp(tok, "seddr"))
 						ar_seddr = (atoi(eq) != 0);
+					else if (!strcmp(tok, "pid"))
+						ar_pid = atoi(eq);
 				}
 			}
 			fclose(af);
+		}
+
+		/*
+		 * A killed/crashed supervisor can leave a stale state file with
+		 * running=1 behind.  Only report a live autorate instance: args must
+		 * still exist and, when the state carries a PID, that process must
+		 * still be alive.  Otherwise clear all derived counters so status/UI
+		 * never shows stale rates or an "Autorate running" pill.
+		 */
+		if (!ar_args_present ||
+		    (ar_pid > 0 && kill((pid_t)ar_pid, 0) != 0 && errno == ESRCH)) {
+			ar_run = false;
+			snprintf(ar_state, sizeof(ar_state), "idle");
+			ar_load = ar_ul_load = ar_dl_load = 0U;
+			ar_ach = ar_ul = ar_dl = ar_uq = ar_dq = 0U;
+			ar_rtt = ar_base = ar_delta = 0.0;
+			ar_seddr = false;
 		}
 	}
 

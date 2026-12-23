@@ -11,6 +11,7 @@
 #include "zmeshd_ir.h"
 
 #include <dirent.h>
+#include <stddef.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,11 +21,27 @@
 #include <dlfcn.h>
 #endif
 
-/* Compile-time ABI v1 size lock on LP64 / AArch64 targets */
+/* Compile-time ABI v3 layout lock on LP64 / AArch64 targets */
 _Static_assert(sizeof(void *) != 8U || sizeof(struct zmesh_mod_desc) == 72U,
-	       "ABI v1 struct zmesh_mod_desc size changed from 72 bytes");
-_Static_assert(sizeof(void *) != 8U || sizeof(struct zmesh_proto_ops) == 56U,
-	       "ABI v1 struct zmesh_proto_ops size changed from 56 bytes");
+	       "ABI v3 struct zmesh_mod_desc size changed from 72 bytes");
+_Static_assert(sizeof(void *) != 8U || sizeof(struct zmesh_proto_ops) == 80U,
+	       "ABI v3 struct zmesh_proto_ops size changed from 80 bytes");
+_Static_assert(sizeof(void *) != 8U ||
+	       (offsetof(struct zmesh_proto_ops, exec_action) == 48U &&
+		offsetof(struct zmesh_proto_ops, ipc_call) == 56U),
+	       "ABI v3: zmesh_proto_ops additions must follow the v2 ops");
+_Static_assert(sizeof(void *) != 8U ||
+	       (offsetof(struct zmesh_mod_host_api, bridge_if) == 248U &&
+		offsetof(struct zmesh_mod_host_api, is_controller) == 480U &&
+		offsetof(struct zmesh_mod_host_api, fronthaul) == 488U &&
+		offsetof(struct zmesh_mod_host_api, peer_admitted) == 496U),
+	       "ABI v3: the v2 part of zmesh_mod_host_api moved");
+_Static_assert(sizeof(void *) != 8U ||
+	       (offsetof(struct zmesh_mod_host_api, run_dir) == 504U &&
+		sizeof(struct zmesh_mod_host_api) == 528U),
+	       "ABI v3 struct zmesh_mod_host_api size changed from 528 bytes");
+_Static_assert(sizeof(struct zmesh_host_fronthaul) == 2770U,
+	       "ABI v3 struct zmesh_host_fronthaul size changed from 2770 bytes");
 
 static bool ends_with(const char *str, const char *suffix)
 {
@@ -551,6 +568,84 @@ zmesh_err_t zmeshd_ir_exec_action(struct zmeshd_ir_ctx *ctx,
 	}
 
 	return ZMESH_ERR_UNSUPPORTED;
+}
+
+int zmeshd_ir_mod_call(struct zmeshd_ir_ctx *ctx,
+		       const struct zmesh_mod_host_api *host,
+		       const char *module_id, const char *req, size_t req_len,
+		       char *resp, size_t resp_sz)
+{
+	size_t i;
+
+	if (!ctx || !host || !module_id || !req || !resp || resp_sz == 0U)
+		return ZMESH_ERR_INVAL;
+	resp[0] = '\0';
+	for (i = 0U; i < ctx->module_count; ++i) {
+		struct zmeshd_ir_mod_entry *e = &ctx->modules[i];
+
+		if (!e->enabled || !e->desc || !e->desc->id ||
+		    strcmp(e->desc->id, module_id) != 0)
+			continue;
+		if (!e->desc->proto_ops || !e->desc->proto_ops->ipc_call)
+			return ZMESH_ERR_UNSUPPORTED;
+		return e->desc->proto_ops->ipc_call(host, req, req_len, resp, resp_sz);
+	}
+	return ZMESH_ERR_NOENT;
+}
+
+size_t zmeshd_ir_fill_pollfds(struct zmeshd_ir_ctx *ctx, struct pollfd *pfds,
+			      size_t max, int *timeout_ms)
+{
+	size_t i, used = 0U;
+
+	if (!ctx)
+		return 0U;
+	ctx->pfd_span_count = 0U;
+	for (i = 0U; i < ctx->module_count; ++i) {
+		struct zmeshd_ir_mod_entry *e = &ctx->modules[i];
+		struct zmeshd_ir_pfd_span *sp;
+		size_t n = 0U;
+
+		if (!e->enabled || !e->desc || !e->desc->proto_ops ||
+		    !e->desc->proto_ops->on_pollfds)
+			continue;
+		if (e->desc->proto_ops->fill_pollfds && pfds && used < max) {
+			n = e->desc->proto_ops->fill_pollfds(pfds + used, max - used, timeout_ms);
+			if (n > max - used)
+				n = max - used;
+		}
+		sp = &ctx->pfd_spans[ctx->pfd_span_count++];
+		sp->mod = (uint16_t)i;
+		sp->base = (uint16_t)used;
+		sp->count = (uint16_t)n;
+		used += n;
+	}
+	return used;
+}
+
+void zmeshd_ir_dispatch_pollfds(struct zmeshd_ir_ctx *ctx,
+				const struct zmesh_mod_host_api *host,
+				const struct pollfd *pfds, size_t n)
+{
+	size_t i;
+
+	if (!ctx || !host)
+		return;
+	for (i = 0U; i < ctx->pfd_span_count; ++i) {
+		const struct zmeshd_ir_pfd_span *sp = &ctx->pfd_spans[i];
+		struct zmeshd_ir_mod_entry *e;
+
+		if (sp->mod >= ctx->module_count)
+			continue;
+		e = &ctx->modules[sp->mod];
+		if (!e->enabled || !e->desc || !e->desc->proto_ops ||
+		    !e->desc->proto_ops->on_pollfds)
+			continue;
+		if ((size_t)sp->base + sp->count > n)
+			continue;
+		e->desc->proto_ops->on_pollfds(host, pfds ? pfds + sp->base : NULL, sp->count);
+	}
+	ctx->pfd_span_count = 0U;
 }
 
 static size_t append_str(char *buf, size_t sz, size_t pos, const char *s)

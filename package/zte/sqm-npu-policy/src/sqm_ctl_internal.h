@@ -22,6 +22,7 @@
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -186,6 +187,9 @@ void zc_sqm_append_mac_apps_cat_json(const struct zc_oaf_catalog *app_cat,
 #define MAC_GUARD_STATE_PATH	"/var/run/sqm-npu-mac-pol.state"
 #define SQM_CTL_LOCK_PATH	"/var/run/sqm-npu-ctl.lock"
 #define SQM_APPLY_STAMP_PATH	"/var/run/sqm-npu-apply.stamp"
+#define SQM_SHUTDOWN_PATH	"/var/run/sqm-npu.shutdown"
+#define SQM_SHUTDOWN_MAX_S	300
+#define DNSMASQ_RESTART_WAIT_S	20U
 #define CONN_PREV_PATH		"/tmp/sqm-npu-conn.prev"
 #define DNSMASQ_SET_FILE	"sqm-npu-sets.conf"
 #define DNSMASQ_SET_PATH	"/tmp/dnsmasq.d/" DNSMASQ_SET_FILE

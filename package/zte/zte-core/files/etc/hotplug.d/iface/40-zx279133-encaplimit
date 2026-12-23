@@ -1,0 +1,81 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# A DS-Lite / MAP-E / IPIP6 tunnel with a numeric encaplimit (1..255) carries
+# an 8-byte IPv6 Destination Options header. Neither the NPU 4in6 path nor
+# the software flowtable path takes such a tunnel, so all of its traffic runs
+# on the CPU. netifd and LuCI default to "ignore" (no header), which is the
+# only value to use: encaplimit=0 is offloaded, but the CPU path (first
+# packets, slow path) still adds a header with limit 0 that the hardware path
+# leaves out. An explicit number is kept as configured, but it is logged here
+# when the tunnel comes up, so that it is not silent.
+#
+# Runs on the ifup of the tunnel interface itself: a configured dslite / map /
+# ipip6 section, or the dynamic <iface>_4 (or iface_dslite / iface_map) that
+# a dhcpv6 interface creates once the operator sends an AFTR or a MAP rule.
+
+[ "$ACTION" = ifup ] || exit 0
+[ -n "$INTERFACE" ] || exit 0
+
+warn() {
+	logger -t zx279133-offload -p daemon.warn "$1"
+}
+
+check_val() {
+	local where="$1" val="$2"
+
+	case "$val" in
+	''|ignore|*[!0-9]*) return 0 ;;
+	esac
+	if [ "$val" -eq 0 ]; then
+		warn "$INTERFACE: $where=0 is offloaded, but the CPU path still adds an IPv6 Destination Options header (limit 0) that the NPU path leaves out; set it to ignore"
+	else
+		warn "$INTERFACE: $where=$val adds an IPv6 Destination Options header; this 4in6 tunnel is not offloaded to the NPU and runs on the CPU (set it to ignore to keep it in hardware)"
+	fi
+}
+
+# The dhcpv6 section whose dynamic tunnel interface is $INTERFACE
+# $1: dslite or map
+dhcpv6_parent() {
+	local kind="$1" sec name
+
+	for sec in $(uci -q show network 2>/dev/null |
+		     sed -n "s/^network\.\([^.=]*\)\.proto='\{0,1\}dhcpv6'\{0,1\}$/\1/p"); do
+		name="$(uci -q get "network.$sec.iface_$kind")"
+		[ "$name" = 0 ] && continue
+		[ -z "$name" ] || [ "$name" = 1 ] && name="${sec}_4"
+		[ "$name" = "$INTERFACE" ] && { echo "$sec"; return 0; }
+	done
+	return 1
+}
+
+proto="$(uci -q get "network.$INTERFACE.proto")"
+case "$proto" in
+dslite|map|ipip6)
+	check_val "encaplimit" "$(uci -q get "network.$INTERFACE.encaplimit")"
+	exit 0
+	;;
+'')
+	;;
+*)
+	exit 0
+	;;
+esac
+
+# Dynamic interface (no section of its own)
+case "$DEVICE" in
+ds-*) kind=dslite ;;
+map-*) kind=map ;;
+*)
+	if [ -d "/sys/class/net/ds-$INTERFACE" ]; then
+		kind=dslite
+	elif [ -d "/sys/class/net/map-$INTERFACE" ]; then
+		kind=map
+	else
+		exit 0
+	fi
+	;;
+esac
+parent="$(dhcpv6_parent "$kind")" || exit 0
+check_val "$parent.encaplimit_$kind" "$(uci -q get "network.$parent.encaplimit_$kind")"
+exit 0

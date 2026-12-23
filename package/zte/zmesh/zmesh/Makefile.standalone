@@ -6,6 +6,8 @@
 #     make -f Makefile.standalone all
 #   Pruned build (e.g. EasyMesh + TP-Link builtin, ZTE OEM dynamic .so, NO zmesh_ext/owrt_ubus/aimesh):
 #     make -f Makefile.standalone ZMESH_BUILTIN_MODS="easymesh tplink_tpds" ZMESH_DYN_MODS="zte_oem" all
+#   RoomPON (stock ZTE FTTR slaves) in the zte_oem module, needs json-c and zlib:
+#     make -f Makefile.standalone ZMESH_ZTE_ROOMPON=1 [JSONC_PREFIX=/opt/json-c] all
 
 CC                 ?= clang
 CFLAGS             := -std=gnu11 -O2 -g -Wall -Wextra -Werror -Iinclude
@@ -74,6 +76,29 @@ ifneq ($(filter aimesh,$(ZMESH_BUILTIN_MODS)),)
   BUILTIN_SRCS  += src/modules/proto_aimesh.c
 endif
 
+# RoomPON in zte_oem (src/modules/zte_roompon): off unless asked for, it
+# links json-c and zlib into zmeshd (builtin) or mod_zte_oem (plugin).
+ZMESH_ZTE_ROOMPON ?= 0
+JSONC_PREFIX      ?=
+RP_SRCS   := \
+	src/modules/zte_roompon/roompon.c \
+	src/modules/zte_roompon/rp_proto.c \
+	src/modules/zte_roompon/rp_ev.c \
+	src/modules/zte_roompon/rp_bb.c
+RP_CFLAGS := -DZMESH_ZTE_ROOMPON -Isrc/modules/zte_roompon \
+	$(if $(JSONC_PREFIX),-I$(JSONC_PREFIX)/include)
+comma     := ,
+RP_LIBS   := $(if $(JSONC_PREFIX),-L$(JSONC_PREFIX)/lib -Wl$(comma)-rpath$(comma)$(JSONC_PREFIX)/lib) -ljson-c -lz
+RP_MOD_ARGS :=
+ifeq ($(ZMESH_ZTE_ROOMPON),1)
+  RP_MOD_ARGS := $(RP_CFLAGS) $(RP_SRCS) $(RP_LIBS)
+  ifneq ($(filter zte_oem,$(ZMESH_BUILTIN_MODS)),)
+    BUILTIN_FLAGS += $(RP_CFLAGS)
+    # sources, then the libraries they need (one compile-and-link command)
+    BUILTIN_SRCS  += $(RP_SRCS) $(RP_LIBS)
+  endif
+endif
+
 CROSS_CC     ?= aarch64-openwrt-linux-musl-gcc
 CROSS_CFLAGS := -std=gnu11 -Os -Wall -Wextra -Werror -fstack-usage -Wframe-larger-than=1536 -Iinclude
 
@@ -95,7 +120,8 @@ plugins:
 	@mkdir -p $(BUILD_DIR)/modules
 	@for m in $(ZMESH_DYN_MODS); do \
 		echo "  SHLIB mod_$$m.$(SHLIB_EXT)"; \
-		$(CC) $(CFLAGS) $(SHLIB_FLAGS) src/modules/proto_$$m.c \
+		extra=; [ "$$m" = zte_oem ] && extra="$(RP_MOD_ARGS)"; \
+		$(CC) $(CFLAGS) $(SHLIB_FLAGS) src/modules/proto_$$m.c $$extra \
 			-o $(BUILD_DIR)/modules/mod_$$m.$(SHLIB_EXT) || exit 1; \
 	done
 
@@ -187,12 +213,37 @@ test: bins plugins
 		tests/test_zte_fronthaul.c $(EXPORT_FLAG) $(DL_LIBS) \
 		-o $(BUILD_DIR)/tests/test_zte_fronthaul
 	$(BUILD_DIR)/tests/test_zte_fronthaul
+	$(CC) $(CFLAGS) $(SAN_FLAGS) $(BUILTIN_FLAGS) \
+		$(COMMON_SRCS) $(TRANS_SRCS) $(BUILTIN_SRCS) \
+		src/daemon/zmeshd_net.c src/daemon/zmeshd_datapath.c src/daemon/zmeshd_local_hapd.c src/daemon/zmeshd_roam.c \
+		tests/test_renew.c $(EXPORT_FLAG) $(DL_LIBS) \
+		-o $(BUILD_DIR)/tests/test_renew
+	$(BUILD_DIR)/tests/test_renew
+ifeq ($(ZMESH_ZTE_ROOMPON),1)
+	$(CC) $(CFLAGS) $(SAN_FLAGS) -Isrc/modules/zte_roompon \
+		src/modules/zte_roompon/rp_proto.c tests/test_zte_roompon_proto.c -lz \
+		-o $(BUILD_DIR)/tests/test_zte_roompon_proto
+	$(BUILD_DIR)/tests/test_zte_roompon_proto
+	$(CC) $(CFLAGS) $(SAN_FLAGS) $(RP_CFLAGS) $(RP_SRCS) tests/test_zte_roompon_mod.c \
+		$(RP_LIBS) -o $(BUILD_DIR)/tests/test_zte_roompon_mod
+	$(BUILD_DIR)/tests/test_zte_roompon_mod
+	$(CC) $(CFLAGS) $(SAN_FLAGS) $(RP_CFLAGS) \
+		$(filter-out %/roompon.c,$(RP_SRCS)) tests/test_zte_roompon_reap.c \
+		$(RP_LIBS) -o $(BUILD_DIR)/tests/test_zte_roompon_reap
+	$(BUILD_DIR)/tests/test_zte_roompon_reap
+	$(CC) $(CFLAGS) -shared -fPIC tests/zte_roompon_fail_bind.c $(DL_LIBS) \
+		-o $(BUILD_DIR)/tests/zte_roompon_fail_bind.so
+	@echo "mock slave run: tests/zte_roompon_mock_slave.py (see its header)"
+else
+	@echo "test_zte_roompon_* skipped (ZMESH_ZTE_ROOMPON=0)"
+endif
 
 
 cross-aarch64:
 	@mkdir -p $(BUILD_DIR)/aarch64
 	@for f in $(COMMON_SRCS) $(TRANS_SRCS) $(DAEMON_SRCS) $(BUILTIN_SRCS) \
 		src/cli/zmesh_ctl_main.c src/cli/zmesh_upgrade_main.c; do \
+		case "$$f" in -*) continue ;; esac; \
 		b=$$(basename $$f .c); \
 		$(CROSS_CC) $(CROSS_CFLAGS) $(BUILTIN_FLAGS) -c $$f -o $(BUILD_DIR)/aarch64/$$b.o || exit 1; \
 	done

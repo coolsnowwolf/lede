@@ -126,6 +126,33 @@ zmesh-ctl sync "MyHomeWiFi"
 zmesh-ctl roam AA:BB:CC:11:22:33 68:DB:54:AA:11:25
 ```
 
+### 3. 原厂中兴 FTTR 从光猫（RoomPON，`zte_oem` 模块，默认关闭）
+
+原厂从光猫（G1615 系列）上电后通过 RoomPON（TCP `23003`/`23002`）向主光猫登记。打开后，`zte_oem` 模块充当主光猫一侧：接受登记，下发 Mesh 开关、WAN 灯、主光猫 OUI/SN 和链路信息，并可查询从光猫的状态、终端、Wi-Fi 和光模块信息。没有单独的守护进程；登记并通过 zmesh 准入的从光猫显示为 zmesh 的节点。
+
+编译选项 `CONFIG_ZMESH_ZTE_ROOMPON`（中兴平台默认编入，其它平台默认不编入，依赖 `json-c` 和 `zlib`）只决定是否编入，运行要另外打开：
+
+```sh
+uci set zmesh.roompon=roompon
+uci set zmesh.roompon.enabled=1
+uci commit zmesh
+/etc/init.d/zmeshd enable
+/etc/init.d/zmeshd reload
+
+zmesh-ctl mod-call zte_oem '{"op":"status"}'
+zmesh-ctl mod-call zte_oem '{"op":"list"}'
+```
+
+LuCI 在「网络 → Mesh 组网 → 原厂从光猫」（编入了 RoomPON 并装有 `zte_fttr` 配置时显示）。
+
+- 默认只在 FTTR 主光猫（`zte_fttr.global.enabled=1`）上运行；`require_fttr=0` 取消这个条件。
+- Mesh 关闭时 `zmeshd` 以 `--mgmt-only` 运行，只管理从光猫：不收发 1905，不改 Wi-Fi。
+- RoomPON 不同步 Wi-Fi 名称和密码，这部分走 EasyMesh。
+- 修改从光猫设置的操作默认拒绝，分别由 `allow_mf_set`、`allow_wifi_set`、`allow_reset` 打开，并且要带确认词；重启和升级没有开关，也要带确认词。例外：zmesh 节点操作里的射频设置只看 `allow_mf_set`。
+- `perf`（ZSCP 性能数据，事件 44，调试用）默认会直接拒绝并说明原因：能力表里没有 44 时从光猫会丢弃应答。要用时在 `list master_cap` 里写全默认的事件（0-23、30-36、46，每个一项）并加上 44，再让从光猫重新登记（例如重启它）。G1615 只应答字段 6、7、9、18、19、20、23、24、33，其它字段会超时。
+- 从光猫接受重启指令后显示为「重启中」（`rebooting`），重新登记或再次发来报文后恢复在线；如果它其实没有重启，最迟约两分钟后主动查询一次，有应答就恢复在线。
+- **RoomPON 没有认证，登记时也不核对对方是否在光纤侧**：`br-lan` 上的任何主机都能登记成从光猫（原厂主光猫也不认证）。监听只绑定 `listen_device`（默认 `br-lan`）；登记的 MAC 要通过 zmesh 自己的准入（`wps_gate_1905`）才会成为 Mesh 节点。
+
 ---
 
 ## 开源协议

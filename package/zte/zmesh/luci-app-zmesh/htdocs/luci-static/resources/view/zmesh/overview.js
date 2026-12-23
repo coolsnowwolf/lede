@@ -331,7 +331,7 @@ return view.extend({
 						}
 						node.light_state = nextLedOn ? 1 : 0;
 						ui.hideModal();
-						ui.addTimeLimitedNotification(null, E('p', {}, _('Dispatched to [') + (node.alias || node.hostname || node.node_id) + (_(']') + ' ') + (nextLedOn ? _('LED On') : _('Night LED Off')) + (' ' + _('command'))), 3000, 'notice');
+						ui.addTimeLimitedNotification(null, E('p', {}, [ _('Dispatched to [') + (node.alias || node.hostname || node.node_id) + (_(']') + ' ') + (nextLedOn ? _('LED On') : _('Night LED Off')) + (' ' + _('command')) ]), 3000, 'notice');
 						if (container)
 							self.refresh(container);
 					}).catch(function(err) {
@@ -451,16 +451,19 @@ return view.extend({
 				);
 			}
 		}, _('Delete Node')) : '';
-		blocks.push(E('div', { 'class': 'button-row', 'style': 'margin-top:14px;display:flex;justify-content:flex-end;align-items:center;gap:8px;flex-wrap:wrap;' }, [
+		var footerRow = E('div', { 'class': 'button-row', 'style': 'margin-top:14px;display:flex;justify-content:flex-end;align-items:center;gap:8px;flex-wrap:wrap;' }, [
 			E('button', { 'type': 'button', 'class': 'btn cbi-button cbi-button-neutral zmesh-btn', 'click': ui.hideModal }, _('Off')),
 			isTpStockRe ? E('span', { 'class': 'zmesh-pill muted', 'title': _('Stock firmware on this model disables its standalone Web UI once joined; settings are managed by the controller') }, _('Standalone Web UI Unavailable')) : '',
 			nodeUrl ? E('a', { 'class': 'btn zmesh-btn', 'href': nodeUrl, 'target': '_blank', 'rel': 'noopener' }, [ _('Open Node Web UI (') + node.ip + ')' ]) : '',
 			delBtn
-		]));
+		]);
 
-		ui.showModal((_('Node Details —') + ' ') + (node.alias || node.hostname || node.node_id), [
-			E('div', { 'class': 'zmesh-modal' }, blocks)
-		], 'cbi-modal');
+		ui.showModal([ (_('Node Details —') + ' ') + (node.alias || node.hostname || node.node_id) ], [
+			E('div', { 'class': 'zmesh-modal' }, [
+				E('div', { 'class': 'zmesh-node-detail-scroll' }, blocks),
+				footerRow
+			])
+		], 'cbi-modal', 'zmesh-node-detail-modal');
 	},
 
 	triggerWpsPair: function(container, preferRole) {
@@ -799,12 +802,12 @@ return view.extend({
 
 			rogueAlerts.length ? E('div', { 'class': 'zmesh-banner zmesh-banner-err' }, [
 				E('div', { 'style': 'display:flex;flex-direction:column;gap:4px;' }, rogueAlerts.map(function(ra) {
-					return E('span', {}, _('Conflicting Gateway / Miswired LAN Port Alert [') + (ra.port || 'br-lan') + ' · ' + (ra.vendor || 'OEM') + ' ' + (ra.mac || '') + ']: ' + (ra.hint || ((_('Conflicting gateway detected:') + ' ') + (ra.rogue_ip || ''))));
+					return E('span', {}, [ _('Conflicting Gateway / Miswired LAN Port Alert [') + (ra.port || 'br-lan') + ' · ' + (ra.vendor || 'OEM') + ' ' + (ra.mac || '') + ']: ' + (ra.hint || ((_('Conflicting gateway detected:') + ' ') + (ra.rogue_ip || ''))) ]);
 				}))
 			]) : '',
 
 			d.pair_conflict_mac ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
-				E('span', {}, _('Multi-controller conflict alert: Another controller (') + d.pair_conflict_mac + _(') also has pairing active. This device is locked as controller and will not demote; to adopt the other device as an agent, unbind or reset it first.'))
+				E('span', {}, [ _('Multi-controller conflict alert: Another controller (') + d.pair_conflict_mac + _(') also has pairing active. This device is locked as controller and will not demote; to adopt the other device as an agent, unbind or reset it first.') ])
 			]) : '',
 
 			(d.sched_mute_all || d.sched_mute_guest || d.sched_mute_led || d.guest_remaining_sec > 0) ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
@@ -819,10 +822,11 @@ return view.extend({
 			]) : '',
 
 			(isAgent || isUncfg) ? E('div', { 'class': 'zmesh-banner' }, [
-				E('span', {},
+				E('span', {}, [
 					isAgent ?
 						(_('This device is in Managed Agent mode; Wi-Fi and roaming policies are synced by controller (') + (d.controller_ip || 'L2-1905') + _('). Hold the physical WPS button for ≥8s or click the button on the right to unbind and restore 192.168.1.1.')) :
-						_('Mesh is not yet active on this device (silent by default to prevent accidental binding). For a primary gateway without a physical WPS button, click “Start as Controller & Pair”, then press the Mesh / WPS button on the vendor agent; to join as an agent, click “Join Controller as Agent”.')),
+						_('Mesh is not yet active on this device (silent by default to prevent accidental binding). For a primary gateway without a physical WPS button, click “Start as Controller & Pair”, then press the Mesh / WPS button on the vendor agent; to join as an agent, click “Join Controller as Agent”.')
+				]),
 				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;' }, [
 					isUncfg ? E('button', {
 						'type': 'button',

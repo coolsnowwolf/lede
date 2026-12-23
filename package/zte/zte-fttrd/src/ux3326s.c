@@ -498,8 +498,11 @@ static bool s_reload(struct fttr_ctx *ctx, bool relight, const char *why)
 		fprintf(stderr, "zte-fttrd: ux3326s reload failed; laser stays off\n");
 		return false;
 	}
-	if (relight)
+	if (relight) {
+		/* The slaves lost the downstream: a fresh start, not a relock */
+		zx201_olt_relock_reset(ctx);
 		(void)zx201_olt_set_laser(ctx, true);
+	}
 	return true;
 }
 
@@ -601,7 +604,7 @@ void ux3326s_diag_dump(struct ux3326_ctx *b)
 			putchar((id[i] >= 0x20U && id[i] < 0x7fU) ? id[i] : '.');
 		printf("\" (%s)\n", memcmp(id, UX3326S_ID, UX3326S_ID_LEN) == 0 ? "ok" : "MISMATCH");
 	} else {
-		printf("  chip_id     = not read (page 0x80 not selected; probed at daemon startup)\n");
+		printf("  chip_id     = not read (page 0x80 not selected; zte-fttrd --bob-check reads it)\n");
 	}
 	printf("  coeff       = %u of %u bytes at 0x%02x set (%s)\n", set, UX3326S_COEFF_LEN,
 	       UX3326S_REG_COEFF, set ? "loaded" : "not loaded");

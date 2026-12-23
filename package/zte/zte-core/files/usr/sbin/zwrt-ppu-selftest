@@ -157,8 +157,9 @@ if [ -d /sys/class/net/pon ] || [ -d /sys/module/npu_pon ] || [ -d "$DBG/zx27913
 	HAS_PON=1
 fi
 
+# `zx279133-usb` is a single debugfs *file* (zx279133-usb.c), not a directory
 HAS_USB=0
-if [ -r "$DBG/zx279133-usb/status" ]; then
+if [ -r "$DBG/zx279133-usb" ]; then
 	HAS_USB=1
 fi
 
@@ -216,7 +217,9 @@ test_2_zfp_wifi_woe() {
 	# Kernel registers the WiFi state as a single 0400 debugfs *file* named
 	# `zx279133_wifi` (zx279133-wifi.c), not a `zx279133-wifi/status` directory.
 	_st_file="$DBG/zx279133_wifi"
-	_qca_file="$DBG/zx279133-qca-woe/status"
+	# The WOE state is the single debugfs file `zx279133_woe` (alias
+	# `zte_woe`); the QCN9224 backend prints its own `mode=qca-woe...` lines.
+	_qca_file="$DBG/zx279133_woe"
 	_line=""
 	[ -r "$_st_file" ] && _line=$(head -n 1 "$_st_file" 2>/dev/null)
 	if [ "$WIFI_CLASS" = "0-woe" ]; then
@@ -245,8 +248,8 @@ test_2_zfp_wifi_woe() {
 			record_result "2.zfp-wifi-woe-overlay" "FAIL" "zfp-woe-mtk incomplete: $_line"
 		fi
 	else
-		if [ -r "$_qca_file" ]; then
-			_qline=$(head -n 2 "$_qca_file" 2>/dev/null | tr '\n' ' ')
+		if [ -r "$_qca_file" ] && grep -q "qca" "$_qca_file" 2>/dev/null; then
+			_qline=$(grep "qca" "$_qca_file" 2>/dev/null | head -n 2 | tr '\n' ' ')
 			record_result "2.zfp-wifi-woe-overlay" "PASS" "zfp-woe-qca+zfp-wmm overlay (ZoneG 8 + ZoneE2 132): $_qline"
 		elif [ -n "$_line" ] && echo "$_line" | grep -Eq "d17=1|d18=1|mode=qca-woe"; then
 			record_result "2.zfp-wifi-woe-overlay" "PASS" "zfp-woe-qca+zfp-wmm overlay: $_line"
@@ -256,12 +259,80 @@ test_2_zfp_wifi_woe() {
 	fi
 }
 
+# 4in6 tunnels (DS-Lite / MAP-E / IPIP6) configured with a numeric encaplimit
+# 1..255 get an 8-byte Destination Options header, which neither the NPU 4in6
+# path nor the software flowtable path takes: such a tunnel runs on the CPU.
+# netifd and LuCI default to "ignore" (no header), the only value to recommend:
+# 0 is offloaded, but the CPU path still adds a header (limit 0) that the
+# hardware path leaves out. A dhcpv6 interface's encaplimit_dslite /
+# encaplimit_map only counts once its tunnel (ds-<iface_dslite or IFACE_4> /
+# map-<iface_map or IFACE_4>) exists, i.e. the operator sent an AFTR / MAP rule.
+ENCAPLIMIT_BAD=""
+encaplimit_offenders() {
+	command -v uci >/dev/null 2>&1 || return 0
+	uci -q show network 2>/dev/null | awk -F= -v q="'" '
+	{
+		key = $1
+		val = substr($0, length($1) + 2)
+		gsub(q, "", val)
+		if (split(key, k, ".") != 3)
+			next
+		if (k[3] == "proto")
+			proto[k[2]] = val
+		else if (k[3] == "iface_dslite")
+			ifds[k[2]] = val
+		else if (k[3] == "iface_map")
+			ifmap[k[2]] = val
+		else if (k[3] == "encaplimit" || k[3] == "encaplimit_dslite" || k[3] == "encaplimit_map")
+			lim[k[2] SUBSEP k[3]] = val
+	}
+	END {
+		for (x in lim) {
+			split(x, p, SUBSEP)
+			v = lim[x]
+			if (v !~ /^[0-9]+$/ || v + 0 == 0)
+				continue
+			if (p[2] == "encaplimit") {
+				if (proto[p[1]] ~ /^(dslite|map|ipip6)$/)
+					printf "%s.%s=%s -\n", p[1], p[2], v
+				continue
+			}
+			if (proto[p[1]] != "dhcpv6")
+				continue
+			if (p[2] == "encaplimit_dslite") {
+				n = ifds[p[1]]
+				if (n == "0")
+					continue
+				if (n == "" || n == "1")
+					n = p[1] "_4"
+				printf "%s.%s=%s ds-%s\n", p[1], p[2], v, n
+			} else {
+				n = ifmap[p[1]]
+				if (n == "0")
+					continue
+				if (n == "" || n == "1")
+					n = p[1] "_4"
+				printf "%s.%s=%s map-%s\n", p[1], p[2], v, n
+			}
+		}
+	}' | while read -r _o _dev; do
+		[ -n "$_o" ] || continue
+		[ "$_dev" = "-" ] || [ -d "/sys/class/net/$_dev" ] || continue
+		printf '%s ' "$_o"
+	done | sed 's/ $//'
+}
+
 # 3. WAN / PPPoE / IPoE / zfp-tnl (single & two-pass 4in6 / PPPoE+4in6 / NAT66) & zfp-acl (PC 10808)
 test_3_zfp_wan_tnl_acl() {
+	ENCAPLIMIT_BAD=$(encaplimit_offenders)
 	# Kernel exposes `zx279133-wanid` as a single 0400 debugfs *file*
 	# (zx279133-np.c) whose lines carry the per-WAN-ID encapsulation state.
 	if [ ! -r "$DBG/zx279133-wanid" ]; then
-		record_result "3.zfp-pppoe-tnl-acl" "SKIP" "zx279133-wanid debugfs unavailable"
+		if [ -n "$ENCAPLIMIT_BAD" ]; then
+			record_result "3.zfp-pppoe-tnl-acl" "FAIL" "4in6 encaplimit adds an 8B DestOpt header, tunnel stays on the CPU: $ENCAPLIMIT_BAD (set encaplimit=ignore); zx279133-wanid debugfs unavailable"
+		else
+			record_result "3.zfp-pppoe-tnl-acl" "SKIP" "zx279133-wanid debugfs unavailable"
+		fi
 		return
 	fi
 	_recs=$(wc -l < "$DBG/zx279133-wanid" 2>/dev/null | tr -d ' ')
@@ -274,8 +345,11 @@ test_3_zfp_wan_tnl_acl() {
 	if [ -r /sys/module/fnoffload/parameters/tun_4in6_pppoe ]; then
 		_t46=$(cat /sys/module/fnoffload/parameters/tun_4in6_pppoe 2>/dev/null)
 	fi
-	if [ "$_recs" -gt 0 ]; then
-		record_result "3.zfp-pppoe-tnl-acl" "PASS" "zfp-tnl(5716/11196, 4in6_pppoe=$_t46) & zfp-acl(10808) ready: wanid_records=$_recs pppoe=$_pppoe 4in6=$_in4in6"
+	_wstate="wanid_records=$_recs pppoe=$_pppoe 4in6=$_in4in6"
+	if [ -n "$ENCAPLIMIT_BAD" ]; then
+		record_result "3.zfp-pppoe-tnl-acl" "FAIL" "4in6 encaplimit adds an 8B DestOpt header, tunnel stays on the CPU: $ENCAPLIMIT_BAD (set encaplimit=ignore); $_wstate"
+	elif [ "$_recs" -gt 0 ]; then
+		record_result "3.zfp-pppoe-tnl-acl" "PASS" "zfp-tnl(5716/11196, 4in6_pppoe=$_t46) & zfp-acl(10808) ready: $_wstate"
 	else
 		record_result "3.zfp-pppoe-tnl-acl" "FAIL" "zx279133-wanid has no records (empty/zf-wanid unavailable)"
 	fi
@@ -286,6 +360,9 @@ read_bmu_total() {
 	# Kernel exposes `zx279133-tm` as a single debugfs *file*, e.g.
 	#   "bmu normal_count=8160 bppe_cnt=8000 bppi_cnt=152 ..."
 	# (zx279133-np.c: debugfs_create_file("zx279133-tm", ...)).
+	# The sum is the number of FREE pages: close to normal_count when idle,
+	# lower by one page for every frame that waits in a queue. A leak and
+	# frames in flight both lower it; only frames in flight give it back.
 	_tm="$DBG/zx279133-tm"
 	[ -r "$_tm" ] || return 0
 	awk '
@@ -294,11 +371,20 @@ read_bmu_total() {
 			if ($i ~ /^(bppe_cnt|bppi_cnt)=/) {
 				v = $i
 				sub(/^[^=]*=/, "", v)
-				if (v ~ /^[0-9]+$/) sum += v
+				if (v ~ /^[0-9]+$/) { sum += v; seen = 1 }
 			}
 		}
 	}
-	END { if (sum > 0) print sum }' "$_tm" 2>/dev/null
+	END { if (seen) print sum + 0 }' "$_tm" 2>/dev/null
+}
+
+# Free pages back near the first read ($1), or the pool ($3) is full again.
+# Clearly more free pages than the pool holds were released twice: not settled.
+bmu_settled() {
+	_diff=$(($1 - $2))
+	[ "$_diff" -lt 0 ] && _diff=$((-_diff))
+	[ "$_diff" -le 128 ] && return 0
+	[ "$3" -gt 0 ] && [ "$2" -ge $(($3 - 128)) ] && [ "$2" -le $(($3 + 128)) ]
 }
 
 test_4_flows_bmu() {
@@ -317,13 +403,46 @@ test_4_flows_bmu() {
 	fi
 	_b1=$(read_bmu_total)
 	if [ -n "$_b0" ] && [ -n "$_b1" ]; then
-		_diff=$((_b0 - _b1))
-		[ "$_diff" -lt 0 ] && _diff=$((-_diff))
-		if [ "$_diff" -gt 128 ]; then
-			record_result "4.fnoffload-ZCAM-BMU" "FAIL" "BMU pool drift >128 pages (before=$_b0 after=$_b1)"
+		_bn=$(sed -n 's/^bmu normal_count=\([0-9][0-9]*\).*/\1/p' "$DBG/zx279133-tm" 2>/dev/null)
+		_bn=${_bn:-0}
+		# Out of the limit: give queued frames 4 s to drain, then watch for
+		# 4 s more whether pages still come back (idle jitter is 1 page).
+		_try=0
+		_low=$_b1
+		_rise=0
+		while ! bmu_settled "$_b0" "$_b1" "$_bn" && [ "$_try" -lt 8 ]; do
+			sleep 1
+			_try=$((_try + 1))
+			_now=$(read_bmu_total)
+			[ -n "$_now" ] || continue
+			_b1=$_now
+			if [ "$_try" -le 4 ] || [ "$_b1" -lt "$_low" ]; then
+				_low=$_b1
+			fi
+			[ $((_b1 - _low)) -gt "$_rise" ] && _rise=$((_b1 - _low))
+		done
+		if ! bmu_settled "$_b0" "$_b1" "$_bn"; then
+			if [ "$_bn" -gt 0 ] && [ "$_b1" -gt $((_bn + 128)) ]; then
+				record_result "4.fnoffload-ZCAM-BMU" "FAIL" "BMU pool has more free pages than it holds (before=$_b0 after=$_b1 of $_bn)"
+			elif [ "$_try" -gt 0 ] && [ -z "$_now" ]; then
+				record_result "4.fnoffload-ZCAM-BMU" "SKIP" "BMU leak check undecided: page counter went away (last before=$_b0 after=$_b1 of $_bn), datapath restarted?; run again"
+			elif [ "$_rise" -gt 16 ]; then
+				record_result "4.fnoffload-ZCAM-BMU" "SKIP" "BMU leak check undecided: traffic keeps pages in flight (free before=$_b0 after=$_b1 of $_bn, $_rise came back while watching); run again without load"
+			elif [ "$_b1" -gt "$_b0" ]; then
+				record_result "4.fnoffload-ZCAM-BMU" "SKIP" "BMU leak check undecided: first read was under load (free before=$_b0 after=$_b1 of $_bn); run again without load"
+			else
+				record_result "4.fnoffload-ZCAM-BMU" "FAIL" "BMU pool drift >128 pages (before=$_b0 after=$_b1), not returned within ${_try}s"
+			fi
 			return
 		fi
-		record_result "4.fnoffload-ZCAM-BMU" "PASS" "fnoffload+inet6_evict active (debugfs=$_fl_cnt), BMU balanced ($_b1)"
+		# Two equally low reads: a steady load or pages lost before this run
+		if [ "$_bn" -gt 0 ] && [ $((_bn - _b1)) -gt $((_bn / 8)) ]; then
+			record_result "4.fnoffload-ZCAM-BMU" "SKIP" "BMU leak check undecided: $((_bn - _b1)) of $_bn pages in use at both reads (free before=$_b0 after=$_b1); run again without load, a leak if it stays"
+			return
+		fi
+		_bnote=""
+		[ $((_bn - _b1)) -gt 128 ] && _bnote=", $((_bn - _b1)) of $_bn pages in use"
+		record_result "4.fnoffload-ZCAM-BMU" "PASS" "fnoffload+inet6_evict active (debugfs=$_fl_cnt), BMU balanced ($_b1)$_bnote"
 	else
 		record_result "4.fnoffload-ZCAM-BMU" "PASS" "fnoffload.ko active (debugfs_entries=$_fl_cnt)"
 	fi
@@ -363,6 +482,132 @@ test_5_zfp_pon_omci() {
 	fi
 }
 
+# FTTR upstream hardware forwarding IRAM, read back from the PPU through
+# debugfs zx279133-fttr-iram and compared word by word with the only two
+# states the driver may leave there: all off (origin words, IDLE slots) or
+# armed. The literals are static_assert-ed against the macros in
+# zx279133-np.c. Prints "OK <state>", "SKIP <why>" or "BAD <first mismatch>".
+# Words are compared as strings ("h" prefix): awk would read some of them
+# as numbers (e.g. 0018000000000040).
+# Our driver adds runtime words to the armed image: client isolation in the
+# NPU (hp_isolate), the priority queue word, which keeps zfp-fttr-hp loaded
+# while upstream is off (hp_prio), and the multicast GEM hook (mcgem).
+FTTR_IRAM_IN_PLAIN="040000180000059b 010815bd01278520 0000000000000000 0000000000000000"
+FTTR_IRAM_IN_UP="0500f47000000525 0000000000000000 040000180000059b 010815be164e0520"
+FTTR_IRAM_TX_OFF="0150000000000521 0750200008000525 0018000183000004 050081c7c0008520 0300000038100189 0108161d161e9000 040001cc000001c9 050421c580000522 0508000800000520 030000007ff001c9 0104200008000522 0508000800000520"
+FTTR_IRAM_TX_HP="0150000000000521 0750200008000525 0018000183000004 050081c7c0008520 0300000038100189 0108161d16461000 0108161d96400520 050421c580000522 0508000800000520 030000007ff001c9 0104200008000522 0508000800000520"
+FTTR_IRAM_TAIL_ON="0700800018580523 0000000000000000 0290a016800e8705 0400001000000799 0108164c8a1a0520 0018000000000040 0018000000000040 0018000000000040"
+FTTR_IRAM_ROAM_ON="050180a400000527 0150000000000521 07502000080c0525 0018000183000004 029013c7c001e020 069012803981e16b 029012480001e402 01081652023c8520"
+FTTR_IRAM_L2HP_OFF="0690aa7024b244a5 02903070000ee705 0108163d831b8520 0018000000000040 0690ae7024b3e4a5 02903070000ee705 0108163f831b8520 0018000000000040"
+FTTR_IRAM_L2HP_ON="0690aa7024b244a5 02903070000ee705 0108163d8aa90520 0018000000000040 0690ae7024b3e4a5 02903070000ee705 0108163f8aef8520 0018000000000040"
+FTTR_IRAM_HP_ON="0700800018580523 0000000000000000 05009c1680000525 0000000000000000 0500a8100000052b 0000000000000000 06908413b9540231 040001cc000001c9 050081c7c0008520 0000000000000000 01081645961d8520 0018000000000040 0700800018580523 0000000000000000 02908416800c0305 050081c7c0008520 01081648961e8520 0018000000000040 0018000000000040 0018000000000040"
+FTTR_IRAM_L2HP_ISO="0690aa7024b244a5 02903070000ee705 0108163d88500520 0018000000000040 0690ae7024b3e4a5 02903070000ee705 0108163f88500520 0018000000000040"
+FTTR_IRAM_HP_WORDS="06908413b9540231:02908413800c0305 050081c7c0008520_0000000000000000:050081c7c0008520_0290a6840004e0a2 030000007ff001c9:0108161f16cc0520"
+FTTR_IRAM_EXIT_JMP="8891:0108115e164a0520 8903:01081164164a0520 8798:0108112f964a0520 8810:01081135964a0520 2216:01080454964a0520"
+FTTR_IRAM_L2B_HOOK="5457:01080aa9163c0520 5598:01080aef963e0520"
+fttr_iram_check() {
+	${AWK:-awk} -v in_plain="$FTTR_IRAM_IN_PLAIN" -v in_up="$FTTR_IRAM_IN_UP" \
+	    -v tx_off="$FTTR_IRAM_TX_OFF" -v tx_hp="$FTTR_IRAM_TX_HP" \
+	    -v tail_on="$FTTR_IRAM_TAIL_ON" -v roam_on="$FTTR_IRAM_ROAM_ON" \
+	    -v l2hp_off="$FTTR_IRAM_L2HP_OFF" \
+	    -v l2hp_on="$FTTR_IRAM_L2HP_ON" -v hp_on="$FTTR_IRAM_HP_ON" \
+	    -v l2hp_iso="$FTTR_IRAM_L2HP_ISO" -v hp_words="$FTTR_IRAM_HP_WORDS" \
+	    -v exit_jmp="$FTTR_IRAM_EXIT_JMP" -v l2b_hook="$FTTR_IRAM_L2B_HOOK" '
+	function idle(n,   s, i) { s = ""; for (i = 0; i < n; i++) s = s (i ? " " : "") "0018000000000040"; return s }
+	function bad(msg) { if (!err) err = msg }
+	# swap one word (or "a_b" pair) of an image for its runtime form
+	function word(img, i,   sw, kv) {
+		split(hp_words, sw, " "); split(sw[i], kv, ":")
+		gsub(/_/, " ", kv[1]); gsub(/_/, " ", kv[2])
+		sub(kv[1], kv[2], img)
+		return img
+	}
+	function expect(pc0, words,   n, a, i) {
+		n = split(words, a, " ")
+		for (i = 1; i <= n; i++) {
+			if (!((pc0 + i - 1) in w)) { bad("PC " (pc0 + i - 1) " missing"); return }
+			if (w[pc0 + i - 1] != ("h" a[i])) { bad("PC " (pc0 + i - 1) " is " substr(w[pc0 + i - 1], 2) " want " a[i]); return }
+		}
+	}
+	$1 == "state" {
+		if ($2 == "unavailable") { unavail = 1; next }
+		for (i = 2; i <= NF; i++) { split($i, kv, "="); st[kv[1]] = kv[2] }
+		next
+	}
+	$2 == "read-error" { bad("PC " $1 " read error"); next }
+	NF == 2 { w[$1 + 0] = "h" $2 }
+	END {
+		if (unavail) { print "SKIP zfp-fttr not loaded"; exit }
+		if (!("active" in st)) { print "BAD no state line"; exit }
+		for (k in st) if (k != "exits" && k != "mcgem" && st[k] != "0" && st[k] != "1") bad("state " k "=" st[k])
+		if (st["up_hw"] == "0" && (st["active"] != "0" || st["gem_tail"] != "0" || (st["hp"] != "0" && st["hp_prio"] != "1")))
+			bad("fttr_up_hw=0 but active=" st["active"] " gem_tail=" st["gem_tail"] " hp=" st["hp"])
+		iso_hw = ("hp_isolate" in st)
+		if (iso_hw && st["active"] == "1" && st["isolate"] != st["hp_isolate"])
+			bad("isolate=" st["isolate"] " but hp_isolate=" st["hp_isolate"])
+		if (st["hp"] != "1" && (st["hp_isolate"] == "1" || st["hp_prio"] == "1"))
+			bad("hp_isolate=" st["hp_isolate"] " hp_prio=" st["hp_prio"] " without hp")
+		if (st["hp_isolate"] == "1") {
+			l2hp_on = l2hp_off = l2hp_iso
+			hp_on = word(hp_on, 1)
+		}
+		if (st["hp_prio"] == "1") hp_on = word(hp_on, 2)
+		if (("mcgem" in st) && st["mcgem"] != "0x000") {
+			tx_off = word(tx_off, 3); tx_hp = word(tx_hp, 3)
+		}
+		# asked for, nothing in the way, and still not in hardware
+		waits = (st["enabled"] != "1") ? "fttr_enable=0" : (st["up"] != "1") ? "fttr0 down" : \
+			(st["isolate"] == "1" && !iso_hw) ? "client isolation" : ""
+		if (st["up_hw"] == "1" && st["active"] == "0" && waits == "")
+			bad("fttr_up_hw=1 but upstream is not in hardware (gem_ok=" st["gem_ok"] ")")
+		if (st["active"] != st["gem_tail"])
+			bad("active=" st["active"] " but gem_tail=" st["gem_tail"])
+		if (st["hp"] == "1" && st["active"] != "1" && st["hp_prio"] != "1") bad("hp loaded while upstream is off")
+		if (st["l2hp_armed"] == "1" && (st["hp"] != "1" || st["hairpin"] != "1"))
+			bad("l2hp armed with hp=" st["hp"] " hairpin=" st["hairpin"])
+		expect(11128, st["gem_tail"] == "1" ? in_up : in_plain)
+		expect(11316, st["hp"] == "1" ? tx_hp : tx_off)
+		expect(11412, st["gem_tail"] == "1" ? tail_on : idle(8))
+		expect(11420, st["gem_tail"] == "1" ? roam_on : idle(8))
+		if (st["hp"] == "1")
+			expect(11384, st["l2hp_armed"] == "1" ? l2hp_on : l2hp_off)
+		else
+			expect(11384, st["l2hp_hook"] == "1" ? l2hp_off : idle(8))
+		expect(11392, st["hp"] == "1" ? hp_on : idle(20))
+		nj = split(exit_jmp, ej, " ")
+		for (i = 1; i <= nj; i++) { split(ej[i], kv, ":"); jmp[kv[1]] = kv[2] }
+		ne = (st["exits"] == "-") ? 0 : split(st["exits"], ex, ",")
+		if (st["gem_ok"] == "1" && ne == 0) bad("gem_ok=1 without exits")
+		for (i = 1; i <= ne; i++) {
+			if (!(ex[i] in jmp)) { bad("unknown exit PC " ex[i]); continue }
+			isexit[ex[i]] = 1
+			expect(ex[i] + 0, st["gem_tail"] == "1" ? jmp[ex[i]] : "01100000088d3180")
+		}
+		# no other CPU tail may jump to the GEM tail (orphan or stale hook)
+		for (pc in jmp) {
+			if (pc in isexit) continue
+			if (!((pc + 0) in w)) { bad("PC " pc " missing"); continue }
+			if (w[pc + 0] == ("h" jmp[pc])) bad("PC " pc " jumps to the GEM tail but is not a hook of this layout")
+		}
+		if (st["l2br"] == "1") {
+			hooked = (st["hp"] == "1" && st["l2hp_hook"] == "1")
+			if (st["l2hp_hooked"] != (hooked ? "1" : "0"))
+				bad("zfp-l2b hooked=" st["l2hp_hooked"] " want " (hooked ? 1 : 0))
+			split(l2b_hook, hk, " ")
+			for (i = 1; i <= 2; i++) {
+				split(hk[i], kv, ":")
+				expect(kv[1] + 0, hooked ? kv[2] : "0690307024b6e0a5")
+			}
+		}
+		if (err) { print "BAD " err; exit }
+		printf "OK %s gem_tail=%s hp=%s l2hp=%s%s exits=%s\n",
+			(st["active"] == "1" ? "armed" : (st["up_hw"] == "1" ? "off, requested but " waits : "off")),
+			st["gem_tail"], st["hp"], st["l2hp_armed"],
+			("hp_isolate" in st) ? " iso=" st["hp_isolate"] " prio=" st["hp_prio"] " mcgem=" st["mcgem"] : "",
+			st["exits"]
+	}' "$1"
+}
+
 # 6. L2 Bridge, de-branded zx279133-ge, zfp-l2b/epon/wifi & zfp-x2g5/zfp-mesh (FTTR UNI56 + UNI57)
 test_6_zfp_l2b_x2g5_mesh() {
 	if [ "$PORT_ARCH" = "dsa-rtl8372n" ]; then
@@ -387,6 +632,23 @@ test_6_zfp_l2b_x2g5_mesh() {
 				return
 			fi
 			_ge_tag="${_ge_tag}+zfp-fttr(11127/11316,fttr0)"
+			# FTTR upstream hardware forwarding: compare the IRAM words
+			# read back from the PPU with the armed or the off image
+			if [ -r "$DBG/zx279133-fttr-iram" ]; then
+				_fi=$(fttr_iram_check "$DBG/zx279133-fttr-iram" 2>&1)
+				case "$_fi" in
+				OK\ *)
+					_ge_tag="${_ge_tag}+fttr-iram(${_fi#OK })" ;;
+				SKIP\ *)
+					;;
+				*)
+					record_result "6.zfp-l2b-x2g5-mesh" "FAIL" "FTTR IRAM readback: ${_fi#BAD }"
+					return ;;
+				esac
+			elif [ -r "$DBG/zx279133-fttr" ]; then
+				record_result "6.zfp-l2b-x2g5-mesh" "FAIL" "zx279133-fttr-iram debugfs missing"
+				return
+			fi
 		fi
 	fi
 	if [ -r "$DBG/zx279133-l2br" ]; then
@@ -431,29 +693,64 @@ test_7_zfp_sqm_userland() {
 	fi
 }
 
+# Value of key= in a line of space-separated key=value words
+kv_get() {
+	printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p" | head -n 1
+}
+
+# Digits only, else 0 (JSON numbers)
+num_or_0() {
+	case "$1" in
+	''|*[!0-9]*) echo 0 ;;
+	*) echo "$1" ;;
+	esac
+}
+
 # 8. zfp-tun (PC 11800 dual-stack Fake-IP bit-trie & Prism/WOE direct-TUN coordination)
+# State comes from the npu_tun attribute of the NPU platform device
+# (zx279133-main.c): enabled/active/ppu_armed plus the RX steering counters.
+# A loaded tun module proves nothing about the hardware.
 test_8_zfp_tun() {
-	if [ "$SOC_TYPE" = "zx279132" ]; then
-		record_result "8.zfp-tun-Prism" "SKIP" "ZX279132 omits zfp-tun hardware Fake-IP bit-trie by design"
+	_tf=""
+	_tl=""
+	_p=""
+	for _p in /sys/bus/platform/devices/*.ethernet/npu_tun; do
+		[ -r "$_p" ] && _tf="$_p" && break
+	done
+	if [ -z "$_tf" ]; then
+		record_result "8.zfp-tun-Prism" "SKIP" "npu_tun attribute not found (NPU driver without TUN steering)"
 		return
 	fi
-	if [ -d "$DBG/zx279133-tun" ]; then
-		_tline=$(head -n 2 "$DBG/zx279133-tun"/* 2>/dev/null | tr '\n' ' ' | cut -c1-120)
-		record_result "8.zfp-tun-Prism" "PASS" "zfp-tun(PC 11800) + zfp-rss[2](8779/8883): ${_tline:-ready}"
-	elif [ -d /sys/module/tun ]; then
-		record_result "8.zfp-tun-Prism" "PASS" "kmod-npu-tun loaded (no active TUN proxy context)"
+	_tl=$(head -n 1 "$_tf" 2>/dev/null)
+	_en=$(kv_get "$_tl" enabled)
+	_act=$(kv_get "$_tl" active)
+	_arm=$(kv_get "$_tl" ppu_armed)
+	_pc=$(kv_get "$_tl" ppu_pc)
+	_dev=$(kv_get "$_tl" bound_dev)
+	_rx=$(kv_get "$_tl" rx_xmit_packets)
+	_fb=$(kv_get "$_tl" rx_fallbacks)
+	_dr=$(kv_get "$_tl" rx_ring_drops)
+	_cnt="rx_xmit_packets=${_rx:-?} rx_fallbacks=${_fb:-?} rx_ring_drops=${_dr:-?}"
+	if [ "${_en:-0}" != "1" ]; then
+		record_result "8.zfp-tun-Prism" "SKIP" "TUN hardware steering not enabled (no TUN proxy configured)"
+	elif [ "${_act:-0}" != "1" ]; then
+		record_result "8.zfp-tun-Prism" "FAIL" "TUN steering enabled but no TUN device bound (bound_dev=${_dev:-none})"
+	elif [ "${_arm:-0}" != "1" ]; then
+		record_result "8.zfp-tun-Prism" "FAIL" "TUN steering bound to ${_dev:-?} but zfp-tun PPU program not armed (ppu_pc=${_pc:-?}); $_cnt"
 	else
-		record_result "8.zfp-tun-Prism" "SKIP" "tun.ko not loaded"
+		record_result "8.zfp-tun-Prism" "PASS" "zfp-tun armed (PC ${_pc:-11800..11855}) dev=${_dev:-?}; $_cnt"
 	fi
 }
 
 # 9. zfp-usb (PC 11136..11163 DT-xhci gated) & BTTL SEC hardware crypto / kTLS health
 test_9_zfp_usb_sec() {
 	_u_ok="usb=skip"
-	if [ -r "$DBG/zx279133-usb/status" ]; then
-		_uline=$(head -n 1 "$DBG/zx279133-usb/status" 2>/dev/null)
-		if echo "$_uline" | grep -q "11136..11163"; then
-			_u_ok="zfp-usb=PASS(11136..11163)"
+	if [ "$HAS_USB" -eq 1 ]; then
+		# First line: "ifname=.. driver=.. vport=.. d22_pc=11136..11163 smac0_active=.."
+		_uline=$(head -n 1 "$DBG/zx279133-usb" 2>/dev/null)
+		_ucnt=$(sed -n 2p "$DBG/zx279133-usb" 2>/dev/null)
+		if echo "$_uline" | grep -q "d22_pc=11136..11163"; then
+			_u_ok="zfp-usb=PASS(11136..11163 ifname=$(kv_get "$_uline" ifname) smac0_active=$(kv_get "$_uline" smac0_active) $_ucnt)"
 		else
 			record_result "9.zfp-usb-BTTL-SEC" "FAIL" "unexpected zfp-usb PC range: $_uline"
 			return
@@ -471,6 +768,160 @@ test_9_zfp_usb_sec() {
 	fi
 }
 
+# fnoffload diag control: the command and its answer use the same open file
+# (the kernel keeps the answer per fd). A busy flow table answers rc=-11.
+fnoffload_summary() {
+	_c="$1"
+	_try=0
+	_out=""
+	while [ "$_try" -lt 5 ]; do
+		_out=$( { exec 3<>"$_c" && printf 'summary\n' >&3 && cat <&3; } 2>/dev/null )
+		case "$_out" in
+		rc=-11*) _try=$((_try + 1)); sleep 1 ;;
+		*) break ;;
+		esac
+	done
+	printf '%s' "$_out" | tr '\n' ' '
+}
+
+# 10. Flowtable hardware share: nf_flowtable_summary (connections/hw), per-direction
+# nf_flowtable_hw states with the refusal reasons, and the fnoffload summary.
+# nf_flowtable_hw is a single_open proc file: the kernel walks every flow under
+# flowtable_lock into one buffer (two ~230 B lines per flow, the buffer doubled
+# and the walk redone until it fits): about 2 MB at 4096 connections, tens of
+# MB at the 131072 conntrack limit. Above FT_HW_SCAN_MAX connections the
+# per-direction walk is skipped and the verdict uses the summary and fnoffload
+# counters only (no unsupported/quarantined direction counts then).
+FT_HW_SCAN_MAX="${ZWRT_SELFTEST_FT_SCAN_MAX:-4096}"
+case "$FT_HW_SCAN_MAX" in
+''|*[!0-9]*) FT_HW_SCAN_MAX=4096 ;;
+esac
+FT_JSON='{"available":false}'
+test_10_flowtable_hw() {
+	_sum=/proc/net/nf_flowtable_summary
+	_hwf=/proc/net/nf_flowtable_hw
+	_ctl=""
+	_p=""
+	if [ ! -r "$_sum" ]; then
+		record_result "10.flowtable-hw-share" "SKIP" "nf_flowtable_summary unavailable"
+		return
+	fi
+	_sl=$(head -n 1 "$_sum" 2>/dev/null)
+	_st=$(kv_get "$_sl" status)
+	_conn=$(num_or_0 "$(kv_get "$_sl" connections)")
+	_hw=$(num_or_0 "$(kv_get "$_sl" hw)")
+	_sw=$(num_or_0 "$(kv_get "$_sl" sw)")
+	_pct=0
+	[ "$_conn" -gt 0 ] && _pct=$((_hw * 100 / _conn))
+
+	# One pass: direction states, then the reasons of the non-installed ones.
+	# Not on an idle table (nothing to see) nor above FT_HW_SCAN_MAX.
+	_dirs=""
+	_reasons=""
+	_scan=0
+	_scan_note=""
+	if [ ! -r "$_hwf" ]; then
+		_scan_note="nf_flowtable_hw unavailable"
+	elif [ "$_st" = "warming" ] || [ "$_conn" -eq 0 ]; then
+		_scan_note="not scanned (no connections sampled)"
+	elif [ "$_conn" -gt "$FT_HW_SCAN_MAX" ]; then
+		_scan_note="not scanned (connections $_conn > $FT_HW_SCAN_MAX)"
+	else
+		_scan=1
+	fi
+	if [ "$_scan" -eq 1 ]; then
+		_hwout=$(awk '
+		/^version=/ { next }
+		{
+			st = "untried"
+			if (match($0, / state=[a-z]+/))
+				st = substr($0, RSTART + 7, RLENGTH - 7)
+			n[st]++
+			if (st == "installed" || st == "disabled" || st == "removed")
+				next
+			i = index($0, "reason=\"")
+			r = (i > 0) ? substr($0, i + 8) : ""
+			sub(/"$/, "", r)
+			gsub(/\\"/, "\"", r)
+			if (r == "")
+				r = "(none)"
+			rc[st ": " r]++
+		}
+		END {
+			printf "D installed=%d retry=%d unsupported=%d quarantined=%d removed=%d untried=%d disabled=%d\n", \
+				n["installed"], n["retry"], n["unsupported"], n["quarantined"], n["removed"], n["untried"], n["disabled"]
+			for (x in rc)
+				printf "R %d\t%s\n", rc[x], x
+		}' "$_hwf" 2>/dev/null)
+		_dirs=$(printf '%s\n' "$_hwout" | sed -n 's/^D //p')
+		_reasons=$(printf '%s\n' "$_hwout" | sed -n 's/^R //p' | sort -rn | head -n 5)
+	fi
+	_d_inst=$(num_or_0 "$(kv_get "$_dirs" installed)")
+	_d_retry=$(num_or_0 "$(kv_get "$_dirs" retry)")
+	_d_uns=$(num_or_0 "$(kv_get "$_dirs" unsupported)")
+	_d_quar=$(num_or_0 "$(kv_get "$_dirs" quarantined)")
+	_d_rem=$(num_or_0 "$(kv_get "$_dirs" removed)")
+	_d_unt=$(num_or_0 "$(kv_get "$_dirs" untried)")
+	_d_dis=$(num_or_0 "$(kv_get "$_dirs" disabled)")
+
+	for _p in "$DBG"/zte-fnoffload-*/control; do
+		[ -e "$_p" ] && _ctl="$_p" && break
+	done
+	_fs=""
+	[ -n "$_ctl" ] && _fs=$(fnoffload_summary "$_ctl")
+	_f_sub=$(num_or_0 "$(kv_get "$_fs" submitted)")
+	_f_ref=$(num_or_0 "$(kv_get "$_fs" refused)")
+	_f_ret=$(num_or_0 "$(kv_get "$_fs" retired)")
+	_f_unc=$(num_or_0 "$(kv_get "$_fs" uncertain)")
+	_f_t46=$(num_or_0 "$(kv_get "$_fs" tun4in6)")
+	_f_fz=$(num_or_0 "$(kv_get "$_fs" full_zcam)")
+	_f_ikey=$(kv_get "$_fs" ikey)
+	_f_ddr=$(kv_get "$_fs" ddr)
+	_f_zcam=$(kv_get "$_fs" zcam)
+	_f_rc=$(kv_get "$_fs" rc)
+
+	_rj=""
+	_rt=""
+	if [ -n "$_reasons" ]; then
+		_rj=$(printf '%s\n' "$_reasons" | while IFS="$(printf '\t')" read -r _n _r; do
+			printf '{"count":%d,"reason":"%s"},' "$_n" "$(json_escape "$_r")"
+		done)
+		_rj="${_rj%,}"
+		_rt=$(printf '%s\n' "$_reasons" | awk -F'\t' '{ printf "%s%s x%s", sep, $2, $1; sep = "; " }')
+	fi
+	FT_JSON=$(printf '{"available":true,"status":"%s","connections":%d,"hw":%d,"sw":%d,"hw_pct":%d,"dirs_scanned":%s,"scan_max":%d,"dirs":{"installed":%d,"retry":%d,"unsupported":%d,"quarantined":%d,"removed":%d,"untried":%d,"disabled":%d},"fnoffload":{"control":"%s","submitted":%d,"refused":%d,"retired":%d,"uncertain":%d,"tun4in6":%d,"ikey":"%s","ddr":"%s","zcam":"%s","full_zcam":%d,"rc":"%s"},"reasons":[%s]}' \
+		"$(json_escape "${_st:-unknown}")" "$_conn" "$_hw" "$_sw" "$_pct" \
+		"$([ "$_scan" -eq 1 ] && echo true || echo false)" "$FT_HW_SCAN_MAX" \
+		"$_d_inst" "$_d_retry" "$_d_uns" "$_d_quar" "$_d_rem" "$_d_unt" "$_d_dis" \
+		"$(json_escape "${_ctl:-none}")" "$_f_sub" "$_f_ref" "$_f_ret" "$_f_unc" "$_f_t46" \
+		"$(json_escape "$_f_ikey")" "$(json_escape "$_f_ddr")" "$(json_escape "$_f_zcam")" "$_f_fz" \
+		"$(json_escape "$_f_rc")" "$_rj")
+
+	if [ "$_scan" -eq 1 ]; then
+		_dtext="dirs: installed=$_d_inst retry=$_d_retry unsupported=$_d_uns quarantined=$_d_quar"
+	else
+		_dtext="dirs: $_scan_note"
+	fi
+	_detail="hw/connections=$_hw/$_conn (${_pct}%) $_dtext; fnoffload: submitted=$_f_sub refused=$_f_ref ikey=${_f_ikey:-?} ddr=${_f_ddr:-?} zcam=${_f_zcam:-?}"
+	[ -n "$_f_rc" ] && _detail="$_detail fnoffload_rc=$_f_rc"
+	[ -n "$_rt" ] && _detail="$_detail; reasons: $_rt"
+	if [ "$_st" = "warming" ] || [ "$_conn" -eq 0 ]; then
+		record_result "10.flowtable-hw-share" "SKIP" "no flowtable connections sampled yet (status=${_st:-?}); $_detail"
+	elif [ "$_d_quar" -gt 0 ] || { [ -n "$_f_rc" ] && [ "$_f_rc" != "0" ]; }; then
+		record_result "10.flowtable-hw-share" "FAIL" "$_detail"
+	elif [ "$_hw" -eq 0 ]; then
+		if [ "$_scan" -eq 1 ] && [ "$_d_uns" -gt 0 ] && [ "$_d_retry" -eq 0 ] && [ "$_d_unt" -eq 0 ]; then
+			record_result "10.flowtable-hw-share" "SKIP" "only unsupported/software flows active; $_detail"
+		elif [ "$_f_sub" -gt 0 ] && [ "$_f_ref" -gt 0 ]; then
+			record_result "10.flowtable-hw-share" "FAIL" "$_detail"
+		else
+			record_result "10.flowtable-hw-share" "SKIP" "no hardware-offloaded flows sampled yet; $_detail"
+		fi
+	else
+		record_result "10.flowtable-hw-share" "PASS" "$_detail"
+	fi
+}
+
 test_1_zfp_core_rss
 test_2_zfp_wifi_woe
 test_3_zfp_wan_tnl_acl
@@ -480,12 +931,13 @@ test_6_zfp_l2b_x2g5_mesh
 test_7_zfp_sqm_userland
 test_8_zfp_tun
 test_9_zfp_usb_sec
+test_10_flowtable_hw
 
 TOTAL=$((PASS_CNT + FAIL_CNT + SKIP_CNT))
 if [ "$JSON_OUT" -eq 1 ]; then
-	printf '{"distro":"%s","board":"%s","soc":"%s","arch":"%s","wifi":"%s","mode":"%s","pass":%d,"fail":%d,"skip":%d,"total":%d,"results":[%s]}\n' \
+	printf '{"distro":"%s","board":"%s","soc":"%s","arch":"%s","wifi":"%s","mode":"%s","pass":%d,"fail":%d,"skip":%d,"total":%d,"results":[%s],"flowtable":%s,"encaplimit":"%s"}\n' \
 		"$(json_escape "$DISTRO_VER")" "$(json_escape "$BOARD_NAME")" "$SOC_TYPE" "$PORT_ARCH" "$WIFI_CLASS" "$MODE" \
-		"$PASS_CNT" "$FAIL_CNT" "$SKIP_CNT" "$TOTAL" "$JSON_ITEMS"
+		"$PASS_CNT" "$FAIL_CNT" "$SKIP_CNT" "$TOTAL" "$JSON_ITEMS" "$FT_JSON" "$(json_escape "$ENCAPLIMIT_BAD")"
 else
 	echo "------------------------------------------------------------------------"
 	printf ' SUMMARY: PASS=%d  FAIL=%d  SKIP=%d  TOTAL=%d\n' "$PASS_CNT" "$FAIL_CNT" "$SKIP_CNT" "$TOTAL"

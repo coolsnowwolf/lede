@@ -234,6 +234,17 @@ static int open_bound_unix_dgram(const char *client_dir, const char *tag,
 	return fd;
 }
 
+/* A child that ends (SIGCHLD) interrupts poll(): that is no missing answer */
+static int poll_answer(struct pollfd *pfd, int tmo_ms)
+{
+	int rc;
+
+	do {
+		rc = poll(pfd, 1U, tmo_ms);
+	} while (rc < 0 && errno == EINTR);
+	return rc;
+}
+
 static ssize_t hapd_cmd_request(struct zmeshd_local_hapd *lh,
 				struct zmeshd_hapd_vap *v,
 				const char *cmd,
@@ -262,7 +273,7 @@ static ssize_t hapd_cmd_request(struct zmeshd_local_hapd *lh,
 	pfd.fd = v->cmd_fd;
 	pfd.events = POLLIN;
 	pfd.revents = 0;
-	if (poll(&pfd, 1U, 30) <= 0)
+	if (poll_answer(&pfd, 30) <= 0)
 		return -1;
 	if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 &&
 	    (pfd.revents & POLLIN) == 0) {
@@ -381,7 +392,7 @@ static void poll_one_vap_status(struct zmeshd_local_hapd *lh, size_t slot)
 
 	if (v->ev_fd >= 0 && !v->attached) {
 		struct pollfd pfd = { .fd = v->ev_fd, .events = POLLIN, .revents = 0 };
-		if (send(v->ev_fd, "ATTACH", 6U, 0) == 6 && poll(&pfd, 1U, 20) > 0) {
+		if (send(v->ev_fd, "ATTACH", 6U, 0) == 6 && poll_answer(&pfd, 20) > 0) {
 			char ack[32];
 			ssize_t an = recv(v->ev_fd, ack, sizeof(ack) - 1U, MSG_DONTWAIT);
 			if (an >= 2 && strncmp(ack, "OK", 2U) == 0)

@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Device Tree for ZTE ZXHN G1615 CMCC (HW V1.0, vid=57)
+ *
+ * Board facts below were read live from the vendor U-Boot console, the OEM
+ * 5.4 Linux shell and ZWRT initramfs boots on 2026-12-22.
+ *
+ *  - SoC:      ZTE ZXIC ZX279133 (Secure Boot), dual Cortex-A53,
+ *              ttyAMA0 @ 115200, product_vid = 57 (0x39).
+ *  - RAM:      512 MiB DDR3 @ 0x80000000:
+ *                * 0x93000000..0x95000000  woe_ddr_reserved 32 MiB (Wi-Fi WOE)
+ *                * 0x9ff70000..0xa0000000  secmon_reserved 576 KiB (EL3 patch)
+ *  - Flash:    256 MiB SPI-NAND on &spifc (128 KiB eraseblock). ZWRT reclaims
+ *              0x01700000..0x10000000 into 16 MiB kernel + 217 MiB UBI;
+ *              no OEM 1 MiB bbt_reserved tail.
+ *  - Ethernet: 1x 2.5GbE Realtek RTL8226B (C45 @ MDIO0 PHY1, PHY_RST =
+ *              gpio0.8 active-low, NOT gpio1.0 as on F7615MV30) -> XMAC0/uni4;
+ *              1x 1GbE internal GE PHY @ MDIO0 PHY11 -> SMAC1/uni1. Only two
+ *              RJ45 ports are fitted; OEM mdio_sel=0, MDIO1 has no PHY.
+ *  - Optical:  GN25L95 GPON BOSA on bit-bang pon_i2c (p0-8/p0-9 =
+ *              gpio0.9/gpio0.10), TX power-down on gpio2.2 (active-low).
+ *  - Wi-Fi:    MT7916 on PCIe0 (link up); PCIe1 not linked. WOE offload.
+ *  - USB:      none -- both &usb2 and &usb3 are disabled (OEM FDT disables
+ *              both, no xHCI probe in OEM dmesg).
+ *  - Buttons:  Reset gpio0.0, WPS gpio1.14, both active-low.
+ *  - LEDs:     power gpio0.2 (green), WAN-silkscreen dual-color LED:
+ *              green gpio0.6 -> PON (registration), red gpio0.5 -> LOS
+ *              (optical signal), all active-low. G1615 has no dedicated
+ *              PON/LOS silkscreen LEDs; the WAN dual-color LED is reused
+ *              for optical status and driven by zte-pond. No Wi-Fi LED.
+ */
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+#include "zx279133-xgpon-onu.dtsi"
+
+/ {
+	model = "ZTE ZXHN G1615 CMCC";
+	compatible = "zte,g1615-cmcc", "zte,zxhn-g1615-cmcc", "zte,zx279133";
+
+	aliases {
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
+
+	reserved-memory {
+		/* 32 MiB Wi-Fi WOE offload window (MT7916) */
+		woe_ddr_reserved: buffer@93000000 {
+			reg = <0x0 0x93000000 0x0 0x02000000>;
+			no-map;
+		};
+		/* EL3 Secure Monitor / PSCI resident region (OEM patch=9ff70000) */
+		secmon_reserved: buffer@9ff70000 {
+			reg = <0x0 0x9ff70000 0x0 0x00090000>;
+			no-map;
+		};
+	};
+
+	/*
+	 * Front-panel active-low LEDs, verified in vendor U-Boot:
+	 *  - power gpio0.2 (0x10d10018 bit2 off / 0x10d1001c bit2 on)
+	 *  - WAN-silkscreen dual-color LED: green gpio0.6, red gpio0.5
+	 *    (0x10d1001c bits5/6).
+	 *
+	 * Unlike G7615AV5 / F7615MV30, G1615 has no dedicated registration
+	 * (PON) or optical-signal (LOS) LED; it has one extra WAN-silkscreen
+	 * dual-color LED instead. Reuse its green die as PON (registration)
+	 * and red die as LOS (optical signal), with node names led-pon /
+	 * led-los so zte-pond finds them via OF_FULLNAME. No WLAN LED exists
+	 * on G1615; do not add one.
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led_power: led-power {
+			function = LED_FUNCTION_POWER;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio0 2 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+
+		led-pon {
+			function = "pon";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-los {
+			function = "los";
+			color = <LED_COLOR_ID_RED>;
+			gpios = <&gpio0 5 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		button-reset {
+			label = "reset";
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+
+		button-wps {
+			label = "wps";
+			gpios = <&gpio1 14 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WPS_BUTTON>;
+			debounce-interval = <60>;
+		};
+	};
+
+	soc {
+		bdinfo@0 {
+			compatible = "zxic,zx279133-board", "zxic,zx-board";
+			board_info_id = <0x39>;
+			board_info_name = "G1615", "V1.0";
+			outerphy_desc_name = "", "phy_RTL8226", "";
+		};
+	};
+};
+
+&mdio0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&mdio0_pins>;
+
+	/*
+	 * RTL8226B 2.5GbE PHY reset sits on gpio0.8 (p0-7), active-low -- live
+	 * tested on the OEM system; gpio1.0 is the F7615MV30 layout and must
+	 * not be used here. Keep reset at bus level so U-Boot-grown links are
+	 * released before C45 PHY1 is probed.
+	 */
+	reset-gpios = <&gpio0 8 GPIO_ACTIVE_LOW>;
+	reset-delay-us = <50000>;
+	reset-post-delay-us = <300000>;
+
+	phy_25g: ethernet-phy@1 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <0x1>;
+	};
+};
+
+/* No external PHY on MDIO1 (OEM mdio_sel=0). */
+&mdio1 {
+	status = "disabled";
+};
+
+/* XMAC0 -> 2.5G RJ45 (eth0). */
+&nppt {
+	label = "lan1";
+	phy-handle = <&phy_25g>;
+};
+
+/* Only one 1G RJ45 port is fitted (eth1, SMAC1/uni1, MDIO0 PHY11). */
+&direct_ge_ports {
+	port@1 {
+		label = "lan2";
+	};
+
+	port@2 {
+		status = "disabled";
+	};
+
+	port@3 {
+		status = "disabled";
+	};
+};
+
+/* G1615 has no USB hardware; override the common dtsi's &usb3 okay. */
+&usb2 {
+	status = "disabled";
+};
+&usb3 {
+	status = "disabled";
+};
+
+/*
+ * OEM S45BSP pad values read live on G1615:
+ *  - 0x10e20058 = 0x228628a2: optical I2C pads p0-8/p0-9
+ *  - 0x10e2006c = 0x228a28a0: PON TX burst-enable (p2-2)
+ * Note 0x228a28a0 differs from F7615MV30's 0x228a2890.
+ */
+&pinctrl {
+	zte,pad-cfg = <0x58 0x228628a2>,
+		      <0x6c 0x228a28a0>;
+};
+
+/*
+ * Release p0-8/p0-9 from the inherited &pwm_pins so pwm@14f10000 cannot
+ * mux them away from GPIO; otherwise the GN25L95 bit-bang I2C reads all 0
+ * and ponctl reports "signature check failed".
+ */
+&pwm_pins {
+	pins = "p0-13";
+};
+
+/* GN25L95 optical management bus on SoC I2C pads p0-8 (SCL) / p0-9 (SDA). */
+&pon_i2c {
+	scl-gpios = <&gpio0 9 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+	sda-gpios = <&gpio0 10 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+};
+
+/*
+ * GN25L95 laser TX power-down on gpio2.2 (p2-2), active-low.
+ * Stock G1615 is a single-BOSA pure GPON board; its BEN polarity is
+ * 0x980ec BIT(0) = 1 (OEM "polar ben 1").  Without this the driver
+ * writes BIT(0) = 0 and the ONU stays in O3 (no valid PLOAMu upstream).
+ */
+&pon_port {
+	txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+	zte,gpon-ben-polarity-high;
+};
+
+/* MT7916 on PCIe0 only; OEM does not link PCIe1. */
+&msi0 { status = "okay"; };
+&pcie0 { status = "okay"; };
+
+&woe {
+	memory-region = <&woe_ddr_reserved>;
+	status = "okay";
+};
+
+&spifc {
+	spi-max-frequency = <50000000>;
+	status = "okay";
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <50000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "u-boot";
+				reg = <0x00000000 0x00300000>;
+				read-only;
+			};
+			partition@300000 {
+				label = "others";
+				reg = <0x00300000 0x00200000>;
+				read-only;
+			};
+			partition@500000 {
+				label = "parameter tags";
+				reg = <0x00500000 0x00200000>;
+				read-only;
+			};
+			partition@700000 {
+				label = "wlan";
+				reg = <0x00700000 0x00200000>;
+				read-only;
+			};
+			partition@900000 {
+				label = "usercfg";
+				reg = <0x00900000 0x00800000>;
+				read-only;
+			};
+			partition@1100000 {
+				label = "middle";
+				reg = <0x01100000 0x00600000>;
+				read-only;
+			};
+			/*
+			 * Reclaimed 0x01700000..0x10000000 (233 MiB) into:
+			 *  - kernel (16 MiB @ 0x01700000): FIT kernel + DTB
+			 *  - ubi    (217 MiB @ 0x02700000): rootfs + rootfs_data
+			 */
+			partition@1700000 {
+				label = "kernel";
+				reg = <0x01700000 0x01000000>;
+			};
+			partition@2700000 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x02700000 0x0d900000>;
+			};
+		};
+	};
+};

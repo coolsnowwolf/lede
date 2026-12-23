@@ -160,7 +160,7 @@ zmeshd_roam_observe_sta(struct zmeshd_roam_engine *eng,
 	}
 
 	band = parse_band_idx(cli->band);
-	if (band >= 1U)
+	if (cli->band[0] && band >= 1U)
 		e->cap_flags |= ZMESH_STA_CAP_DUAL_BAND;
 	if (cli->btm_capable)
 		e->cap_flags |= ZMESH_STA_CAP_BTM;
@@ -197,8 +197,11 @@ zmeshd_roam_observe_sta(struct zmeshd_roam_engine *eng,
 		}
 	}
 
-	/* Track per-band activity on this owner node to detect Wi-Fi 7 MLO (R-RM103) */
-	if (band < 3U && !zmesh_mac_is_zero(cli->bssid)) {
+	/*
+	 * Track per-band activity on this owner node to detect Wi-Fi 7 MLO (R-RM103).
+	 * A BSS of unknown band (Guest) is no second link.
+	 */
+	if (cli->band[0] && band < 3U && !zmesh_mac_is_zero(cli->bssid)) {
 		memcpy(e->band_bssid_on_owner[band], cli->bssid, 6U);
 		e->band_seen_ms_on_owner[band] = now_ms;
 	}

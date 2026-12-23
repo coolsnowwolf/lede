@@ -1,0 +1,97 @@
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -1286,6 +1286,13 @@
+ 		mt7986_wmac_disable(dev);
+ }
+ 
++static void mt7915_set_hw_init_done(struct mt7915_dev *dev, bool done)
++{
++	spin_lock_bh(&dev->mt76.lock);
++	dev->recovery.hw_init_done = done;
++	spin_unlock_bh(&dev->mt76.lock);
++}
++
+ int mt7915_register_device(struct mt7915_dev *dev)
+ {
+ 	struct mt7915_phy *phy2;
+@@ -1337,7 +1344,7 @@
+ 
+ 	ieee80211_queue_work(mt76_hw(dev), &dev->init_work);
+ 
+-	dev->recovery.hw_init_done = true;
++	mt7915_set_hw_init_done(dev, true);
+ 
+ 	ret = mt7915_init_debugfs(&dev->phy);
+ 	if (ret)
+@@ -1350,6 +1357,10 @@
+ 	return 0;
+ 
+ unreg_ext_phy:
++	mt7915_set_hw_init_done(dev, false);
++	cancel_work_sync(&dev->init_work);
++	cancel_work_sync(&dev->dump_work);
++	cancel_work_sync(&dev->reset_work);
+ 	if (phy2) {
+ 		mt7915_unregister_ext_phy(dev);
+ 		phy2 = NULL;
+@@ -1368,6 +1379,7 @@
+ 
+ void mt7915_unregister_device(struct mt7915_dev *dev)
+ {
++	mt7915_set_hw_init_done(dev, false);
+ 	cancel_work_sync(&dev->dump_work);
+ 	cancel_work_sync(&dev->reset_work);
+ 	cancel_work_sync(&dev->rc_work);
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1673,11 +1673,13 @@
+ 
+ void mt7915_reset(struct mt7915_dev *dev)
+ {
++	spin_lock_bh(&dev->mt76.lock);
++
+ 	if (!dev->recovery.hw_init_done)
+-		return;
++		goto out;
+ 
+ 	if (dev->recovery.hw_full_reset)
+-		return;
++		goto out;
+ 
+ 	/* wm/wa exception: do full recovery */
+ 	if (READ_ONCE(dev->recovery.state) & MT_MCU_CMD_WDT_MASK) {
+@@ -1688,7 +1690,7 @@
+ 
+ 		mt7915_irq_disable(dev, MT_INT_MCU_CMD);
+ 		queue_work(dev->mt76.wq, &dev->dump_work);
+-		return;
++		goto out;
+ 	}
+ 
+ 	if ((READ_ONCE(dev->recovery.state) & MT_MCU_CMD_STOP_DMA)) {
+@@ -1698,6 +1700,8 @@
+ 
+ 	queue_work(dev->mt76.wq, &dev->reset_work);
+ 	wake_up(&dev->reset_wait);
++out:
++	spin_unlock_bh(&dev->mt76.lock);
+ }
+ 
+ void mt7915_mac_update_stats(struct mt7915_phy *phy)
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -288,9 +288,9 @@
+ 		u32 state;
+ 		u32 wa_reset_count;
+ 		u32 wm_reset_count;
+-		bool hw_full_reset:1;
+-		bool hw_init_done:1;
+-		bool restart:1;
++		bool hw_full_reset;
++		bool hw_init_done;
++		bool restart;
+ 	} recovery;
+ 
+ 	/* protects coredump data */

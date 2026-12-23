@@ -613,6 +613,54 @@ static void test_real_detached_2pc_deadman(void)
 	printf("[PASS] T6: FG-QWRT-004 real detached setsid() 2PC dead-man rollback & commit survivorship verified\n");
 }
 
+/* A failed apply ends its own dead-man timer: a retry may have worked before it fires */
+static void test_failed_apply_then_retry(void)
+{
+	const struct zmesh_agent_backend_ops *ops = zmesh_agent_backend_qwrt_qcom_ops();
+	struct zmesh_intent_ir in;
+	char log_buf[160], block[256];
+
+	zmesh_qwrt_set_options(false, false, 2U, "br-lan");
+	memset(&in, 0, sizeof(in));
+	(void)snprintf(in.passphrase, sizeof(in.passphrase), "RetryPass88");
+	in.akm_mask = ZMESH_AKM_PSK2_SAE;
+	in.tx_id = 211U;
+	(void)snprintf(in.ssid, sizeof(in.ssid), "ZMesh-Before");
+	assert(ops->apply_intent(&in, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(ops->confirm_2pc(211U, log_buf, sizeof(log_buf)) == ZMESH_OK);
+
+	/* The config of ath1 (2.4G) cannot be written */
+	(void)snprintf(block, sizeof(block), "%s/var/run/hostapd-ath1.conf.zmesh.tmp", g_root);
+	assert(mkdir(block, 0755) == 0);
+	(void)snprintf(in.ssid, sizeof(in.ssid), "ZMesh-After");
+
+	/* Only 2.4G: nothing was changed, so Wi-Fi is left alone */
+	clear_cmd_log();
+	in.tx_id = 212U;
+	in.band_mask = 0x01U;
+	assert(ops->apply_intent(&in, log_buf, sizeof(log_buf)) == ZMESH_ERR_IO);
+	assert(strstr(read_rel_static("/tmp/cmd.log"), "reload") == NULL);
+
+	/* All bands: ath0 had the new config already and gets the old one back */
+	in.tx_id = 213U;
+	in.band_mask = 0U;
+	assert(ops->apply_intent(&in, log_buf, sizeof(log_buf)) == ZMESH_ERR_IO);
+	assert(strstr(read_rel_static("/var/run/hostapd-ath0.conf"), "ssid=ZMesh-Before\n") != NULL);
+	assert(strstr(read_rel_static("/var/run/hostapd-ath1.conf"), "ssid=ZMesh-Before\n") != NULL);
+
+	/* The retry works and stays past the deadline of the two that failed */
+	assert(rmdir(block) == 0);
+	in.tx_id = 214U;
+	assert(ops->apply_intent(&in, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(ops->confirm_2pc(214U, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	(void)usleep(3500000U);
+	assert(strstr(read_rel_static("/var/run/hostapd-ath0.conf"), "ssid=ZMesh-After\n") != NULL);
+	assert(strstr(read_rel_static("/var/run/hostapd-ath1.conf"), "ssid=ZMesh-After\n") != NULL);
+
+	zmesh_qwrt_set_options(false, false, ZMESH_QWRT_DEADMAN_DISABLE, "br-lan");
+	printf("[PASS] T6b: a failed apply does not undo the retry that worked\n");
+}
+
 static void test_btm_acl_ecm_flush_and_4addr_bsta(void)
 {
 	const struct zmesh_agent_backend_ops *ops = zmesh_agent_backend_qwrt_qcom_ops();
@@ -692,6 +740,7 @@ int main(void)
 	test_triband_lowering_subband_csa_and_uci();
 	test_hostapd_fail_self_healing();
 	test_real_detached_2pc_deadman();
+	test_failed_apply_then_retry();
 	test_btm_acl_ecm_flush_and_4addr_bsta();
 
 	/* Clean temporary twin root */

@@ -3126,7 +3126,11 @@ cmd_bind_bridge() {
 		uci add_list "network.zte_pon_br_${b_vid}.ports=${pon_dev}.${b_vid}"
 
 		if [ "$b_vid" = "$REQ_VID" ] && [ -n "$mcast_vid" ]; then
-			uci set "network.zte_pon_v${b_vid}.isolate=1"
+			# No bridge port isolation: an isolated pon / pon.<vid> port makes
+			# the NPU L2 bridge reject the whole bridge. The two PON VLAN
+			# ports are kept apart by zte-pon-mcast-iso (nftables bridge
+			# table) instead, which falls back to isolate=1 without it.
+			uci -q delete "network.zte_pon_v${b_vid}.isolate" 2>/dev/null || true
 			uci -q delete "network.zte_pon_m${mcast_vid}" 2>/dev/null || true
 			uci set "network.zte_pon_m${mcast_vid}=device"
 			uci set "network.zte_pon_m${mcast_vid}.type=8021q"
@@ -3134,7 +3138,6 @@ cmd_bind_bridge() {
 			uci set "network.zte_pon_m${mcast_vid}.vid=${mcast_vid}"
 			uci set "network.zte_pon_m${mcast_vid}.name=${pon_dev}.${mcast_vid}"
 			uci set "network.zte_pon_m${mcast_vid}.ipv6=0"
-			uci set "network.zte_pon_m${mcast_vid}.isolate=1"
 			uci set "network.zte_pon_m${mcast_vid}.learning=0"
 			uci set "network.zte_pon_m${mcast_vid}.unicast_flood=0"
 			uci add_list "network.zte_pon_br_${b_vid}.ports=${pon_dev}.${mcast_vid}"
@@ -3171,6 +3174,9 @@ cmd_bind_bridge() {
 	uci commit network
 	UCI_TX_ACTIVE=0
 
+	# Drop rules first, so that the new bridge never floods the IPTV VLAN
+	# into the unicast VLAN (or isolate=1 when nftables cannot do it)
+	{ [ -x /usr/libexec/zte-pon-mcast-iso ] && /usr/libexec/zte-pon-mcast-iso sync >/dev/null 2>&1; } || true
 	ubus call network reload >/dev/null 2>&1 || /etc/init.d/network reload >/dev/null 2>&1 || true
 
 	for br_name in $created_bridges; do
@@ -3283,6 +3289,7 @@ cmd_unbind_bridge() {
 	uci commit network
 	UCI_TX_ACTIVE=0
 
+	{ [ -x /usr/libexec/zte-pon-mcast-iso ] && /usr/libexec/zte-pon-mcast-iso sync >/dev/null 2>&1; } || true
 	ubus call network reload >/dev/null 2>&1 || /etc/init.d/network reload >/dev/null 2>&1 || true
 	ip link del "$br_name" 2>/dev/null || true
 
@@ -3367,10 +3374,10 @@ case "$cmd" in
 		printf '{"ok":true,"path":"%s","filename":"zte-pon-debug.tar.gz"}\n' "$(json_escape "$out")"
 		;;
 	capture-omci)
-		exec /usr/sbin/zte-ponctl omci-dump
+		exec /usr/sbin/zte-ponctl omci-dump --redact
 		;;
 	capture-omci-json)
-		exec /usr/sbin/zte-ponctl omci-dump --json
+		exec /usr/sbin/zte-ponctl omci-dump --json --redact
 		;;
 	hw-regs)
 		if [ -x /usr/sbin/zte-pon-debug ]; then

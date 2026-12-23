@@ -11,6 +11,44 @@ zte_wifi_set_irq_mask() {
 		printf '%x' "$mask" > "/proc/irq/$irq/smp_affinity" 2>/dev/null
 }
 
+# Pin both child MSI virq and any non-hierarchical DesignWare PCIe MSI parent
+# GICv3 SPI (when chip_name is DWPCI-MSI rather than 1:1 ZX279133-MSI) so MSI
+# demux never bounces across CPU0 via software IPI redirect (FG-FUS-25).
+zte_wifi_pin_msi_and_parent() {
+	local pci_dev="$1" msi_irq="$2" mask="$3"
+	local chip rc_dir spi_hex spi want_hwirq irqd pchip phwirq
+
+	zte_wifi_set_irq_mask "$msi_irq" "$mask"
+	[ -r "/sys/kernel/irq/$msi_irq/chip_name" ] || return 0
+	IFS= read -r chip < "/sys/kernel/irq/$msi_irq/chip_name" 2>/dev/null || return 0
+	case "$chip" in
+	ZX279133-MSI) return 0 ;;
+	DWPCI-MSI|*MSI*|*msi*)
+		rc_dir=$(readlink -f "$pci_dev" 2>/dev/null || echo "")
+		while [ -n "$rc_dir" ] && [ "$rc_dir" != "/" ]; do
+			if [ -r "$rc_dir/of_node/interrupts" ]; then
+				spi_hex=$(hexdump -v -e '1/4 "%08x\n"' "$rc_dir/of_node/interrupts" 2>/dev/null | sed -n '2p')
+				if [ -n "$spi_hex" ]; then
+					spi=$((0x$spi_hex))
+					want_hwirq=$((spi + 32))
+					for irqd in /sys/kernel/irq/[0-9]*; do
+						[ -r "$irqd/chip_name" ] && [ -r "$irqd/hwirq" ] || continue
+						IFS= read -r pchip < "$irqd/chip_name" 2>/dev/null || continue
+						IFS= read -r phwirq < "$irqd/hwirq" 2>/dev/null || continue
+						if [ "$pchip" = "GICv3" ] && [ "$phwirq" = "$want_hwirq" ]; then
+							zte_wifi_set_irq_mask "${irqd##*/}" "$mask"
+							break
+						fi
+					done
+				fi
+				break
+			fi
+			rc_dir="${rc_dir%/*}"
+		done
+		;;
+	esac
+}
+
 zte_wifi_pin_tx_kthreads() {
 	local mask="$1" hex_mask pid_dir pid comm cmd
 
@@ -85,7 +123,7 @@ zte_wifi_tune_irqs() {
 			for msi in "$dev"/msi_irqs/*; do
 				[ -e "$msi" ] || continue
 				has_msi=1
-				zte_wifi_set_irq_mask "${msi##*/}" "$mask"
+				zte_wifi_pin_msi_and_parent "$dev" "${msi##*/}" "$mask"
 			done
 		fi
 		if [ "$has_msi" = "0" ] && [ -r "$dev/irq" ]; then
@@ -126,6 +164,9 @@ zte_wifi_tune_irqs() {
 			;;
 		*ath12k*)
 			zte_wifi_set_irq_mask "$irq" "$ath_mask"
+			;;
+		*dw-pci-msi*|*pcie-msi*)
+			zte_wifi_set_irq_mask "$irq" "$mt_hif_mask"
 			;;
 		esac
 	done < /proc/interrupts

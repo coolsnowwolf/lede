@@ -142,6 +142,7 @@ struct zmeshd_roam_engine {
 	uint64_t                     btm_rejected;
 	uint64_t                     telemetry_queries_sent;
 	uint64_t                     invalid_rssi_dropped;
+	uint64_t                     unknown_bssid_dropped;
 	struct zmesh_roam_trace_item recent_events[ZMESH_ROAM_TRACE_RING_SZ];
 	uint8_t                      trace_head;
 	uint8_t                      trace_count;

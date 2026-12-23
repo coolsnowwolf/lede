@@ -112,12 +112,430 @@ function valid_sn(sn) {
 	return match(sn || '', /^[A-Z]{4}[0-9A-Fa-f]{8}$|^[0-9A-Fa-f]{16}$/) != null;
 }
 
+/* LOID / password: printable ASCII only, at most max_len bytes */
+function valid_loid_str(s, max_len) {
+	const v = '' + (s ?? '');
+	if (length(v) > max_len)
+		return false;
+	for (let i = 0; i < length(v); i++) {
+		const b = ord(v, i);
+		if (b < 0x20 || b > 0x7e)
+			return false;
+	}
+	return true;
+}
+
+const LOID_AUTH_MODES = [ 'legacy', 'loid', 'loid_pw', 'accept_any' ];
+const LOID_MES = [ 'auto', 'ctc_65530', 'itu_256' ];
+const LOID_PROFILES = [ 'ct_fttr', 'custom' ];
+
+/* zte_fttr.global.dba_mode: 'static' (default), 'hw' (stock hardware DBA), or 'auto' */
+function dba_mode_of(v) {
+	return (v == 'hw' || v == 'auto') ? v : 'static';
+}
+
+/*
+ * guaranteed_mbps / max_mbps: 0 is the stock value, so 0 has to stay 0 (no
+ * `||` defaults). Unset or empty is 0 too. null: not a whole number 0..2488.
+ */
+const DBA_MBPS_MAX = 2488;
+function dba_mbps(v) {
+	if (v == null || v == '')
+		return 0;
+	const s = trim('' + v);
+	if (!match(s, /^[0-9]{1,4}$/))
+		return null;
+	const n = +s;
+	return (n <= DBA_MBPS_MAX) ? n : null;
+}
+
 function valid_vlan(v) {
 	const n = +v;
 	if (n == 0)
 		return true;
 	/* Block ZWRT DSA internal reserved VIDs 59..62 */
 	return n >= 1 && n <= 4094 && !(n >= 59 && n <= 62);
+}
+
+/* Management VLAN (section 'mgmt'): defaults used when the section is missing */
+const MGMT_DEF_VID = 4000;
+const MGMT_DEF_IPADDR = '172.31.254.1';
+const MGMT_DEF_NETMASK = '255.255.255.0';
+const MGMT_MAX_LEASES = 256;
+const LEASE_MAX = 4096;
+const SLAVE_MAX_CANDIDATES = 8;
+/* FTTR FDB from the kernel (root-only debugfs): MACs learned behind each ONU */
+const FTTR_FDB_PATH = '/sys/kernel/debug/zx279133-fttr-fdb';
+/* The FDB has no periodic aging and only CPU-seen frames refresh an entry.
+ * Fresh = the kernel's own ZX279133_FTTR_FDB_AGE (300 s); entries older
+ * than the default 12 h DHCP lease time are dropped.
+ */
+const FDB_FRESH_AGE = 300;
+const FDB_MAX_AGE = 43200;
+const MGMT_STATES = [ 'off', 'probing', 'stock', 'declined', 'no-iphost', 'provisioned', 'failed' ];
+
+/* Dotted quad -> integer, or null */
+function ip4_int(s) {
+	const m = match('' + (s ?? ''), /^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$/);
+	if (!m)
+		return null;
+	let n = 0;
+	for (let i = 1; i <= 4; i++) {
+		const o = +m[i];
+		if (o > 255)
+			return null;
+		n = n * 256 + o;
+	}
+	return n;
+}
+
+/* Prefix length of a contiguous netmask, or -1 */
+function mask_prefix(s) {
+	const n = ip4_int(s);
+	if (n == null)
+		return -1;
+	let len = 0;
+	while (len < 32 && (n & (0x80000000 >> len)) != 0)
+		len++;
+	return (((0xffffffff << (32 - len)) & 0xffffffff) == n) ? len : -1;
+}
+
+function valid_mgmt_vid(v) {
+	const n = +v;
+	return type(n) == 'int' && n >= 2 && n <= 4094 && !(n >= 59 && n <= 62);
+}
+
+function mgmt_config(uci) {
+	const m = uci.get_all('zte_fttr', 'mgmt') || {};
+	const present = (uci.get('zte_fttr', 'mgmt') == 'mgmt');
+	return {
+		present: present,
+		enabled: m.enabled == '1',
+		vid: valid_mgmt_vid(m.vid) ? +m.vid : MGMT_DEF_VID,
+		ipaddr: (ip4_int(m.ipaddr) != null) ? m.ipaddr : MGMT_DEF_IPADDR,
+		netmask: (mask_prefix(m.netmask) > 0) ? m.netmask : MGMT_DEF_NETMASK,
+		lan_access: m.lan_access != '0'
+	};
+}
+
+function valid_mac(s) {
+	return match('' + (s ?? ''), /^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$/) != null;
+}
+
+/* Every IPv4 lease of the dnsmasq lease file(s), file order, one per IP */
+function read_leases(uci) {
+	const files = [];
+	if (uci.load('dhcp'))
+		uci.foreach('dhcp', 'dnsmasq', (s) => {
+			if (s.leasefile && !(s.leasefile in files))
+				push(files, s.leasefile);
+		});
+	if (!length(files))
+		push(files, '/tmp/dhcp.leases');
+
+	const leases = [];
+	const seen = {};
+	for (let f in files) {
+		for (let line in split(readfile(f) || '', '\n')) {
+			const c = split(trim(line), /[ \t]+/);
+			if (length(c) < 4 || length(leases) >= LEASE_MAX)
+				continue;
+			const ipn = ip4_int(c[2]);
+			if (ipn == null || seen[c[2]] || !valid_mac(c[1]))
+				continue;
+			seen[c[2]] = true;
+			push(leases, {
+				ip: c[2],
+				ipn: ipn,
+				mac: lc(c[1]),
+				hostname: (c[3] == '*') ? '' : clean_ascii(c[3], 63),
+				expires: match(c[0], /^[0-9]+$/) ? +c[0] : 0,
+				cid: lc(c[4] ?? '')
+			});
+		}
+	}
+	return leases;
+}
+
+/* Complete IPv4 ARP entries: [ { ip, ipn, mac } ] */
+function read_arp() {
+	const out = [];
+	let first = true;
+	for (let line in split(readfile('/proc/net/arp') || '', '\n')) {
+		if (first) {
+			first = false;
+			continue;
+		}
+		const c = split(trim(line), /[ \t]+/);
+		if (length(c) < 4 || c[2] == '0x0' || !valid_mac(c[3]))
+			continue;
+		const ipn = ip4_int(c[0]);
+		if (ipn != null)
+			push(out, { ip: c[0], ipn: ipn, mac: lc(c[3]) });
+	}
+	return out;
+}
+
+/* macaddr_setbit_la(macaddr_add(mac, n)), lower case; '' if mac is invalid */
+function mac_la_add(mac, n) {
+	if (!valid_mac(mac))
+		return '';
+	const b = map(split(lc(mac), ':'), (x) => hex(x));
+	const nic = (((b[3] << 16) | (b[4] << 8) | b[5]) + n) & 0xffffff;
+	return sprintf('%02x:%02x:%02x:%02x:%02x:%02x', b[0] | 0x02, b[1], b[2],
+		(nic >> 16) & 0xff, (nic >> 8) & 0xff, nic & 0xff);
+}
+
+/*
+ * LAN address of a ZWRT slave from its PON MAC: its br-lan defaults to
+ * LA(PON MAC + 8) (zte-pon-tools 12-zte-pon-mac), looked up in the leases
+ * then ARP (exact MAC, so no FTTR FDB check: it may be learned on a copper
+ * port or have aged out); else the lease whose client-id is the DUID-LL/LLT
+ * of the PON MAC (13_zte-dhcp-duid-ll), for a changed br-lan MAC. Addresses
+ * in the management subnet are left out. { address, mac, source } or null.
+ */
+function zwrt_lan_lookup(pmac, leases, arp, net, mask) {
+	if (!valid_mac(pmac))
+		return null;
+	pmac = lc(pmac);
+	const usable = (ipn) => (ipn & mask) != net;
+	const brmac = mac_la_add(pmac, 8);
+	for (let l in leases)
+		if (l.mac == brmac && usable(l.ipn))
+			return { address: l.ip, mac: brmac, hostname: l.hostname, source: 'lan' };
+	for (let a in arp)
+		if (a.mac == brmac && usable(a.ipn))
+			return { address: a.ip, mac: brmac, hostname: '', source: 'lan' };
+	for (let l in leases) {
+		if (!usable(l.ipn))
+			continue;
+		const m = match(':' + l.cid, /:00:(03:00:01|01:00:01(:[0-9a-f]{2}){4}):([0-9a-f]{2}(:[0-9a-f]{2}){5})$/);
+		if (m && m[3] == pmac)
+			return { address: l.ip, mac: l.mac, hostname: l.hostname, source: 'lan-duid' };
+	}
+	return null;
+}
+
+/* FTTR FDB text -> [ { mac, vid, gem, onu, age } ], or null when unreadable.
+ * Entries older than FDB_MAX_AGE are left out.
+ */
+function parse_fttr_fdb(text) {
+	if (text == null)
+		return null;
+	const out = [];
+	for (let line in split(text, '\n')) {
+		const m = match(trim(line), /^([0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5})[ \t]+vid=([0-9]+)[ \t]+gem=0x([0-9a-fA-F]{1,4})[ \t]+onu=([0-9]+)([ \t]+age=([0-9]+))?([ \t]|$)/);
+		if (!m)
+			continue;
+		const age = (m[7] != null) ? +m[7] : 0;
+		if (age > FDB_MAX_AGE)
+			continue;
+		push(out, { mac: lc(m[1]), vid: +m[3], gem: hex(m[4]), onu: +m[5], age: age });
+	}
+	return out;
+}
+
+/* Lower-case letters and digits only, for loose hostname matching */
+function alnum_lc(s) {
+	let out = '';
+	const t = lc('' + (s ?? ''));
+	for (let i = 0; i < length(t); i++) {
+		const b = ord(t, i);
+		if ((b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x7a))
+			out += substr(t, i, 1);
+	}
+	return out;
+}
+
+/* Model names to look for in a hostname: the whole equipment ID, and its
+ * last word when it has several ("ZXHN G1615" -> "g1615"). Too short or
+ * the zte-fttrd placeholder: nothing.
+ */
+function model_keys(model) {
+	const keys = [];
+	const m = trim('' + (model ?? ''));
+	if (!length(m) || m == 'ZTE-FTTR-ONU')
+		return keys;
+	const whole = alnum_lc(m);
+	if (length(whole) >= 4)
+		push(keys, whole);
+	const words = filter(split(m, /[^0-9A-Za-z]+/), (w) => length(w));
+	const last = alnum_lc(words[length(words) - 1]);
+	if (length(words) > 1 && length(last) >= 4 && !(last in keys))
+		push(keys, last);
+	return keys;
+}
+
+/*
+ * LAN address of a slave, best effort: all leases whose MAC the kernel
+ * learned behind that ONU (vid 0, not older than FDB_MAX_AGE). The lease of
+ * own_mac (ZWRT PON MAC) if there is one; else the one whose hostname holds
+ * the model if exactly one fresh entry does (or exactly one at all when none
+ * is fresh); otherwise up to 8 candidates, fresh ones first.
+ * skip_net/skip_mask: subnet left out (management subnet), null = none.
+ */
+function lan_lookup(onu_id, data_gem, model, own_mac, leases, fdb, skip_net, skip_mask) {
+	const lan = { state: 'unknown', address: '', hostname: '', candidates: [] };
+	const usable = (l) => (skip_net == null || (l.ipn & skip_mask) != skip_net);
+	if (length(own_mac))
+		for (let l in leases)
+			if (l.mac == own_mac && usable(l)) {
+				lan.state = 'found';
+				lan.address = l.ip;
+				lan.hostname = l.hostname;
+				return lan;
+			}
+	if (fdb == null)
+		return lan;
+	const behind = {};
+	for (let e in fdb)
+		if (e.vid == 0 && ((onu_id >= 0 && e.onu == onu_id) || (data_gem > 0 && e.gem == data_gem)))
+			if (behind[e.mac] == null || e.age < behind[e.mac])
+				behind[e.mac] = e.age;
+	const cand = [];
+	const cand_mac = {};
+	for (let l in leases) {
+		if (behind[l.mac] == null || cand_mac[l.mac] || !usable(l))
+			continue;
+		cand_mac[l.mac] = true;
+		push(cand, { ip: l.ip, ipn: l.ipn, mac: l.mac, hostname: l.hostname, age: behind[l.mac] });
+	}
+	const keys = model_keys(model);
+	const hits = [];
+	if (length(keys))
+		for (let l in cand) {
+			const h = alnum_lc(l.hostname);
+			for (let k in keys)
+				if (length(h) && index(h, k) >= 0) {
+					push(hits, l);
+					break;
+				}
+		}
+	const fresh = filter(hits, (l) => l.age <= FDB_FRESH_AGE);
+	const pick = (length(fresh) == 1) ? fresh[0] :
+		((!length(fresh) && length(hits) == 1) ? hits[0] : null);
+	if (pick) {
+		lan.state = 'found';
+		lan.address = pick.ip;
+		lan.hostname = pick.hostname;
+		lan.age = pick.age;
+	} else if (length(cand)) {
+		lan.state = 'candidates';
+		/* fresh first, then by address (stable across refreshes) */
+		sort(cand, (a, b) => ((a.age > FDB_FRESH_AGE ? 1 : 0) - (b.age > FDB_FRESH_AGE ? 1 : 0)) || (a.ipn - b.ipn));
+		for (let i = 0; i < length(cand) && i < SLAVE_MAX_CANDIDATES; i++)
+			push(lan.candidates, { ip: cand[i].ip, mac: cand[i].mac, hostname: cand[i].hostname, age: cand[i].age });
+		lan.more = length(cand) > SLAVE_MAX_CANDIDATES;
+	} else {
+		lan.state = 'none';
+	}
+	return lan;
+}
+
+/*
+ * Management address of each slave in the zte-fttrd status.
+ * ZWRT slave (probe answered) with the management host provisioned or being
+ * provisioned: the lease of its PON MAC in the management subnet. Otherwise
+ * (stock slave, or ZWRT slave without a management address): lan_lookup().
+ * fdb: parse_fttr_fdb() result, null = unknown.
+ */
+function mgmt_slaves(onus, leases, fdb, net, mask, arp, mgmt_reachable) {
+	const out = [];
+	if (type(onus) != 'array')
+		return out;
+	for (let o in onus) {
+		if (type(o) != 'object')
+			continue;
+		const onu_id = (type(o.onu_id) == 'int') ? o.onu_id : -1;
+		const data_gem = (type(o.data_gem) == 'int') ? o.data_gem : 0;
+		const model = clean_ascii(o.model || '', 32);
+		const zwrt = (o.zwrt === true || o.zwrt === 1);
+		const st = (o.mgmt_state in MGMT_STATES) ? o.mgmt_state : null;
+		const mac = (zwrt && valid_mac(o.mgmt_mac)) ? lc(o.mgmt_mac) : '';
+		const s = {
+			onu_id: onu_id,
+			sn: uc(clean_ascii(o.sn || '', 24)),
+			model: model,
+			online: !!o.online,
+			zwrt: zwrt,
+			mgmt_state: st,
+			kind: zwrt ? 'zwrt' : ((st == 'stock') ? 'stock' : 'unknown')
+		};
+		push(out, s);
+		if (zwrt) {
+			s.mgmt_caps = (type(o.mgmt_caps) == 'int') ? o.mgmt_caps : 0;
+			s.mgmt_mac = mac;
+			s.address = '';
+			s.hostname = '';
+			/* zwrt stays set while the ONU is present; a lease in the
+			 * management subnet is current only while the host is (being) set
+			 */
+			if (length(mac) && (st == null || st == 'provisioned' || st == 'probing'))
+				for (let l in leases)
+					if (l.mac == mac && (l.ipn & mask) == net) {
+						s.address = l.ip;
+						s.hostname = l.hostname;
+						break;
+					}
+			if (!length(s.address))
+				s.lan = lan_lookup(onu_id, data_gem, model, mac, leases, fdb, net, mask);
+			/* Its own LAN address (br-lan), for the web UI link */
+			const zl = zwrt_lan_lookup(mac, leases, arp ?? [], net, mask);
+			if (zl) {
+				s.lan_address = zl.address;
+				s.lan_mac = zl.mac;
+				s.lan_source = zl.source;
+			}
+			/* Web UI: LAN address first, the management one if the LAN reaches it */
+			s.web = zl ? { ip: zl.address, path: '/cgi-bin/luci/', source: zl.source } :
+				((length(s.address) && mgmt_reachable) ? { ip: s.address, path: '/cgi-bin/luci/', source: 'mgmt' } :
+				{ ip: '', path: '/cgi-bin/luci/', source: '' });
+			continue;
+		}
+
+		/* Not a ZWRT slave (or the daemon cannot tell): LAN address */
+		s.lan = lan_lookup(onu_id, data_gem, model, '', leases, fdb, null, 0);
+		s.web = (s.lan.state == 'found') ? { ip: s.lan.address, path: '/', source: 'stock-lan' } :
+			{ ip: '', path: '/', source: '' };
+	}
+	return out;
+}
+
+/* mgmt_slaves() of the daemon's ONU list, with the leases, ARP and FDB read here */
+function slaves_of(uci, mgmt, onus) {
+	const plen = mask_prefix(mgmt.netmask);
+	const mask = (0xffffffff << (32 - plen)) & 0xffffffff;
+	const net = ip4_int(mgmt.ipaddr) & mask;
+	const all = read_leases(uci);
+	return {
+		all: all, net: net, mask: mask,
+		slaves: (type(onus) == 'array') ?
+			mgmt_slaves(onus, all, parse_fttr_fdb(readfile(FTTR_FDB_PATH)), net, mask,
+				read_arp(), mgmt.enabled && mgmt.lan_access) : []
+	};
+}
+
+/* A LAN-side VLAN already using vid (sections made by zte-fttr-mgmt are ours) */
+function lan_uses_vid(uci, vid) {
+	let used = false;
+	if (!uci.load('network'))
+		return false;
+	const lan_if = { 'br-lan': true, 'fttr0': true };
+	uci.foreach('network', 'device', (s) => {
+		if (s.name == 'br-lan' && type(s.ports) == 'array')
+			for (let pt in s.ports)
+				lan_if[pt] = true;
+	});
+	uci.foreach('network', 'bridge-vlan', (s) => {
+		if (s.device == 'br-lan' && +s.vlan == vid)
+			used = true;
+	});
+	uci.foreach('network', 'device', (s) => {
+		if ((s.type == '8021q' || s.type == '8021ad') && s.zte_fttr_mgmt != '1' &&
+		    +s.vid == vid && lan_if[s.ifname || ''])
+			used = true;
+	});
+	return used;
 }
 
 /* Query upstream GPON/XG-PON/10G-EPON link state directly via zte-ponctl (zero rpcd self-call) */
@@ -215,13 +633,24 @@ const methods = {
 				auth_mode: g.auth_mode || 'auto',
 				auto_bridge: g.auto_bridge != '0',
 				hairpin: g.hairpin != '0',
+				hw_upstream: g.hw_upstream != '0',
 				rogue_detect: g.rogue_detect != '0',
-				guaranteed_mbps: +(g.guaranteed_mbps || 100),
-				max_mbps: +(g.max_mbps || 2400),
+				dba_mode: dba_mode_of(g.dba_mode),
+				guaranteed_mbps: dba_mbps(g.guaranteed_mbps) ?? 0,
+				max_mbps: dba_mbps(g.max_mbps) ?? 0,
 				iptv_vlan: +(g.iptv_vlan || 0),
+				/* LOID authentication; the password itself never leaves here */
+				loid_auth: (g.loid_auth in LOID_AUTH_MODES) ? g.loid_auth : (g.loid_auth ? 'invalid' : 'legacy'),
+				loid_me: g.loid_me || 'auto',
+				loid_profile: g.loid_profile || 'ct_fttr',
+				loid: valid_loid_str(g.loid, 24) ? (g.loid || '') : '',
+				loid_password_set: !!(g.loid_password && length(g.loid_password)),
+				loid_dup_check: g.loid_dup_check == '1',
+				loid_retry_sec: +(g.loid_retry_sec || 30),
 				/* dBuW optical levels from known third-party slaves */
 				onu_optical_fix: g.onu_optical_fix != '0'
 			};
+			const mgmt = mgmt_config(uci);
 
 			const saved_onus = {};
 			uci.foreach('zte_fttr', 'onu', (s) => {
@@ -262,7 +691,15 @@ const methods = {
 						onu_tx_raw_dbm: o.onu_optical_fixed ? o.onu_tx_raw_dbm : null,
 						data_gem: o.data_gem,
 						uptime_s: o.uptime_s || 0,
-						unis: o.unis || []
+						unis: o.unis || [],
+						auth_state: clean_ascii(o.auth_state || 'open', 16),
+						auth_status: +(o.auth_status || 0),
+						auth_me: clean_ascii(o.auth_me || 'none', 16),
+						loid: clean_ascii(o.loid || '', 24),
+						auth_attempts: +(o.auth_attempts || 0),
+						auth_rejects: +(o.auth_rejects || 0),
+						auth_retry_s: +(o.auth_retry_s || 0),
+						service_open: (o.service_open != null) ? !!o.service_open : !!o.online
 					});
 				}
 			}
@@ -287,10 +724,26 @@ const methods = {
 						onu_tx_raw_dbm: null,
 						data_gem: 0,
 						uptime_s: 0,
-						unis: []
+						unis: [],
+						auth_state: 'open',
+						auth_status: 0,
+						auth_me: 'none',
+						loid: '',
+						auth_attempts: 0,
+						auth_rejects: 0,
+						auth_retry_s: 0,
+						service_open: false
 					});
 				}
 			}
+
+			/* Web UI address of each slave (LAN, or management VLAN for ZWRT) */
+			const web_by_sn = {};
+			for (let s in slaves_of(uci, mgmt, daemon?.onus).slaves)
+				if (s.sn && s.web)
+					web_by_sn[s.sn] = s.web;
+			for (let o in onus)
+				o.web = web_by_sn[o.sn] ?? { ip: '', path: '/', source: '' };
 
 			return {
 				supported: hw_supported,
@@ -298,6 +751,7 @@ const methods = {
 				board_model: trim(readfile('/tmp/sysinfo/model') || 'ZTE ZXHN G7615AV5'),
 				config: cfg,
 				upstream_pon: query_upstream_pon(uci),
+				mgmt: mgmt,
 				datapath: query_fttr_bridge(uci),
 				olt: {
 					hw_ready: !!daemon?.hw_ready,
@@ -314,8 +768,17 @@ const methods = {
 					vcc_v: daemon?.olt_vcc_v,
 					rogue_alarm: !!daemon?.rogue_alarm,
 					rogue_slot: daemon?.rogue_slot ?? -1,
+					/* zte-fttrd cannot use the LOID settings: no new slave gets service */
+					loid_invalid: !!daemon?.loid_invalid,
 					onu_optical_fix: (daemon?.onu_optical_fix != null) ? !!daemon.onu_optical_fix : null,
-					online_count: daemon?.online_count || 0
+					/* null: zte-fttrd is not running, nothing is known */
+					hw_upstream_active: (daemon?.hw_upstream_active != null) ? !!daemon.hw_upstream_active : null,
+					hw_upstream_error: daemon?.hw_upstream_error ? clean_ascii(daemon.hw_upstream_error, 48) : null,
+					online_count: daemon?.online_count || 0,
+					/* Upstream bandwidth allocation in effect */
+					dba_mode_active: (daemon?.dba_mode_active in [ 'hw', 'static', 'none' ]) ? daemon.dba_mode_active : null,
+					dba_fallback_reason: clean_ascii(daemon?.dba_fallback_reason || '', 32),
+					dba_fallbacks: +(daemon?.dba?.fallbacks || 0)
 				},
 				onus: onus
 			};
@@ -329,25 +792,41 @@ const methods = {
 			if (!valid_vlan(p.iptv_vlan ?? 0))
 				return { ok: false, error: 'IPTV VLAN 无效（范围 1..4094，且禁止使用系统保留 VID 59..62）' };
 
-			const g_mbps = +(p.guaranteed_mbps ?? 100);
-			const m_mbps = +(p.max_mbps ?? 2400);
-			if (g_mbps < 10 || m_mbps > 2488 || g_mbps > m_mbps)
-				return { ok: false, error: 'DBA 带宽范围无效（10..2488 Mbps，且保证带宽不得大于峰值带宽）' };
+			/* Left out of the payload: kept as configured */
+			const g_mbps = (p.guaranteed_mbps != null) ? dba_mbps(p.guaranteed_mbps) : -1;
+			const m_mbps = (p.max_mbps != null) ? dba_mbps(p.max_mbps) : -1;
+			if (g_mbps == null || m_mbps == null ||
+			    (g_mbps > 0 && m_mbps > 0 && g_mbps > m_mbps))
+				return { ok: false, error: 'DBA 带宽无效（0..2488 Mbps 的整数，0 为原厂默认；两者都不为 0 时保证带宽不得大于最大带宽）' };
+			if (p.dba_mode != null && p.dba_mode != dba_mode_of(p.dba_mode))
+				return { ok: false, error: 'DBA 模式无效' };
 
 			const uci = cursor();
 			uci.load('zte_fttr');
 			if (!uci.get('zte_fttr', 'global'))
 				uci.set('zte_fttr', 'global', 'fttr');
+			/* dba_mode is read at start: zte-fttrd refuses to reload a
+			 * change, and its init script then restarts it
+			 */
+			const old_dba = dba_mode_of(uci.get('zte_fttr', 'global', 'dba_mode'));
+			const new_dba = (p.dba_mode != null) ? p.dba_mode : old_dba;
+
+			const switched = (uci.get('zte_fttr', 'global', 'enabled') == '1') != !!p.enabled;
 
 			uci.set('zte_fttr', 'global', 'enabled', p.enabled ? '1' : '0');
 			uci.set('zte_fttr', 'global', 'auth_mode', (p.auth_mode == 'whitelist') ? 'whitelist' : 'auto');
 			uci.set('zte_fttr', 'global', 'auto_bridge', p.auto_bridge ? '1' : '0');
 			uci.set('zte_fttr', 'global', 'hairpin', p.hairpin ? '1' : '0');
+			if (p.hw_upstream != null)
+				uci.set('zte_fttr', 'global', 'hw_upstream', p.hw_upstream ? '1' : '0');
 			uci.set('zte_fttr', 'global', 'rogue_detect', p.rogue_detect ? '1' : '0');
 			if (p.onu_optical_fix != null)
 				uci.set('zte_fttr', 'global', 'onu_optical_fix', p.onu_optical_fix ? '1' : '0');
-			uci.set('zte_fttr', 'global', 'guaranteed_mbps', '' + g_mbps);
-			uci.set('zte_fttr', 'global', 'max_mbps', '' + m_mbps);
+			uci.set('zte_fttr', 'global', 'dba_mode', new_dba);
+			if (g_mbps >= 0)
+				uci.set('zte_fttr', 'global', 'guaranteed_mbps', '' + g_mbps);
+			if (m_mbps >= 0)
+				uci.set('zte_fttr', 'global', 'max_mbps', '' + m_mbps);
 			uci.set('zte_fttr', 'global', 'iptv_vlan', '' + (+(p.iptv_vlan ?? 0)));
 			uci.commit('zte_fttr');
 
@@ -381,11 +860,27 @@ const methods = {
 			 * Non-blocking service transition (R9: never block rpcd uloop or
 			 * rely solely on ubus reload when zte-fttrd is stopped by default).
 			 */
-			const svc_cmd = p.enabled ?
-				'(/etc/init.d/zte-fttrd reload >/dev/null 2>&1) &' :
-				'(/etc/init.d/zte-fttrd stop >/dev/null 2>&1) &';
-			system(['/bin/sh', '-c', svc_cmd]);
-			return { ok: true };
+			const init_cmd = '/etc/init.d/zte-fttrd ' + (p.enabled ? 'reload' : 'stop');
+			/*
+			 * FTTR switched on or off: the other services that follow
+			 * zte_fttr have to hear of it, and reload_config has to record
+			 * the new state, or a later uci change back goes unnoticed.
+			 * zte-fttrd then reloads through its own trigger, so do not call
+			 * its init script as well. The event is for the case that
+			 * reload_config sees no difference to the state it recorded last;
+			 * procd merges it with the one from reload_config. Only a
+			 * zte-fttrd that is not registered in procd, and so has no
+			 * trigger, still needs the init script.
+			 */
+			if (switched) {
+				const svc = bus_call('service', 'list', { name: 'zte-fttrd' });
+				system(['/bin/sh', '-c', '(/sbin/reload_config; ' +
+					`ubus call service event '{"type":"config.change","data":{"package":"zte_fttr"}}'` +
+					(svc?.['zte-fttrd'] ? '' : '; ' + init_cmd) + ') >/dev/null 2>&1 &']);
+			} else {
+				system(['/bin/sh', '-c', `(${init_cmd}) >/dev/null 2>&1 &`]);
+			}
+			return { ok: true, restarted: !!p.enabled && new_dba != old_dba };
 		}
 	},
 
@@ -428,12 +923,154 @@ const methods = {
 		}
 	},
 
+	set_loid: {
+		args: { payload: {} },
+		call: function(req) {
+			const p = req.args?.payload || {};
+			const mode = '' + (p.loid_auth ?? 'legacy');
+			const me = '' + (p.loid_me ?? 'auto');
+			const profile = '' + (p.loid_profile ?? 'ct_fttr');
+			const loid = '' + (p.loid ?? '');
+			const pw = '' + (p.loid_password ?? '');
+			const retry = +(p.loid_retry_sec ?? 30);
+
+			if (!(mode in LOID_AUTH_MODES))
+				return { ok: false, error: 'LOID 认证模式无效' };
+			if (!(me in LOID_MES))
+				return { ok: false, error: 'LOID 读取实体无效' };
+			if (!(profile in LOID_PROFILES))
+				return { ok: false, error: 'LOID 预设无效' };
+			if (!valid_loid_str(loid, 24))
+				return { ok: false, error: 'LOID 最长 24 个字符，只能使用可打印 ASCII 字符' };
+			if (!valid_loid_str(pw, 12))
+				return { ok: false, error: 'LOID 密码最长 12 个字符，只能使用可打印 ASCII 字符' };
+			if (profile == 'custom' && (mode == 'loid' || mode == 'loid_pw') && !length(rtrim(loid)))
+				return { ok: false, error: '自定义预设需要填写 LOID' };
+			if (type(retry) != 'int' || retry < 5 || retry > 600)
+				return { ok: false, error: '重试间隔需为 5..600 秒的整数' };
+
+			const uci = cursor();
+			uci.load('zte_fttr');
+			/* As zte-fttrd reads it: trailing spaces are padding */
+			const new_pw = p.clear_loid_password ? '' :
+				(length(pw) ? pw : (uci.get('zte_fttr', 'global', 'loid_password') || ''));
+			if (profile == 'custom' && mode == 'loid_pw' && !length(rtrim(new_pw)))
+				return { ok: false, error: '校验 LOID 和密码需要填写 LOID 密码' };
+			if (!uci.get('zte_fttr', 'global'))
+				uci.set('zte_fttr', 'global', 'fttr');
+			uci.set('zte_fttr', 'global', 'loid_auth', mode);
+			uci.set('zte_fttr', 'global', 'loid_me', me);
+			uci.set('zte_fttr', 'global', 'loid_profile', profile);
+			if (length(loid))
+				uci.set('zte_fttr', 'global', 'loid', loid);
+			else
+				uci.delete('zte_fttr', 'global', 'loid');
+			/* An empty field keeps the stored password */
+			if (p.clear_loid_password)
+				uci.delete('zte_fttr', 'global', 'loid_password');
+			else if (length(pw))
+				uci.set('zte_fttr', 'global', 'loid_password', pw);
+			uci.set('zte_fttr', 'global', 'loid_dup_check', p.loid_dup_check ? '1' : '0');
+			uci.set('zte_fttr', 'global', 'loid_retry_sec', '' + retry);
+			uci.commit('zte_fttr');
+
+			/* Slaves admitted under other rules register again */
+			bus_call('zte.fttr', 'reload');
+			return { ok: true };
+		}
+	},
+
+	/* Leases of the management subnet from the dnsmasq lease file(s), and
+	 * the management (ZWRT) or LAN (stock) address of each slave
+	 */
+	get_mgmt_leases: {
+		call: function() {
+			const uci = cursor();
+			uci.load('zte_fttr');
+			const mgmt = mgmt_config(uci);
+			const daemon = (uci.get('zte_fttr', 'global', 'enabled') == '1') ?
+				bus_call('zte.fttr', 'status') : null;
+			const so = slaves_of(uci, mgmt, daemon?.onus);
+			const net = so.net, mask = so.mask, all = so.all;
+			const leases = [];
+			for (let l in all) {
+				if ((l.ipn & mask) != net || length(leases) >= MGMT_MAX_LEASES)
+					continue;
+				push(leases, { ip: l.ip, ipn: l.ipn, mac: l.mac, hostname: l.hostname, expires: l.expires });
+			}
+			sort(leases, (a, b) => a.ipn - b.ipn);
+			for (let l in leases)
+				delete l.ipn;
+
+			const slaves = so.slaves;
+
+			const st = bus_call('network.interface.fttr_mgmtdn', 'status');
+			return {
+				mgmt: mgmt,
+				iface: {
+					present: type(st) == 'object',
+					up: !!st?.up,
+					device: st?.l3_device || st?.device || '',
+					address: st?.['ipv4-address']?.[0]?.address || ''
+				},
+				leases: leases,
+				slaves: slaves
+			};
+		}
+	},
+
+	set_mgmt: {
+		args: { payload: {} },
+		call: function(req) {
+			const p = req.args?.payload || {};
+			const vid = +(p.vid ?? MGMT_DEF_VID);
+			const ipaddr = trim('' + (p.ipaddr ?? ''));
+			const netmask = trim('' + (p.netmask ?? ''));
+
+			if (!valid_mgmt_vid(vid))
+				return { ok: false, error: '管理 VLAN ID 需为 2..4094 的整数，且不能使用系统保留 VID 59..62' };
+			const ipn = ip4_int(ipaddr);
+			if (ipn == null)
+				return { ok: false, error: '主光猫管理地址不是有效的 IPv4 地址' };
+			const plen = mask_prefix(netmask);
+			/* The DHCP pool is .100-.199 of the subnet: /24 or larger */
+			if (plen < 8 || plen > 24)
+				return { ok: false, error: '子网掩码需为 255.0.0.0 到 255.255.255.0 之间的连续掩码' };
+			const hostmask = 0xffffffff >> plen;
+			if ((ipn & hostmask) == 0 || (ipn & hostmask) == hostmask)
+				return { ok: false, error: '主光猫管理地址不能是网络地址或广播地址' };
+
+			const uci = cursor();
+			uci.load('zte_fttr');
+			const iptv = +(uci.get('zte_fttr', 'global', 'iptv_vlan') || 0);
+			if (iptv && iptv == vid)
+				return { ok: false, error: '管理 VLAN ID 与 IPTV 组播 VLAN 相同' };
+			if (lan_uses_vid(uci, vid))
+				return { ok: false, error: `VLAN ${vid} 已被局域网（br-lan / fttr0）使用，请换一个管理 VLAN ID` };
+
+			if (uci.get('zte_fttr', 'mgmt') != 'mgmt')
+				uci.set('zte_fttr', 'mgmt', 'mgmt');
+			uci.set('zte_fttr', 'mgmt', 'enabled', p.enabled ? '1' : '0');
+			uci.set('zte_fttr', 'mgmt', 'vid', '' + vid);
+			uci.set('zte_fttr', 'mgmt', 'ipaddr', ipaddr);
+			uci.set('zte_fttr', 'mgmt', 'netmask', netmask);
+			uci.set('zte_fttr', 'mgmt', 'lan_access', (p.lan_access === false) ? '0' : '1');
+			uci.commit('zte_fttr');
+
+			/* The init script runs zte-fttr-mgmt sync (network, dhcp,
+			 * firewall) and re-provisions the slaves.
+			 */
+			system(['/bin/sh', '-c', '(/etc/init.d/zte-fttrd reload >/dev/null 2>&1) &']);
+			return { ok: true };
+		}
+	},
+
 	olt_action: {
 		args: { payload: {} },
 		call: function(req) {
 			const p = req.args?.payload || {};
 			const cmd = '' + (p.cmd ?? '');
-			const allowed = [ 'laser_on', 'laser_off', 'rescan', 'reboot_onu', 'isolate_onu', 'unisolate_onu' ];
+			const allowed = [ 'laser_on', 'laser_off', 'rescan', 'reboot_onu', 'isolate_onu', 'unisolate_onu', 'reauth' ];
 			if (!(cmd in allowed))
 				return { ok: false, error: '不支持的控制命令' };
 

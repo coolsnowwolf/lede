@@ -125,7 +125,7 @@ static const struct zmesh_mod_desc g_spy_desc = {
 static void test_m1_r1_abi_and_ordinals(void)
 {
 	assert(sizeof(struct zmesh_mod_desc) == 72U);
-	assert(sizeof(struct zmesh_proto_ops) == 56U);
+	assert(sizeof(struct zmesh_proto_ops) == 80U);	/* ABI v3 */
 	assert(sizeof(struct zmesh_npu_roam_req_abi) == 24U);
 
 	/* FG-ZRM-28: No collision with existing action ordinals 0..13 */
@@ -360,6 +360,24 @@ static void test_m1_r4_out_of_order_0x0001_and_same_ifindex_roam(void)
 	init_cli.source_bit = ZMESH_CLI_SRC_OEM_WIFI;
 	host_report_client(st, al_a, &init_cli);
 	assert(st->node_client_cnt[idx_a] == 1U);
+	/* drop_client: only the station named, only from the source named */
+	{
+		struct zmesh_client_ir c2 = init_cli;
+
+		c2.mac[5] ^= 0x01U;
+		host_report_client(st, al_a, &c2);
+		assert(st->node_client_cnt[idx_a] == 2U);
+		host_drop_client(st, al_a, sta, ZMESH_CLI_SRC_OEM_WIRED);
+		host_drop_client(st, al_b, sta, ZMESH_CLI_SRC_OEM_WIFI);
+		assert(st->node_client_cnt[idx_a] == 2U);
+		host_drop_client(st, al_a, sta, ZMESH_CLI_SRC_OEM_WIFI);
+		assert(st->node_client_cnt[idx_a] == 1U);
+		assert(memcmp(st->node_clients[idx_a][0].info.mac, c2.mac, 6U) == 0);
+		host_drop_client(st, al_a, c2.mac, ZMESH_CLI_SRC_OEM_WIFI);
+		assert(st->node_client_cnt[idx_a] == 0U && st->roam_events == 0U);
+		host_report_client(st, al_a, &init_cli);
+		assert(st->node_client_cnt[idx_a] == 1U);
+	}
 	assert(ncap.calls == 0U);
 
 	/*

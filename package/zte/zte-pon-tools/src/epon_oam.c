@@ -142,6 +142,8 @@ void zte_oam_reset_state(struct zte_pond_ctx *ctx)
 	ctx->vlan_rule_count = 0;
 	ctx->unicast_vid_cnt = 0;
 	ctx->mcast_vid_cnt = 0;
+	/* A ResetONU belongs to the session which is over now */
+	ctx->olt_reboot_due_ms = 0;
 	oam_ctc_reset(ctx);
 }
 
@@ -1415,6 +1417,13 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 						(branch == 0xc9U) ?
 						"CTC ResetONU action" :
 						"IEEE acAutoNegRestartAutoConfig");
+				/*
+				 * The stock eponoam restarts the unit here
+				 * (CmDevRestart). The OLT only needs a new
+				 * registration, see run_olt_reboot().
+				 */
+				if (branch == 0xc9U)
+					zte_olt_reboot_request(ctx);
 				resp[roff + 0] = branch;
 				oam_put_be16(&resp[roff + 1], leaf);
 				resp[roff + 3] = act_status;
@@ -1817,6 +1826,7 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 		} else if (branch == 0xc9U && leaf == 0x0001U) {
 			zte_pond_log_event(ctx, "oam",
 					   "CTC ResetONU action acknowledged");
+			zte_olt_reboot_request(ctx);
 		} else if (branch == 0xc9U && leaf == 0x0002U) {
 			zte_pond_log_event(ctx, "oam",
 					   "CTC SleepControl action acknowledged");

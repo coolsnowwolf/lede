@@ -108,7 +108,7 @@ int main(int argc, char **argv)
 	}
 	if (argi >= argc || strcmp(argv[argi], "--help") == 0) {
 		printf("Usage: zmesh-ctl [--sock PATH] "
-		       "<status|dashboard|roam-status|modules|reload-modules|nodes|sync [SSID]|pair [start|stop]|node-action AL_MAC ACTION [EXTRA_JSON]|adopt HOST [--proto PROTO] [--user USER] [--pass PASS] [--port PORT] [--mac AL_MAC] [PROFILE]|roam STA_MAC [DST_BSSID]|--version>\n");
+		       "<status|dashboard|roam-status|modules|reload-modules|nodes|sync [SSID]|pair [start|stop]|node-action AL_MAC ACTION [EXTRA_JSON]|adopt HOST [--proto PROTO] [--user USER] [--pass PASS] [--port PORT] [--mac AL_MAC] [PROFILE]|roam STA_MAC [DST_BSSID]|mod-call MODULE PARAMS_JSON|--version>\n");
 		return 0;
 	}
 	if (strcmp(argv[argi], "--version") == 0) {
@@ -222,6 +222,40 @@ int main(int argc, char **argv)
 			       "\"params\":{\"al_mac\":\"%s\",\"action\":\"%s\"}}\n",
 			       argv[argi + 1], argv[argi + 2]);
 		return send_rpc(sock, req);
+	}
+	/* Module RPC: PARAMS_JSON is passed on as the request's "params" object. */
+	if (strcmp(argv[argi], "mod-call") == 0 && argi + 2 < argc) {
+		const char *mod = argv[argi + 1], *p = argv[argi + 2], *c;
+		size_t plen = strlen(p);
+		char *big;
+		int rc;
+
+		for (c = mod; *c; ++c)
+			if (!((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '_'))
+				break;
+		while (plen > 0U && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) {
+			p++;
+			plen--;
+		}
+		if (*c || !mod[0] || strlen(mod) > 40U || plen < 2U || p[0] != '{' ||
+		    memchr(p, '\n', plen) != NULL) {
+			fprintf(stderr, "zmesh-ctl: mod-call MODULE '{...}' (one-line JSON object)\n");
+			return 1;
+		}
+		big = (char *)malloc(ZMESH_IPC_MAX_REQ);
+		if (!big)
+			return 4;
+		if ((size_t)snprintf(big, ZMESH_IPC_MAX_REQ,
+				     "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.mod.call\","
+				     "\"module\":\"%s\",\"params\":%s}\n", mod, p) >= ZMESH_IPC_MAX_REQ) {
+			fprintf(stderr, "zmesh-ctl: request longer than %u bytes\n",
+				(unsigned)ZMESH_IPC_MAX_REQ - 1U);
+			free(big);
+			return 1;
+		}
+		rc = send_rpc(sock, big);
+		free(big);
+		return rc;
 	}
 	if (strcmp(argv[argi], "roam-status") == 0) {
 		return send_rpc(sock, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.roam.status\"}\n");

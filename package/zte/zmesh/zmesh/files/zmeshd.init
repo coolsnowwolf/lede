@@ -9,6 +9,17 @@ PROG=/usr/sbin/zmeshd
 RUN_DIR=/var/run/zmesh
 CONF_JSON=/var/run/zmesh/zmeshd.json
 SOCK_PATH=/var/run/zmesh/zmeshd.sock
+MODE_FILE=/var/run/zmesh/mode
+# RoomPON (stock ZTE FTTR slaves, in the zte_oem module): the mark is
+# installed with the build option ZMESH_ZTE_ROOMPON; settings: zmesh.roompon
+ROOMPON_MARK=/usr/share/zmesh/roompon
+ROOMPON_CONF=/var/run/zmesh/roompon-conf.json
+ROOMPON_OPTS="enabled require_fttr listen_device listen_port slave_port debug
+	mesh_enable push_meshcfg push_wanled push_ouisn push_linkinfo oui sn
+	poll_interval offline_timeout mf_timeout force_channel zscp_timeout
+	out_read_ms allow_wifi_set allow_mf_set allow_reset upgrade_port
+	upgrade_model"
+ROOMPON_LISTS="master_cap binary_cmpt extra_push"
 
 json_escape() {
 	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
@@ -135,6 +146,7 @@ generate_json_config() {
 		cat > "${CONF_JSON}.tmp.$$" <<EOF
 {
   "role": "$(json_escape "$role")",
+  "fttr_master": $(fttr_master),
   "bridge": "$(json_escape "$bridge")",
   "ssid": "$(json_escape "$ssid")",
   "passphrase": "$(json_escape "$psk")",
@@ -185,11 +197,131 @@ EOF
 	)
 }
 
+# 0 for uci false values, else 1 (unset: $2)
+uci_bool() {
+	case "${1:-$2}" in
+	0|off|false|no|disabled) echo 0 ;;
+	*) echo 1 ;;
+	esac
+}
+
+fttr_master() {
+	[ "$(uci -q get zte_fttr.global.enabled)" = "1" ] && echo true || echo false
+}
+
+# RoomPON built in and switched on (off by default)
+roompon_enabled() {
+	[ -e "$ROOMPON_MARK" ] || return 1
+	[ "$(uci -q get zmesh.roompon)" = "roompon" ] || return 1
+	[ "$(uci_bool "$(uci -q get zmesh.roompon.enabled)" 0)" = 1 ]
+}
+
+# RoomPON runs on this unit: switched on and, unless require_fttr is 0, an
+# FTTR master
+roompon_wanted() {
+	roompon_enabled || return 1
+	[ "$(uci_bool "$(uci -q get zmesh.roompon.require_fttr)" 1)" = 1 ] || return 0
+	[ "$(uci -q get zte_fttr.global.enabled)" = "1" ]
+}
+
+# zmesh.roompon as JSON for the module (all values as strings, lists as
+# arrays); removed when RoomPON is not wanted. zmeshd reads it at start and
+# on SIGHUP.
+generate_roompon_conf() {
+	local o v i sep sep2
+
+	if ! roompon_wanted; then
+		rm -f "$ROOMPON_CONF"
+		return 0
+	fi
+	mkdir -p "$RUN_DIR"
+	chmod 700 "$RUN_DIR" 2>/dev/null || true
+	(
+		umask 077
+		{
+			printf '{'
+			sep=
+			for o in $ROOMPON_OPTS; do
+				v=$(uci -q get "zmesh.roompon.$o") || continue
+				printf '%s\n  "%s": "%s"' "$sep" "$o" "$(json_escape "$v")"
+				sep=,
+			done
+			for o in $ROOMPON_LISTS; do
+				v=$(uci -q get "zmesh.roompon.$o") || continue
+				printf '%s\n  "%s": [' "$sep" "$o"
+				sep2=
+				for i in $v; do
+					printf '%s"%s"' "$sep2" "$(json_escape "$i")"
+					sep2=', '
+				done
+				printf ']'
+				sep=,
+			done
+			printf '\n}\n'
+		} > "${ROOMPON_CONF}.tmp.$$"
+		mv -f "${ROOMPON_CONF}.tmp.$$" "$ROOMPON_CONF"
+	)
+}
+
+# full: Mesh on; mgmt: Mesh off (or prplMesh runs it) but RoomPON wanted,
+# zmeshd runs for it alone (--mgmt-only); off: nothing to run
+zmesh_mode() {
+	local enabled fttr_slave prpl
+
+	enabled=$(uci_bool "$(uci -q get zmesh.global.enabled)" 1)
+	fttr_slave=$(uci_bool "$(uci -q get zmesh.global.fttr_slave)" 0)
+	prpl=$(uci -q get prplmesh.config.enabled 2>/dev/null || echo 0)
+	if [ "$fttr_slave" = 1 ]; then
+		echo off
+	elif [ "$enabled" = 1 ] && [ "$prpl" != 1 ]; then
+		echo full
+	elif roompon_wanted; then
+		echo mgmt
+	else
+		echo off
+	fi
+}
+
+generate_mgmt_json_config() {
+	mkdir -p "$RUN_DIR"
+	chmod 700 "$RUN_DIR" 2>/dev/null || true
+	(
+		umask 077
+		printf '{\n  "mgmt_only": true,\n  "fttr_master": %s\n}\n' "$(fttr_master)" \
+			> "${CONF_JSON}.tmp.$$"
+		mv -f "${CONF_JSON}.tmp.$$" "$CONF_JSON"
+	)
+}
+
+# Mesh off, RoomPON on: zmeshd only serves the module (no 1905, no Wi-Fi)
+start_mgmt_only() {
+	local mod_dir profile_dir
+
+	config_get mod_dir global mod_dir '/usr/lib/zmesh/modules'
+	config_get profile_dir global profile_dir '/usr/share/zmesh/profiles'
+	generate_mgmt_json_config
+	echo mgmt > "$MODE_FILE"
+	procd_open_instance zmeshd
+	procd_set_param command "$PROG" \
+		--sock "$SOCK_PATH" \
+		--config "$CONF_JSON" \
+		--mod-dir "$mod_dir" \
+		--profile-dir "$profile_dir" \
+		--mgmt-only
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
 seed_enroll_file() {
 	local state_dir="${ZMESH_STATE_DIR:-/etc/zmesh}"
 	local efile="${state_dir}/enrolled"
 	local tmp="${efile}.seed.$$"
 
+	# ${tmp}.in below goes into it already
+	mkdir -p "$state_dir"
+	chmod 700 "$state_dir" 2>/dev/null || true
 	(
 		config_load zmesh 2>/dev/null || exit 0
 		_z_node() { local _a; config_get _a "$1" al_mac ''; [ -n "$_a" ] && printf '%s\n' "$_a"; }
@@ -203,8 +335,6 @@ seed_enroll_file() {
 		) >> "${tmp}.in" 2>/dev/null || true
 	fi
 	[ -s "${tmp}.in" ] || { rm -f "${tmp}.in"; return 0; }
-	mkdir -p "$state_dir"
-	chmod 700 "$state_dir" 2>/dev/null || true
 	(
 		umask 077
 		{
@@ -217,8 +347,12 @@ seed_enroll_file() {
 	rm -f "${tmp}.in"
 }
 
+# Give the local Wi-Fi back once: sync-local-wifi --restore removes all its
+# marks (zmesh_orig_*, the guest and IoT sections), and without them there is
+# nothing to restore on the reloads that follow while Mesh is off
 restore_local_wifi_if_disabled() {
 	local en slave rl
+	grep -qE 'zmesh_(orig|guest|iot)_' /etc/config/wireless 2>/dev/null || return 0
 	en="$(uci -q get zmesh.global.enabled 2>/dev/null || echo 1)"
 	slave="$(uci -q get zmesh.global.fttr_slave 2>/dev/null || echo 0)"
 	rl="$(uci -q get zmesh.global.role 2>/dev/null || echo controller)"
@@ -229,16 +363,15 @@ restore_local_wifi_if_disabled() {
 }
 
 start_service() {
-	local enabled fttr_slave role bridge ssid psk enc udp_port mod_dir profile_dir hook_dir ubus_user ubus_pass
+	local enabled role bridge ssid psk enc udp_port mod_dir profile_dir hook_dir ubus_user ubus_pass
 	config_load zmesh
 	config_get_bool enabled global enabled 1
-	if [ "$enabled" -ne 1 ]; then
-		restore_local_wifi_if_disabled
-		return 0
-	fi
-	config_get_bool fttr_slave global fttr_slave 0
-	[ "$fttr_slave" -eq 1 ] && return 0
-	[ "$(uci -q get prplmesh.config.enabled 2>/dev/null || echo 0)" = "1" ] && return 0
+	generate_roompon_conf
+	[ "$enabled" -eq 1 ] || restore_local_wifi_if_disabled
+	case "$(zmesh_mode)" in
+	off) return 0 ;;
+	mgmt) start_mgmt_only; return 0 ;;
+	esac
 
 	config_get role global role 'controller'
 	config_get bridge global bridge 'br-lan'
@@ -263,6 +396,7 @@ start_service() {
 		fi
 	fi
 
+	echo full > "$MODE_FILE"
 	procd_open_instance zmeshd
 	procd_set_param command "$PROG" \
 		--sock "$SOCK_PATH" \
@@ -288,16 +422,39 @@ stop_service() {
 }
 
 reload_service() {
-	local enabled role
+	local enabled role mode
 	config_load zmesh
 	config_get_bool enabled global enabled 1
-	if [ "$enabled" -ne 1 ]; then
-		stop
+	mode=$(zmesh_mode)
+	if [ "$enabled" -ne 1 ] && [ "$mode" = off ]; then
+		if enabled; then
+			# Runs no instance now, but unlike stop it keeps the service
+			# and its reload triggers registered, so that Mesh switched on
+			# through uci, or RoomPON when the FTTR master is switched on,
+			# starts zmeshd again. With the init script disabled the
+			# service stays out of procd.
+			start
+		else
+			stop
+		fi
+		return 0
+	fi
+	# Going from or to --mgmt-only takes a restart
+	if [ "$mode" = mgmt ] || [ "$(cat "$MODE_FILE" 2>/dev/null)" = mgmt ]; then
+		if [ "$mode" = mgmt ] && [ "$(cat "$MODE_FILE" 2>/dev/null)" = mgmt ] &&
+		   [ -S "$SOCK_PATH" ] && procd_running zmeshd; then
+			generate_roompon_conf
+			generate_mgmt_json_config
+			procd_send_signal zmeshd '*' HUP 2>/dev/null || true
+		else
+			start
+		fi
 		return 0
 	fi
 	config_get role global role 'controller'
 	seed_enroll_file
 	generate_json_config
+	generate_roompon_conf
 	if [ -S "$SOCK_PATH" ] && procd_running zmeshd; then
 		procd_send_signal zmeshd '*' HUP 2>/dev/null || true
 		if [ "$role" != "agent" ] && [ -x /usr/libexec/zmesh/sync-local-wifi ]; then
@@ -309,5 +466,7 @@ reload_service() {
 }
 
 service_triggers() {
-	procd_add_reload_trigger "zmesh"
+	# zte_fttr: fttr0 is a trusted port only while FTTR is on, and RoomPON
+	# runs only on an FTTR master (require_fttr)
+	procd_add_reload_trigger "zmesh" "zte_fttr"
 }

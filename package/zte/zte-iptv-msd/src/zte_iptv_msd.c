@@ -2520,6 +2520,12 @@ int main(int argc, char **argv)
 			return 1;
 		}
 	}
+	/* SO_REUSEPORT: a second instance would take over part of the clients */
+	if (optind < argc) {
+		fprintf(stderr, "zte-iptv-msd: unexpected argument '%s', see -h\n",
+			argv[optind]);
+		return 1;
+	}
 
 	if (ring_kb < 256)
 		ring_kb = 256;

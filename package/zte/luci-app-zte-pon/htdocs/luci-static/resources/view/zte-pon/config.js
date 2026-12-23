@@ -699,6 +699,17 @@ return view.extend({
 		o.default = 'auto';
 		o.rmempty = true;
 
+		o = s.taboption('advanced', form.ListValue, 'mgmt_vlan', _('FTTR Management VLAN'),
+			_('Management VLAN provisioned by the FTTR master over OMCI. Auto accepts it only with pon.main.fttr_slave = 1. When accepted, interface pon_mgmt comes up on pon.VID for SSH and LuCI, separate from the user LAN. Any OLT also accepts an operator OLT\'s management VLAN and starts a DHCP client on it.'));
+		o.depends('mode', 'gpon');
+		o.depends('mode', 'xgpon');
+		o.depends('mode', 'xgspon');
+		o.value('auto', _('Auto (ZWRT FTTR Master and fttr_slave = 1)'));
+		o.value('off', _('Off (Ignore)'));
+		o.value('any', _('Any OLT'));
+		o.default = 'auto';
+		o.rmempty = true;
+
 		var self = this;
 		self.modeWarnBanner = hasUnsupportedSavedMode ? E('div', { 'class': 'zpon-modal-banner is-warn zpon-card-banner' }, [
 			E('strong', {}, _('Unsupported PON Mode in Current Config')),

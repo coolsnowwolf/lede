@@ -42,9 +42,16 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  /* Hardware cipher & authentication algorithm IDs (verified in ipsec.ko) */
  #define ZX_CIPHER_NONE			0x00
  #define ZX_CIPHER_AES_CTR		0x11
-@@ -263,12 +273,15 @@
+@@ -261,14 +271,21 @@
+ 
+ static unsigned int coal_pkts = 16;
  static unsigned int coal_ticks = 16;
- static unsigned int sec_spin_us = 15;
+-static unsigned int sec_spin_us = 15;
++static unsigned int sec_spin_us = 150;
++static bool sec_cached_arena = true;
++module_param_named(cached_arena, sec_cached_arena, bool, 0644);
++MODULE_PARM_DESC(cached_arena,
++		 "Use WB cached /dev/zx279133-sec arena with explicit DMA sync (default: Y)");
  static unsigned int sec_arena_kb = 1024;
 +static unsigned int bounce_slots = ZX_BOUNCE_POOL_DEF_SLOTS;
  static bool force_mux_pd0;
@@ -58,7 +65,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  module_param(force_mux_pd0, bool, 0444);
  MODULE_PARM_DESC(force_mux_pd0, "Force userspace /dev/crypto & /dev/zx279133-sec onto shared PD0 1Q-Mux at boot (default: false)");
  
-@@ -348,6 +361,8 @@
+@@ -348,6 +365,8 @@
  	bool in_use;
  	bool dual_dma;
  	bool copy_aad_only;
@@ -67,7 +74,25 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	enum zx_req_kind kind;
  	enum zx_stat_id stat_id;
  	u8 dir;
-@@ -482,6 +497,19 @@
+@@ -377,6 +396,7 @@
+ 	void *arena_cpu;
+ 	dma_addr_t arena_dma;
+ 	u32 arena_size;
++	bool arena_cached;
+ 	struct zx_sec_batch_scratch *fast_scratch;
+ 	atomic_t scratch_busy;
+ 	atomic_t active_batches;
+@@ -471,6 +491,9 @@
+ 	u32 free_count;
+ 	u32 inflight_enc;
+ 	u32 inflight_dec;
++	atomic_t pd0_async_inflight;
++	u32 pd_int_en_shadow;
++	bool pd0_tasklet_active;
+ 
+ 	/* 1Q-Mux software handoff ring (bit 15 = dir, bits 0..10 = pd0 slot) */
+ 	u16 pd0_mux_ring[ZX_PD0_SLOTS];
+@@ -482,6 +505,19 @@
  	struct zx_slot_state drain_st[ZX_DRAIN_BATCH];
  	int drain_err[ZX_DRAIN_BATCH];
  
@@ -87,7 +112,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	/* Userspace /dev/zx279133-sec queue state (PD1..PD3 dedicated or PD0 mux) */
  	spinlock_t pd1_lock;
  	spinlock_t pd1_sess_lock;
-@@ -562,6 +590,13 @@
+@@ -562,6 +598,13 @@
  	atomic64_t cdev_bytes;
  	atomic64_t cdev_errors;
  	atomic64_t trng_bytes;
@@ -101,7 +126,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	struct zx_alg_stats stats[ZX_STAT_MAX];
  };
  
-@@ -1033,13 +1068,49 @@
+@@ -1033,13 +1076,49 @@
  static void *zx_sg_contiguous_ptr(struct scatterlist *sg, unsigned int offset,
  				  unsigned int len)
  {
@@ -153,7 +178,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static inline bool zx_can_zerocopy_buf(const struct zx279133_ipsec_dev *priv,
-@@ -1060,6 +1131,33 @@
+@@ -1060,6 +1139,42 @@
  	return false;
  }
  
@@ -184,10 +209,97 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	return zx_can_zerocopy_dst_hw(priv, va, span, va);
 +}
 +
++static inline bool zx_pd0_irq_needed(const struct zx279133_ipsec_dev *priv)
++{
++	if (priv->sec_dedicated_q)
++		return true;
++	return atomic_read(&priv->pd0_async_inflight) > 0 ||
++	       atomic_read(&priv->pd1_irq_waiters) > 0 ||
++	       READ_ONCE(priv->pd0_mux_count) > 0;
++}
++
  static void zx_ipsec_queue_irq_set_enabled(struct zx279133_ipsec_dev *priv,
  					   unsigned int q, bool en)
  {
-@@ -1460,15 +1558,217 @@
+@@ -1068,13 +1183,41 @@
+ 	u32 val;
+ 
+ 	spin_lock_irqsave(&priv->irq_mask_lock, flags);
+-	val = readl(priv->ctrl_base + ZX_CTRL_PD_INT_EN);
++	val = priv->pd_int_en_shadow;
+ 	if (en)
+ 		val |= mask;
+ 	else
+ 		val &= ~mask;
+-	writel(val, priv->ctrl_base + ZX_CTRL_PD_INT_EN);
++	if (val != priv->pd_int_en_shadow) {
++		priv->pd_int_en_shadow = val;
++		writel(val, priv->ctrl_base + ZX_CTRL_PD_INT_EN);
++	}
++	spin_unlock_irqrestore(&priv->irq_mask_lock, flags);
++}
++
++static void zx_pd0_irq_kick_async(struct zx279133_ipsec_dev *priv)
++{
++	unsigned long flags;
++	bool unmasked = false;
++
++	if (priv->sec_dedicated_q)
++		return;
++
++	spin_lock_irqsave(&priv->irq_mask_lock, flags);
++	if (!priv->pd0_tasklet_active &&
++	    !(priv->pd_int_en_shadow & ZX_CTRL_PD_INT_MASK(0))) {
++		(void)readl(priv->ctrl_base + ZX_CTRL_PD_INT_ST(0));
++		priv->pd_int_en_shadow |= ZX_CTRL_PD_INT_MASK(0);
++		writel(priv->pd_int_en_shadow,
++		       priv->ctrl_base + ZX_CTRL_PD_INT_EN);
++		unmasked = true;
++	}
+ 	spin_unlock_irqrestore(&priv->irq_mask_lock, flags);
++
++	if (unmasked &&
++	    (readl_relaxed(priv->ctrl_base + ZX_CTRL_DONE_DEC(0)) ||
++	     readl_relaxed(priv->ctrl_base + ZX_CTRL_DONE_ENC(0))))
++		tasklet_schedule(&priv->done_tasklet);
+ }
+ 
+ static void zx_ipsec_hw_stop(struct zx279133_ipsec_dev *priv)
+@@ -1082,6 +1225,8 @@
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&priv->irq_mask_lock, flags);
++	priv->pd_int_en_shadow = 0U;
++	priv->pd0_tasklet_active = false;
+ 	writel(0U, priv->ctrl_base + ZX_CTRL_PD_INT_EN);
+ 	spin_unlock_irqrestore(&priv->irq_mask_lock, flags);
+ 
+@@ -1278,11 +1423,19 @@
+ 	writel(0U, priv->ctrl_base + ZX_CTRL_FIFO_INT_MASK);
+ 	writel(0U, priv->ctrl_base + ZX_CTRL_RAM_INT_MASK);
+ 
+-	pd_int_en = ZX_CTRL_PD_INT_MASK(0);
+-	if (priv->sec_dedicated_q && READ_ONCE(priv->sec_irq_ok) &&
+-	    atomic_read(&priv->pd1_irq_waiters) > 0)
+-		pd_int_en |= ZX_CTRL_PD_INT_MASK(priv->sec_hw_q);
+-	writel(pd_int_en, priv->ctrl_base + ZX_CTRL_PD_INT_EN);
++	{
++		unsigned long irq_flags;
++
++		spin_lock_irqsave(&priv->irq_mask_lock, irq_flags);
++		priv->pd0_tasklet_active = false;
++		pd_int_en = zx_pd0_irq_needed(priv) ? ZX_CTRL_PD_INT_MASK(0) : 0U;
++		if (priv->sec_dedicated_q && READ_ONCE(priv->sec_irq_ok) &&
++		    atomic_read(&priv->pd1_irq_waiters) > 0)
++			pd_int_en |= ZX_CTRL_PD_INT_MASK(priv->sec_hw_q);
++		priv->pd_int_en_shadow = pd_int_en;
++		writel(pd_int_en, priv->ctrl_base + ZX_CTRL_PD_INT_EN);
++		spin_unlock_irqrestore(&priv->irq_mask_lock, irq_flags);
++	}
+ }
+ 
+ static void zx_trng_hw_init(struct zx279133_ipsec_dev *priv)
+@@ -1460,15 +1613,217 @@
  	put_unaligned_be32(hw->dst_phys, khb + 0x38);
  }
  
@@ -412,7 +524,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  {
  	void __iomem *desc_io = priv->ring_virt + (u32)slot_idx * ZX_DESC_STRIDE;
  	void __iomem *cstat_io = priv->ring_virt + ZX_CTX_STATIC_OFFSET +
-@@ -1482,19 +1782,9 @@
+@@ -1482,19 +1837,9 @@
  			(u32)slot_idx * ZX_CTX_DYNAMIC_SIZE;
  	u32 key_total = (u32)hw->cipher_key_len + (u32)hw->auth_key_len;
  	u32 src_phys = hw->src_phys;
@@ -432,7 +544,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	if (!hw->auth_key_len && hw->cipher_key &&
  	    (hw->cipher_key_len == 16U || hw->cipher_key_len == 32U)) {
  		memcpy_toio(cstat_io, hw->cipher_key, hw->cipher_key_len);
-@@ -1535,23 +1825,45 @@
+@@ -1535,23 +1880,48 @@
  	zx_format_pd_khb(desc, pd_phys, cstat_phys, cdyn_phys, src_phys, hw);
  	memcpy_toio(desc_io, desc, sizeof(desc));
  
@@ -468,11 +580,13 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	spin_lock(&priv->fifo0_lock);
  	if (hw->dir == 0) {
  		priv->inflight_enc++;
++		atomic_inc(&priv->pd0_async_inflight);
  		writel_relaxed(pd_phys, priv->fifo_base + ZX_FIFO_PUSH_ENC(0));
 -		wmb();
  		writel_relaxed(1U, priv->ctrl_base + ZX_CTRL_DB_ENC(0));
  	} else {
  		priv->inflight_dec++;
++		atomic_inc(&priv->pd0_async_inflight);
  		writel_relaxed(pd_phys, priv->fifo_base + ZX_FIFO_PUSH_DEC(0));
 -		wmb();
  		writel_relaxed(1U, priv->ctrl_base + ZX_CTRL_DB_DEC(0));
@@ -481,10 +595,19 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 -		spin_unlock(&priv->fifo0_lock);
 +	wmb();
 +	spin_unlock(&priv->fifo0_lock);
++	zx_pd0_irq_kick_async(priv);
  
  	return 0;
  }
-@@ -1592,9 +1904,38 @@
+@@ -1580,6 +1950,7 @@
+ 		priv->inflight_enc--;
+ 	else if (dir == 1 && priv->inflight_dec)
+ 		priv->inflight_dec--;
++	atomic_dec_if_positive(&priv->pd0_async_inflight);
+ }
+ 
+ static inline void zx_free_bounce_buf(void *buf, bool sensitive)
+@@ -1592,9 +1963,38 @@
  		kfree(buf);
  }
  
@@ -523,7 +646,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	if (st->dual_dma) {
  		dma_unmap_single(priv->dev, st->dma_src, st->dma_src_len,
  				 DMA_TO_DEVICE);
-@@ -1610,39 +1951,75 @@
+@@ -1610,39 +2010,77 @@
  				const struct zx_slot_state *prep,
  				const struct zx_hw_desc_req *hw)
  {
@@ -571,6 +694,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +				priv->inflight_enc++;
 +			else
 +				priv->inflight_dec++;
++			atomic_inc(&priv->pd0_async_inflight);
  		}
  	}
  	spin_unlock_irqrestore(&priv->ring_lock, flags);
@@ -608,12 +732,13 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	}
 +	wmb();
 +	spin_unlock_irqrestore(&priv->fifo0_lock, flags);
++	zx_pd0_irq_kick_async(priv);
 +	up_read(&priv->hw_reset_sem);
 +
  	if (prep->stat_id < ZX_STAT_MAX)
  		atomic64_inc(&priv->stats[prep->stat_id].enqueued);
  	return -EINPROGRESS;
-@@ -1660,8 +2037,33 @@
+@@ -1660,8 +2098,33 @@
  	return -EIO;
  }
  
@@ -649,7 +774,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  {
  	int err = hw_err;
  	bool sensitive = (err != 0 || st->dir == 1 ||
-@@ -1723,9 +2125,18 @@
+@@ -1723,9 +2186,18 @@
  
  		if (!err) {
  			if (st->bounce_buf) {
@@ -671,7 +796,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				if (st->copy_len)
  					memcpy_to_sglist(req->dst, req->assoclen,
  							 (u8 *)st->bounce_buf + st->assoclen,
-@@ -1741,7 +2152,7 @@
+@@ -1741,7 +2213,7 @@
  						      req->assoclen);
  			}
  		}
@@ -680,7 +805,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		aead_request_complete(req, err);
  		break;
  	}
-@@ -1763,20 +2174,34 @@
+@@ -1763,20 +2235,34 @@
  		break;
  	}
  	default:
@@ -718,7 +843,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  static void zx_ipsec_reclaim_pd0_slots(struct zx279133_ipsec_dev *priv,
  				       int abort_err)
  {
-@@ -1920,17 +2345,39 @@
+@@ -1920,17 +2406,39 @@
  				continue;
  			priv->drain_st[claimed] = priv->slots[idx];
  			priv->drain_err[claimed] = raw_err[i];
@@ -763,7 +888,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static void zx_pd1_complete_one_locked(struct zx279133_ipsec_dev *priv,
-@@ -2027,7 +2474,7 @@
+@@ -2027,7 +2535,7 @@
  	u32 done_off = dir ? ZX_CTRL_DONE_DEC(0) : ZX_CTRL_DONE_ENC(0);
  	u32 rem = count;
  
@@ -772,7 +897,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		while (rem > 0) {
  			u32 batch = min_t(u32, rem, ZX_DRAIN_BATCH);
  			u16 raw_idx[ZX_DRAIN_BATCH];
-@@ -2049,6 +2496,8 @@
+@@ -2049,6 +2557,8 @@
  					continue;
  				raw_idx[valid++] = idx;
  			}
@@ -781,7 +906,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			zx_pd0_complete_hw_slots(priv, dir, raw_idx, valid);
  		}
  		return;
-@@ -2111,7 +2560,7 @@
+@@ -2111,7 +2621,7 @@
  	for (;;) {
  		u32 done_dec, done_enc;
  
@@ -790,7 +915,69 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			zx_drain_pd0_mux_ring(priv);
  
  		done_dec = readl(priv->ctrl_base + ZX_CTRL_DONE_DEC(0));
-@@ -2533,7 +2982,7 @@
+@@ -2119,14 +2629,42 @@
+ 
+ 		if (!done_dec && !done_enc &&
+ 		    READ_ONCE(priv->pd0_mux_count) == 0) {
+-			(void)readl(priv->ctrl_base + ZX_CTRL_PD_INT_ST(0));
+-			zx_ipsec_queue_irq_set_enabled(priv, 0, true);
++			unsigned long irq_flags;
++			bool need_irq;
++
++			spin_lock_irqsave(&priv->irq_mask_lock, irq_flags);
++			priv->pd0_tasklet_active = false;
++			need_irq = zx_pd0_irq_needed(priv);
++			if (need_irq) {
++				(void)readl(priv->ctrl_base + ZX_CTRL_PD_INT_ST(0));
++				if (!(priv->pd_int_en_shadow & ZX_CTRL_PD_INT_MASK(0))) {
++					priv->pd_int_en_shadow |= ZX_CTRL_PD_INT_MASK(0);
++					writel(priv->pd_int_en_shadow,
++					       priv->ctrl_base + ZX_CTRL_PD_INT_EN);
++				}
++			} else if (priv->pd_int_en_shadow & ZX_CTRL_PD_INT_MASK(0)) {
++				priv->pd_int_en_shadow &= ~ZX_CTRL_PD_INT_MASK(0);
++				writel(priv->pd_int_en_shadow,
++				       priv->ctrl_base + ZX_CTRL_PD_INT_EN);
++			}
++			spin_unlock_irqrestore(&priv->irq_mask_lock, irq_flags);
++
+ 			done_dec = readl(priv->ctrl_base + ZX_CTRL_DONE_DEC(0));
+ 			done_enc = readl(priv->ctrl_base + ZX_CTRL_DONE_ENC(0));
+ 			if (!done_dec && !done_enc &&
+ 			    READ_ONCE(priv->pd0_mux_count) == 0)
+ 				break;
+-			zx_ipsec_queue_irq_set_enabled(priv, 0, false);
++			if (!need_irq && !zx_pd0_irq_needed(priv))
++				break;
++
++			spin_lock_irqsave(&priv->irq_mask_lock, irq_flags);
++			if (priv->pd_int_en_shadow & ZX_CTRL_PD_INT_MASK(0)) {
++				priv->pd_int_en_shadow &= ~ZX_CTRL_PD_INT_MASK(0);
++				writel(priv->pd_int_en_shadow,
++				       priv->ctrl_base + ZX_CTRL_PD_INT_EN);
++			}
++			priv->pd0_tasklet_active = true;
++			spin_unlock_irqrestore(&priv->irq_mask_lock, irq_flags);
+ 			(void)readl(priv->ctrl_base + ZX_CTRL_PD_INT_ST(0));
+ 		}
+ 
+@@ -2145,9 +2683,14 @@
+ static irqreturn_t zx_ipsec_pd0_isr(int irq, void *dev_id)
+ {
+ 	struct zx279133_ipsec_dev *priv = dev_id;
++	unsigned long flags;
+ 
+ 	(void)irq;
+-	zx_ipsec_queue_irq_set_enabled(priv, 0, false);
++	spin_lock_irqsave(&priv->irq_mask_lock, flags);
++	priv->pd_int_en_shadow &= ~ZX_CTRL_PD_INT_MASK(0);
++	writel(priv->pd_int_en_shadow, priv->ctrl_base + ZX_CTRL_PD_INT_EN);
++	priv->pd0_tasklet_active = true;
++	spin_unlock_irqrestore(&priv->irq_mask_lock, flags);
+ 	(void)readl(priv->ctrl_base + ZX_CTRL_PD_INT_ST(0));
+ 	atomic64_inc(&priv->irq_cnt);
+ 	tasklet_schedule(&priv->done_tasklet);
+@@ -2533,7 +3076,7 @@
  		 src_va : zx_sg_contiguous_ptr(req->dst, 0, len);
  
  	if (zx_can_zerocopy_buf(priv, src_va, len, src_va) &&
@@ -799,7 +986,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		uintptr_t s_addr = (uintptr_t)src_va;
  		uintptr_t d_addr = (uintptr_t)dst_va;
  
-@@ -2865,8 +3314,8 @@
+@@ -2865,8 +3408,8 @@
  	zc_va = (req->src == req->dst) ?
  		zx_sg_contiguous_ptr(req->src, 0, total_span) : NULL;
  
@@ -810,7 +997,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		prep.dma_src_len = total_span;
  		prep.dma_src_dir = DMA_BIDIRECTIONAL;
  		prep.dma_src = dma_map_single(priv->dev, zc_va,
-@@ -3081,7 +3530,7 @@
+@@ -3081,7 +3624,7 @@
  			}
  		}
  
@@ -819,7 +1006,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			prep.dma_src_len = pay_span;
  			prep.dma_src_dir = DMA_BIDIRECTIONAL;
  			prep.dma_src = dma_map_single(priv->dev, pay_va,
-@@ -3404,8 +3853,8 @@
+@@ -3404,8 +3947,8 @@
  		prep.assoclen = 0;
  
  		if (full_va &&
@@ -830,7 +1017,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			pay_buf_off = sg_pay_off;
  			prep.dma_src_len = total_span;
  			prep.dma_src_dir = DMA_BIDIRECTIONAL;
-@@ -3417,14 +3866,19 @@
+@@ -3417,14 +3960,19 @@
  				return -ENOMEM;
  			}
  			prep.dma_dst = prep.dma_src;
@@ -852,7 +1039,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				pay_buf_off = 0;
  				prep.dma_src_len = pay_span;
  				prep.dma_src_dir = DMA_BIDIRECTIONAL;
-@@ -3436,7 +3890,46 @@
+@@ -3436,7 +3984,46 @@
  					return -ENOMEM;
  				}
  				prep.dma_dst = prep.dma_src;
@@ -899,7 +1086,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			}
  		} else {
  			void *src_pay_va = zx_sg_contiguous_ptr(req->src,
-@@ -3445,12 +3938,17 @@
+@@ -3445,12 +4032,17 @@
  			void *dst_pay_va = zx_sg_contiguous_ptr(req->dst,
  								sg_pay_off,
  								pay_out_len);
@@ -919,7 +1106,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				pay_buf_off = 0;
  				prep.copy_aad_only = true;
  				prep.dma_src_len = pay_span;
-@@ -3464,12 +3962,9 @@
+@@ -3464,12 +4056,9 @@
  					return -ENOMEM;
  				}
  				prep.dma_dst = prep.dma_src;
@@ -934,7 +1121,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				uintptr_t s_a = (uintptr_t)src_pay_va;
  				uintptr_t d_a = (uintptr_t)dst_pay_va;
  
-@@ -3500,8 +3995,117 @@
+@@ -3500,11 +4089,120 @@
  						memzero_explicit(j0, sizeof(j0));
  						return -ENOMEM;
  					}
@@ -975,8 +1162,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +						       (size_t)bidx * ZX_BOUNCE_SLOT_SIZE;
 +					prep.dma_dst_len = pay_out_len;
 +					atomic64_inc(&priv->gcm_half_dst_zc);
- 					zc_mapped = true;
- 				}
++					zc_mapped = true;
++				}
 +			} else if (priv->gcm_dual_dma_ok && src_ok && !dst_ok &&
 +				   pay_out_len <= ZX_BOUNCE_SLOT_SIZE) {
 +				/*
@@ -1015,11 +1202,11 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +					prep.dma_dst = priv->bpool_dst_dma[bidx];
 +					prep.dma_dst_len = dst_sync;
 +					atomic64_inc(&priv->gcm_half_src_zc);
-+					zc_mapped = true;
-+				}
-+			}
-+		}
-+
+ 					zc_mapped = true;
+ 				}
+ 			}
+ 		}
+ 
 +		if (!zc_mapped && priv->gcm_dual_dma_ok &&
 +		    pay_in_len <= ZX_BOUNCE_SLOT_SIZE &&
 +		    pay_out_len <= ZX_BOUNCE_SLOT_SIZE) {
@@ -1049,10 +1236,13 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +				prep.dma_dst_len = dst_sync;
 +				atomic64_inc(&priv->gcm_pool_bounce);
 +				zc_mapped = true;
- 			}
- 		}
- 
-@@ -3530,6 +4134,7 @@
++			}
++		}
++
+ 		if (!zc_mapped) {
+ 			gfp_t gfp = (req->base.flags & CRYPTO_TFM_REQ_MAY_SLEEP) ?
+ 				    GFP_KERNEL : GFP_ATOMIC;
+@@ -3530,6 +4228,7 @@
  				return -ENOMEM;
  			}
  			prep.dma_dst = prep.dma_src;
@@ -1060,7 +1250,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		}
  	} else {
  		unsigned int buf_len = aad_off + pay_span;
-@@ -3564,6 +4169,7 @@
+@@ -3564,6 +4263,7 @@
  		}
  		prep.dma_dst = prep.dma_src;
  		pay_buf_off = aad_off;
@@ -1068,7 +1258,297 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	}
  
  	hw.khb_flags = dir ? ZX_KHB_CIPHER_ONLY_DEC : ZX_KHB_CIPHER_ONLY_ENC;
-@@ -5069,6 +5675,11 @@
+@@ -3953,6 +4653,28 @@
+ 		return -EINVAL;
+ 	}
+ 
++	if (sec_cached_arena) {
++		cpu_addr = alloc_pages_exact(sz, GFP_KERNEL | GFP_DMA32 | __GFP_ZERO);
++		if (cpu_addr) {
++			dma_handle = dma_map_single(priv->dev, cpu_addr, sz,
++						    DMA_BIDIRECTIONAL);
++			if (!dma_mapping_error(priv->dev, dma_handle) &&
++			    !upper_32_bits(dma_handle) &&
++			    !upper_32_bits(dma_handle + sz - 1U)) {
++				ufile->arena_cpu = cpu_addr;
++				ufile->arena_dma = dma_handle;
++				ufile->arena_cached = true;
++				smp_store_release(&ufile->arena_size, sz);
++				mutex_unlock(&ufile->arena_lock);
++				return 0;
++			}
++			if (!dma_mapping_error(priv->dev, dma_handle))
++				dma_unmap_single(priv->dev, dma_handle, sz,
++						 DMA_BIDIRECTIONAL);
++			free_pages_exact(cpu_addr, sz);
++		}
++	}
++
+ 	cpu_addr = dma_alloc_wc(priv->dev, sz, &dma_handle,
+ 				GFP_KERNEL | __GFP_ZERO);
+ 	if (!cpu_addr) {
+@@ -3969,6 +4691,7 @@
+ 
+ 	ufile->arena_cpu = cpu_addr;
+ 	ufile->arena_dma = dma_handle;
++	ufile->arena_cached = false;
+ 	smp_store_release(&ufile->arena_size, sz);
+ 	mutex_unlock(&ufile->arena_lock);
+ 	return 0;
+@@ -4345,6 +5068,34 @@
+  *            poll fallback, with signal-safe uninterruptible DMA drain and
+  *            TOP_RESET_IPSEC recovery on 1.5s hardware hang.
+  */
++static void zx_pd1_arm_irq_and_poll(struct zx279133_ipsec_dev *priv,
++				    unsigned int q)
++{
++	if (!likely(down_read_trylock(&priv->hw_reset_sem)))
++		return;
++
++	if (priv->sec_dedicated_q) {
++		if (READ_ONCE(priv->sec_irq_ok)) {
++			(void)readl(priv->ctrl_base + ZX_CTRL_PD_INT_ST(q));
++			zx_ipsec_queue_irq_set_enabled(priv, q, true);
++		}
++	} else if (priv->pd0_irq > 0) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&priv->irq_mask_lock, flags);
++		if (!priv->pd0_tasklet_active &&
++		    !(priv->pd_int_en_shadow & ZX_CTRL_PD_INT_MASK(0))) {
++			(void)readl(priv->ctrl_base + ZX_CTRL_PD_INT_ST(0));
++			priv->pd_int_en_shadow |= ZX_CTRL_PD_INT_MASK(0);
++			writel(priv->pd_int_en_shadow,
++			       priv->ctrl_base + ZX_CTRL_PD_INT_EN);
++		}
++		spin_unlock_irqrestore(&priv->irq_mask_lock, flags);
++	}
++	zx_pd1_poll(priv);
++	up_read(&priv->hw_reset_sem);
++}
++
+ static int zx_pd1_wait_completion(struct zx279133_ipsec_dev *priv,
+ 				  struct zx_pd1_batch_waiter *waiter,
+ 				  bool *out_poll_hit)
+@@ -4352,36 +5103,47 @@
+ 	unsigned int spin_win = READ_ONCE(sec_spin_us);
+ 	u64 deadline = ktime_get_ns() + (u64)spin_win * 1000ULL;
+ 	bool poll_hit = false;
++	bool locked = false;
+ 	int ret = 0;
+ 
++	if (likely(down_read_trylock(&priv->hw_reset_sem)))
++		locked = true;
+ 	do {
+-		zx_pd1_poll_proc(priv);
++		if (unlikely(locked && rwsem_is_contended(&priv->hw_reset_sem))) {
++			up_read(&priv->hw_reset_sem);
++			locked = false;
++		}
++		if (likely(locked))
++			zx_pd1_poll(priv);
++		else
++			zx_pd1_poll_proc(priv);
+ 		if (READ_ONCE(waiter->rem) <= 0) {
+ 			poll_hit = true;
+ 			break;
+ 		}
+ 		cpu_relax();
+ 	} while (spin_win > 0 && ktime_get_ns() < deadline);
++	if (likely(locked))
++		up_read(&priv->hw_reset_sem);
+ 
+ 	if (!poll_hit) {
+ 		unsigned int q = priv->sec_hw_q;
++		bool use_irq_wait = priv->sec_dedicated_q ?
++				    READ_ONCE(priv->sec_irq_ok) :
++				    (priv->pd0_irq > 0);
+ 
+ 		atomic64_inc(&priv->pd1_irq_waits);
+-		if (likely(priv->sec_dedicated_q && READ_ONCE(priv->sec_irq_ok))) {
++		if (likely(use_irq_wait)) {
+ 			u64 irq_deadline = ktime_get_ns() + 1000ULL * NSEC_PER_MSEC;
+ 
+ 			atomic_inc(&priv->pd1_irq_waiters);
+ 			while (READ_ONCE(waiter->rem) > 0 &&
+-			       READ_ONCE(priv->sec_irq_ok)) {
++			       (!priv->sec_dedicated_q ||
++				READ_ONCE(priv->sec_irq_ok))) {
+ 				u64 now = ktime_get_ns();
+ 				long jl;
+ 
+-				if (likely(down_read_trylock(&priv->hw_reset_sem))) {
+-					(void)readl(priv->ctrl_base + ZX_CTRL_PD_INT_ST(q));
+-					zx_ipsec_queue_irq_set_enabled(priv, q, true);
+-					zx_pd1_poll(priv);
+-					up_read(&priv->hw_reset_sem);
+-				}
++				zx_pd1_arm_irq_and_poll(priv, q);
+ 				if (READ_ONCE(waiter->rem) <= 0 || now >= irq_deadline)
+ 					break;
+ 				jl = max_t(long, 1L,
+@@ -4390,7 +5152,8 @@
+ 						priv->pd1_wq,
+ 						(zx_pd1_poll_proc(priv),
+ 						 READ_ONCE(waiter->rem) <= 0 ||
+-						 !READ_ONCE(priv->sec_irq_ok)),
++						 (priv->sec_dedicated_q &&
++						  !READ_ONCE(priv->sec_irq_ok))),
+ 						jl) < 0)
+ 					break;
+ 			}
+@@ -4401,17 +5164,11 @@
+ 
+ 				while (READ_ONCE(waiter->rem) > 0) {
+ 					u64 now = ktime_get_ns();
++					bool irq_avail = priv->sec_dedicated_q ?
++							 READ_ONCE(priv->sec_irq_ok) :
++							 (priv->pd0_irq > 0);
+ 
+-					if (likely(down_read_trylock(&priv->hw_reset_sem))) {
+-						if (READ_ONCE(priv->sec_irq_ok)) {
+-							(void)readl(priv->ctrl_base +
+-								    ZX_CTRL_PD_INT_ST(q));
+-							zx_ipsec_queue_irq_set_enabled(
+-								priv, q, true);
+-						}
+-						zx_pd1_poll(priv);
+-						up_read(&priv->hw_reset_sem);
+-					}
++					zx_pd1_arm_irq_and_poll(priv, q);
+ 					if (READ_ONCE(waiter->rem) <= 0)
+ 						break;
+ 					if (now >= unint_end) {
+@@ -4419,7 +5176,7 @@
+ 						ret = -ETIMEDOUT;
+ 						break;
+ 					}
+-					if (READ_ONCE(priv->sec_irq_ok)) {
++					if (irq_avail) {
+ 						long jl = max_t(
+ 							long, 1L,
+ 							nsecs_to_jiffies(unint_end - now));
+@@ -4427,7 +5184,8 @@
+ 							priv->pd1_wq,
+ 							(zx_pd1_poll_proc(priv),
+ 							 READ_ONCE(waiter->rem) <= 0 ||
+-							 !READ_ONCE(priv->sec_irq_ok)),
++							 (priv->sec_dedicated_q &&
++							  !READ_ONCE(priv->sec_irq_ok))),
+ 							jl);
+ 					} else {
+ 						usleep_range(25, 60);
+@@ -4437,7 +5195,27 @@
+ 
+ 			if (atomic_dec_and_test(&priv->pd1_irq_waiters)) {
+ 				if (likely(down_read_trylock(&priv->hw_reset_sem))) {
+-					zx_ipsec_queue_irq_set_enabled(priv, q, false);
++					if (priv->sec_dedicated_q) {
++						zx_ipsec_queue_irq_set_enabled(
++							priv, q, false);
++					} else {
++						unsigned long irq_flags;
++
++						spin_lock_irqsave(&priv->irq_mask_lock,
++								  irq_flags);
++						if (!zx_pd0_irq_needed(priv) &&
++						    (priv->pd_int_en_shadow &
++						     ZX_CTRL_PD_INT_MASK(0))) {
++							priv->pd_int_en_shadow &=
++								~ZX_CTRL_PD_INT_MASK(0);
++							writel(priv->pd_int_en_shadow,
++							       priv->ctrl_base +
++							       ZX_CTRL_PD_INT_EN);
++						}
++						spin_unlock_irqrestore(
++							&priv->irq_mask_lock,
++							irq_flags);
++					}
+ 					up_read(&priv->hw_reset_sem);
+ 				}
+ 			}
+@@ -4876,6 +5654,45 @@
+ 				       &items[op_i], rel_slots[i]);
+ 	}
+ 
++	if (ufile->arena_cached) {
++		for (i = 0; i < hw_cnt; i++) {
++			u32 op_i = hw_indices[i];
++			const struct zx_sec_op *kop = &kops[op_i];
++			const struct zx_pd1_session *s = items[op_i].sess;
++			u32 dst_off = (kop->flags & ZX_SEC_OP_F_SEP_DST) ?
++				      kop->dst_off : kop->data_off;
++			u32 in_len = (s->is_aead && kop->dir) ?
++				     (kop->payload_len + kop->tag_len) :
++				     kop->payload_len;
++			u32 out_len = s->is_hmac ?
++				      (kop->payload_len + kop->tag_len) :
++				      ((s->is_aead && !kop->dir) ?
++				       (kop->payload_len + kop->tag_len) :
++				       kop->payload_len);
++
++			if (dst_off == kop->data_off) {
++				u32 span = max(in_len, out_len);
++
++				if (span)
++					dma_sync_single_for_device(
++						priv->dev,
++						ufile->arena_dma + kop->data_off,
++						span, DMA_BIDIRECTIONAL);
++			} else {
++				if (in_len)
++					dma_sync_single_for_device(
++						priv->dev,
++						ufile->arena_dma + kop->data_off,
++						in_len, DMA_TO_DEVICE);
++				if (out_len)
++					dma_sync_single_for_device(
++						priv->dev,
++						ufile->arena_dma + dst_off,
++						out_len, DMA_FROM_DEVICE);
++			}
++		}
++	}
++
+ 	wmb();
+ 
+ 	{
+@@ -4910,6 +5727,34 @@
+ 	ret = zx_pd1_wait_completion(priv, &waiter, &poll_hit);
+ 
+ 	dma_rmb();
++	if (ufile->arena_cached) {
++		for (i = 0; i < hw_cnt; i++) {
++			u32 op_i = hw_indices[i];
++			const struct zx_sec_op *kop = &kops[op_i];
++			const struct zx_pd1_session *s = items[op_i].sess;
++			u32 dst_off = (kop->flags & ZX_SEC_OP_F_SEP_DST) ?
++				      kop->dst_off : kop->data_off;
++			u32 out_off = dst_off;
++			u32 out_len;
++
++			if (s->is_hmac) {
++				if (dst_off == kop->data_off) {
++					out_off = dst_off + kop->payload_len;
++					out_len = kop->tag_len;
++				} else {
++					out_len = kop->payload_len + kop->tag_len;
++				}
++			} else if (s->is_aead && !kop->dir) {
++				out_len = kop->payload_len + kop->tag_len;
++			} else {
++				out_len = kop->payload_len;
++			}
++			if (out_len)
++				dma_sync_single_for_cpu(priv->dev,
++							ufile->arena_dma + out_off,
++							out_len, DMA_FROM_DEVICE);
++		}
++	}
+ 	atomic64_add(batch_bytes, &priv->pd1_bytes);
+ 
+ out_put_sessions:
+@@ -5069,6 +5914,11 @@
  	init_waitqueue_head(&ufile->idle_wq);
  	filp->private_data = ufile;
  	atomic_inc(&priv->pd1_open_files);
@@ -1080,7 +1560,43 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	return 0;
  }
  
-@@ -5261,6 +5872,11 @@
+@@ -5092,10 +5942,17 @@
+ 	mutex_lock(&ufile->arena_lock);
+ 	if (ufile->arena_cpu) {
+ 		memset(ufile->arena_cpu, 0, ufile->arena_size);
+-		dma_free_wc(priv->dev, ufile->arena_size,
+-			    ufile->arena_cpu, ufile->arena_dma);
++		if (ufile->arena_cached) {
++			dma_unmap_single(priv->dev, ufile->arena_dma,
++					 ufile->arena_size, DMA_BIDIRECTIONAL);
++			free_pages_exact(ufile->arena_cpu, ufile->arena_size);
++		} else {
++			dma_free_wc(priv->dev, ufile->arena_size,
++				    ufile->arena_cpu, ufile->arena_dma);
++		}
+ 		ufile->arena_cpu = NULL;
+ 		ufile->arena_size = 0;
++		ufile->arena_cached = false;
+ 	}
+ 	mutex_unlock(&ufile->arena_lock);
+ 
+@@ -5128,8 +5985,13 @@
+ 
+ 	vm_flags_clear(vma, VM_MAYEXEC);
+ 	mutex_lock(&ufile->arena_lock);
+-	ret = dma_mmap_wc(ufile->priv->dev, vma, ufile->arena_cpu,
+-			  ufile->arena_dma, ufile->arena_size);
++	if (ufile->arena_cached)
++		ret = remap_pfn_range(vma, vma->vm_start,
++				      virt_to_pfn(ufile->arena_cpu),
++				      ufile->arena_size, vma->vm_page_prot);
++	else
++		ret = dma_mmap_wc(ufile->priv->dev, vma, ufile->arena_cpu,
++				  ufile->arena_dma, ufile->arena_size);
+ 	mutex_unlock(&ufile->arena_lock);
+ 	return ret;
+ }
+@@ -5261,6 +6123,11 @@
  	atomic_set(&cfile->active_ops, 0);
  	init_waitqueue_head(&cfile->idle_wq);
  	atomic_inc(&priv->cdev_open_files);
@@ -1092,7 +1608,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	return cfile;
  }
  
-@@ -8577,6 +9193,17 @@
+@@ -8577,6 +9444,17 @@
  		   READ_ONCE(force_mux_pd0));
  	seq_printf(s, "  pd0_slots_free : %u / %u (sw_enc=%u sw_dec=%u)\n",
  		   free_cnt, ZX_PD0_SLOTS, inf_enc, inf_dec);
@@ -1110,7 +1626,23 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	{
  		u32 q0_in_e = 0, q0_in_d = 0, q0_dn_e = 0, q0_dn_d = 0;
  		u32 q1_in_e = 0, q1_in_d = 0, q1_dn_e = 0, q1_dn_d = 0;
-@@ -8853,7 +9480,7 @@
+@@ -8619,11 +9497,13 @@
+ 			   atomic64_read(&priv->pd1_bytes),
+ 			   atomic64_read(&priv->pd1_errors));
+ 	}
+-	seq_printf(s, "  pd1_completion : poll_hits=%lld irq_waits=%lld sec_irqs=%lld full=%lld\n",
++	seq_printf(s, "  pd1_completion : poll_hits=%lld irq_waits=%lld sec_irqs=%lld full=%lld cached_arena=%u pd_int_en=0x%x\n",
+ 		   atomic64_read(&priv->pd1_poll_hits),
+ 		   atomic64_read(&priv->pd1_irq_waits),
+ 		   atomic64_read(&priv->pd1_irq_cnt),
+-		   atomic64_read(&priv->pd1_ring_full_cnt));
++		   atomic64_read(&priv->pd1_ring_full_cnt),
++		   READ_ONCE(sec_cached_arena) ? 1U : 0U,
++		   READ_ONCE(priv->pd_int_en_shadow));
+ 	seq_printf(s, "  err_irqs       : %lld\n",
+ 		   atomic64_read(&priv->err_irq_cnt));
+ 	seq_printf(s, "  trng_bytes_out : %lld\n\n",
+@@ -8853,7 +9733,7 @@
  		priv->ahash_reg_mask |= BIT(i);
  	}
  
@@ -1119,7 +1651,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	return 0;
  
  err_ahash:
-@@ -8889,7 +9516,7 @@
+@@ -8889,7 +9769,7 @@
  {
  	unsigned int i;
  
@@ -1128,7 +1660,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		return;
  
  	for (i = 0; i < ARRAY_SIZE(zx_ahash_algs); i++) {
-@@ -8915,7 +9542,7 @@
+@@ -8915,7 +9795,7 @@
  	priv->ahash_reg_mask = 0;
  	priv->aead_reg_mask = 0;
  	priv->skcipher_reg_mask = 0;
@@ -1137,7 +1669,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static int zx279133_ipsec_probe(struct platform_device *pdev)
-@@ -8962,6 +9589,7 @@
+@@ -8962,6 +9842,7 @@
  
  	spin_lock_init(&priv->ring_lock);
  	spin_lock_init(&priv->fifo0_lock);
@@ -1145,7 +1677,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	spin_lock_init(&priv->pd1_lock);
  	spin_lock_init(&priv->pd1_sess_lock);
  	spin_lock_init(&priv->irq_mask_lock);
-@@ -9141,10 +9769,13 @@
+@@ -9141,10 +10022,13 @@
  			dev_warn(dev, "failed to register TRNG: %d\n", ret);
  	}
  
@@ -1159,7 +1691,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		if (priv->sec_irq > 0) {
  			devm_free_irq(dev, priv->sec_irq, priv);
  			priv->sec_irq = -1;
-@@ -9260,6 +9891,7 @@
+@@ -9260,6 +10144,7 @@
  	zx279133_ipsec_unregister_algs(priv);
  	WRITE_ONCE(zx_global_dev, NULL);
  	zx_ipsec_quiesce_sec(priv);

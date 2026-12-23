@@ -263,6 +263,17 @@ static uint64_t fnv1a_conn_hash(const char *proto, const char *src, uint16_t sp,
 	return h;
 }
 
+static uint32_t flow_key_hash13(const uint8_t key[13])
+{
+	uint32_t h = 2166136261U;
+
+	for (int i = 0; i < 13; i++) {
+		h ^= key[i];
+		h *= 16777619U;
+	}
+	return h;
+}
+
 static int cmp_conn_desc(const void *a, const void *b)
 {
 	const struct conn_item *ca = (const struct conn_item *)a;
@@ -306,6 +317,40 @@ int cmd_connections_json(void)
 		(void)zc_npu_ctl_ioctl(fd, ZTE_NPU_CTL_IOC_GET_CLIENTS, cl_resp);
 		if (fd < 999)
 			close(fd);
+	}
+
+	/*
+	 * Index the hardware flow dump by tuple key so the conntrack join is
+	 * O(C + F) instead of O(C * F).  With up to 4096 dumped flows the old
+	 * nested scan dominated `connections` latency (~100-150 ms/call).
+	 */
+	uint32_t flow_hash_sz = 0U;
+	uint32_t *flow_head = NULL;
+	uint32_t *flow_next = NULL;
+	if (freq.count > 0U) {
+		flow_hash_sz = 16U;
+		while (flow_hash_sz < (uint32_t)freq.count * 2U &&
+		       flow_hash_sz < (1U << 16))
+			flow_hash_sz <<= 1U;
+		flow_head = malloc(flow_hash_sz * sizeof(*flow_head));
+		flow_next = malloc((size_t)freq.count * sizeof(*flow_next));
+		if (flow_head && flow_next) {
+			for (uint32_t i = 0; i < flow_hash_sz; i++)
+				flow_head[i] = UINT32_MAX;
+			/* Insert in reverse so bucket chains preserve ascending index order. */
+			for (uint32_t fi = freq.count; fi-- > 0U;) {
+				uint32_t b = flow_key_hash13(frec[fi].key + 3) &
+					     (flow_hash_sz - 1U);
+
+				flow_next[fi] = flow_head[b];
+				flow_head[b] = fi;
+			}
+		} else {
+			free(flow_head);
+			free(flow_next);
+			flow_head = NULL;
+			flow_next = NULL;
+		}
 	}
 
 	uint64_t prev_ts_ns = 0;
@@ -376,6 +421,17 @@ int cmd_connections_json(void)
 			bool is_udp = !is_tcp && (strstr(line, " udp ") != NULL);
 			if (!is_tcp && !is_udp)
 				continue;
+			/*
+			 * Only the first 512 conntrack entries are materialized for
+			 * the JSON view.  Large NAT conntrack tables are common after
+			 * a connection storm; counting the remainder without tokenizing
+			 * every line keeps the polling RPC cheap on the router CPU.
+			 */
+			if (n_conns >= 512U) {
+				if (strstr(line, "src=") && strstr(line, "dst="))
+					total_ct++;
+				continue;
+			}
 
 			char o_src[64] = "", o_dst[64] = "", r_src[64] = "", r_dst[64] = "";
 			unsigned int o_sp = 0, o_dp = 0, r_sp = 0, r_dp = 0;
@@ -427,8 +483,6 @@ int cmd_connections_json(void)
 			if (!o_src[0] || !o_dst[0])
 				continue;
 			total_ct++;
-			if (n_conns >= 512U)
-				continue;
 
 			uint8_t oa_s[16] = { 0 }, oa_d[16] = { 0 };
 			uint8_t ra_s[16] = { 0 }, ra_d[16] = { 0 };
@@ -485,12 +539,16 @@ int cmd_connections_json(void)
 
 			uint64_t hw_orig_pk = 0, hw_orig_by = 0;
 			uint64_t hw_repl_pk = 0, hw_repl_by = 0;
-			for (uint32_t fi = 0; fi < freq.count; fi++) {
-				const struct zte_npu_flow_record *fr = &frec[fi];
-				bool m_orig = (memcmp(fr->key + 3, k_orig + 3, 13) == 0);
-				bool m_repl = (!m_orig && r_src[0] &&
-					       memcmp(fr->key + 3, k_repl + 3, 13) == 0);
-				if (m_orig || m_repl) {
+			if (freq.count > 0U && flow_head && flow_next) {
+				uint32_t b = flow_key_hash13(k_orig + 3) &
+					     (flow_hash_sz - 1U);
+
+				for (uint32_t fi = flow_head[b]; fi != UINT32_MAX;
+				     fi = flow_next[fi]) {
+					const struct zte_npu_flow_record *fr = &frec[fi];
+
+					if (memcmp(fr->key + 3, k_orig + 3, 13) != 0)
+						continue;
 					snprintf(ci->hw, sizeof(ci->hw), "%s",
 						 (fr->flags & ZTE_NPU_FLOW_F_IN_DDR) ? "ddr" : "zcam");
 					ci->queue = (uint8_t)(fr->queue & 7U);
@@ -499,12 +557,59 @@ int cmd_connections_json(void)
 					if (fr->flags & ZTE_NPU_FLOW_F_HAS_STAT) {
 						if (fr->flags & ZTE_NPU_FLOW_F_STAT_SHARED) {
 							ci->stat_shared = true;
-						} else if (m_orig) {
+						} else {
 							hw_orig_pk += fr->packets;
 							hw_orig_by += fr->bytes;
-						} else {
-							hw_repl_pk += fr->packets;
-							hw_repl_by += fr->bytes;
+						}
+					}
+				}
+				if (r_src[0] &&
+				    memcmp(k_orig + 3, k_repl + 3, 13) != 0) {
+					b = flow_key_hash13(k_repl + 3) &
+					    (flow_hash_sz - 1U);
+					for (uint32_t fi = flow_head[b]; fi != UINT32_MAX;
+					     fi = flow_next[fi]) {
+						const struct zte_npu_flow_record *fr = &frec[fi];
+
+						if (memcmp(fr->key + 3, k_repl + 3, 13) != 0)
+							continue;
+						snprintf(ci->hw, sizeof(ci->hw), "%s",
+							 (fr->flags & ZTE_NPU_FLOW_F_IN_DDR) ? "ddr" : "zcam");
+						ci->queue = (uint8_t)(fr->queue & 7U);
+						if (fr->flags & ZTE_NPU_FLOW_F_POLICE_SET)
+							ci->meter = (int)fr->meter_bucket;
+						if (fr->flags & ZTE_NPU_FLOW_F_HAS_STAT) {
+							if (fr->flags & ZTE_NPU_FLOW_F_STAT_SHARED) {
+								ci->stat_shared = true;
+							} else {
+								hw_repl_pk += fr->packets;
+								hw_repl_by += fr->bytes;
+							}
+						}
+					}
+				}
+			} else {
+				for (uint32_t fi = 0; fi < freq.count; fi++) {
+					const struct zte_npu_flow_record *fr = &frec[fi];
+					bool m_orig = (memcmp(fr->key + 3, k_orig + 3, 13) == 0);
+					bool m_repl = (!m_orig && r_src[0] &&
+						       memcmp(fr->key + 3, k_repl + 3, 13) == 0);
+					if (m_orig || m_repl) {
+						snprintf(ci->hw, sizeof(ci->hw), "%s",
+							 (fr->flags & ZTE_NPU_FLOW_F_IN_DDR) ? "ddr" : "zcam");
+						ci->queue = (uint8_t)(fr->queue & 7U);
+						if (fr->flags & ZTE_NPU_FLOW_F_POLICE_SET)
+							ci->meter = (int)fr->meter_bucket;
+						if (fr->flags & ZTE_NPU_FLOW_F_HAS_STAT) {
+							if (fr->flags & ZTE_NPU_FLOW_F_STAT_SHARED) {
+								ci->stat_shared = true;
+							} else if (m_orig) {
+								hw_orig_pk += fr->packets;
+								hw_orig_by += fr->bytes;
+							} else {
+								hw_repl_pk += fr->packets;
+								hw_repl_by += fr->bytes;
+							}
 						}
 					}
 				}
@@ -678,6 +783,8 @@ int cmd_connections_json(void)
 		fputs(jb.data, stdout);
 
 	zc_buf_free(&jb);
+	free(flow_head);
+	free(flow_next);
 	free(conns);
 	free(prev_arr);
 	free(frec); free(snap); free(fcaps); free(cl_resp);

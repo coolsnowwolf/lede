@@ -39,7 +39,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  # pci_root.c driver but don't support standard ECAM config access.
 --- a/drivers/pci/controller/dwc/pcie-zx279133.c
 +++ b/drivers/pci/controller/dwc/pcie-zx279133.c
-@@ -0,0 +1,1553 @@
+@@ -0,0 +1,1680 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * PCIe Root Complex and MSI controller driver for ZTE ZX279133 / ZX279132 SoCs
@@ -101,6 +101,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +#define ZX_PCIE_PHY_PLL_LOCK_2L		(BIT(15) | BIT(14))
 +#define ZX132_PCIE_CSR_PHY12_CAL	0x10d0
 +#define ZX132_PCIE_PHY12_CAL_FAIL	BIT(14)
++#define ZX132_PCIE_PHY12_CAL_FAIL_2L	GENMASK(15, 14)
++#define ZX132_PCIE0_CSR_PHYS		0x15200000ULL
 +#define ZX132_PCIE1_CSR_PHYS		0x15204000ULL
 +#define ZX_PCIE_CSR_LINK_STATUS		0x1100
 +#define ZX_PCIE_CSR_RDLH_XMLH_UP	BIT(0)
@@ -147,7 +149,10 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +#define ZX_PCIE_DBI_MSI_CTRL		0x005c
 +#define ZX_PCIE_DBI_MSI_MASK		0x0060
 +
-+/* DBI Link Control 2 offset (PCIe cap @ 0x70 + PCI_EXP_LNKCTL2 0x30) */
++/* DBI PCIe cap (0x70) link capability/status/control2 offsets */
++#define ZX_PCIE_DBI_LNKCAP		0x007c
++#define ZX_PCIE_DBI_LNKSTA		0x0082
++#define ZX_PCIE_DBI_LNKCAP2		0x009c
 +#define ZX_PCIE_DBI_LNKCTL2		0x00a0
 +#define ZX_PCIE_DBI_LNKCTL2_TLS_MASK	GENMASK(3, 0)
 +
@@ -711,9 +716,12 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +static int zx279132_pcie_serdes_init_locked(struct zx279133_pcie *pcie)
 +{
-+	void __iomem *csr1_cal;
-+	u32 val, phy3c, phy1dc = 0, cal1 = 0;
-+	unsigned int attempt, phy12_try = 0;
++	struct device_node *np0, *np1;
++	void __iomem *csr0_cal = NULL, *csr1_cal = NULL;
++	bool unmap_csr0 = false, unmap_csr1 = false;
++	u32 pcie1_lanes = 1, cal1_mask;
++	u32 val, phy3c, phy1dc = 0, cal0 = 0, cal1 = 0;
++	unsigned int attempt, phy0_try = 0, phy12_try = 0;
 +	size_t i;
 +	int ret = -ETIMEDOUT;
 +
@@ -722,8 +730,32 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	 * 4000) or DBI before TOPCRM + 0x60 BIT(6), SYSCTRL + 0x50/0x54=0xaa,
 +	 * SYSCTRL + 0x40/0x48/0x4c BIT(0)=1, and the shared PHY PLL lock have
 +	 * completed; premature CSR/DBI accesses stall the AXI bus on cold boot.
++	 * Only map enabled pcie0/pcie1 CSR calibration words (never disabled
++	 * pcie2 at 0x15202000).
 +	 */
-+	csr1_cal = ioremap(ZX132_PCIE1_CSR_PHYS + ZX132_PCIE_CSR_PHY12_CAL, 4);
++	np0 = of_find_node_by_path("/soc/pcie@15200000");
++	if (pcie->csr_phys == ZX132_PCIE0_CSR_PHYS) {
++		csr0_cal = pcie->csr_base + ZX132_PCIE_CSR_PHY12_CAL;
++	} else if (np0 && of_device_is_available(np0)) {
++		csr0_cal = ioremap(ZX132_PCIE0_CSR_PHYS +
++				   ZX132_PCIE_CSR_PHY12_CAL, 4);
++		unmap_csr0 = !!csr0_cal;
++	}
++	of_node_put(np0);
++
++	np1 = of_find_node_by_path("/soc/pcie@15204000");
++	if (np1)
++		of_property_read_u32(np1, "num-lanes", &pcie1_lanes);
++	if (pcie->csr_phys == ZX132_PCIE1_CSR_PHYS) {
++		csr1_cal = pcie->csr_base + ZX132_PCIE_CSR_PHY12_CAL;
++	} else if (np1 && of_device_is_available(np1)) {
++		csr1_cal = ioremap(ZX132_PCIE1_CSR_PHYS +
++				   ZX132_PCIE_CSR_PHY12_CAL, 4);
++		unmap_csr1 = !!csr1_cal;
++	}
++	of_node_put(np1);
++	cal1_mask = pcie1_lanes > 1 ? ZX132_PCIE_PHY12_CAL_FAIL_2L :
++				      ZX132_PCIE_PHY12_CAL_FAIL;
 +
 +	for (attempt = 1; attempt <= 3; attempt++) {
 +		/*
@@ -796,28 +828,43 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +		/*
 +		 * 4a. Program full OEM 48-entry dedicated PHY0 (PCIe0) table
-+		 *     and release PHY0 PLL independently in 3 stages:
-+		 *     clear [29,27:25] -> set [27:25] -> set [29].
++		 *     and release PHY0 PLL independently in 3 OEM stages
++		 *     (clear [29,27:25] 500ms -> set [27:25] 500ms ->
++		 *     set [29] 10ms), retrying once with warm 0x028=0x0e98
++		 *     if enabled CSR0+0x10d0 BIT(14) reports cal failure.
 +		 */
-+		for (i = 0; i < ARRAY_SIZE(zx132_phy0_init_seq); i++)
-+			writel(zx132_phy0_init_seq[i].val,
-+			       pcie->phy_base + zx132_phy0_init_seq[i].off);
++		for (phy0_try = 0; phy0_try < 2; phy0_try++) {
++			for (i = 0; i < ARRAY_SIZE(zx132_phy0_init_seq); i++) {
++				u32 reg_val = zx132_phy0_init_seq[i].val;
 +
-+		val = readl(pcie->phy_base + 0x000) & 0xd1ffffffU;
-+		writel(val, pcie->phy_base + 0x000);
-+		usleep_range(5000, 6000);
-+		val |= 0x0e000000U;
-+		writel(val, pcie->phy_base + 0x000);
-+		usleep_range(5000, 6000);
-+		val |= 0x20000000U;
-+		writel(val, pcie->phy_base + 0x000);
-+		usleep_range(5000, 6000);
++				if (zx132_phy0_init_seq[i].off == 0x028 &&
++				    phy0_try > 0)
++					reg_val = 0x00000e98U;
++				writel(reg_val,
++				       pcie->phy_base + zx132_phy0_init_seq[i].off);
++			}
++
++			val = readl(pcie->phy_base + 0x000) & 0xd1ffffffU;
++			writel(val, pcie->phy_base + 0x000);
++			msleep(500);
++			val = readl(pcie->phy_base + 0x000) | 0x0e000000U;
++			writel(val, pcie->phy_base + 0x000);
++			msleep(500);
++			val = readl(pcie->phy_base + 0x000) | 0x20000000U;
++			writel(val, pcie->phy_base + 0x000);
++			msleep(10);
++
++			cal0 = csr0_cal ? readl(csr0_cal) : 0;
++			if ((cal0 & ZX132_PCIE_PHY12_CAL_FAIL) == 0)
++				break;
++		}
 +
 +		/*
 +		 * 4b. Program full OEM 62-entry shared PHY1/2 table with
-+		 *     independent 3-stage release (clear [28,24:19] ->
-+		 *     set [24:19] -> set [28]) and fallback 0x0f0/0x0f4 retry
-+		 *     if PHY+0x1dc BIT(6) or CSR1+0x10d0 BIT(14) fails.
++		 *     independent 3-stage OEM release (clear [28,24:19]
++		 *     500ms -> set [24:19] 500ms -> set [28] 10ms) and
++		 *     fallback 0x0f0/0x0f4 retry if PHY+0x1dc BIT(6) or
++		 *     enabled CSR1+0x10d0 BIT(14) fails.
 +		 */
 +		for (phy12_try = 0; phy12_try < 2; phy12_try++) {
 +			for (i = 0; i < ARRAY_SIZE(zx132_phy12_pre_seq); i++)
@@ -836,20 +883,22 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +				writel(zx132_phy12_post_seq[i].val,
 +				       pcie->phy_base + zx132_phy12_post_seq[i].off);
 +
-+			val = readl(pcie->phy_base + 0x000) | 0x40000000U;
-+			writel(val, pcie->phy_base + 0x000);
-+			val = readl(pcie->phy_base + 0x0cc) | 0x00100000U;
-+			writel(val, pcie->phy_base + 0x0cc);
++			if (pcie1_lanes <= 1) {
++				val = readl(pcie->phy_base + 0x000) | 0x40000000U;
++				writel(val, pcie->phy_base + 0x000);
++				val = readl(pcie->phy_base + 0x0cc) | 0x00100000U;
++				writel(val, pcie->phy_base + 0x0cc);
++			}
 +
 +			val = readl(pcie->phy_base + 0x000) & 0xee07ffffU;
 +			writel(val, pcie->phy_base + 0x000);
-+			usleep_range(5000, 6000);
-+			val |= 0x01f80000U;
++			msleep(500);
++			val = readl(pcie->phy_base + 0x000) | 0x01f80000U;
 +			writel(val, pcie->phy_base + 0x000);
-+			usleep_range(5000, 6000);
-+			val |= 0x10000000U;
++			msleep(500);
++			val = readl(pcie->phy_base + 0x000) | 0x10000000U;
 +			writel(val, pcie->phy_base + 0x000);
-+			usleep_range(5000, 6000);
++			msleep(10);
 +
 +			/*
 +			 * 5. Poll PHY + 0x1dc BIT(6) == 1 inside the PHY MMIO
@@ -862,7 +911,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +						 1000, 100000);
 +			if (!ret) {
 +				cal1 = csr1_cal ? readl(csr1_cal) : 0;
-+				if ((cal1 & ZX132_PCIE_PHY12_CAL_FAIL) == 0)
++				if ((cal1 & cal1_mask) == 0)
 +					break;
 +			}
 +		}
@@ -870,11 +919,14 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		val = readl(pcie->phy_base + 0x000);
 +		phy3c = readl(pcie->phy_base + ZX132_PHY_STS0);
 +		if (!ret) {
-+			if (csr1_cal)
++			if (unmap_csr0)
++				iounmap(csr0_cal);
++			if (unmap_csr1)
 +				iounmap(csr1_cal);
 +			dev_info(pcie->pci.dev,
-+				 "ZX279132 PCIe PHY ready (phy0=0x%08x phy3c=0x%08x phy1dc=0x%08x cal1=0x%08x phy12_try=%u)\n",
-+				 val, phy3c, phy1dc, cal1, phy12_try);
++				 "ZX279132 PCIe PHY ready (phy0=0x%08x phy3c=0x%08x phy1dc=0x%08x cal0=0x%08x cal1=0x%08x phy0_try=%u phy12_try=%u)\n",
++				 val, phy3c, phy1dc, cal0, cal1,
++				 phy0_try, phy12_try);
 +			zx279133_phy_cold_boot = true;
 +			zx279133_phy_initialized = true;
 +			return 0;
@@ -887,7 +939,9 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +			msleep(20);
 +	}
 +
-+	if (csr1_cal)
++	if (unmap_csr0)
++		iounmap(csr0_cal);
++	if (unmap_csr1)
 +		iounmap(csr1_cal);
 +	dev_err(pcie->pci.dev,
 +		"ZX279132 PCIe PHY PLL failed to lock; aborting before CSR/DBI access\n");
@@ -1011,12 +1065,16 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	struct zx279133_pcie *pcie = to_zx279133_pcie(pci);
 +
 +	if (pcie->is_zx279132) {
-+		u32 s1 = readl(pcie->csr_base + ZX132_PCIE_CSR_APP_STATUS) &
-+			 ZX132_PCIE_LTSSM_MASK;
-+		u32 s2 = readl(pcie->csr_base + ZX132_PCIE_CSR_LTSSM_ALT) &
-+			 ZX132_PCIE_LTSSM_MASK;
++		/*
++		 * Match OEM 4.19 zx_pcie_link_up() and DWC spec: require RDLH
++		 * link up (BIT(4)) without active link training (BIT(29)) so
++		 * Gen2 speed-change Recovery does not return link-up early.
++		 */
++		u32 val = dw_pcie_readl_dbi(pci, PCIE_PORT_DEBUG1);
 +
-+		return s1 == ZX132_PCIE_LTSSM_L0 || s2 == ZX132_PCIE_LTSSM_L0;
++		return (val & (PCIE_PORT_DEBUG1_LINK_UP |
++			       PCIE_PORT_DEBUG1_LINK_IN_TRAINING)) ==
++		       PCIE_PORT_DEBUG1_LINK_UP;
 +	}
 +
 +	return !!(readl(pcie->csr_base + ZX_PCIE_CSR_LINK_STATUS) &
@@ -1060,11 +1118,17 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +
 +	dw_pcie_dbi_ro_wr_en(pci);
 +
-+	/* 0x80c [12:8] = link width (x1 / x2), BIT(17) = direct speed change */
++	/*
++	 * 0x80c [12:8] = link width (x1 / x2), BIT(17) = direct speed change.
++	 * On ZX279132, keep BIT(17) clear during initial PERST# -> LTSSM bringup
++	 * so PVT-corner endpoints always enter L0 cleanly at Gen1 without wedging
++	 * in POLL_COMPLIANCE; zx279132_pcie_promote_link_speed() then upgrades
++	 * to Gen2 once L0 is established.
++	 */
 +	val = dw_pcie_readl_dbi(pci, PCIE_LINK_WIDTH_SPEED_CONTROL);
 +	val &= ~PORT_LOGIC_LINK_WIDTH_MASK;
 +	val |= PORT_LOGIC_LINK_WIDTH(lanes);
-+	if (pci->max_link_speed >= 2)
++	if (!pcie->is_zx279132 && pci->max_link_speed >= 2)
 +		val |= PORT_LOGIC_SPEED_CHANGE;
 +	else
 +		val &= ~PORT_LOGIC_SPEED_CHANGE;
@@ -1076,8 +1140,20 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	val |= (lanes == 2) ? PORT_LINK_MODE_2_LANES : PORT_LINK_MODE_1_LANES;
 +	dw_pcie_writel_dbi(pci, PCIE_PORT_LINK_CONTROL, val);
 +
-+	/* 0xa0 [3:0] = target link speed (Gen1/Gen2/Gen3) */
++	/*
++	 * 0x9c (LNKCAP2) + 0xa0 (LNKCTL2.TLS): dw_pcie_link_set_max_speed()
++	 * only updates LNKCAP/LNKCTL2 and leaves ZX279132 pcie0 hardware-default
++	 * LNKCAP2 at Gen1-only (0x02), so advertise Gen2/Gen3 bits explicitly.
++	 */
 +	if (pci->max_link_speed >= 1 && pci->max_link_speed <= 3) {
++		val = dw_pcie_readl_dbi(pci, ZX_PCIE_DBI_LNKCAP2);
++		val |= PCI_EXP_LNKCAP2_SLS_2_5GB;
++		if (pci->max_link_speed >= 2)
++			val |= PCI_EXP_LNKCAP2_SLS_5_0GB;
++		if (pci->max_link_speed >= 3)
++			val |= PCI_EXP_LNKCAP2_SLS_8_0GB;
++		dw_pcie_writel_dbi(pci, ZX_PCIE_DBI_LNKCAP2, val);
++
 +		val = dw_pcie_readl_dbi(pci, ZX_PCIE_DBI_LNKCTL2);
 +		val &= ~ZX_PCIE_DBI_LNKCTL2_TLS_MASK;
 +		val |= pci->max_link_speed;
@@ -1085,6 +1161,49 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	}
 +
 +	dw_pcie_dbi_ro_wr_dis(pci);
++}
++
++static void zx279132_pcie_promote_link_speed(struct zx279133_pcie *pcie)
++{
++	struct dw_pcie *pci = &pcie->pci;
++	u32 val, cls;
++	u16 lnksta;
++	int i;
++
++	if (!pcie->is_zx279132 || pci->max_link_speed < 2)
++		return;
++
++	for (i = 0; i < 20; i++) {
++		if (zx279133_pcie_link_up(pci))
++			break;
++		msleep(10);
++	}
++	if (!zx279133_pcie_link_up(pci))
++		return;
++
++	lnksta = dw_pcie_readw_dbi(pci, ZX_PCIE_DBI_LNKSTA);
++	cls = lnksta & PCI_EXP_LNKSTA_CLS;
++	if (cls >= pci->max_link_speed)
++		return;
++
++	dw_pcie_dbi_ro_wr_en(pci);
++	val = dw_pcie_readl_dbi(pci, ZX_PCIE_DBI_LNKCTL2);
++	val &= ~ZX_PCIE_DBI_LNKCTL2_TLS_MASK;
++	val |= pci->max_link_speed;
++	dw_pcie_writel_dbi(pci, ZX_PCIE_DBI_LNKCTL2, val);
++	dw_pcie_dbi_ro_wr_dis(pci);
++
++	val = dw_pcie_readl_dbi(pci, PCIE_LINK_WIDTH_SPEED_CONTROL);
++	val |= PORT_LOGIC_SPEED_CHANGE;
++	dw_pcie_writel_dbi(pci, PCIE_LINK_WIDTH_SPEED_CONTROL, val);
++
++	for (i = 0; i < 20; i++) {
++		msleep(5);
++		val = dw_pcie_readl_dbi(pci, PCIE_LINK_WIDTH_SPEED_CONTROL);
++		if (!(val & PORT_LOGIC_SPEED_CHANGE) &&
++		    zx279133_pcie_link_up(pci))
++			break;
++	}
 +}
 +
 +static int zx279133_pcie_start_link(struct dw_pcie *pci)
@@ -1130,6 +1249,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +			writel(perst | ZX_SYS_PERST_RELEASE,
 +			       pcie->sys_base + pcie->perst_off);
 +			msleep(100);
++
++			zx279132_pcie_promote_link_speed(pcie);
 +		} else {
 +			/*
 +			 * Opt-in PERST# re-assert before LTSSM enable for boards whose
@@ -1236,7 +1357,13 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	    target_speed >= 1 && target_speed <= 3)
 +		pci->max_link_speed = target_speed;
 +
-+	if (pcie->is_zx279132 || pci->max_link_speed >= 3) {
++	/*
++	 * Apply Gen3 equalization preset overrides only on Gen3 ports;
++	 * ZX279132 Gen1/Gen2 ports must keep hardware PCIE_PORT_FORCE (0x708:
++	 * pcie0=0x00800001, pcie1=0x00800002 with DO_DESKEW_FOR_SRIS and
++	 * distinct LINK_NUM) and GEN3_EQ_CONTROL_OFF (0x8a8=0x04010261).
++	 */
++	if (pci->max_link_speed >= 3) {
 +		dw_pcie_dbi_ro_wr_en(pci);
 +		dw_pcie_writel_dbi(pci, PCIE_PORT_FORCE, ZX132_PORT_FORCE_VAL);
 +		val = dw_pcie_readl_dbi(pci, GEN3_EQ_CONTROL_OFF);

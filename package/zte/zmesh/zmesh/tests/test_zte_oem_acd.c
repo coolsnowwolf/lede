@@ -210,15 +210,17 @@ static void test_abi(void)
 	struct zmeshd_ir_ctx ctx;
 	struct zmesh_mod_desc d = *zmesh_mod_zte_oem_desc();
 
-	assert(ZMESH_MOD_ABI_VERSION == 2U);
+	assert(ZMESH_MOD_ABI_VERSION == 3U);
 	assert(d.abi_version == ZMESH_MOD_ABI_VERSION);
 	zmeshd_ir_init(&ctx);
 	d.abi_version = 1U;
 	assert(zmeshd_ir_register_builtin(&ctx, &d) == ZMESH_ERR_ABI_MISMATCH);
+	d.abi_version = 2U;
+	assert(zmeshd_ir_register_builtin(&ctx, &d) == ZMESH_ERR_ABI_MISMATCH);
 	d.abi_version = ZMESH_MOD_ABI_VERSION;
 	assert(zmeshd_ir_register_builtin(&ctx, &d) == ZMESH_OK);
 	zmeshd_ir_destroy(&ctx);
-	printf("[PASS] ABI v2: v1 descriptor refused, v2 accepted\n");
+	printf("[PASS] ABI v3: v1 and v2 descriptors refused, v3 accepted\n");
 }
 
 static void test_band(void)

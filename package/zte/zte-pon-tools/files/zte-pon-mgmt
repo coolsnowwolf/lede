@@ -1,0 +1,359 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Management host on the FTTR management VLAN. zte-pond runs it when the OLT
+# provisions an IP host (ME 134 + ME 47 tp_type 4 + ME 84 VID list) and
+# pon.main.mgmt_vlan allows it, and again when that changes.
+#
+#   zte-pon-mgmt up <vid> dhcp
+#   zte-pon-mgmt up <vid> static <ip> <mask> [<gw>]
+#   zte-pon-mgmt down
+#   zte-pon-mgmt restore    (boot: reload the bridge filter of an existing setup)
+#
+# Environment: PON_IFNAME (PON netdev; default pon.main.device, then pon),
+# MGMT_TRUST=trusted when the OLT is a ZWRT FTTR master (anything else is
+# untrusted).
+#
+# up: interface network.pon_mgmt on the 8021q device <pon>.<vid> (device
+# section network.pon_mgmt_dev), proto dhcp (defaultroute 0, peerdns 0) or
+# static; firewall zone pon_mgmt (input REJECT, output ACCEPT, forward
+# REJECT, no forwardings), rules pon_mgmt_dhcp (DHCP renew) and pon_mgmt_ping
+# (echo request), and when trusted rule pon_mgmt_admin (TCP 22, 80, 443: ssh
+# and LuCI only; the trust comes from an unauthenticated OMCI attribute, so it
+# never opens the whole zone); bridge-family nftables table zte_pon_mgmt that drops VID <vid> in
+# the forward path of every software bridge, so LAN and Wi-Fi clients can
+# neither send into nor receive the management VLAN. <pon>.<vid> takes the
+# PON side's VID frames before br-lan. Frames the NPU bridges in hardware do
+# not pass this table. The names differ from the FTTR master's fttr_mgmtdn, so
+# a unit can hold both.
+#
+# up also removes auto / disabled from the interface (zte-meshd onboarding
+# sets auto 0 on pon.* interfaces); zte-pond repeats up every 10 minutes.
+# The static gateway is not configured: netifd would make it a default route.
+# Every section made here carries option zte_pon_mgmt '1'; sections without
+# it are never changed or deleted. network / firewall are reloaded only when
+# their config changed. The nft table is loaded when missing or on another
+# VID (it does not survive a reboot; restore covers the time before zte-pond
+# provisions).
+#
+# Exit status: 0 done, 1 refused (a section or device of the same name is
+# not ours), 2 usage.
+
+TAG="zte-pon-mgmt"
+IFACE="pon_mgmt"
+DEVSEC="pon_mgmt_dev"
+ZONE="pon_mgmt"
+RULE_DHCP="pon_mgmt_dhcp"
+RULE_PING="pon_mgmt_ping"
+RULE_ADMIN="pon_mgmt_admin"
+TABLE="zte_pon_mgmt"
+SECTIONS="network.$IFACE network.$DEVSEC firewall.$ZONE firewall.$RULE_DHCP firewall.$RULE_PING firewall.$RULE_ADMIN"
+
+CH_network=0
+CH_firewall=0
+
+log() {
+	logger -t "$TAG" -p "daemon.$1" "$2" 2>/dev/null || true
+}
+
+usage() {
+	echo "Usage: $0 up <vid> dhcp | up <vid> static <ip> <mask> [<gw>] | down | restore" >&2
+	exit 2
+}
+
+pon_ifname() {
+	local d="${PON_IFNAME:-}"
+
+	[ -n "$d" ] || d="$(uci -q get pon.main.device)"
+	printf '%s\n' "${d:-pon}"
+}
+
+valid_vid() {
+	case "$1" in
+	''|0*|*[!0-9]*) return 1 ;;
+	esac
+	[ "${#1}" -le 4 ] && [ "$1" -ge 1 ] && [ "$1" -le 4094 ]
+}
+
+valid_ipv4() {
+	local IFS=. o
+
+	case "$1" in
+	''|*[!0-9.]*|.*|*.|*..*) return 1 ;;
+	esac
+	set -- $1
+	[ $# -eq 4 ] || return 1
+	for o in "$@"; do
+		[ "${#o}" -le 3 ] && [ "$o" -le 255 ] || return 1
+	done
+}
+
+# <config>.<section> exists
+sec_exists() {
+	uci -q get "$1" >/dev/null 2>&1
+}
+
+# <config>.<section> exists and carries our tag
+sec_owned() {
+	[ "$(uci -q get "$1.zte_pon_mgmt")" = "1" ]
+}
+
+# uset <config> <section>.<option> <value>: set when different
+uset() {
+	[ "$(uci -q get "$1.$2")" = "$3" ] && return 0
+	uci -q set "$1.$2=$3" || return 1
+	eval "CH_$1=1"
+}
+
+# udel <config> <section>.<option>: delete when present
+udel() {
+	uci -q get "$1.$2" >/dev/null 2>&1 || return 0
+	uci -q delete "$1.$2"
+	eval "CH_$1=1"
+}
+
+# A network section other than ours that names device $1
+device_in_use() {
+	local re
+
+	re="$(printf '%s' "$1" | sed 's/\./\\./g')"
+	uci -q show network 2>/dev/null |
+		grep -v "^network\.\(${IFACE}\|${DEVSEC}\)\." |
+		grep -q -E "^network\.[^.]+\.(device|name|ifname|ports)=.*'${re}'"
+}
+
+# A firewall zone named $ZONE that is not firewall.$ZONE
+zone_name_taken() {
+	uci -q show firewall 2>/dev/null |
+		grep -E "^firewall\.[^.]+\.name='${ZONE}'$" |
+		grep -q -v "^firewall\.${ZONE}\.name="
+}
+
+# The table is loaded and drops VID $1
+nft_current() {
+	command -v nft >/dev/null 2>&1 || return 1
+	nft list table bridge "$TABLE" 2>/dev/null | grep -q "vlan id $1 "
+}
+
+nft_apply() {
+	command -v nft >/dev/null 2>&1 || return 1
+	nft -f - 2>/dev/null <<EOT
+table bridge ${TABLE}
+delete table bridge ${TABLE}
+table bridge ${TABLE} {
+	chain forward {
+		type filter hook forward priority 0; policy accept;
+		vlan id $1 counter drop
+	}
+}
+EOT
+}
+
+nft_remove() {
+	command -v nft >/dev/null 2>&1 || return 0
+	nft delete table bridge "$TABLE" 2>/dev/null
+	return 0
+}
+
+commit_and_reload() {
+	[ "$CH_network" -eq 1 ] && uci -q commit network
+	[ "$CH_firewall" -eq 1 ] && uci -q commit firewall
+	[ "$CH_network" -eq 1 ] && ubus call network reload >/dev/null 2>&1
+	[ "$CH_firewall" -eq 1 ] && /etc/init.d/firewall reload >/dev/null 2>&1
+	return 0
+}
+
+# Create firewall.$1 of type $2 when missing
+fw_sec() {
+	sec_exists "firewall.$1" && return 0
+	uci -q set "firewall.$1=$2"
+	CH_firewall=1
+}
+
+cmd_up() {
+	local vid="$1" proto="$2" ip="$3" mask="$4" gw="$5" pon dev s access reup=0 mac
+
+	valid_vid "$vid" || usage
+	case "$proto" in
+	dhcp)
+		[ $# -eq 2 ] || usage
+		;;
+	static)
+		[ $# -eq 4 ] || [ $# -eq 5 ] || usage
+		valid_ipv4 "$ip" && valid_ipv4 "$mask" || usage
+		[ -z "$gw" ] || valid_ipv4 "$gw" || usage
+		;;
+	*)
+		usage
+		;;
+	esac
+	pon="$(pon_ifname)"
+	dev="${pon}.${vid}"
+	access=none
+	# Port 22 is open too, but dropbear listens on lan only by default
+	[ "${MGMT_TRUST:-}" = "trusted" ] && access="LuCI (ssh when dropbear listens on $IFACE)"
+
+	for s in $SECTIONS; do
+		if sec_exists "$s" && ! sec_owned "$s"; then
+			log err "$s exists and is not ours: management VLAN $vid not set up"
+			return 1
+		fi
+	done
+	if device_in_use "$dev"; then
+		log err "$dev is used by another network section: management VLAN $vid not set up"
+		return 1
+	fi
+	if zone_name_taken; then
+		log err "another firewall zone is named $ZONE: management VLAN $vid not set up"
+		return 1
+	fi
+
+	if ! sec_exists "network.$DEVSEC"; then
+		uci -q set "network.$DEVSEC=device"
+		CH_network=1
+	fi
+	uset network "$DEVSEC.zte_pon_mgmt" 1
+	uset network "$DEVSEC.type" 8021q
+	uset network "$DEVSEC.ifname" "$pon"
+	uset network "$DEVSEC.vid" "$vid"
+	uset network "$DEVSEC.name" "$dev"
+
+	if ! sec_exists "network.$IFACE"; then
+		uci -q set "network.$IFACE=interface"
+		CH_network=1
+	fi
+	uset network "$IFACE.zte_pon_mgmt" 1
+	if [ -n "$(uci -q get "network.$IFACE.auto")$(uci -q get "network.$IFACE.disabled")" ]; then
+		reup=1
+		udel network "$IFACE.auto"
+		udel network "$IFACE.disabled"
+		log notice "network.$IFACE was switched off elsewhere: enabled again"
+	fi
+	uset network "$IFACE.device" "$dev"
+	uset network "$IFACE.proto" "$proto"
+	# Also on static: zte-core wan_ports takes a pon.<vid> interface without
+	# defaultroute 0 for an L3 PON WAN
+	uset network "$IFACE.defaultroute" 0
+	if [ "$proto" = "dhcp" ]; then
+		uset network "$IFACE.peerdns" 0
+		udel network "$IFACE.ipaddr"
+		udel network "$IFACE.netmask"
+		# The master's dnsmasq keeps one lease per client (client-id, else
+		# MAC) across subnets, and the LAN side of this unit asks it too
+		# with 01:<MAC>: an RFC 4361 client-id of its own (IAID = VID,
+		# DUID-LL of the PON MAC) keeps the two leases apart.
+		mac="$(cat "/sys/class/net/$pon/address" 2>/dev/null | tr -d ':' | tr 'A-F' 'a-f')"
+		case "$mac" in
+		[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+			uset network "$IFACE.clientid" "ff$(printf '%08x' "$vid")00030001$mac" ;;
+		*)
+			log warn "no MAC for $pon: default DHCP client-id on $dev" ;;
+		esac
+	else
+		uset network "$IFACE.ipaddr" "$ip"
+		uset network "$IFACE.netmask" "$mask"
+		udel network "$IFACE.peerdns"
+		udel network "$IFACE.clientid"
+	fi
+	udel network "$IFACE.gateway"
+
+	fw_sec "$ZONE" zone
+	uset firewall "$ZONE.zte_pon_mgmt" 1
+	uset firewall "$ZONE.name" "$ZONE"
+	uset firewall "$ZONE.network" "$IFACE"
+	uset firewall "$ZONE.input" REJECT
+	uset firewall "$ZONE.output" ACCEPT
+	uset firewall "$ZONE.forward" REJECT
+
+	fw_sec "$RULE_DHCP" rule
+	uset firewall "$RULE_DHCP.zte_pon_mgmt" 1
+	uset firewall "$RULE_DHCP.name" Allow-PON-Mgmt-DHCP
+	uset firewall "$RULE_DHCP.src" "$ZONE"
+	uset firewall "$RULE_DHCP.proto" udp
+	uset firewall "$RULE_DHCP.dest_port" 68
+	uset firewall "$RULE_DHCP.family" ipv4
+	uset firewall "$RULE_DHCP.target" ACCEPT
+
+	fw_sec "$RULE_PING" rule
+	uset firewall "$RULE_PING.zte_pon_mgmt" 1
+	uset firewall "$RULE_PING.name" Allow-PON-Mgmt-Ping
+	uset firewall "$RULE_PING.src" "$ZONE"
+	uset firewall "$RULE_PING.proto" icmp
+	uset firewall "$RULE_PING.icmp_type" echo-request
+	uset firewall "$RULE_PING.family" ipv4
+	uset firewall "$RULE_PING.target" ACCEPT
+
+	if [ "$access" = none ]; then
+		sec_owned "firewall.$RULE_ADMIN" && {
+			uci -q delete "firewall.$RULE_ADMIN"
+			CH_firewall=1
+		}
+	else
+		fw_sec "$RULE_ADMIN" rule
+		uset firewall "$RULE_ADMIN.zte_pon_mgmt" 1
+		uset firewall "$RULE_ADMIN.name" Allow-PON-Mgmt-Admin
+		uset firewall "$RULE_ADMIN.src" "$ZONE"
+		uset firewall "$RULE_ADMIN.proto" tcp
+		uset firewall "$RULE_ADMIN.dest_port" "22 80 443"
+		uset firewall "$RULE_ADMIN.target" ACCEPT
+	fi
+
+	if [ "$CH_network" -eq 1 ] || [ "$CH_firewall" -eq 1 ]; then
+		if [ "$proto" = "static" ]; then
+			log notice "management VLAN $vid on $dev: static $ip/$mask, admin access $access"
+		else
+			log notice "management VLAN $vid on $dev: dhcp, admin access $access"
+		fi
+	fi
+	commit_and_reload
+	[ "$reup" -eq 1 ] && ubus -t 2 call "network.interface.$IFACE" up >/dev/null 2>&1
+	nft_current "$vid" || nft_apply "$vid" ||
+		log warn "cannot load the nftables bridge table $TABLE: VID $vid is not filtered on the LAN bridge"
+	return 0
+}
+
+cmd_down() {
+	local s cfg removed=0
+
+	for s in $SECTIONS; do
+		sec_owned "$s" || continue
+		uci -q delete "$s"
+		cfg="${s%%.*}"
+		eval "CH_$cfg=1"
+		removed=1
+	done
+	commit_and_reload
+	nft_remove
+	[ "$removed" -eq 1 ] && log notice "management VLAN host removed"
+	return 0
+}
+
+cmd_restore() {
+	local vid
+
+	sec_owned "network.$DEVSEC" || return 0
+	vid="$(uci -q get "network.$DEVSEC.vid")"
+	valid_vid "$vid" || return 0
+	nft_apply "$vid" ||
+		log warn "cannot load the nftables bridge table $TABLE: VID $vid is not filtered on the LAN bridge"
+	return 0
+}
+
+cmd="$1"
+[ $# -gt 0 ] && shift
+case "$cmd" in
+up)
+	cmd_up "$@"
+	;;
+down)
+	[ $# -eq 0 ] || usage
+	cmd_down
+	;;
+restore)
+	[ $# -eq 0 ] || usage
+	cmd_restore
+	;;
+*)
+	usage
+	;;
+esac

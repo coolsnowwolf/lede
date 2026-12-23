@@ -3,8 +3,8 @@
 # CMDC DCMG150 (ZXIC ZX279133, 512 MiB DDR)
 #  - 256 MiB parallel Denali NAND (boot-mode 1), stock zxboot-compatible
 #    32 MiB pure-FIT kernel1 slot @ 0x02200000 + 185 MiB concatenated shared
-#    dynamic UBI (kernel0 + phoneapp0..security_plugin). Keep the map
-#    read-only in the RAM profile. No migration from the 0x04c00000 map.
+#    dynamic UBI (kernel0 + phoneapp0..security_plugin). No migration
+#    from the 0x04c00000 map.
 #  - 2.5G follows ZTE G7615AV5: Motorcomm YT8821 C45 PHY at MDIO1 PHY5 on
 #    the ZX279201A companion switch's RJ45 XMAC3/SerDes3 (2500BASE-X), reached
 #    over SSP0 with the switch innerport XMAC0 on 10GBASE-R to the SoC. Combo
@@ -34,8 +34,5 @@ define Device/cmdc_dcmg150
 	luci-app-zte-fttr \
 	$(ZTE_WIFI_MESH_PACKAGES)
   SUPPORTED_DEVICES := cmdc,dcmg150
-  # Hold back persistent flash images until on-device sysupgrade + rollback
-  # verification is confirmed (initramfs still builds).
-  IMAGES :=
 endef
 TARGET_DEVICES += cmdc_dcmg150

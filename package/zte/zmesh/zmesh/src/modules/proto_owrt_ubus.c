@@ -774,8 +774,11 @@ static bool owrt_entry_matches_band(const struct owrt_peer *p,
 				    uint8_t band,
 				    const struct zmesh_nr_entry_ir *e)
 {
-	const char *want_ssid = (band < 2U && p->nr_vap_ssid[band][0]) ?
-				p->nr_vap_ssid[band] : (host ? host->ssid : "");
+	const char *band_ssid = "";
+	const char *want_ssid;
+
+	zmesh_host_band_cred(host, band, &band_ssid, NULL, NULL);
+	want_ssid = (band < 2U && p->nr_vap_ssid[band][0]) ? p->nr_vap_ssid[band] : band_ssid;
 	if (!e || !e->nr_hex26[0] || !e->ssid[0])
 		return false;
 	if (band < 2U && !zmesh_mac_is_zero(p->nr_vap_bssid[band]) &&
@@ -1084,6 +1087,9 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 				eff_pass = host->passphrase_5g;
 			if (host->akm_mask_5g != 0U)
 				eff_akm = host->akm_mask_5g;
+			/* An open 5G never gets the 2.4G passphrase */
+			if ((eff_akm & ZMESH_AKM_OPEN) != 0U)
+				eff_pass = "";
 		}
 		enc = akm_to_uci_encryption(eff_akm, eff_pass);
 		zmesh_json_escape(esec, sizeof(esec), sec);
@@ -1127,10 +1133,17 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 	case OWRT_STEP_UCI_DEL_FT_2G:
 	case OWRT_STEP_UCI_DEL_FT_5G: {
 		const char *sec = (step == OWRT_STEP_UCI_DEL_FT_2G) ? p->uci_sec_2g : p->uci_sec_5g;
-		const char *enc = akm_to_uci_encryption(host->akm_mask, host->passphrase);
-		bool keep_psk_gen = p->ft_enabled && strcmp(enc, "none") != 0 &&
-				    strcmp(enc, "sae") != 0 && strcmp(enc, "sae-mixed") != 0;
+		const char *b_key;
+		uint8_t b_akm;
+		const char *enc;
+		bool keep_psk_gen;
 		char esec[64];
+
+		zmesh_host_band_cred(host, (step == OWRT_STEP_UCI_DEL_FT_2G) ? 0U : 1U,
+				     NULL, &b_key, &b_akm);
+		enc = akm_to_uci_encryption(b_akm, b_key);
+		keep_psk_gen = p->ft_enabled && strcmp(enc, "none") != 0 &&
+			       strcmp(enc, "sae") != 0 && strcmp(enc, "sae-mixed") != 0;
 		zmesh_json_escape(esec, sizeof(esec), sec);
 		blen = snprintf(body, sizeof(body),
 				"{\"jsonrpc\":\"2.0\",\"id\":%u,\"method\":\"call\","
@@ -2470,7 +2483,10 @@ static void handle_rpc_response(struct owrt_peer *p,
 			bool need_sync = false;
 			size_t ri;
 			for (ri = 0U; ri < nd->radio_count && ri < ZMESH_MAX_RADIOS; ++ri) {
-				if (strcmp(nd->radios[ri].ssid, host->ssid) != 0) {
+				const char *want = "";
+
+				zmesh_host_band_cred(host, nd->radios[ri].band, &want, NULL, NULL);
+				if (strcmp(nd->radios[ri].ssid, want) != 0) {
 					need_sync = true;
 					break;
 				}
@@ -2528,7 +2544,10 @@ static void handle_rpc_response(struct owrt_peer *p,
 			bool all_match = (host->ssid[0] != '\0' && nd->radio_count > 0U);
 			size_t ri;
 			for (ri = 0U; ri < nd->radio_count && ri < ZMESH_MAX_RADIOS; ++ri) {
-				if (strcmp(nd->radios[ri].ssid, host->ssid) != 0) {
+				const char *want = "";
+
+				zmesh_host_band_cred(host, nd->radios[ri].band, &want, NULL, NULL);
+				if (strcmp(nd->radios[ri].ssid, want) != 0) {
 					all_match = false;
 					break;
 				}
