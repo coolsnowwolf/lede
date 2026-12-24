@@ -112,5 +112,22 @@ check(s.res.enabled == true && s.cmds == '', 'apply: a running zmeshd is left to
 s = service_calls(true, OFF, false, apply);
 check(s.res.enabled == false && s.cmds == '', 'apply: RoomPON off: nothing started');
 
+/* The wireless backhaul needs an optional package */
+const policy = (mode) => m.save_advanced.call({ args: { payload: { backhaul_mode: mode } } });
+const have = () => m.get_config.call({ args: {} });
+service_calls(false, null, false, () => {
+	check(have().backhaul_available === false, 'backhaul: package missing is shown');
+	const r = policy('auto');
+	check(r.ok === false && index(r.error, 'zmesh-backhaul') >= 0 && have().backhaul_mode == 'wired',
+		'backhaul: auto refused without the package');
+	check(policy('wired').ok !== false, 'backhaul: other settings can be saved');
+	writefile(D + '/backhaul', '');
+	check(have().backhaul_available === true && policy('auto').ok !== false && have().backhaul_mode == 'auto',
+		'backhaul: auto with the package');
+	unlink(D + '/backhaul');
+	check(policy('auto').ok !== false, 'backhaul: package removed later, the rest can still be saved');
+	return {};
+});
+
 print(fails + ' failure(s)\n');
 exit(fails ? 1 : 0);

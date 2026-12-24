@@ -1,0 +1,63 @@
+#!/bin/sh /etc/rc.common
+
+START=98
+USE_PROCD=1
+
+SYSFS="/sys/bus/platform/devices/10e10000.clock-controller/oc_status"
+SENTINEL="/etc/zte_oc.pending"
+
+start_service() {
+	[ -r "$SYSFS" ] || return 0
+
+	local enabled npu_freq cci_mode nppt_freq boot_delay
+	enabled="$(uci -q get zte_oc.main.enabled || echo 0)"
+	[ "$enabled" = "1" ] || {
+		rm -f "$SENTINEL"
+		return 0
+	}
+
+	npu_freq="$(uci -q get zte_oc.main.npu_freq || echo 688)"
+	cci_mode="$(uci -q get zte_oc.main.cci_mode || echo auto)"
+	nppt_freq="$(uci -q get zte_oc.main.nppt_freq || echo 416)"
+	boot_delay="$(uci -q get zte_oc.main.boot_delay || echo 25)"
+	case "$boot_delay" in
+		''|*[!0-9]*) boot_delay=25 ;;
+	esac
+	[ "$boot_delay" -lt 10 ] && boot_delay=10
+	[ "$boot_delay" -gt 120 ] && boot_delay=120
+
+	# Crash-loop guard: if previous boot crashed during OC settle window, auto-disable
+	if [ -f "$SENTINEL" ]; then
+		logger -t zte-oc -p daemon.warn "Previous boot did not finish OC settle; auto-disabling OC and staying at stock clocks"
+		rm -f "$SENTINEL"
+		uci -q set zte_oc.main.enabled='0'
+		uci -q commit zte_oc
+		return 0
+	fi
+
+	# Nothing non-stock requested
+	if [ "$npu_freq" = "688" ] && [ "$cci_mode" = "auto" ] && [ "$nppt_freq" = "416" ]; then
+		return 0
+	fi
+
+	(
+		sleep "$boot_delay"
+		touch "$SENTINEL"
+		sync
+		if /usr/sbin/zte-oc-apply apply "$npu_freq" "$cci_mode" "$nppt_freq"; then
+			logger -t zte-oc "Boot applied NPU=${npu_freq}MHz CCI=${cci_mode} NPPT=${nppt_freq}MHz; settling 15s"
+			sleep 15
+			rm -f "$SENTINEL"
+			sync
+		else
+			logger -t zte-oc -p daemon.err "Boot apply failed for NPU=${npu_freq} CCI=${cci_mode} NPPT=${nppt_freq}; reverting to stock"
+			/usr/sbin/zte-oc-apply apply 688 auto 416 >/dev/null 2>&1
+			rm -f "$SENTINEL"
+		fi
+	) >/dev/null 2>&1 &
+}
+
+stop_service() {
+	[ -r "$SYSFS" ] || return 0
+	rm -f "$SENTINEL"
+}

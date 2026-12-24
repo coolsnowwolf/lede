@@ -34,6 +34,7 @@ generate_json_config() {
 	local ssid_5g psk_5g enc_5g ssid_5gh psk_5gh enc_5gh
 	local essid_suffix hidden wifi5_compat beacon_interval zte_acd
 	local guest_enabled guest_ssid guest_key iot_enabled iot_ssid iot_key acl_mode
+	local backhaul_policy backhaul_channel mesh_id mesh_key
 
 	config_get role global role 'controller'
 	config_get bridge global bridge 'br-lan'
@@ -93,6 +94,26 @@ generate_json_config() {
 	[ -n "$iot_key" ] || config_get iot_key global iot_passphrase ''
 	[ "$iot_enabled" -eq 1 ] || iot_ssid=""
 	config_get acl_mode global acl_mode 'disabled'
+
+	# Not backhaul_mode: that one was 'auto' everywhere and did nothing
+	config_get backhaul_policy global backhaul_policy 'wired'
+	if [ "$backhaul_policy" != wired ] && [ ! -x /usr/libexec/zmesh-backhaul ]; then
+		logger -t zmeshd -p daemon.warn \
+			"backhaul_policy $backhaul_policy needs the package zmesh-backhaul, wired is used"
+		# The nodes would look for a mesh that is not there
+		backhaul_policy=wired
+	fi
+	config_get backhaul_channel global backhaul_channel '36'
+	case "$backhaul_channel" in ''|*[!0-9]*) backhaul_channel=36 ;; esac
+	config_get mesh_id global mesh_id 'ZMesh-11S-BACKHAUL'
+	config_get mesh_key global mesh_key ''
+	if [ "$backhaul_policy" != wired ] && [ "$role" != agent ] && [ "${#mesh_key}" -lt 8 ]; then
+		mesh_key=$(hexdump -vn 12 -e '1/1 "%02x"' /dev/urandom)
+		uci -q batch <<-EOT
+			set zmesh.global.mesh_key='$mesh_key'
+			commit zmesh
+		EOT
+	fi
 
 	local acl_macs_json="" acl_mac_count=0
 	_zmesh_append_acl() {
@@ -187,6 +208,10 @@ generate_json_config() {
   "iot_key": "$(json_escape "$iot_key")",
   "acl_mode": "$(json_escape "$acl_mode")",
   "acl_macs": [$acl_macs_json],
+  "backhaul_policy": "$(json_escape "$backhaul_policy")",
+  "backhaul_channel": $backhaul_channel,
+  "mesh_id": "$(json_escape "$mesh_id")",
+  "mesh_key": "$(json_escape "$mesh_key")",
   "mod_dir": "$(json_escape "$mod_dir")",
   "profile_dir": "$(json_escape "$profile_dir")",
   "hook_dir": "$(json_escape "$hook_dir")"

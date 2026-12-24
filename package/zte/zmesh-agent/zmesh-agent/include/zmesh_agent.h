@@ -135,6 +135,10 @@ struct zmesh_agent_ctx {
 #ifndef ZMESH_NO_WSC
 	struct zmesh_wsc_session              wsc;
 #endif
+	/* Wireless backhaul settings of the last M2 (none: mode wired) */
+	bool                                  backhaul_capable;
+	bool                                  backhaul_new;
+	struct zmesh_wsc_backhaul             backhaul;
 	uint64_t                              rx_frames;
 	uint64_t                              tx_frames;
 	uint64_t                              wsc_completed;

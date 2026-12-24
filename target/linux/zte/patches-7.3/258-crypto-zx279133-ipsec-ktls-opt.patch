@@ -57,7 +57,8 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  static bool force_mux_pd0;
  
  module_param_named(spin_us, sec_spin_us, uint, 0644);
- MODULE_PARM_DESC(spin_us, "PD1 (/dev/zx279133-sec & /dev/crypto) adaptive spin-poll window in us (default: 15)");
+-MODULE_PARM_DESC(spin_us, "PD1 (/dev/zx279133-sec & /dev/crypto) adaptive spin-poll window in us (default: 15)");
++MODULE_PARM_DESC(spin_us, "PD1 (/dev/zx279133-sec & /dev/crypto) adaptive spin-poll window in us (default: 150)");
  module_param(sec_arena_kb, uint, 0644);
  MODULE_PARM_DESC(sec_arena_kb, "Default per-fd WC mmap arena size in KiB (default: 1024, range: 64..4096)");
 +module_param(bounce_slots, uint, 0444);
@@ -82,17 +83,18 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	struct zx_sec_batch_scratch *fast_scratch;
  	atomic_t scratch_busy;
  	atomic_t active_batches;
-@@ -471,6 +491,9 @@
+@@ -471,6 +491,10 @@
  	u32 free_count;
  	u32 inflight_enc;
  	u32 inflight_dec;
 +	atomic_t pd0_async_inflight;
++	struct list_head backlog[2];	/* per direction, under ring_lock */
 +	u32 pd_int_en_shadow;
 +	bool pd0_tasklet_active;
  
  	/* 1Q-Mux software handoff ring (bit 15 = dir, bits 0..10 = pd0 slot) */
  	u16 pd0_mux_ring[ZX_PD0_SLOTS];
-@@ -482,6 +505,19 @@
+@@ -482,6 +506,19 @@
  	struct zx_slot_state drain_st[ZX_DRAIN_BATCH];
  	int drain_err[ZX_DRAIN_BATCH];
  
@@ -112,7 +114,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	/* Userspace /dev/zx279133-sec queue state (PD1..PD3 dedicated or PD0 mux) */
  	spinlock_t pd1_lock;
  	spinlock_t pd1_sess_lock;
-@@ -562,6 +598,13 @@
+@@ -562,6 +599,13 @@
  	atomic64_t cdev_bytes;
  	atomic64_t cdev_errors;
  	atomic64_t trng_bytes;
@@ -126,7 +128,23 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	struct zx_alg_stats stats[ZX_STAT_MAX];
  };
  
-@@ -1033,13 +1076,49 @@
+@@ -693,6 +737,15 @@
+ 	u32 dst_phys;
+ };
+ 
++/* A request accepted with -EBUSY, waiting for a free PD0 slot */
++struct zx_backlog_req {
++	struct list_head list;
++	struct zx_slot_state prep;
++	struct zx_hw_desc_req hw;
++	u8 iv[AES_BLOCK_SIZE];
++	u8 inline_aad[ZX_CTX_AAD_MAX];
++};
++
+ /* Per-TFM contexts */
+ struct zx_skcipher_ctx {
+ 	u8 enc_key[AES_MAX_KEY_SIZE];
+@@ -1033,13 +1086,49 @@
  static void *zx_sg_contiguous_ptr(struct scatterlist *sg, unsigned int offset,
  				  unsigned int len)
  {
@@ -178,7 +196,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static inline bool zx_can_zerocopy_buf(const struct zx279133_ipsec_dev *priv,
-@@ -1060,6 +1139,42 @@
+@@ -1060,6 +1149,42 @@
  	return false;
  }
  
@@ -221,7 +239,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  static void zx_ipsec_queue_irq_set_enabled(struct zx279133_ipsec_dev *priv,
  					   unsigned int q, bool en)
  {
-@@ -1068,13 +1183,41 @@
+@@ -1068,20 +1193,50 @@
  	u32 val;
  
  	spin_lock_irqsave(&priv->irq_mask_lock, flags);
@@ -236,9 +254,9 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		priv->pd_int_en_shadow = val;
 +		writel(val, priv->ctrl_base + ZX_CTRL_PD_INT_EN);
 +	}
-+	spin_unlock_irqrestore(&priv->irq_mask_lock, flags);
-+}
-+
+ 	spin_unlock_irqrestore(&priv->irq_mask_lock, flags);
+ }
+ 
 +static void zx_pd0_irq_kick_async(struct zx279133_ipsec_dev *priv)
 +{
 +	unsigned long flags;
@@ -256,16 +274,16 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +		       priv->ctrl_base + ZX_CTRL_PD_INT_EN);
 +		unmasked = true;
 +	}
- 	spin_unlock_irqrestore(&priv->irq_mask_lock, flags);
++	spin_unlock_irqrestore(&priv->irq_mask_lock, flags);
 +
 +	if (unmasked &&
 +	    (readl_relaxed(priv->ctrl_base + ZX_CTRL_DONE_DEC(0)) ||
 +	     readl_relaxed(priv->ctrl_base + ZX_CTRL_DONE_ENC(0))))
 +		tasklet_schedule(&priv->done_tasklet);
- }
- 
++}
++
  static void zx_ipsec_hw_stop(struct zx279133_ipsec_dev *priv)
-@@ -1082,6 +1225,8 @@
+ {
  	unsigned long flags;
  
  	spin_lock_irqsave(&priv->irq_mask_lock, flags);
@@ -274,7 +292,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	writel(0U, priv->ctrl_base + ZX_CTRL_PD_INT_EN);
  	spin_unlock_irqrestore(&priv->irq_mask_lock, flags);
  
-@@ -1278,11 +1423,19 @@
+@@ -1278,11 +1433,19 @@
  	writel(0U, priv->ctrl_base + ZX_CTRL_FIFO_INT_MASK);
  	writel(0U, priv->ctrl_base + ZX_CTRL_RAM_INT_MASK);
  
@@ -299,7 +317,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static void zx_trng_hw_init(struct zx279133_ipsec_dev *priv)
-@@ -1460,15 +1613,217 @@
+@@ -1460,15 +1623,217 @@
  	put_unaligned_be32(hw->dst_phys, khb + 0x38);
  }
  
@@ -524,7 +542,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  {
  	void __iomem *desc_io = priv->ring_virt + (u32)slot_idx * ZX_DESC_STRIDE;
  	void __iomem *cstat_io = priv->ring_virt + ZX_CTX_STATIC_OFFSET +
-@@ -1482,19 +1837,9 @@
+@@ -1482,19 +1847,9 @@
  			(u32)slot_idx * ZX_CTX_DYNAMIC_SIZE;
  	u32 key_total = (u32)hw->cipher_key_len + (u32)hw->auth_key_len;
  	u32 src_phys = hw->src_phys;
@@ -544,7 +562,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	if (!hw->auth_key_len && hw->cipher_key &&
  	    (hw->cipher_key_len == 16U || hw->cipher_key_len == 32U)) {
  		memcpy_toio(cstat_io, hw->cipher_key, hw->cipher_key_len);
-@@ -1535,23 +1880,48 @@
+@@ -1535,23 +1890,48 @@
  	zx_format_pd_khb(desc, pd_phys, cstat_phys, cdyn_phys, src_phys, hw);
  	memcpy_toio(desc_io, desc, sizeof(desc));
  
@@ -599,7 +617,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  	return 0;
  }
-@@ -1580,6 +1950,7 @@
+@@ -1580,6 +1960,7 @@
  		priv->inflight_enc--;
  	else if (dir == 1 && priv->inflight_dec)
  		priv->inflight_dec--;
@@ -607,7 +625,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static inline void zx_free_bounce_buf(void *buf, bool sensitive)
-@@ -1592,9 +1963,38 @@
+@@ -1592,9 +1973,38 @@
  		kfree(buf);
  }
  
@@ -646,79 +664,42 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	if (st->dual_dma) {
  		dma_unmap_single(priv->dev, st->dma_src, st->dma_src_len,
  				 DMA_TO_DEVICE);
-@@ -1610,39 +2010,77 @@
- 				const struct zx_slot_state *prep,
- 				const struct zx_hw_desc_req *hw)
- {
-+	u32 key_total = (u32)hw->cipher_key_len + (u32)hw->auth_key_len;
-+	u32 max_depth, hw_depth, pd_phys;
- 	unsigned long flags;
- 	u16 slot_idx;
- 	int ret;
+@@ -1606,46 +2016,189 @@
+ 	}
+ }
  
-+	if (unlikely(key_total > ZX_CTX_KEY_MAX ||
-+		     hw->inline_aad_len > ZX_CTX_AAD_MAX ||
-+		     hw->iv_len > AES_BLOCK_SIZE)) {
-+		zx_unmap_slot_dma(priv, prep);
-+		zx_release_slot_buf(priv, prep, true);
-+		return -EINVAL;
-+	}
++static int zx_slot_claim_locked(struct zx279133_ipsec_dev *priv,
++				const struct zx_slot_state *prep,
++				u16 *slot_idx)
++{
++	u32 hw_depth = prep->dir ? priv->inflight_dec : priv->inflight_enc;
++	int ret;
 +
- 	if (unlikely(!down_read_trylock(&priv->hw_reset_sem))) {
- 		zx_unmap_slot_dma(priv, prep);
--		zx_free_bounce_buf(prep->bounce_buf, true);
-+		zx_release_slot_buf(priv, prep, true);
- 		return -EBUSY;
- 	}
- 
- 	spin_lock_irqsave(&priv->ring_lock, flags);
--	ret = zx_slot_alloc_locked(priv, &slot_idx);
--	if (!ret) {
--		priv->slots[slot_idx] = *prep;
--		priv->slots[slot_idx].in_use = true;
--		ret = zx_ipsec_submit_locked(priv, slot_idx, hw);
--		if (ret) {
--			memset(&priv->slots[slot_idx], 0,
--			       sizeof(priv->slots[slot_idx]));
--			zx_slot_free_locked(priv, slot_idx, hw->dir);
-+	max_depth = zx_pd0_max_inflight(priv);
-+	hw_depth = hw->dir ? priv->inflight_dec : priv->inflight_enc;
-+	if (unlikely(hw_depth >= max_depth)) {
-+		ret = -EBUSY;
-+	} else {
-+		ret = zx_slot_alloc_locked(priv, &slot_idx);
-+		if (!ret) {
-+			priv->slots[slot_idx] = *prep;
-+			priv->slots[slot_idx].in_use = true;
-+			if (hw->dir == 0)
-+				priv->inflight_enc++;
-+			else
-+				priv->inflight_dec++;
-+			atomic_inc(&priv->pd0_async_inflight);
- 		}
- 	}
- 	spin_unlock_irqrestore(&priv->ring_lock, flags);
--	up_read(&priv->hw_reset_sem);
- 
--	if (ret) {
--		if (ret == -EBUSY)
-+	if (unlikely(ret)) {
-+		if (ret == -EBUSY) {
-+			u32 done_off = hw->dir ? ZX_CTRL_DONE_DEC(0) :
-+						 ZX_CTRL_DONE_ENC(0);
++	if (unlikely(hw_depth >= zx_pd0_max_inflight(priv)))
++		return -EBUSY;
 +
-+			if (readl_relaxed(priv->ctrl_base + done_off) ||
-+			    READ_ONCE(priv->pd0_mux_count) > 0)
-+				tasklet_schedule(&priv->done_tasklet);
- 			atomic64_inc(&priv->ring_full_cnt);
-+		}
-+		up_read(&priv->hw_reset_sem);
- 		zx_unmap_slot_dma(priv, prep);
--		zx_free_bounce_buf(prep->bounce_buf, true);
-+		zx_release_slot_buf(priv, prep, true);
- 		return ret;
- 	}
- 
++	ret = zx_slot_alloc_locked(priv, slot_idx);
++	if (ret)
++		return ret;
++
++	priv->slots[*slot_idx] = *prep;
++	priv->slots[*slot_idx].in_use = true;
++	if (prep->dir == 0)
++		priv->inflight_enc++;
++	else
++		priv->inflight_dec++;
++	atomic_inc(&priv->pd0_async_inflight);
++	return 0;
++}
++
++/* Hand a claimed slot to the engine. The caller holds hw_reset_sem. */
++static void zx_slot_push(struct zx279133_ipsec_dev *priv, u16 slot_idx,
++			 enum zx_stat_id stat_id,
++			 const struct zx_hw_desc_req *hw)
++{
++	unsigned long flags;
++	u32 pd_phys;
++
 +	/* Stage descriptor & WC ring writes lock-free outside ring_lock */
 +	pd_phys = zx_ipsec_stage_desc(priv, slot_idx, hw);
 +
@@ -733,12 +714,170 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	wmb();
 +	spin_unlock_irqrestore(&priv->fifo0_lock, flags);
 +	zx_pd0_irq_kick_async(priv);
-+	up_read(&priv->hw_reset_sem);
 +
- 	if (prep->stat_id < ZX_STAT_MAX)
- 		atomic64_inc(&priv->stats[prep->stat_id].enqueued);
++	if (stat_id < ZX_STAT_MAX)
++		atomic64_inc(&priv->stats[stat_id].enqueued);
++}
++
++/*
++ * No slot is available. As the crypto API requires, only a request that may
++ * be backlogged gets -EBUSY, and it is then submitted once a slot is free.
++ */
++static int zx_backlog_async_req(struct zx279133_ipsec_dev *priv,
++				const struct zx_slot_state *prep,
++				const struct zx_hw_desc_req *hw)
++{
++	u32 req_flags = prep->areq->flags;
++	struct zx_backlog_req *bl;
++	unsigned long flags;
++
++	atomic64_inc(&priv->ring_full_cnt);
++
++	if (!(req_flags & CRYPTO_TFM_REQ_MAY_BACKLOG))
++		return -ENOSPC;
++
++	bl = kmalloc(sizeof(*bl), (req_flags & CRYPTO_TFM_REQ_MAY_SLEEP) ?
++				  GFP_KERNEL : GFP_ATOMIC);
++	if (!bl)
++		return -ENOMEM;
++
++	bl->prep = *prep;
++	bl->hw = *hw;
++	/* The IV and the inline AAD may live on the caller's stack */
++	if (hw->iv && hw->iv_len) {
++		memcpy(bl->iv, hw->iv, hw->iv_len);
++		bl->hw.iv = bl->iv;
++	}
++	if (hw->inline_aad && hw->inline_aad_len) {
++		memcpy(bl->inline_aad, hw->inline_aad, hw->inline_aad_len);
++		bl->hw.inline_aad = bl->inline_aad;
++	}
++
++	spin_lock_irqsave(&priv->ring_lock, flags);
++	list_add_tail(&bl->list, &priv->backlog[prep->dir]);
++	spin_unlock_irqrestore(&priv->ring_lock, flags);
++
++	/* The slots may all have completed before the request was listed */
++	tasklet_schedule(&priv->done_tasklet);
++	return -EBUSY;
++}
++
++/* Submit backlogged requests while slots are free. Runs from done_tasklet. */
++static void zx_submit_backlog(struct zx279133_ipsec_dev *priv)
++{
++	struct zx_backlog_req *bl;
++	unsigned long flags;
++	unsigned int dir;
++	u16 slot_idx;
++
++	for (dir = 0; dir < ARRAY_SIZE(priv->backlog); dir++) {
++		while (!list_empty(&priv->backlog[dir])) {
++			/* zx_ipsec_abort_inflight() reschedules the tasklet */
++			if (!down_read_trylock(&priv->hw_reset_sem))
++				return;
++
++			spin_lock_irqsave(&priv->ring_lock, flags);
++			bl = list_first_entry_or_null(&priv->backlog[dir],
++						      struct zx_backlog_req,
++						      list);
++			if (bl && zx_slot_claim_locked(priv, &bl->prep,
++						       &slot_idx))
++				bl = NULL;
++			if (bl)
++				list_del(&bl->list);
++			spin_unlock_irqrestore(&priv->ring_lock, flags);
++
++			if (!bl) {
++				up_read(&priv->hw_reset_sem);
++				break;
++			}
++
++			/* Must come before the request can complete */
++			crypto_request_complete(bl->prep.areq, -EINPROGRESS);
++			zx_slot_push(priv, slot_idx, bl->prep.stat_id, &bl->hw);
++			up_read(&priv->hw_reset_sem);
++			kfree_sensitive(bl);
++		}
++	}
++}
++
+ static int zx_enqueue_async_req(struct zx279133_ipsec_dev *priv,
+ 				const struct zx_slot_state *prep,
+ 				const struct zx_hw_desc_req *hw)
+ {
++	u32 key_total = (u32)hw->cipher_key_len + (u32)hw->auth_key_len;
+ 	unsigned long flags;
+ 	u16 slot_idx;
+ 	int ret;
+ 
++	if (unlikely(key_total > ZX_CTX_KEY_MAX ||
++		     hw->inline_aad_len > ZX_CTX_AAD_MAX ||
++		     hw->iv_len > AES_BLOCK_SIZE)) {
++		ret = -EINVAL;
++		goto release;
++	}
++
+ 	if (unlikely(!down_read_trylock(&priv->hw_reset_sem))) {
+-		zx_unmap_slot_dma(priv, prep);
+-		zx_free_bounce_buf(prep->bounce_buf, true);
+-		return -EBUSY;
++		ret = zx_backlog_async_req(priv, prep, hw);
++		goto release;
+ 	}
+ 
+ 	spin_lock_irqsave(&priv->ring_lock, flags);
+-	ret = zx_slot_alloc_locked(priv, &slot_idx);
+-	if (!ret) {
+-		priv->slots[slot_idx] = *prep;
+-		priv->slots[slot_idx].in_use = true;
+-		ret = zx_ipsec_submit_locked(priv, slot_idx, hw);
+-		if (ret) {
+-			memset(&priv->slots[slot_idx], 0,
+-			       sizeof(priv->slots[slot_idx]));
+-			zx_slot_free_locked(priv, slot_idx, hw->dir);
+-		}
+-	}
++	/* Do not overtake requests that are already waiting */
++	ret = list_empty(&priv->backlog[prep->dir]) ?
++	      zx_slot_claim_locked(priv, prep, &slot_idx) : -EBUSY;
+ 	spin_unlock_irqrestore(&priv->ring_lock, flags);
+-	up_read(&priv->hw_reset_sem);
+ 
+-	if (ret) {
+-		if (ret == -EBUSY)
+-			atomic64_inc(&priv->ring_full_cnt);
+-		zx_unmap_slot_dma(priv, prep);
+-		zx_free_bounce_buf(prep->bounce_buf, true);
+-		return ret;
++	if (unlikely(ret)) {
++		u32 done_off = hw->dir ? ZX_CTRL_DONE_DEC(0) :
++					 ZX_CTRL_DONE_ENC(0);
++
++		if (readl_relaxed(priv->ctrl_base + done_off) ||
++		    READ_ONCE(priv->pd0_mux_count) > 0)
++			tasklet_schedule(&priv->done_tasklet);
++		up_read(&priv->hw_reset_sem);
++		ret = zx_backlog_async_req(priv, prep, hw);
++		goto release;
+ 	}
+ 
+-	if (prep->stat_id < ZX_STAT_MAX)
+-		atomic64_inc(&priv->stats[prep->stat_id].enqueued);
++	zx_slot_push(priv, slot_idx, prep->stat_id, hw);
++	up_read(&priv->hw_reset_sem);
  	return -EINPROGRESS;
-@@ -1660,8 +2098,33 @@
++
++release:
++	/* A backlogged request keeps its buffers until it completes */
++	if (ret != -EBUSY) {
++		zx_unmap_slot_dma(priv, prep);
++		zx_release_slot_buf(priv, prep, true);
++	}
++	return ret;
+ }
+ 
+ static int zx_decode_pd_status(struct zx279133_ipsec_dev *priv, u16 hw_slot)
+@@ -1660,8 +2213,33 @@
  	return -EIO;
  }
  
@@ -774,7 +913,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  {
  	int err = hw_err;
  	bool sensitive = (err != 0 || st->dir == 1 ||
-@@ -1723,9 +2186,18 @@
+@@ -1723,9 +2301,18 @@
  
  		if (!err) {
  			if (st->bounce_buf) {
@@ -796,7 +935,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				if (st->copy_len)
  					memcpy_to_sglist(req->dst, req->assoclen,
  							 (u8 *)st->bounce_buf + st->assoclen,
-@@ -1741,7 +2213,7 @@
+@@ -1741,7 +2328,7 @@
  						      req->assoclen);
  			}
  		}
@@ -805,7 +944,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		aead_request_complete(req, err);
  		break;
  	}
-@@ -1763,20 +2235,34 @@
+@@ -1763,20 +2350,34 @@
  		break;
  	}
  	default:
@@ -843,7 +982,50 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  static void zx_ipsec_reclaim_pd0_slots(struct zx279133_ipsec_dev *priv,
  				       int abort_err)
  {
-@@ -1920,17 +2406,39 @@
+@@ -1803,6 +2404,25 @@
+ 	}
+ }
+ 
++static void zx_ipsec_fail_backlog(struct zx279133_ipsec_dev *priv, int err)
++{
++	struct zx_backlog_req *bl, *tmp;
++	unsigned long flags;
++	LIST_HEAD(list);
++
++	spin_lock_irqsave(&priv->ring_lock, flags);
++	list_splice_tail_init(&priv->backlog[0], &list);
++	list_splice_tail_init(&priv->backlog[1], &list);
++	spin_unlock_irqrestore(&priv->ring_lock, flags);
++
++	list_for_each_entry_safe(bl, tmp, &list, list) {
++		list_del(&bl->list);
++		crypto_request_complete(bl->prep.areq, -EINPROGRESS);
++		zx_complete_one_slot(priv, &bl->prep, err);
++		kfree_sensitive(bl);
++	}
++}
++
+ static void zx_pd1_slot_free_locked(struct zx279133_ipsec_dev *priv, u16 rel_idx,
+ 				    u8 dir)
+ {
+@@ -1868,6 +2488,7 @@
+ 	tasklet_kill(&priv->done_tasklet);
+ 	zx_ipsec_reset_mux_ring(priv);
+ 	zx_ipsec_reclaim_pd0_slots(priv, -ESHUTDOWN);
++	zx_ipsec_fail_backlog(priv, -ESHUTDOWN);
+ 	zx_pd1_reclaim_all_slots(priv, -ESHUTDOWN);
+ }
+ 
+@@ -1889,6 +2510,8 @@
+ 		zx_trng_hw_init(priv);
+ 	tasklet_enable(&priv->done_tasklet);
+ 	up_write(&priv->hw_reset_sem);
++	/* Resume requests that were backlogged during the reset */
++	tasklet_schedule(&priv->done_tasklet);
+ 	mutex_unlock(&priv->recovery_lock);
+ }
+ 
+@@ -1920,17 +2543,39 @@
  				continue;
  			priv->drain_st[claimed] = priv->slots[idx];
  			priv->drain_err[claimed] = raw_err[i];
@@ -888,7 +1070,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static void zx_pd1_complete_one_locked(struct zx279133_ipsec_dev *priv,
-@@ -2027,7 +2535,7 @@
+@@ -2027,7 +2672,7 @@
  	u32 done_off = dir ? ZX_CTRL_DONE_DEC(0) : ZX_CTRL_DONE_ENC(0);
  	u32 rem = count;
  
@@ -897,7 +1079,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		while (rem > 0) {
  			u32 batch = min_t(u32, rem, ZX_DRAIN_BATCH);
  			u16 raw_idx[ZX_DRAIN_BATCH];
-@@ -2049,6 +2557,8 @@
+@@ -2049,6 +2694,8 @@
  					continue;
  				raw_idx[valid++] = idx;
  			}
@@ -906,16 +1088,17 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			zx_pd0_complete_hw_slots(priv, dir, raw_idx, valid);
  		}
  		return;
-@@ -2111,7 +2621,7 @@
+@@ -2111,22 +2758,51 @@
  	for (;;) {
  		u32 done_dec, done_enc;
  
 -		if (unlikely(priv->sec_mux_pd0))
 +		if (unlikely(zx_pd0_mux_active(priv)))
  			zx_drain_pd0_mux_ring(priv);
++		zx_submit_backlog(priv);
  
  		done_dec = readl(priv->ctrl_base + ZX_CTRL_DONE_DEC(0));
-@@ -2119,14 +2629,42 @@
+ 		done_enc = readl(priv->ctrl_base + ZX_CTRL_DONE_ENC(0));
  
  		if (!done_dec && !done_enc &&
  		    READ_ONCE(priv->pd0_mux_count) == 0) {
@@ -961,7 +1144,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			(void)readl(priv->ctrl_base + ZX_CTRL_PD_INT_ST(0));
  		}
  
-@@ -2145,9 +2683,14 @@
+@@ -2145,9 +2821,14 @@
  static irqreturn_t zx_ipsec_pd0_isr(int irq, void *dev_id)
  {
  	struct zx279133_ipsec_dev *priv = dev_id;
@@ -977,7 +1160,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	(void)readl(priv->ctrl_base + ZX_CTRL_PD_INT_ST(0));
  	atomic64_inc(&priv->irq_cnt);
  	tasklet_schedule(&priv->done_tasklet);
-@@ -2533,7 +3076,7 @@
+@@ -2533,7 +3214,7 @@
  		 src_va : zx_sg_contiguous_ptr(req->dst, 0, len);
  
  	if (zx_can_zerocopy_buf(priv, src_va, len, src_va) &&
@@ -986,7 +1169,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		uintptr_t s_addr = (uintptr_t)src_va;
  		uintptr_t d_addr = (uintptr_t)dst_va;
  
-@@ -2865,8 +3408,8 @@
+@@ -2865,8 +3546,8 @@
  	zc_va = (req->src == req->dst) ?
  		zx_sg_contiguous_ptr(req->src, 0, total_span) : NULL;
  
@@ -997,7 +1180,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		prep.dma_src_len = total_span;
  		prep.dma_src_dir = DMA_BIDIRECTIONAL;
  		prep.dma_src = dma_map_single(priv->dev, zc_va,
-@@ -3081,7 +3624,7 @@
+@@ -3081,7 +3762,7 @@
  			}
  		}
  
@@ -1006,7 +1189,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			prep.dma_src_len = pay_span;
  			prep.dma_src_dir = DMA_BIDIRECTIONAL;
  			prep.dma_src = dma_map_single(priv->dev, pay_va,
-@@ -3404,8 +3947,8 @@
+@@ -3404,8 +4085,8 @@
  		prep.assoclen = 0;
  
  		if (full_va &&
@@ -1017,7 +1200,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			pay_buf_off = sg_pay_off;
  			prep.dma_src_len = total_span;
  			prep.dma_src_dir = DMA_BIDIRECTIONAL;
-@@ -3417,14 +3960,19 @@
+@@ -3417,14 +4098,19 @@
  				return -ENOMEM;
  			}
  			prep.dma_dst = prep.dma_src;
@@ -1039,7 +1222,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				pay_buf_off = 0;
  				prep.dma_src_len = pay_span;
  				prep.dma_src_dir = DMA_BIDIRECTIONAL;
-@@ -3436,7 +3984,46 @@
+@@ -3436,7 +4122,46 @@
  					return -ENOMEM;
  				}
  				prep.dma_dst = prep.dma_src;
@@ -1086,7 +1269,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			}
  		} else {
  			void *src_pay_va = zx_sg_contiguous_ptr(req->src,
-@@ -3445,12 +4032,17 @@
+@@ -3445,12 +4170,17 @@
  			void *dst_pay_va = zx_sg_contiguous_ptr(req->dst,
  								sg_pay_off,
  								pay_out_len);
@@ -1106,7 +1289,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				pay_buf_off = 0;
  				prep.copy_aad_only = true;
  				prep.dma_src_len = pay_span;
-@@ -3464,12 +4056,9 @@
+@@ -3464,12 +4194,9 @@
  					return -ENOMEM;
  				}
  				prep.dma_dst = prep.dma_src;
@@ -1121,7 +1304,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				uintptr_t s_a = (uintptr_t)src_pay_va;
  				uintptr_t d_a = (uintptr_t)dst_pay_va;
  
-@@ -3500,11 +4089,120 @@
+@@ -3500,11 +4227,120 @@
  						memzero_explicit(j0, sizeof(j0));
  						return -ENOMEM;
  					}
@@ -1242,7 +1425,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		if (!zc_mapped) {
  			gfp_t gfp = (req->base.flags & CRYPTO_TFM_REQ_MAY_SLEEP) ?
  				    GFP_KERNEL : GFP_ATOMIC;
-@@ -3530,6 +4228,7 @@
+@@ -3530,6 +4366,7 @@
  				return -ENOMEM;
  			}
  			prep.dma_dst = prep.dma_src;
@@ -1250,7 +1433,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		}
  	} else {
  		unsigned int buf_len = aad_off + pay_span;
-@@ -3564,6 +4263,7 @@
+@@ -3564,6 +4401,7 @@
  		}
  		prep.dma_dst = prep.dma_src;
  		pay_buf_off = aad_off;
@@ -1258,7 +1441,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	}
  
  	hw.khb_flags = dir ? ZX_KHB_CIPHER_ONLY_DEC : ZX_KHB_CIPHER_ONLY_ENC;
-@@ -3953,6 +4653,28 @@
+@@ -3953,6 +4791,28 @@
  		return -EINVAL;
  	}
  
@@ -1287,7 +1470,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	cpu_addr = dma_alloc_wc(priv->dev, sz, &dma_handle,
  				GFP_KERNEL | __GFP_ZERO);
  	if (!cpu_addr) {
-@@ -3969,6 +4691,7 @@
+@@ -3969,6 +4829,7 @@
  
  	ufile->arena_cpu = cpu_addr;
  	ufile->arena_dma = dma_handle;
@@ -1295,7 +1478,13 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	smp_store_release(&ufile->arena_size, sz);
  	mutex_unlock(&ufile->arena_lock);
  	return 0;
-@@ -4345,6 +5068,34 @@
+@@ -4340,11 +5201,39 @@
+ 
+ /*
+  * Shared adaptive completion wait for PD1..PD3 dedicated or PD0 1Q-Mux:
+- *   Phase 1: Microsecond spin-poll (sec_spin_us, default 15 us -> 0 IRQs).
++ *   Phase 1: Microsecond spin-poll (sec_spin_us, default 150 us -> 0 IRQs).
+  *   Phase 2: Dedicated queue IRQ sleep (when sec_irq_ok) or gentle micro-sleep
   *            poll fallback, with signal-safe uninterruptible DMA drain and
   *            TOP_RESET_IPSEC recovery on 1.5s hardware hang.
   */
@@ -1330,7 +1519,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  static int zx_pd1_wait_completion(struct zx279133_ipsec_dev *priv,
  				  struct zx_pd1_batch_waiter *waiter,
  				  bool *out_poll_hit)
-@@ -4352,36 +5103,47 @@
+@@ -4352,36 +5241,47 @@
  	unsigned int spin_win = READ_ONCE(sec_spin_us);
  	u64 deadline = ktime_get_ns() + (u64)spin_win * 1000ULL;
  	bool poll_hit = false;
@@ -1387,7 +1576,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  				if (READ_ONCE(waiter->rem) <= 0 || now >= irq_deadline)
  					break;
  				jl = max_t(long, 1L,
-@@ -4390,7 +5152,8 @@
+@@ -4390,7 +5290,8 @@
  						priv->pd1_wq,
  						(zx_pd1_poll_proc(priv),
  						 READ_ONCE(waiter->rem) <= 0 ||
@@ -1397,7 +1586,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  						jl) < 0)
  					break;
  			}
-@@ -4401,17 +5164,11 @@
+@@ -4401,17 +5302,11 @@
  
  				while (READ_ONCE(waiter->rem) > 0) {
  					u64 now = ktime_get_ns();
@@ -1419,7 +1608,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  					if (READ_ONCE(waiter->rem) <= 0)
  						break;
  					if (now >= unint_end) {
-@@ -4419,7 +5176,7 @@
+@@ -4419,7 +5314,7 @@
  						ret = -ETIMEDOUT;
  						break;
  					}
@@ -1428,7 +1617,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  						long jl = max_t(
  							long, 1L,
  							nsecs_to_jiffies(unint_end - now));
-@@ -4427,7 +5184,8 @@
+@@ -4427,7 +5322,8 @@
  							priv->pd1_wq,
  							(zx_pd1_poll_proc(priv),
  							 READ_ONCE(waiter->rem) <= 0 ||
@@ -1438,7 +1627,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  							jl);
  					} else {
  						usleep_range(25, 60);
-@@ -4437,7 +5195,27 @@
+@@ -4437,7 +5333,27 @@
  
  			if (atomic_dec_and_test(&priv->pd1_irq_waiters)) {
  				if (likely(down_read_trylock(&priv->hw_reset_sem))) {
@@ -1467,7 +1656,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  					up_read(&priv->hw_reset_sem);
  				}
  			}
-@@ -4876,6 +5654,45 @@
+@@ -4876,6 +5792,45 @@
  				       &items[op_i], rel_slots[i]);
  	}
  
@@ -1513,7 +1702,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	wmb();
  
  	{
-@@ -4910,6 +5727,34 @@
+@@ -4910,6 +5865,34 @@
  	ret = zx_pd1_wait_completion(priv, &waiter, &poll_hit);
  
  	dma_rmb();
@@ -1548,7 +1737,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	atomic64_add(batch_bytes, &priv->pd1_bytes);
  
  out_put_sessions:
-@@ -5069,6 +5914,11 @@
+@@ -5069,6 +6052,11 @@
  	init_waitqueue_head(&ufile->idle_wq);
  	filp->private_data = ufile;
  	atomic_inc(&priv->pd1_open_files);
@@ -1560,7 +1749,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	return 0;
  }
  
-@@ -5092,10 +5942,17 @@
+@@ -5092,10 +6080,17 @@
  	mutex_lock(&ufile->arena_lock);
  	if (ufile->arena_cpu) {
  		memset(ufile->arena_cpu, 0, ufile->arena_size);
@@ -1580,7 +1769,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	}
  	mutex_unlock(&ufile->arena_lock);
  
-@@ -5128,8 +5985,13 @@
+@@ -5128,8 +6123,13 @@
  
  	vm_flags_clear(vma, VM_MAYEXEC);
  	mutex_lock(&ufile->arena_lock);
@@ -1596,7 +1785,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	mutex_unlock(&ufile->arena_lock);
  	return ret;
  }
-@@ -5261,6 +6123,11 @@
+@@ -5261,6 +6261,11 @@
  	atomic_set(&cfile->active_ops, 0);
  	init_waitqueue_head(&cfile->idle_wq);
  	atomic_inc(&priv->cdev_open_files);
@@ -1608,7 +1797,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	return cfile;
  }
  
-@@ -8577,6 +9444,17 @@
+@@ -8577,6 +9582,17 @@
  		   READ_ONCE(force_mux_pd0));
  	seq_printf(s, "  pd0_slots_free : %u / %u (sw_enc=%u sw_dec=%u)\n",
  		   free_cnt, ZX_PD0_SLOTS, inf_enc, inf_dec);
@@ -1626,7 +1815,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	{
  		u32 q0_in_e = 0, q0_in_d = 0, q0_dn_e = 0, q0_dn_d = 0;
  		u32 q1_in_e = 0, q1_in_d = 0, q1_dn_e = 0, q1_dn_d = 0;
-@@ -8619,11 +9497,13 @@
+@@ -8619,11 +9635,13 @@
  			   atomic64_read(&priv->pd1_bytes),
  			   atomic64_read(&priv->pd1_errors));
  	}
@@ -1642,7 +1831,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	seq_printf(s, "  err_irqs       : %lld\n",
  		   atomic64_read(&priv->err_irq_cnt));
  	seq_printf(s, "  trng_bytes_out : %lld\n\n",
-@@ -8853,7 +9733,7 @@
+@@ -8853,7 +9871,7 @@
  		priv->ahash_reg_mask |= BIT(i);
  	}
  
@@ -1651,7 +1840,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	return 0;
  
  err_ahash:
-@@ -8889,7 +9769,7 @@
+@@ -8889,7 +9907,7 @@
  {
  	unsigned int i;
  
@@ -1660,7 +1849,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		return;
  
  	for (i = 0; i < ARRAY_SIZE(zx_ahash_algs); i++) {
-@@ -8915,7 +9795,7 @@
+@@ -8915,7 +9933,7 @@
  	priv->ahash_reg_mask = 0;
  	priv->aead_reg_mask = 0;
  	priv->skcipher_reg_mask = 0;
@@ -1669,7 +1858,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static int zx279133_ipsec_probe(struct platform_device *pdev)
-@@ -8962,6 +9842,7 @@
+@@ -8962,6 +9980,7 @@
  
  	spin_lock_init(&priv->ring_lock);
  	spin_lock_init(&priv->fifo0_lock);
@@ -1677,7 +1866,16 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	spin_lock_init(&priv->pd1_lock);
  	spin_lock_init(&priv->pd1_sess_lock);
  	spin_lock_init(&priv->irq_mask_lock);
-@@ -9141,10 +10022,13 @@
+@@ -8970,6 +9989,8 @@
+ 	mutex_init(&priv->bench_lock);
+ 	mutex_init(&priv->recovery_lock);
+ 	init_rwsem(&priv->hw_reset_sem);
++	INIT_LIST_HEAD(&priv->backlog[0]);
++	INIT_LIST_HEAD(&priv->backlog[1]);
+ 
+ 	for (i = 0; i < ZX_PD0_SLOTS; i++)
+ 		priv->free_ring[i] = (u16)i;
+@@ -9141,10 +10162,13 @@
  			dev_warn(dev, "failed to register TRNG: %d\n", ret);
  	}
  
@@ -1691,7 +1889,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  		if (priv->sec_irq > 0) {
  			devm_free_irq(dev, priv->sec_irq, priv);
  			priv->sec_irq = -1;
-@@ -9260,6 +10144,7 @@
+@@ -9260,6 +10284,7 @@
  	zx279133_ipsec_unregister_algs(priv);
  	WRITE_ONCE(zx_global_dev, NULL);
  	zx_ipsec_quiesce_sec(priv);

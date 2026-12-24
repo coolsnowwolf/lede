@@ -1386,6 +1386,7 @@ zmesh_err_t zmesh_1905_parse_btm_report(const struct zmesh_tlv_index *tlvs,
 #define WSC_ATTR_UUID_E            0x1047U
 #define WSC_ATTR_UUID_R            0x1048U
 #define WSC_ATTR_VENDOR_EXT        0x1049U
+#define WSC_ZMESH_BACKHAUL         0x01U	/* vendor extension, OUI 02:5A:4D */
 #define WSC_ATTR_VERSION           0x104AU
 
 #define WSC_MSG_M1                 0x04U
@@ -1713,6 +1714,39 @@ zmesh_err_t zmesh_wsc_build_m2_cmdu(struct zmesh_wsc_session *sess,
 	}
 }
 
+static void wsc_parse_backhaul(const uint8_t *p, size_t len, struct zmesh_wsc_backhaul *bh)
+{
+	static const uint8_t head[4] = { ZMESH_EXT_OUI_0, ZMESH_EXT_OUI_1, ZMESH_EXT_OUI_2,
+					 WSC_ZMESH_BACKHAUL };
+
+	while (len >= 4U) {
+		uint16_t type = get_be16(p), l = get_be16(p + 2);
+		size_t id_l, key_l;
+
+		if ((size_t)l + 4U > len)
+			return;
+		p += 4;
+		len -= 4U;
+		if (type == WSC_ATTR_VENDOR_EXT && l >= 7U && memcmp(p, head, 4U) == 0) {
+			id_l = p[6];
+			if (id_l > 32U || 7U + id_l > l)
+				return;
+			key_l = (size_t)l - 7U - id_l;
+			if (key_l > 63U)
+				return;
+			memset(bh, 0, sizeof(*bh));
+			bh->mode    = p[4];
+			bh->channel = p[5];
+			memcpy(bh->mesh_id, p + 7, id_l);
+			memcpy(bh->key, p + 7 + id_l, key_l);
+			bh->present = true;
+			return;
+		}
+		p += l;
+		len -= l;
+	}
+}
+
 zmesh_err_t zmesh_wsc_parse_m2_tlv(struct zmesh_wsc_session *sess,
 				   const uint8_t *wsc_val, size_t wsc_len,
 				   struct zmesh_intent_ir *intent_out)
@@ -1825,6 +1859,8 @@ zmesh_err_t zmesh_wsc_parse_m2_tlv(struct zmesh_wsc_session *sess,
 			}
 		}
 	}
+
+	wsc_parse_backhaul(sess->scratch, plain_len, &sess->bh);
 
 	ssid = wsc_find_attr(plain_ptr, parse_len, WSC_ATTR_SSID, &ssid_l);
 	if (!ssid || ssid_l == 0U || ssid_l > 32U)

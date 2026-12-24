@@ -52,6 +52,10 @@ static struct slave {
 static struct fttr_ctx ctx;
 static int64_t now_us;
 static uint32_t regs[0x50000];
+/* Counter tables: 24 words per slave upstream, 2 downstream; clear on read */
+static bool counters;
+static unsigned int cnt_reads, cnt_stuck;
+static uint32_t cnt_up[FTTR_MAX_ONUS * 24], cnt_down[FTTR_MAX_ONUS * 2];
 static uint32_t frames_us, sop, bip, rnd, laser_restarts;
 static struct zx201_omci_frame rxq[64];
 static unsigned int rxn;
@@ -137,6 +141,16 @@ static uint32_t ploamu(void)
 	return 0U;
 }
 
+static void count_read(uint32_t *word, uint32_t data0)
+{
+	assert((word >= cnt_up && word < &cnt_up[FTTR_MAX_ONUS * 24]) ||
+	       (word >= cnt_down && word < &cnt_down[FTTR_MAX_ONUS * 2]));
+	if (++cnt_reads == cnt_stuck)
+		return;
+	regs[data0] = *word;
+	*word = 0;
+}
+
 static int sim_ioctl(int fd, unsigned long cmd, ...)
 {
 	struct zx201_kreq *r;
@@ -159,9 +173,19 @@ static int sim_ioctl(int fd, unsigned long cmd, ...)
 			ploamd();
 		else
 			regs[reg] = val;
+		if (counters && reg == ZX201_REG_URX_IND_CMD && val >> 20 == 0x100U)
+			count_read(&cnt_up[val & 0xfffffU], ZX201_REG_URX_IND_DATA0);
+		else if (counters && reg == ZX201_REG_DTX_IND_CMD && val >> 20 == 0x103U)
+			count_read(&cnt_down[val & 0xfffffU], ZX201_REG_DTX_IND_DATA0);
+		return 0;
+	}
+	if (counters && cnt_reads == cnt_stuck &&
+	    (reg == ZX201_REG_URX_IND_STA || reg == ZX201_REG_DTX_IND_STA)) {
+		r->result_le = 0;
 		return 0;
 	}
 	switch (reg) {
+	case ZX201_REG_DTX_IND_STA:
 	case ZX201_REG_URX_IND_STA:
 	case ZX201_REG_URSM_IND_STA:
 	case ZX201_REG_DBA_CHS:
@@ -321,6 +345,71 @@ static void test_cured(uint8_t mode, bool quiet, int within)
 	assert(ctx.onus[0].state == ONU_STATE_OMCI_SYNCED && !ctx.onus[1].reregs);
 }
 
+static void test_onu_stats(void)
+{
+	struct zx201_onu_stats s;
+
+	start(FTTR_LOID_LEGACY, 0);
+	counters = true;
+	cnt_stuck = 0;
+	ctx.urx_ind_ok = false;
+	assert(zx201_olt_onu_stats(&ctx, 0, &s) == -EOPNOTSUPP);
+	ctx.urx_ind_ok = true;
+	assert(zx201_olt_onu_stats(&ctx, FTTR_MAX_ONUS, &s) == -EINVAL);
+	assert(zx201_olt_onu_stats(&ctx, 5, &s) == -ENOENT);
+
+	for (unsigned int id = 0; id < FTTR_MAX_ONUS; id++) {
+		ctx.onus[id].present = ctx.onus[id].online = true;
+		ctx.onus[id].onu_id = (uint8_t)id;
+		for (uint32_t i = 0; i < 24U; i++)
+			cnt_up[id * 24U + i] = (id + 1U) << 16 | i;
+		cnt_down[id * 2U] = 1000U + id;
+		cnt_down[id * 2U + 1U] = 2000U + id;
+		assert(!zx201_olt_onu_stats(&ctx, id, &s));
+		assert(s.up_ploam_valid == (id + 1U) << 16 && s.up_ploam_errors % 65536U == 1U);
+		assert(s.up_ploam_fifo_full % 65536U == 2U && s.up_fec_error_blocks % 65536U == 5U);
+		assert(s.up_fec_error_bits % 65536U == 6U && s.up_fec_corrected_blocks % 65536U == 7U);
+		assert(s.up_fec_code_blocks % 65536U == 8U && s.up_gem_bytes % 65536U == 16U);
+		assert(s.up_burst_detected == id + 1U && s.up_burst_lost == 12U);
+		assert(s.up_bip_errors == ((id + 1U) << 16 | 13U));
+		assert(s.up_gem_ogsl == id + 1U && s.up_gem_ocg == 15U);
+		assert(s.down_gem_frames == 1000U + id && s.down_payload_bytes == 2000U + id);
+		assert(!zx201_olt_onu_stats(&ctx, id, &s) && !s.up_gem_bytes && !s.up_burst_lost);
+	}
+
+	/* Shared with the DBA watchdog: neither side loses bursts to the other */
+	ctx.dba_hw = true;
+	zx201_burst_tick(&ctx);
+	cnt_up[12] = 70U << 16 | 3U;
+	zx201_burst_tick(&ctx);
+	assert(ctx.onus[0].burst_det_delta == 70U);
+	cnt_up[12] = 5U << 16 | 1U;
+	assert(!zx201_olt_onu_stats(&ctx, 0, &s) && s.up_burst_detected == 75U && s.up_burst_lost == 4U);
+	zx201_burst_tick(&ctx);
+	assert(ctx.onus[0].burst_det_delta == 5U);
+
+	/* What ranging left behind does not count, with or without the watchdog */
+	for (int hw = 0; hw < 2; hw++) {
+		ctx.dba_hw = hw;
+		cnt_up[12] = 9U << 16 | 2U;
+		cnt_up[13] = 3U;
+		zx201_onu_burst_reset(&ctx, &ctx.onus[0]);
+		assert(!zx201_olt_onu_stats(&ctx, 0, &s));
+		assert(!s.up_burst_detected && !s.up_burst_lost && !s.up_bip_errors);
+	}
+
+	/* Any read that does not complete fails the call */
+	for (unsigned int n = 1; n <= 13U; n++) {
+		cnt_reads = 0;
+		cnt_stuck = n;
+		memset(&s, 0x55, sizeof(s));
+		assert(zx201_olt_onu_stats(&ctx, 0, &s) == -EIO && cnt_reads == n);
+		assert(s.up_ploam_valid == 0x55555555U);
+	}
+	counters = false;
+	printf("onu_stats: %u slaves\n", FTTR_MAX_ONUS);
+}
+
 /* Never gets better: FTTR_REREG_MAX tries, the other one is left alone */
 static void test_cap(void)
 {
@@ -423,6 +512,7 @@ static void test_due(void)
 int main(void)
 {
 	test_due();
+	test_onu_stats();
 	test_cured(FTTR_LOID_LEGACY, false, 120);
 	test_cured(FTTR_LOID_LEGACY, true, 120);
 	test_cured(FTTR_LOID_ONLY, false, 180);

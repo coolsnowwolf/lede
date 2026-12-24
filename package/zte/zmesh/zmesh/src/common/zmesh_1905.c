@@ -1377,6 +1377,7 @@ zmesh_err_t zmesh_1905_parse_btm_report(const struct zmesh_tlv_index *tlvs,
 #define WSC_ATTR_UUID_E            0x1047U
 #define WSC_ATTR_UUID_R            0x1048U
 #define WSC_ATTR_VENDOR_EXT        0x1049U
+#define WSC_ZMESH_BACKHAUL         0x01U	/* vendor extension, OUI 02:5A:4D */
 #define WSC_ATTR_VERSION           0x104AU
 #define WSC_ATTR_PRIM_DEV_TYPE     0x1054U
 
@@ -1552,6 +1553,24 @@ zmesh_err_t zmesh_wsc_parse_m1_tlv(const uint8_t *wsc_val, size_t wsc_len,
 	return ZMESH_OK;
 }
 
+static bool wsc_put_backhaul(uint8_t *buf, size_t cap, size_t *off,
+			     const struct zmesh_wsc_backhaul *bh)
+{
+	uint8_t v[7U + 32U + 63U] = { ZMESH_EXT_OUI_0, ZMESH_EXT_OUI_1, ZMESH_EXT_OUI_2,
+				      WSC_ZMESH_BACKHAUL };
+	size_t id_l = strnlen(bh->mesh_id, 32U), key_l = strnlen(bh->key, 63U);
+	bool ok;
+
+	v[4] = bh->mode;
+	v[5] = bh->channel;
+	v[6] = (uint8_t)id_l;
+	memcpy(v + 7, bh->mesh_id, id_l);
+	memcpy(v + 7U + id_l, bh->key, key_l);
+	ok = wsc_put_attr(buf, cap, off, WSC_ATTR_VENDOR_EXT, v, (uint16_t)(7U + id_l + key_l));
+	zmesh_wipe_secret(v, sizeof(v));
+	return ok;
+}
+
 /*
  * Build one WSC M2 attribute blob for @intent into m2[0..m2_cap) with
  * RF Bands @rf_bands. Every call draws a fresh Registrar DH key pair,
@@ -1656,6 +1675,12 @@ static zmesh_err_t wsc_build_m2_attrs(struct zmesh_wsc_session *sess,
 		    !wsc_put_attr(plain, 240U, &plain_off, WSC_ATTR_MAC_ADDR, sess->enrollee_mac, 6U) ||
 		    !wsc_put_attr(plain, 240U, &plain_off, WSC_ATTR_VENDOR_EXT, wfa_map_ext, sizeof(wfa_map_ext)))
 			return ZMESH_ERR_NOSPC;
+	}
+	/* After wfa_map_ext: agents look at the first vendor extension only */
+	if (sess->bh.present) {
+		if (!wsc_put_backhaul(plain, 244U, &plain_off, &sess->bh))
+			return ZMESH_ERR_NOSPC;
+		zmesh_wipe_secret(&sess->bh, sizeof(sess->bh));
 	}
 
 	zmesh_mac256_oneshot(sess->auth_key, sizeof(sess->auth_key), plain, plain_off, kwa);

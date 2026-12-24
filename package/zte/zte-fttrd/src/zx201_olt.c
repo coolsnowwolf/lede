@@ -149,6 +149,10 @@ static int zx201_urx_read(struct fttr_ctx *ctx, uint32_t mem_id, uint32_t addr,
 			  uint32_t *val);
 
 static int zx201_dba_init_maps(struct fttr_ctx *ctx, uint32_t id, bool *ready);
+static void zx201_dba_try_recover(struct fttr_ctx *ctx);
+
+#define ZX201_DBA_RECOVER_AFTER	3U
+#define ZX201_DBA_RECOVER_GAP_SEC	30LL
 static int zx201_dba_start(struct fttr_ctx *ctx, uint32_t id);
 static void zx201_dba_leftover(struct fttr_ctx *ctx);
 static int zx201_dba_static_start(struct fttr_ctx *ctx, uint32_t id);
@@ -371,8 +375,8 @@ static int zx201_urx_detect(struct fttr_ctx *ctx, uint32_t *rate)
 		return -EIO;
 	ctx->urx_2x = !(*rate & (1U << 25));
 	ctx->urx_prof = !ctx->urx_2x ? FTTR_URX_AUTO :
-			ctx->cfg.urx_profile == FTTR_URX_STOCK ? FTTR_URX_STOCK :
-			FTTR_URX_LEGACY;
+			ctx->cfg.urx_profile == FTTR_URX_LEGACY ? FTTR_URX_LEGACY :
+			FTTR_URX_STOCK;
 	return 0;
 }
 
@@ -627,6 +631,9 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 	 * map. zx201_dba_start() returns 1 when it falls back.
 	 */
 	ctx->chip_id = id;
+	ctx->dba_active = false;
+	ctx->dba_fail_streak = 0;
+	ctx->dba_recover_mono = 0;
 	ctx->dba_hw = false;
 	ctx->dba_reason = ctx->cfg.dba_mode == FTTR_DBA_STATIC ?
 			  FTTR_DBA_R_CONFIG : FTTR_DBA_R_NATIVE;
@@ -1026,6 +1033,7 @@ static int zx201_dba_commit_bwmap(struct fttr_ctx *ctx,
 				  int count, uint16_t cycles)
 {
 	uint32_t cbas = 0;
+	const char *stage = "cpu_claim";
 	int rc = -EBUSY;
 
 	if (count <= 0)
@@ -1040,21 +1048,27 @@ static int zx201_dba_commit_bwmap(struct fttr_ctx *ctx,
 		goto release;
 
 	/* Factory Sub_WriteBwMap: the previous switch must be done (swovr = 0) ... */
+	stage = "swovr_clear";
 	if (!zx201_dba_wait(ctx, ZX201_REG_DBA_CBAC, 1U << 8, 0U))
 		goto release;
 
 	/* Read active map (0=mapA active -> write mapB 0x01; 1=mapB active -> write mapA 0x00) */
-	if (zx201_reg_read(ctx, ZX201_REG_DBA_CBAS, &cbas) < 0)
+	stage = "cbas_read";
+	if (zx201_reg_read(ctx, ZX201_REG_DBA_CBAS, &cbas) < 0) {
+		rc = -EIO;
 		goto release;
+	}
 	bool act_b = (cbas & (1U << 16)) != 0;
 	uint32_t target_mem = act_b ? 0x00U : 0x01U;
 	uint32_t act_cyc = act_b ? ZX201_REG_DBA_CYCMAPB_G : ZX201_REG_DBA_CYCMAPA_G;
 	uint32_t cyc_reg = act_b ? ZX201_REG_DBA_CYCMAPA_G : ZX201_REG_DBA_CYCMAPB_G;
 
 	/* ... and the active map must not be in the middle of a counted run */
+	stage = "active_cycle";
 	if (!zx201_dba_wait(ctx, act_cyc, 0x0fff0000U, 0U))
 		goto release;
 
+	stage = "write_bwmap";
 	for (int i = 0; i < count; i++) {
 		rc = zx201_ind_write2(ctx, ZX201_REG_DBA_BWMCMD,
 				      ZX201_REG_DBA_BWMST,
@@ -1070,13 +1084,20 @@ static int zx201_dba_commit_bwmap(struct fttr_ctx *ctx,
 	/* dba_cbac (0x030a44): BIT8=swovr (atomic map switch), BIT0=cbae (enable) */
 	(void)zx201_reg_write(ctx, ZX201_REG_DBA_CBAC, 0x00010101U);
 	ctx->dba_active = true;
+	ctx->dba_fail_streak = 0;
 	rc = 0;
 
 release:
 	/* Release BWmap bus back to hardware DTX (tdmdba_bwm_opt_done: 0x030aca=0) */
 	(void)zx201_reg_write(ctx, ZX201_REG_DBA_CPU_CTRL, 0x00000000U);
-	if (rc < 0)
-		fprintf(stderr, "zte-fttrd: BWmap commit failed (%d)\n", rc);
+	if (rc < 0) {
+		ctx->dba_active = false;
+		if (ctx->dba_fail_streak < 255U)
+			ctx->dba_fail_streak++;
+		fprintf(stderr, "zte-fttrd: BWmap commit failed (%d) stage=%s streak=%u\n",
+			rc, stage, ctx->dba_fail_streak);
+		zx201_dba_try_recover(ctx);
+	}
 	return rc;
 }
 
@@ -1092,18 +1113,19 @@ static int zx201_dba_init_maps(struct fttr_ctx *ctx, uint32_t id, bool *ready)
 			       ZX201_BWM_EMPTY_ACCESS | ZX201_BWM_END_OF_FRM |
 			       ZX201_BWM_END_OF_MAP);
 
-	if (zx201_write_checked(ctx, ZX201_REG_DBA_CPU_CTRL, 0x00000001U, id, "dba_force_on") < 0 ||
-	    zx201_write_checked(ctx, ZX201_REG_DBA_CBAC, 0x00000000U, id, "dba_cbac_off") < 0)
+	if (zx201_write_checked(ctx, ZX201_REG_DBA_CPU_CTRL, 0x00000001U, id, "dba_force_on") < 0)
 		return -EIO;
+	if (zx201_write_checked(ctx, ZX201_REG_DBA_CBAC, 0x00000000U, id, "dba_cbac_off") < 0)
+		goto err;
 	for (uint32_t bank = 0; bank < 2; bank++) {
 		if (zx201_ind_write2(ctx, ZX201_REG_DBA_BWMCMD, ZX201_REG_DBA_BWMST,
 				     ZX201_REG_DBA_BWMDAT0, ZX201_REG_DBA_BWMDAT1,
 				     bank, 0, idle.hi, idle.lo) < 0)
-			return -EIO;
+			goto err;
 	}
 	if (zx201_write_checked(ctx, ZX201_REG_DBA_CYCMAPA_G, 0U, id, "dba_cycmapa_g") < 0 ||
 	    zx201_write_checked(ctx, ZX201_REG_DBA_CYCMAPB_G, 0U, id, "dba_cycmapb_g") < 0)
-		return -EIO;
+		goto err;
 	rdy = zx201_dba_wait(ctx, ZX201_REG_DBA_CBAC, 1U << 16, 1U << 16);
 	if (ready)
 		*ready = rdy;
@@ -1111,8 +1133,39 @@ static int zx201_dba_init_maps(struct fttr_ctx *ctx, uint32_t id, bool *ready)
 		fprintf(stderr, "zte-fttrd: BWmap engine not ready, enabling anyway\n");
 	if (zx201_write_checked(ctx, ZX201_REG_DBA_CBAC, 0x00010001U, id, "dba_cbac_on") < 0 ||
 	    zx201_write_checked(ctx, ZX201_REG_DBA_CPU_CTRL, 0U, id, "dba_force_off") < 0)
-		return -EIO;
+		goto err;
 	return 0;
+
+err:
+	(void)zx201_reg_write(ctx, ZX201_REG_DBA_CPU_CTRL, 0U);
+	return -EIO;
+}
+
+static void zx201_dba_try_recover(struct fttr_ctx *ctx)
+{
+	int64_t now = fttr_mono_sec();
+
+	if (!ctx->hw_ready || ctx->dba_hw ||
+	    ctx->dba_fail_streak < ZX201_DBA_RECOVER_AFTER)
+		return;
+	if (ctx->dba_recover_mono && now - ctx->dba_recover_mono < ZX201_DBA_RECOVER_GAP_SEC)
+		return;
+	ctx->dba_recover_mono = now;
+	ctx->dba_active = false;
+	fprintf(stderr, "zte-fttrd: BWmap stalled for %u commits, reinitializing static DBA maps\n",
+		ctx->dba_fail_streak);
+	if (zx201_dba_init_maps(ctx, ctx->chip_id, NULL) < 0) {
+		fprintf(stderr, "zte-fttrd: BWmap recovery: DBA map reinit failed\n");
+		return;
+	}
+	if (zx201_write_checked(ctx, ZX201_REG_DBA_PLOAM_CTRL, 0x00000011U,
+				ctx->chip_id, "dba_ploam_ctrl") < 0 ||
+	    zx201_write_checked(ctx, ZX201_REG_DBA_TMCTRL, 0x00020000U,
+				ctx->chip_id, "dba_tmctrl_off") < 0) {
+		fprintf(stderr, "zte-fttrd: BWmap recovery: static DBA mode restore failed\n");
+		return;
+	}
+	fprintf(stderr, "zte-fttrd: BWmap recovery: static DBA maps restored\n");
 }
 
 static void zx201_dba_static_map(struct fttr_ctx *ctx)
@@ -2578,20 +2631,103 @@ static int zx201_onu_burst_read(struct fttr_ctx *ctx, struct fttr_onu *o, uint32
 	    zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + ZX201_URX_INFO_BURST, &v) < 0)
 		return -EIO;
 	o->burst_det_pend += v >> 16;
+	o->stats_burst_det += v >> 16;
+	o->stats_burst_lost += v & 0xffffU;
 	if (raw)
 		*raw = v;
+	return 0;
+}
+
+/* As above for the BIP errors */
+static int zx201_onu_bip_read(struct fttr_ctx *ctx, struct fttr_onu *o, uint32_t *raw)
+{
+	uint32_t base = (uint32_t)o->onu_id * ZX201_URX_ONU_INFO_WORDS;
+	uint32_t v = 0;
+
+	if (zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + ZX201_URX_INFO_BIP, &v) < 0)
+		return -EIO;
+	o->stats_bip += v;
+	if (raw)
+		*raw = v;
+	return 0;
+}
+
+int zx201_olt_onu_stats(struct fttr_ctx *ctx, unsigned int id,
+			struct zx201_onu_stats *stats)
+{
+	struct zx201_onu_stats s = {};
+	uint32_t hdr = 0, base;
+	struct fttr_onu *o;
+	const struct {
+		uint32_t word;
+		uint32_t *val;
+	} rx[] = {
+		{ ZX201_URX_INFO_PLOAM_VLD, &s.up_ploam_valid },
+		{ ZX201_URX_INFO_PLOAM_ERR, &s.up_ploam_errors },
+		{ ZX201_URX_INFO_PLOAM_FULL, &s.up_ploam_fifo_full },
+		{ ZX201_URX_INFO_FEC_ERR_BLK, &s.up_fec_error_blocks },
+		{ ZX201_URX_INFO_FEC_ERR_BIT, &s.up_fec_error_bits },
+		{ ZX201_URX_INFO_FEC_COR_BLK, &s.up_fec_corrected_blocks },
+		{ ZX201_URX_INFO_FEC_BLK, &s.up_fec_code_blocks },
+		{ ZX201_URX_INFO_GEM_HDR, &hdr },
+		{ ZX201_URX_INFO_GEM_BYTES, &s.up_gem_bytes },
+	};
+
+	if (id >= FTTR_MAX_ONUS)
+		return -EINVAL;
+	if (!ctx->cfg.enabled || !ctx->hw_ready || !ctx->laser_on)
+		return -ENETDOWN;
+	if (!ctx->urx_ind_ok)
+		return -EOPNOTSUPP;
+	o = &ctx->onus[id];
+	if (!o->present || !o->online)
+		return -ENOENT;
+
+	base = (uint32_t)o->onu_id * ZX201_URX_ONU_INFO_WORDS;
+	for (size_t i = 0; i < sizeof(rx) / sizeof(rx[0]); i++) {
+		if (zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + rx[i].word, rx[i].val) < 0)
+			return -EIO;
+	}
+	s.up_gem_ocg = hdr & 0xffffU;
+	s.up_gem_ogsl = hdr >> 16;
+
+	base = (uint32_t)o->onu_id * 2U;
+	if (zx201_ind_read1(ctx, ZX201_REG_DTX_IND_CMD, ZX201_REG_DTX_IND_STA,
+			    ZX201_REG_DTX_IND_DATA0, ZX201_DTX_MEM_ONU, base,
+			    &s.down_gem_frames) < 0 ||
+	    zx201_ind_read1(ctx, ZX201_REG_DTX_IND_CMD, ZX201_REG_DTX_IND_STA,
+			    ZX201_REG_DTX_IND_DATA0, ZX201_DTX_MEM_ONU, base + 1U,
+			    &s.down_payload_bytes) < 0)
+		return -EIO;
+
+	/* The poll reads these too: return what it has seen since the last call */
+	if (zx201_onu_burst_read(ctx, o, NULL) < 0 || zx201_onu_bip_read(ctx, o, NULL) < 0)
+		return -EIO;
+	s.up_burst_detected = o->stats_burst_det;
+	s.up_burst_lost = o->stats_burst_lost;
+	s.up_bip_errors = o->stats_bip;
+	o->stats_burst_det = 0;
+	o->stats_burst_lost = 0;
+	o->stats_bip = 0;
+
+	*stats = s;
 	return 0;
 }
 
 /* Registered: count from here on, drop what ranging left */
 static void zx201_onu_burst_reset(struct fttr_ctx *ctx, struct fttr_onu *o)
 {
-	if (ctx->dba_hw)
+	if (ctx->urx_ind_ok) {
 		(void)zx201_onu_burst_read(ctx, o, NULL);
+		(void)zx201_onu_bip_read(ctx, o, NULL);
+	}
 	o->burst_valid = false;
 	o->burst_det_pend = 0;
 	o->burst_det_delta = 0;
 	o->burst_det_o5 = 0;
+	o->stats_burst_det = 0;
+	o->stats_burst_lost = 0;
+	o->stats_bip = 0;
 }
 
 /* Once per poll, before zx201_dba_poll(), whose watchdog uses the counts */
@@ -2620,7 +2756,7 @@ static void zx201_drift_dump(struct fttr_ctx *ctx, struct fttr_onu *o,
 
 	(void)zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + ZX201_URX_INFO_DRIFT_DOW, &dow);
 	(void)zx201_onu_burst_read(ctx, o, &burst);
-	(void)zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + ZX201_URX_INFO_BIP, &bip);
+	(void)zx201_onu_bip_read(ctx, o, &bip);
 	(void)zx201_urx_read(ctx, ZX201_URX_MEM_ONU_ALARM, o->onu_id, &alm);
 	fprintf(stderr, "zte-fttrd: drift onu=%u t=%lld pos=0x%08x neg=0x%08x dow=0x%08x burst=0x%08x bip=%u alm=0x%02x eqd=%u\n",
 		o->onu_id, (long long)fttr_mono_ms(), pos, neg, dow, burst, bip,
@@ -3425,7 +3561,8 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 	uint8_t t3 = zx201_discovery_t3(ctx, &mixed_t3);
 
 	if (!has_ranging && !ctx->relight_pending &&
-	    (ctx->poll_tick % (mixed_t3 ? 15U : 3U) == 1U || !ctx->dba_active)) {
+	    (ctx->poll_tick % (mixed_t3 ? 15U : 3U) == 1U ||
+	     (!ctx->dba_active && ctx->dba_fail_streak < ZX201_DBA_RECOVER_AFTER))) {
 		unsigned int round_garbled = 0;
 		bool decoded = false;
 

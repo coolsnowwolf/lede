@@ -6,6 +6,7 @@ import { cursor } from 'uci';
 import { connect } from 'ubus';
 
 const CTL_BIN = '/usr/bin/zmesh-ctl';
+const BACKHAUL_BIN = '/usr/libexec/zmesh-backhaul';
 const SOCK_PATH = '/var/run/zmesh/zmeshd.sock';
 const DIAG_STATE_FILE = '/tmp/zmesh_diag_state.json';
 const UPGRADE_STATE_FILE = '/tmp/zmesh_upgrade_state.json';
@@ -1962,6 +1963,9 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 				matched.distance_m = o.distance_m;
 				matched.optical_health = health;
 				matched.fttr_unis = raw_unis;
+				/* The fibre is cut and the node says that it is on the mesh */
+				if (matched.backhaul_type == '80211s' && !is_on)
+					return;
 				matched.backhaul_type = 'fttr';
 				matched.backhaul_port = 'FTTR0';
 				matched.rx_ifname = 'fttr0';
@@ -2647,8 +2651,8 @@ const methods = {
 				roam_hysteresis: +(g.roam_hysteresis || 8),
 				roam_auto_steer: (g.roam_auto_steer != '0'),
 				roam_force: g.roam_force == '1',
-				backhaul_mode: g.backhaul_mode || 'auto',
-				backhaul_band: g.backhaul_band || '5g',
+				backhaul_mode: g.backhaul_policy || 'wired',
+				backhaul_available: !!access(BACKHAUL_BIN),
 				backhaul_channel: g.backhaul_channel || '36',
 				mesh_id: g.mesh_id || 'ZMesh-11S-BACKHAUL',
 				mesh_key: g.mesh_key || '',
@@ -3249,6 +3253,10 @@ const methods = {
 			if (!(bh_ch in VALID_5G_CHANNELS))
 				return { ok: false, error: '无线回程信道需选择合法的 5G 信道 (36..64 / 100..144 / 149..165)' };
 
+			const bh_policy = (p.backhaul_mode in [ 'auto', 'wireless' ]) ? p.backhaul_mode : 'wired';
+			if (bh_policy != 'wired' && +bh_ch >= 52 && +bh_ch <= 144)
+				return { ok: false, error: '无线回程不能使用 DFS 雷达信道，请选择 36..48 或 149..165' };
+
 			const mkey = '' + (p.mesh_key ?? '');
 			if (length(mkey) > 0 && (length(mkey) < 8 || length(mkey) > 63))
 				return { ok: false, error: '802.11s 回程 SAE 密钥长度需为 8..63 个字符（留空则保持原密钥）' };
@@ -3325,6 +3333,9 @@ const methods = {
 
 			const cdir = getenv('ZMESH_UCI_CONFDIR');
 			const uci = cdir ? cursor(cdir) : cursor();
+			if (bh_policy != 'wired' && !access(BACKHAUL_BIN) &&
+			    bh_policy != uci.get('zmesh', 'global', 'backhaul_policy'))
+				return { ok: false, error: '无线回程需要先安装软件包 zmesh-backhaul' };
 			uci.load('zmesh');
 			if (!uci.get('zmesh', 'global'))
 				uci.set('zmesh', 'global', 'zmesh');
@@ -3379,11 +3390,15 @@ const methods = {
 			uci.set('zmesh', 'global', 'roam_auto_steer', rauto_val ? '1' : '0');
 			uci.set('zmesh', 'global', 'roam_force', p.roam_force ? '1' : '0');
 			uci.set('zmesh', 'global', 'beacon_interval', '' + int(bint));
-			uci.set('zmesh', 'global', 'backhaul_mode', (p.backhaul_mode in [ 'auto', 'wired', 'wireless' ]) ? p.backhaul_mode : 'auto');
+			uci.set('zmesh', 'global', 'backhaul_policy', bh_policy);
+			uci.delete('zmesh', 'global', 'backhaul_mode');
+			uci.delete('zmesh', 'global', 'backhaul_band');
 			uci.set('zmesh', 'global', 'backhaul_channel', bh_ch);
 			uci.set('zmesh', 'global', 'mesh_id', mid);
 			if (length(mkey) >= 8)
 				uci.set('zmesh', 'global', 'mesh_key', mkey);
+			else if (length(uci.get('zmesh', 'global', 'mesh_key') || '') < 8)
+				uci.set('zmesh', 'global', 'mesh_key', substr(gen_random_hex16(), 0, 24));
 			uci.set('zmesh', 'global', 'mesh_rssi_threshold', '' + int(mrssi));
 			if (fro_set) {
 				uci.set('zmesh', 'global', 'fast_roam_offload', fro_val ? '1' : '0');

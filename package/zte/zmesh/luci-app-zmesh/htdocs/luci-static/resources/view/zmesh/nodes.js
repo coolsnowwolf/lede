@@ -544,7 +544,7 @@ return view.extend({
 			var isFttr = !!(n.fttr_merged || n.is_fttr_onu || n.backhaul_type === 'fttr');
 			var bhTone = !isOnline ? 'muted' : (isFttr ? 'accent' : (n.backhaul_type === 'wired' ? 'ok' : 'purple'));
 			var badges = [
-				isLocal ? api.pill('accent', n.role === 'master' ? _('Wired Controller') : _('Controller')) : api.pill(bhTone, api.backhaulLabel(n.backhaul_type)),
+				isLocal ? api.pill('accent', api.roleLabel(n.role)) : api.pill(bhTone, api.backhaulLabel(n.backhaul_type)),
 				api.pill('muted', api.protoTag(n))
 			];
 			if (isFttr && n.onu_rx_dbm !== undefined && n.onu_rx_dbm !== null) {

@@ -17,7 +17,8 @@
 # - MediaTek MT7916 on PCIe0 (link up) with WOE offload; no USB hardware.
 # - 3 front-panel LEDs (power gpio0.2, WAN green gpio0.6 / red gpio0.5),
 #   no Wi-Fi LED. Reset gpio0.0, WPS gpio1.14, both active-low.
-# - Package set copied from F7615MV30: Wi-Fi mesh, no downstream mini-OLT/FTTR.
+# - Package set based on F7615MV30, using zmesh-agent (FTTR sub-ONT Mesh
+#   agent) instead of prplmesh; no downstream mini-OLT/FTTR.
 #
 # [VERIFIED 2026-12-22] ZWRT initramfs boot: eth0 2.5G / eth1 1G up, MT7916
 #   on PCIe0, WOE initialized, PON mode 7->6 gpon UP (seq=oem-gpon), temp
@@ -39,7 +40,8 @@ define Device/zte_g1615-cmcc
     kmod-mt7916-firmware \
     wpad-openssl \
     zte-wlan-caldata \
-    $(ZTE_WIFI_MESH_PACKAGES)
+    zmesh-agent \
+    zmesh-backhaul
   # sysupgrade board_name whitelist: DTS compatible first entries.
   # Do NOT add zte,133 / zte,zx279133 (SoC-wide strings would let any
   # ZX279133 board flash).

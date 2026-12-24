@@ -4,7 +4,7 @@
 # Based on the extracted OEM DTB (board_info SG651 V1.2, id 0x80008,
 # U-Boot V1.0.5 20260831).
 #
-# Flash layout (provisional, RAM-boot only until hardware-verified):
+# Persistent nand-ubi layout (inherits Device/zte-xgpon-onu-nand-ubi):
 # 12 MiB FIT kernel slot reclaiming OEM kernel0+kernel1 @ 0x00200000 while
 # preserving OEM usercfg (9 MiB RO @ 0x00e00000); 224 MiB shared dynamic UBI
 # concatenated around the read-only OEM parameter-tags partition.
@@ -19,8 +19,5 @@ define Device/star_sg651h
   DEVICE_DTS := zx279133-star-sg651h
   KERNEL_SIZE := 12288k
   SUPPORTED_DEVICES += star,sg651h
-  # Hardware verification pending (U-Boot FIT format, /proc/mtd, YT8821, PON).
-  IMAGES :=
-  ARTIFACTS :=
 endef
 TARGET_DEVICES += star_sg651h

@@ -24,6 +24,7 @@ EOS
 chmod +x "$T/zmesh-ctl"
 sed -e "s|^import { connect } from 'ubus';|const connect = null;|" \
     -e "s|^const CTL_BIN = .*|const CTL_BIN = '$T/zmesh-ctl';|" \
+    -e "s|^const BACKHAUL_BIN = .*|const BACKHAUL_BIN = '$T/backhaul';|" \
     -e "s|^const SOCK_PATH = .*|const SOCK_PATH = '$T/sock';|" \
     -e "s|^const RP_DIR = .*|const RP_DIR = '$T/rp/';|" \
     -e "s|^const RP_MARK = .*|const RP_MARK = '$T/mark';|" \

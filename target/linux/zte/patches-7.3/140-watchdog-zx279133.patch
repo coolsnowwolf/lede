@@ -152,15 +152,18 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  obj-$(CONFIG_21285_WATCHDOG) += wdt285.o
 --- a/drivers/watchdog/zx279133_wdt.c
 +++ b/drivers/watchdog/zx279133_wdt.c
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,370 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/clk.h>
++#include <linux/clk/zx279133-pll.h>
 +#include <linux/delay.h>
 +#include <linux/iopoll.h>
 +#include <linux/io.h>
++#include <linux/math64.h>
 +#include <linux/mfd/syscon.h>
 +#include <linux/module.h>
++#include <linux/notifier.h>
 +#include <linux/of.h>
 +#include <linux/platform_device.h>
 +#include <linux/regmap.h>
@@ -197,7 +200,49 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	struct clk_bulk_data clocks[2];
 +	void __iomem *base;
 +	unsigned long count_rate;
++	struct notifier_block oc_nb;
 +};
++
++static int zx279133_wdt_set_timeout(struct watchdog_device *wdd,
++				    unsigned int timeout);
++
++static int zx279133_wdt_oc_notify(struct notifier_block *nb,
++				  unsigned long action, void *data)
++{
++	struct zx279133_wdt *wdt = container_of(nb, struct zx279133_wdt, oc_nb);
++	unsigned long vco_hz = data ? *(unsigned long *)data : 0;
++	unsigned long new_rate;
++	unsigned int new_max, new_timeout;
++
++	(void)action;
++	if (!vco_hz)
++		return NOTIFY_DONE;
++
++	new_rate = (unsigned long)div64_u64(vco_hz,
++					    42000ULL * ZX279133_WDT_DIVIDER);
++	if (!new_rate)
++		return NOTIFY_DONE;
++
++	new_max = ZX279133_WDT_MAX_COUNT / new_rate;
++	if (!new_max)
++		new_max = 1;
++	wdt->count_rate = new_rate;
++	wdt->wdd.max_timeout = new_max;
++	new_timeout = min(wdt->wdd.timeout, new_max);
++	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
++		zx279133_wdt_set_timeout(&wdt->wdd, new_timeout);
++	else
++		wdt->wdd.timeout = new_timeout;
++
++	return NOTIFY_OK;
++}
++
++static void zx279133_wdt_oc_unregister(void *data)
++{
++	struct zx279133_wdt *wdt = data;
++
++	zx279133_p1376_notifier_unregister(&wdt->oc_nb);
++}
 +
 +static void zx279133_wdt_disable_clocks(void *data)
 +{
@@ -445,6 +490,14 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	ret = devm_add_action_or_reset(dev, zx279133_wdt_stop_action, wdt);
 +	if (ret)
 +		return ret;
++
++	wdt->oc_nb.notifier_call = zx279133_wdt_oc_notify;
++	if (!zx279133_p1376_notifier_register(&wdt->oc_nb)) {
++		ret = devm_add_action_or_reset(dev, zx279133_wdt_oc_unregister,
++					       wdt);
++		if (ret)
++			return ret;
++	}
 +
 +	dev_info(dev,
 +		 "running watchdog at %lu Hz, timeout %u s, reset %#x:%#x\n",

@@ -1578,16 +1578,189 @@ function dimDrillKey(dim, key) {
 	return null;
 }
 
+/* ------------------------------------------------------------------ */
+/* Persisted UI preferences and view-local runtime hooks               */
+/* ------------------------------------------------------------------ */
+
+var PREF_AUTO_REFRESH = 'zaudit.autoRefresh';
+var PREF_TREND_MODE = 'zaudit.trendMode';
+
+function readPref(key, def) {
+	try {
+		var v = window.localStorage.getItem(key);
+		return v == null ? def : v;
+	} catch (e) {
+		return def;
+	}
+}
+
+function writePref(key, value) {
+	try {
+		window.localStorage.setItem(key, String(value));
+	} catch (e) { /* private mode / storage disabled */ }
+}
+
+/*
+ * Keep focus and scroll anchors across DOM refreshes. The console redraws
+ * its content tree from scratch after each poll; without this the page
+ * jumps to the top and loses keyboard focus every five seconds.
+ */
+function captureUiState(rootEl) {
+	if (!rootEl)
+		return null;
+	var active = document.activeElement;
+	var path = null;
+	if (active && active !== rootEl && rootEl.contains(active)) {
+		var cur = active;
+		var parts = [];
+		while (cur && cur !== rootEl) {
+			var parent = cur.parentElement;
+			if (!parent)
+				break;
+			parts.unshift(Array.prototype.indexOf.call(parent.children, cur));
+			cur = parent;
+		}
+		if (cur === rootEl)
+			path = parts;
+	}
+	var scrolls = [];
+	var nodes = rootEl.querySelectorAll('.zac-table-wrap, .zaudit-table-wrap, .zac-nav, .zaudit-tabs, .zac-workspace');
+	for (var i = 0; i < nodes.length; i++) {
+		var n = nodes[i];
+		if (n.scrollTop || n.scrollLeft) {
+			scrolls.push({
+				cls: n.className,
+				idx: i,
+				top: n.scrollTop,
+				left: n.scrollLeft
+			});
+		}
+	}
+	return {
+		path: path,
+		tag: active && active.tagName ? active.tagName : '',
+		id: active && active.id ? active.id : '',
+		scrolls: scrolls,
+		winX: window.scrollX || 0,
+		winY: window.scrollY || 0
+	};
+}
+
+function restoreUiState(rootEl, state) {
+	if (!rootEl || !state)
+		return;
+	try {
+		window.scrollTo(state.winX || 0, state.winY || 0);
+	} catch (e) { /* non-scrollable viewport */ }
+	var nodes = rootEl.querySelectorAll('.zac-table-wrap, .zaudit-table-wrap, .zac-nav, .zaudit-tabs, .zac-workspace');
+	for (var i = 0; i < state.scrolls.length; i++) {
+		var sc = state.scrolls[i];
+		var n = nodes[sc.idx];
+		if (n && n.className === sc.cls) {
+			n.scrollTop = sc.top;
+			n.scrollLeft = sc.left;
+		}
+	}
+	if (!state.path)
+		return;
+	var active = document.activeElement;
+	if (active && active !== document.body && rootEl.contains(active))
+		return;
+	var cur = rootEl;
+	for (var j = 0; j < state.path.length; j++) {
+		cur = cur && cur.children ? cur.children[state.path[j]] : null;
+		if (!cur)
+			break;
+	}
+	if (cur && cur.focus) {
+		try { cur.focus({ preventScroll: true }); } catch (e) { try { cur.focus(); } catch (e2) {} }
+	} else if (state.id) {
+		var byId = document.getElementById(state.id);
+		if (byId && rootEl.contains(byId) && byId.focus) {
+			try { byId.focus({ preventScroll: true }); } catch (e3) {
+				try { byId.focus(); } catch (e4) {}
+			}
+		}
+	}
+}
+
+var activeAuditView = null;
+var clockTimer = null;
+var globalHandlersBound = false;
+
+/* LuCI keeps an empty hidden #modal_overlay > .modal node in the DOM (and some
+ * themes such as openwrt-2020 hide it off-screen rather than display:none);
+ * check body.modal-overlay-active first so polling works across all themes. */
+function hasOpenAuditModal() {
+	if (document.body && document.body.classList &&
+	    document.body.classList.contains('modal-overlay-active'))
+		return true;
+	var modals = document.querySelectorAll('.cbi-modal');
+	for (var i = 0; i < modals.length; i++) {
+		if (modals[i].closest && modals[i].closest('#modal_overlay'))
+			continue;
+		var cs = window.getComputedStyle(modals[i]);
+		if (cs.display !== 'none' && cs.visibility !== 'hidden')
+			return true;
+	}
+	return false;
+}
+
+function bindGlobalAuditHandlers() {
+	if (globalHandlersBound)
+		return;
+	globalHandlersBound = true;
+	document.addEventListener('visibilitychange', function() {
+		if (document.hidden)
+			return;
+		var v = activeAuditView;
+		if (v && v.rootEl && document.body.contains(v.rootEl))
+			v.onVisibilityResume();
+	});
+	document.addEventListener('keydown', function(ev) {
+		if (ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey)
+			return;
+		var v = activeAuditView;
+		if (!v || !v.rootEl || !document.body.contains(v.rootEl))
+			return;
+		var t = ev.target;
+		var tag = t && t.tagName ? t.tagName : '';
+		var typing = /^(INPUT|TEXTAREA|SELECT)$/.test(tag) || (t && t.isContentEditable);
+		if (ev.key === '/' && !typing) {
+			var q = v.rootEl.querySelector('.zac-filter-input:not(.is-mac)');
+			if (q) {
+				ev.preventDefault();
+				q.focus();
+				if (q.select)
+					q.select();
+			}
+		} else if (ev.key === 'Escape' && typing && t.classList &&
+			   t.classList.contains('zac-filter-input')) {
+			ev.preventDefault();
+			if (t.value) {
+				t.value = '';
+				if (t.classList.contains('is-mac'))
+					v.applyFilter({ mac: '' });
+				else
+					v.applyFilter({ q: '' });
+			} else {
+				t.blur();
+			}
+		}
+	});
+}
+
 return view.extend({
 	consoleModule: 'dashboard',
 	rankDim: 'client',
+	rankShown: 60,
 	activeTab: 'stream',
 	logScope: 'all',
 	reportDim: 'proto',
 	reportWindow: 3600,
 	reportMetric: 'hits',
 	reportFilter: '',
-	trendMode: 'area',
+	trendMode: readPref(PREF_TREND_MODE, 'area') === 'bar' ? 'bar' : 'area',
 	filterMac: '',
 	filterProto: '',
 	filterAction: '',
@@ -1597,7 +1770,7 @@ return view.extend({
 	overviewWindow: 3600,
 	page: 1,
 	pageSize: 100,
-	autoRefresh: true,
+	autoRefresh: readPref(PREF_AUTO_REFRESH, '1') !== '0',
 	uciEnabled: false,
 	exportMaxLines: 256,
 	lastData: null,
@@ -1609,13 +1782,15 @@ return view.extend({
 	_loading: false,
 	_lastError: null,
 	_sig: '',
-	_exporting: false,
+	_exporting: null,
 	_draft: null,
 	_rulesDraft: null,
 	_rulesRemoved: [],
 	_newRuleSeq: 0,
 	_reportRows: null,
 	_reportCache: null,
+	_reportPending: {},
+	_barObserver: null,
 
 	parseSqmApps: function(raw) {
 		var map = {};
@@ -1772,47 +1947,35 @@ return view.extend({
 			var link = document.createElement('link');
 			link.id = 'zaudit-css';
 			link.rel = 'stylesheet';
-			link.href = L.resource('zte-audit/zte-audit.css') + '?v=1.0.0-r9';
+			link.href = L.resource('zte-audit/zte-audit.css') + '?v=1.0.0-r10';
 			document.head.appendChild(link);
 		}
 		if (!document.getElementById('zaudit-console-css')) {
 			var clink = document.createElement('link');
 			clink.id = 'zaudit-console-css';
 			clink.rel = 'stylesheet';
-			clink.href = L.resource('zte-audit/console.css') + '?v=1.0.0-r1';
+			clink.href = L.resource('zte-audit/console.css') + '?v=1.0.0-r2';
 			document.head.appendChild(clink);
 		}
 		return Promise.all([
-			uci.load('zte_audit'),
+			L.resolveDefault(uci.load('zte_audit'), null),
 			L.resolveDefault(callAuditStatus(), { running: 0, enabled: 0 }),
 			L.resolveDefault(fs.read_direct('/tmp/run/sqm-npu-apps.json', 'json'), null)
 		]).then(L.bind(function(res) {
 			var st = res[1] || { running: 0, enabled: 0 };
 			this.appMap = this.parseSqmApps(res[2]);
-			if (!st.running) {
+			if (!st.running)
 				return emptyData(st);
-			}
-			var offset = (this.page - 1) * this.pageSize;
-			var since = this.listSince();
-			return Promise.all([
-				L.resolveDefault(callAuditList(this.pageSize, offset, this.filterMac, this.filterProto, this.filterAction, this.filterQuery, since, 0, this.filterSort), null),
-				L.resolveDefault(callAuditClients(), null),
-				L.resolveDefault(callAuditDomains(), null),
-				L.resolveDefault(callAuditSummary(this.overviewWindow), null)
-			]).then(function(sub) {
-				var data = emptyData(st);
-				if (sub[0]) data.list = sub[0];
-				if (sub[1]) data.clients = sub[1];
-				if (sub[2]) data.domains = sub[2];
-				if (sub[3]) data.summary = sub[3];
-				return data;
-			});
+			/* Only pull the payloads the initial module really needs. */
+			return this.fetchLive(st);
 		}, this));
 	},
 
-	fetchLive: function() {
+	fetchLive: function(statusOverride) {
 		var self = this;
-		return callAuditStatus().then(L.bind(function(st) {
+		var statusPromise = statusOverride ? Promise.resolve(statusOverride) :
+			L.resolveDefault(callAuditStatus(), { running: 0, enabled: 0 });
+		return statusPromise.then(L.bind(function(st) {
 			st = st || { running: 0, enabled: 0 };
 			var data = emptyData(st);
 			if (!st.running)
@@ -1978,7 +2141,11 @@ return view.extend({
 
 		if (cached && Date.now() - cached.ts < 15000)
 			return Promise.resolve(cached.report);
-		return callAuditReport(windowSec, dim, 48)
+		if (!this._reportPending)
+			this._reportPending = {};
+		if (this._reportPending[key])
+			return this._reportPending[key];
+		var pending = callAuditReport(windowSec, dim, 48)
 			.then(function(rep) {
 				if (!rep || !rep.dimension)
 					throw new Error('报表返回为空');
@@ -1993,26 +2160,45 @@ return view.extend({
 				     Number(self.lastData.report.window_sec || 0) !== Number(windowSec || 0)))
 					self.lastData.report = null;
 				throw err;
+			})
+			.then(function(rep) {
+				delete self._reportPending[key];
+				return rep;
+			}, function(err) {
+				delete self._reportPending[key];
+				throw err;
 			});
+		this._reportPending[key] = pending;
+		return pending;
 	},
 
 	exportText: function(kind, name) {
+		var self = this;
+		if (this._exporting)
+			return Promise.resolve();
 		var win = this.filterWindow;
 		var since = Number(win) > 0 ?
 			Math.max(0, Math.floor(Date.now() / 1000) - Number(win)) : 0;
+		this.setExportUi(kind);
 		return callAuditExport('jsonl', kind, 0, since, 0).then(function(res) {
 			if (!res || !res.text)
 				throw new Error('导出返回为空');
 			downloadTextFile(name, res.text, res.content_type || 'application/x-ndjson');
-			ui.addTimeLimitedNotification(null, E('p', '已导出 ' + fmtNum(res.lines) + ' 行 ' +
-				(res.truncated ? '（已按上限截断）' : '')), 3000, 'notice');
+			ui.addTimeLimitedNotification(null, E('p', '已导出 ' + fmtNum(res.lines) + ' 行' +
+				(res.truncated ? '（已按上限截断）' : '') + ' → ' + name), 3500, 'notice');
 		}).catch(function(err) {
 			ui.addNotification(null, E('p', '导出失败: ' +
 				((err && err.message) ? err.message : String(err))), 'danger');
+		}).then(function() {
+			self.setExportUi(null);
 		});
 	},
 
 	exportMetrics: function() {
+		var self = this;
+		if (this._exporting)
+			return Promise.resolve();
+		this.setExportUi('metrics');
 		return callAuditMetrics().then(function(res) {
 			if (!res || !res.text)
 				throw new Error('指标返回为空');
@@ -2022,7 +2208,120 @@ return view.extend({
 		}).catch(function(err) {
 			ui.addNotification(null, E('p', '指标导出失败: ' +
 				((err && err.message) ? err.message : String(err))), 'danger');
+		}).then(function() {
+			self.setExportUi(null);
 		});
+	},
+
+	setExportUi: function(kind) {
+		this._exporting = kind || null;
+		if (!this.rootEl)
+			return;
+		var nodes = this.rootEl.querySelectorAll('[data-export-kind]');
+		for (var i = 0; i < nodes.length; i++) {
+			var btn = nodes[i];
+			var bkind = btn.getAttribute('data-export-kind');
+			var lbl = btn.querySelector('[data-role="btn-label"]');
+			if (!btn.getAttribute('data-base-label'))
+				btn.setAttribute('data-base-label', lbl ? lbl.textContent : btn.textContent.trim());
+			var base = btn.getAttribute('data-base-label');
+			var busy = !!(kind && bkind === kind);
+			btn.disabled = !!kind;
+			btn.classList.toggle('is-busy', busy);
+			btn.setAttribute('aria-busy', busy ? 'true' : 'false');
+			if (lbl)
+				lbl.textContent = busy ? '导出中…' : base;
+			else
+				btn.textContent = busy ? '导出中…' : base;
+		}
+	},
+
+	setLoadingUi: function(loading) {
+		if (this.rootEl) {
+			this.rootEl.classList.toggle('is-loading', !!loading);
+			this.rootEl.setAttribute('aria-busy', loading ? 'true' : 'false');
+		}
+		var btn = this.rootEl && this.rootEl.querySelector('[data-role="refresh-btn"]');
+		if (!btn)
+			return;
+		btn.disabled = !!loading;
+		btn.setAttribute('aria-busy', loading ? 'true' : 'false');
+		var lbl = btn.querySelector('[data-role="btn-label"]');
+		if (lbl)
+			lbl.textContent = loading ? '刷新中…' : '刷新';
+	},
+
+	updateClock: function() {
+		if (!this.rootEl)
+			return;
+		var el = this.rootEl.querySelector('[data-role="updated"]');
+		if (!el)
+			return;
+		var now = Math.floor(Date.now() / 1000);
+		el.textContent = fmtClock(now, true);
+		var last = this.lastUpdated ? fmtTime(Math.floor(this.lastUpdated / 1000)) : '-';
+		el.setAttribute('datetime', new Date(now * 1000).toISOString());
+		el.setAttribute('title', '当前时间 · 上次刷新 ' + last +
+			(this.autoRefresh ? ' · 每 5 秒自动刷新' : ' · 自动刷新已暂停'));
+	},
+
+	startClock: function() {
+		if (clockTimer)
+			window.clearInterval(clockTimer);
+		clockTimer = window.setInterval(function() {
+			var v = activeAuditView;
+			if (!v || !v.rootEl || !document.body.contains(v.rootEl)) {
+				window.clearInterval(clockTimer);
+				clockTimer = null;
+				return;
+			}
+			if (!document.hidden)
+				v.updateClock();
+		}, 1000);
+		this.updateClock();
+	},
+
+	setRankDim: function(dim) {
+		if (!dim || dim === this.rankDim)
+			return;
+		this.rankDim = dim;
+		this.rankShown = 60;
+		this.refreshView(true);
+	},
+
+	setRankShown: function(limit) {
+		this.rankShown = Math.max(20, Number(limit) || 60);
+		this.refreshDomOnly();
+	},
+
+	setTrendMode: function(mode) {
+		mode = mode === 'bar' ? 'bar' : 'area';
+		if (mode === this.trendMode)
+			return;
+		this.trendMode = mode;
+		writePref(PREF_TREND_MODE, mode);
+		this.refreshDomOnly();
+	},
+
+	setAutoRefresh: function(enabled) {
+		this.autoRefresh = !!enabled;
+		writePref(PREF_AUTO_REFRESH, this.autoRefresh ? '1' : '0');
+		this.updateClock();
+		if (this.autoRefresh)
+			this.refreshView(true);
+	},
+
+	onVisibilityResume: function() {
+		if (!this.rootEl || document.hidden || !this.autoRefresh || this._saving || this._loading)
+			return;
+		if (hasOpenAuditModal())
+			return;
+		if (Date.now() - (this.lastUpdated || 0) < 4500)
+			return;
+		var ae = document.activeElement;
+		if (ae && (/^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName) || ae.isContentEditable))
+			return;
+		this.refreshView(false);
 	},
 
 	waitAuditState: function(wantEnabled, triesLeft) {
@@ -2462,7 +2761,18 @@ return view.extend({
 					E('span', { 'class': 'zaudit-detail-val' + (item[2] ? ' is-mono' : '') }, item[1])
 				]);
 			})),
-			E('div', { 'class': 'button-row', 'style': 'margin-top:14px;' }, [
+			E('div', { 'class': 'button-row', 'style': 'margin-top:14px; display:flex; gap:8px; flex-wrap:wrap;' }, [
+				E('button', {
+					'type': 'button',
+					'class': 'btn cbi-button cbi-button-action',
+					click: function() {
+						copyToClipboard(JSON.stringify(r, null, 2)).then(function() {
+							ui.addTimeLimitedNotification(null, E('p', '已复制记录 JSON'), 1800, 'notice');
+						}).catch(function() {
+							ui.addNotification(null, E('p', '复制失败，请手动选择文本'), 'danger');
+						});
+					}
+				}, '复制 JSON'),
 				E('button', {
 					'type': 'button',
 					'class': 'btn cbi-button cbi-button-neutral',
@@ -4504,6 +4814,7 @@ return view.extend({
 		if (!key || this.consoleModule === key)
 			return;
 		this.consoleModule = key;
+		this._sig = '';
 		this.refreshDomOnly();
 		this.refreshView(true);
 	},
@@ -4518,6 +4829,7 @@ return view.extend({
 		this.activeTab = tab;
 		if (tab === 'rules')
 			this.ensureRulesDraft();
+		this._sig = '';
 		this.refreshDomOnly();
 		this.refreshView(true);
 	},
@@ -4640,12 +4952,21 @@ return view.extend({
 		]);
 	},
 
+	applyRootDom: function(nextRoot) {
+		if (!this.rootEl || !nextRoot)
+			return;
+		var state = captureUiState(this.rootEl);
+		dom.content(this.rootEl, Array.from(nextRoot.childNodes));
+		this.rootEl.classList.toggle('is-loading', !!this._loading);
+		restoreUiState(this.rootEl, state);
+		this.attachInteractions();
+	},
+
 	refreshDomOnly: function() {
 		if (!this.rootEl)
 			return;
 		var data = this.lastData || emptyData({ running: 0, enabled: 0 });
-		dom.content(this.rootEl, Array.from(this.buildDom(data).childNodes));
-		this.attachInteractions();
+		this.applyRootDom(this.buildDom(data));
 	},
 
 	dataSignature: function(data) {
@@ -4663,6 +4984,20 @@ return view.extend({
 		if (!this.rootEl || !this.lastData)
 			return;
 		this.syncConsoleMetrics();
+		if (typeof ResizeObserver !== 'undefined') {
+			if (this._barObserver) {
+				try { this._barObserver.disconnect(); } catch (e) {}
+				this._barObserver = null;
+			}
+			var bar = this.rootEl.querySelector('.zac-cmdbar');
+			if (bar) {
+				var self = this;
+				this._barObserver = new ResizeObserver(function() {
+					self.syncConsoleMetrics();
+				});
+				this._barObserver.observe(bar);
+			}
+		}
 		if (this.consoleModule === 'workspace') {
 			if (this.activeTab === 'report') {
 				var reportChart = this.rootEl.querySelector('[data-role="report-chart"]');
@@ -4693,8 +5028,7 @@ return view.extend({
 		var gen = ++this._reqGen;
 		this._inFlight = true;
 		this._loading = true;
-		if (this.rootEl)
-			this.rootEl.classList.add('is-loading');
+		this.setLoadingUi(true);
 		return this.fetchLive().then(function(data) {
 			if (gen !== self._reqGen)
 				return;
@@ -4705,25 +5039,16 @@ return view.extend({
 			var sig = self.dataSignature(data);
 			if (sig === self._sig && self.rootEl) {
 				self.lastData = data;
-				var upd = self.rootEl.querySelector('[data-role="updated"]');
-				if (upd)
-					upd.textContent = '更新于 ' + fmtTime(Math.floor(self.lastUpdated / 1000), false);
-				self.rootEl.classList.remove('is-loading');
+				self.setLoadingUi(false);
+				self.updateClock();
 				return;
 			}
 			self._sig = sig;
 			self.lastData = data;
 			if (self.rootEl) {
-				var tabId = document.activeElement && document.activeElement.id;
-				var keepTabFocus = typeof tabId === 'string' && tabId.indexOf('zaudit-tab-') === 0;
-				dom.content(self.rootEl, Array.from(self.buildDom(data).childNodes));
-				self.rootEl.classList.remove('is-loading');
-				self.attachInteractions();
-				if (keepTabFocus) {
-					var tb = self.rootEl.querySelector('#zaudit-tab-' + self.activeTab);
-					if (tb)
-						tb.focus();
-				}
+				self.applyRootDom(self.buildDom(data));
+				self.setLoadingUi(false);
+				self.updateClock();
 			}
 		}).catch(function(err) {
 			if (gen !== self._reqGen)
@@ -4734,7 +5059,7 @@ return view.extend({
 			self.lastUpdated = Date.now();
 			self._sig = '';
 			if (self.rootEl) {
-				self.rootEl.classList.remove('is-loading');
+				self.setLoadingUi(false);
 				self.refreshDomOnly();
 			}
 		});
@@ -4743,15 +5068,19 @@ return view.extend({
 	render: function(data) {
 		var self = this;
 		this.lastData = data;
+		this.lastUpdated = Date.now();
 		this.rootEl = this.buildDom(data);
+		activeAuditView = this;
+		bindGlobalAuditHandlers();
+		this.startClock();
 		this.attachInteractions();
 
 		poll.add(function() {
 			if (!self.rootEl || !document.body.contains(self.rootEl))
 				return Promise.resolve();
-			if (!self.autoRefresh || self._saving)
+			if (!self.autoRefresh || self._saving || document.hidden)
 				return Promise.resolve();
-			if (document.querySelector('.modal'))
+			if (hasOpenAuditModal())
 				return Promise.resolve();
 			if (self.consoleModule === 'workspace') {
 				if (self.activeTab === 'settings' || self.activeTab === 'report')
@@ -4759,8 +5088,11 @@ return view.extend({
 				if (self.activeTab === 'rules' && self.rulesDirty())
 					return Promise.resolve();
 			}
+			/* Do not redraw under a hovered chart; the tooltip would flicker. */
+			if (self.rootEl.querySelector('.zac-chart:hover, [data-role="report-chart"]:hover'))
+				return Promise.resolve();
 			var ae = document.activeElement;
-			if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'SELECT' || ae.tagName === 'TEXTAREA'))
+			if (ae && (/^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName) || ae.isContentEditable))
 				return Promise.resolve();
 			return self.refreshView(false);
 		}, 5);

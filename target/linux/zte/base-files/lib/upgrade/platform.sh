@@ -670,7 +670,7 @@ zte_ubi_reset_overlay() {
 
 zte_dual_ubi_norm_board() {
 	case "$1" in
-		zte,g7615-cu|zte,g7615-ct|zte,g7615-cmcc|zte,hx5-fm1pro) echo "zte,g7615" ;;
+		zte,g7615-cu|zte,g7615-ct|zte,g7615-cmcc) echo "zte,g7615" ;;
 		*) echo "$1" ;;
 	esac
 }

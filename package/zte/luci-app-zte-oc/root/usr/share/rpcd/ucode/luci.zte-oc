@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Native rpcd/ucode backend for luci-app-zte-oc (ZX279133 NPU/CCI/NPPT OC).
+'use strict';
+
+import { access, glob, readfile, stat } from 'fs';
+import { cursor } from 'uci';
+
+const SYSFS = '/sys/bus/platform/devices/10e10000.clock-controller';
+const OC_STATUS = SYSFS + '/oc_status';
+const APPLY_BIN = '/usr/sbin/zte-oc-apply';
+const ROLLBACK_META = '/tmp/run/zte-oc-rollback.meta';
+const BOOT_SENTINEL = '/etc/zte_oc.pending';
+
+const VALID_NPU = [ 688, 750, 800, 900, 1000, 1100, 1200 ];
+const VALID_CCI = [ 'auto', '500', '400', 'sync', 'half' ];
+const VALID_NPPT = [ 416, 500, 625 ];
+
+function readTrim(path) {
+	let data = readfile(path);
+	return data != null ? trim(data) : null;
+}
+
+function parseKv(text) {
+	let out = {};
+	if (!text)
+		return out;
+	for (let tok in split(trim(text), /\s+/)) {
+		let eq = index(tok, '=');
+		if (eq > 0) {
+			let k = substr(tok, 0, eq);
+			let v = substr(tok, eq + 1);
+			out[k] = match(v, /^-?[0-9]+$/) ? int(v) : v;
+		}
+	}
+	return out;
+}
+
+function readTempMc() {
+	let dirs = glob('/sys/class/hwmon/hwmon*');
+	if (!dirs)
+		return null;
+	for (let d in dirs) {
+		let name = readTrim(d + '/name');
+		if (name == 'zx279133_pvt' || name == 'zx279133_thermal') {
+			let raw = readTrim(d + '/temp1_input');
+			if (raw != null && match(raw, /^-?[0-9]+$/))
+				return int(raw);
+		}
+	}
+	return null;
+}
+
+function readCpuRegulatorUv() {
+	let dirs = glob('/sys/class/regulator/regulator.*');
+	if (!dirs)
+		return null;
+	for (let d in dirs) {
+		let name = readTrim(d + '/name');
+		if (name == 'vcc0v8_a53') {
+			let raw = readTrim(d + '/microvolts');
+			if (raw != null && match(raw, /^[0-9]+$/))
+				return int(raw);
+		}
+	}
+	return null;
+}
+
+function readQosSummary() {
+	let raw = readfile('/sys/class/net/lan1/device/npu_qos');
+	if (!raw)
+		return { available: false, enabled: false };
+	let first = split(raw, '\n')[0] || '';
+	let kv = parseKv(first);
+	return {
+		available: true,
+		enabled: kv.enabled == 1,
+		plcr_buckets: kv.plcr_buckets || 0
+	};
+}
+
+function readConfig() {
+	let uci = cursor();
+	let enabled = uci.get('zte_oc', 'main', 'enabled') == '1';
+	let npu_freq = int(uci.get('zte_oc', 'main', 'npu_freq') || '688');
+	let cci_mode = uci.get('zte_oc', 'main', 'cci_mode') || 'auto';
+	let nppt_freq = int(uci.get('zte_oc', 'main', 'nppt_freq') || '416');
+	let boot_delay = int(uci.get('zte_oc', 'main', 'boot_delay') || '25');
+	if (!(npu_freq in VALID_NPU))
+		npu_freq = 688;
+	if (!(cci_mode in VALID_CCI))
+		cci_mode = 'auto';
+	if (!(nppt_freq in VALID_NPPT))
+		nppt_freq = 416;
+	if (boot_delay < 10 || boot_delay > 120)
+		boot_delay = 25;
+	return {
+		enabled: enabled,
+		npu_freq: npu_freq,
+		cci_mode: cci_mode,
+		nppt_freq: nppt_freq,
+		boot_delay: boot_delay
+	};
+}
+
+function readRollbackState() {
+	let raw = readfile(ROLLBACK_META);
+	if (!raw)
+		return { active: false, remaining: 0 };
+	let kv = {};
+	for (let line in split(raw, '\n')) {
+		let eq = index(line, '=');
+		if (eq > 0)
+			kv[substr(line, 0, eq)] = trim(substr(line, eq + 1));
+	}
+	let now = time();
+	let exp = int(kv.expires || '0');
+	let rem = exp > now ? (exp - now) : 0;
+	return {
+		active: true,
+		remaining: rem,
+		prev_npu: int(kv.prev_npu || '688'),
+		prev_cci: kv.prev_cci || 'auto',
+		prev_nppt: int(kv.prev_nppt || '416')
+	};
+}
+
+function liveCciMode(cci_mux) {
+	if (cci_mux == 7) return '500';
+	if (cci_mux == 5) return '400';
+	if (cci_mux == 6) return 'sync';
+	if (cci_mux == 4) return 'half';
+	return 'auto';
+}
+
+function liveNpuMhz(ppu_khz) {
+	if (!ppu_khz)
+		return 688;
+	let mhz = int(ppu_khz / 1000);
+	if (mhz == 688 || mhz == 689)
+		return 688;
+	return (mhz in VALID_NPU) ? mhz : 688;
+}
+
+function liveNpptMhz(nppt_khz) {
+	if (!nppt_khz)
+		return 416;
+	let mhz = int(nppt_khz / 1000);
+	if (mhz >= 600) return 625;
+	if (mhz >= 480) return 500;
+	return 416;
+}
+
+function buildStatus() {
+	let supported = access(OC_STATUS, 'r') == true;
+	let live = supported ? parseKv(readTrim(OC_STATUS)) : {};
+	let cpuCur = readTrim('/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq');
+	let cpuMax = readTrim('/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq');
+	let cpuGov = readTrim('/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor');
+
+	return {
+		supported: supported,
+		live: live,
+		live_npu_mhz: liveNpuMhz(live.ppu_khz),
+		live_cci_mode: liveCciMode(live.cci_mux),
+		live_nppt_mhz: liveNpptMhz(live.nppt_khz),
+		temp_mc: readTempMc(),
+		cpu: {
+			cur_khz: cpuCur != null ? int(cpuCur) : null,
+			max_khz: cpuMax != null ? int(cpuMax) : null,
+			governor: cpuGov || '',
+			voltage_uv: readCpuRegulatorUv(),
+			hw_max_uv: 881000
+		},
+		qos: readQosSummary(),
+		config: readConfig(),
+		rollback: readRollbackState(),
+		boot_settling: stat(BOOT_SENTINEL) != null
+	};
+}
+
+function validateArgs(args) {
+	let npu = int(args.npu_freq);
+	let cci = '' + (args.cci_mode || 'auto');
+	let nppt = int(args.nppt_freq);
+	let boot_delay = int(args.boot_delay || 25);
+
+	if (!(npu in VALID_NPU))
+		return { error: 'Invalid NPU frequency (allowed: 688, 750, 800, 900, 1000, 1100, 1200 MHz)' };
+	if (!(cci in VALID_CCI))
+		return { error: 'Invalid CCI mode (allowed: auto, 500, 400, sync, half)' };
+	if (!(nppt in VALID_NPPT))
+		return { error: 'Invalid NPPT/WOE1 frequency (allowed: 416, 500, 625 MHz)' };
+	if (cci == 'sync' && npu > 800)
+		return { error: 'CCI sync mode (pll/2) is blocked above 800 MHz (ZX279133 CCI physical ceiling is 812.5 MHz)' };
+	if (cci == 'half' && npu < 1000)
+		return { error: 'CCI half mode (pll/4) is only available at NPU >= 1000 MHz' };
+	if (boot_delay < 10) boot_delay = 10;
+	if (boot_delay > 120) boot_delay = 120;
+
+	return {
+		npu: npu,
+		cci: cci,
+		nppt: nppt,
+		enabled: !!args.enabled,
+		boot_delay: boot_delay
+	};
+}
+
+return {
+	'luci.zte-oc': {
+		status: {
+			call: function() {
+				return buildStatus();
+			}
+		},
+		test_apply: {
+			args: {
+				npu_freq: 688,
+				cci_mode: 'auto',
+				nppt_freq: 416,
+				enabled: false,
+				boot_delay: 25
+			},
+			call: function(req) {
+				if (access(OC_STATUS, 'r') != true)
+					return { ok: false, error: 'ZX279133 OC sysfs interface not available on this device' };
+				let v = validateArgs(req.args || {});
+				if (v.error)
+					return { ok: false, error: v.error };
+
+				let before = buildStatus();
+				let prev_npu = '' + before.live_npu_mhz;
+				let prev_cci = '' + before.live_cci_mode;
+				let prev_nppt = '' + before.live_nppt_mhz;
+
+				/* Arm 20s automatic rollback timer BEFORE touching hardware PLL */
+				let rcArm = system([ APPLY_BIN, 'arm-rollback', '20', prev_npu, prev_cci, prev_nppt ]);
+				if (rcArm != 0)
+					return { ok: false, error: 'Failed to arm automatic rollback timer' };
+
+				let rc = system([ APPLY_BIN, 'apply', '' + v.npu, v.cci, '' + v.nppt ]);
+				if (rc != 0) {
+					system([ APPLY_BIN, 'rollback' ]);
+					return { ok: false, error: 'Kernel rejected frequency transition (code ' + rc + ')' };
+				}
+
+				return {
+					ok: true,
+					status: buildStatus()
+				};
+			}
+		},
+		confirm: {
+			args: {
+				npu_freq: 688,
+				cci_mode: 'auto',
+				nppt_freq: 416,
+				enabled: false,
+				boot_delay: 25
+			},
+			call: function(req) {
+				let v = validateArgs(req.args || {});
+				if (v.error)
+					return { ok: false, error: v.error };
+
+				system([ APPLY_BIN, 'cancel-rollback' ]);
+
+				let uci = cursor();
+				if (!uci.get('zte_oc', 'main'))
+					uci.set('zte_oc', 'main', 'zte_oc');
+				uci.set('zte_oc', 'main', 'enabled', v.enabled ? '1' : '0');
+				uci.set('zte_oc', 'main', 'npu_freq', '' + v.npu);
+				uci.set('zte_oc', 'main', 'cci_mode', v.cci);
+				uci.set('zte_oc', 'main', 'nppt_freq', '' + v.nppt);
+				uci.set('zte_oc', 'main', 'boot_delay', '' + v.boot_delay);
+				uci.commit('zte_oc');
+
+				return {
+					ok: true,
+					status: buildStatus()
+				};
+			}
+		},
+		rollback: {
+			args: {
+				to_stock: false
+			},
+			call: function(req) {
+				let toStock = req.args && req.args.to_stock == true;
+				let rc = toStock
+					? system([ APPLY_BIN, 'rollback', 'stock' ])
+					: system([ APPLY_BIN, 'rollback' ]);
+				if (toStock) {
+					let uci = cursor();
+					if (!uci.get('zte_oc', 'main'))
+						uci.set('zte_oc', 'main', 'zte_oc');
+					uci.set('zte_oc', 'main', 'enabled', '0');
+					uci.set('zte_oc', 'main', 'npu_freq', '688');
+					uci.set('zte_oc', 'main', 'cci_mode', 'auto');
+					uci.set('zte_oc', 'main', 'nppt_freq', '416');
+					uci.commit('zte_oc');
+				}
+				return {
+					ok: rc == 0,
+					status: buildStatus()
+				};
+			}
+		}
+	}
+};

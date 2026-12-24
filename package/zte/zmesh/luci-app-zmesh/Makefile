@@ -7,7 +7,7 @@ LUCI_PKGARCH:=all
 
 PKG_NAME:=luci-app-zmesh
 PKG_VERSION:=1.1.0
-PKG_RELEASE:=8
+PKG_RELEASE:=10
 PKG_LICENSE:=GPL-2.0-only
 PKG_MAINTAINER:=fxfall <https://github.com/fxfall/zmesh>
 PKG_URL:=https://github.com/fxfall/zmesh

@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zmesh-agent
 PKG_VERSION:=1.2.0
-PKG_RELEASE:=11
+PKG_RELEASE:=12
 PKG_LICENSE:=GPL-2.0-only
 PKG_FILE_DEPENDS:=$(CURDIR)/include $(CURDIR)/src $(CURDIR)/files
 PKG_CONFIG_DEPENDS:= \
@@ -87,7 +87,9 @@ ifneq ($(or $(CONFIG_ZMESH_AGENT_MOD_QWRT),$(CONFIG_ZMESH_AGENT_MOD_QWRT_QCOM)),
   AGENT_SRCS += $(PKG_BUILD_DIR)/src/backends/backend_qwrt.c
 endif
 ifneq ($(CONFIG_ZMESH_AGENT_MOD_ZWRT),)
-  AGENT_SRCS += $(PKG_BUILD_DIR)/src/backends/backend_zwrt.c
+  AGENT_SRCS += $(PKG_BUILD_DIR)/src/backends/backend_zwrt.c \
+	$(PKG_BUILD_DIR)/src/agent/zmesh_backhaul.c \
+	$(PKG_BUILD_DIR)/src/agent/zmesh_backhaul_sys.c
 endif
 
 define Build/Prepare
@@ -103,9 +105,10 @@ define Build/Compile
 endef
 
 define Package/zmesh-agent/install
-	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/lib/upgrade/keep.d
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zmesh-agent $(1)/usr/sbin/zmesh-agent
 	$(INSTALL_BIN) ./files/zmesh-agent.init $(1)/etc/init.d/zmesh-agent
+	echo /etc/zmesh/backhaul > $(1)/lib/upgrade/keep.d/zmesh-agent
 endef
 
 $(eval $(call BuildPackage,zmesh-agent))

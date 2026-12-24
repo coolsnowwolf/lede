@@ -84,6 +84,8 @@ static zmesh_err_t zmesh_ext_decode(const struct zmesh_rx_frame *rx,
 		if (p && zmesh_ext_parse_telemetry(p, plen, &tel) == ZMESH_OK) {
 			if (ev->node.radio_count == 0U && tel.radio_count > 0U)
 				ev->node.radio_count = tel.radio_count;
+			if (tel.link_tier <= (uint8_t)ZMESH_LINK_80211S)
+				ev->node.link_tier = (uint8_t)(tel.link_tier + 1U);
 		}
 
 		p = zmesh_ext_find_sub(rx->tlvs, ZMESH_EXT_SUB_PORT_STATE, NULL, &plen);

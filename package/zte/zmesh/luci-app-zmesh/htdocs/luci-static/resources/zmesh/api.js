@@ -797,7 +797,7 @@ function renderMeshTopologySvg(nodes, onSelectNode) {
 			var wifiCnt = cliList.filter(function(c) { return c.conn_type !== 'wired' && c.conn_type !== 'lan'; }).length;
 			var lanCnt = cliList.filter(function(c) { return c.conn_type === 'lan'; }).length;
 			var wiredCnt = cliList.length - wifiCnt - lanCnt;
-			var titleTag = isRoot ? (n.role === 'master' ? _('[AC Controller]') : _('[Controller]')) : (isOnline ? '' : _('[Offline]'));
+			var titleTag = isRoot ? (n.role === 'master' ? _('[AC Controller]') : (n.role === 'agent' ? '[' + _('Agent') + ']' : _('[Controller]'))) : (isOnline ? '' : _('[Offline]'));
 			var titlePrefix = titleTag ? (titleTag + ' ') : '';
 			var titleStr = truncPx(titlePrefix + (n.alias || n.hostname || n.node_id), 182, 13);
 			var oemRealName = (n.proto && isOemStockProto(n.proto)) ?

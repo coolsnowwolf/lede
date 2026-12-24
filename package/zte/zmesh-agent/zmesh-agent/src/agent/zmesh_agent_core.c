@@ -520,10 +520,13 @@ uint32_t zmesh_agent_local_ext_caps(const struct zmesh_agent_ctx *ag)
 			ZMESH_EXT_CAP_MULTI_SSID_VLAN |
 			ZMESH_EXT_CAP_UDP_FALLBACK;
 
-	(void)ag;
 #ifndef ZMESH_NO_WSC
 	/* Each WSC TLV of an M2 is applied to the radios of its RF Bands */
 	caps |= ZMESH_EXT_CAP_WSC_M1M2 | ZMESH_EXT_CAP_WSC_PER_BAND;
+	if (ag->backhaul_capable)
+		caps |= ZMESH_EXT_CAP_BACKHAUL;
+#else
+	(void)ag;
 #endif
 	return caps;
 }
@@ -1131,6 +1134,11 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 					retry = true;
 			}
 			applied++;
+		}
+		if (applied > 0U && ag->backhaul_capable) {
+			/* Every M2 carries them, unless there is nothing to use */
+			ag->backhaul     = ag->wsc.bh;
+			ag->backhaul_new = true;
 		}
 		/* One band done does not make up for another one that failed */
 		if (retry) {

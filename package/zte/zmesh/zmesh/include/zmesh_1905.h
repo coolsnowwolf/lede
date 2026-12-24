@@ -50,11 +50,16 @@ extern "C" {
 #define ZMESH_TLV_AL_MAC                0x01U
 #define ZMESH_TLV_MAC_ADDR              0x02U
 #define ZMESH_TLV_DEVICE_INFO           0x03U
+#define ZMESH_TLV_1905_NEIGHBOR         0x07U
+#define ZMESH_TLV_LINK_METRIC_QUERY     0x08U
+#define ZMESH_TLV_TX_LINK_METRIC        0x09U
+#define ZMESH_TLV_RX_LINK_METRIC        0x0AU
+#define ZMESH_TLV_VENDOR_SPECIFIC       0x0BU
+#define ZMESH_TLV_LINK_METRIC_RESULT    0x0CU
 #define ZMESH_TLV_SEARCHED_ROLE         0x0DU
 #define ZMESH_TLV_AUTOCFG_FREQ_BAND     0x0EU
 #define ZMESH_TLV_SUPPORTED_ROLE        0x0FU
 #define ZMESH_TLV_SUPPORTED_FREQ_BAND   0x10U
-#define ZMESH_TLV_VENDOR_SPECIFIC       0x0BU
 #define ZMESH_TLV_WSC                   0x11U
 #define ZMESH_TLV_SUPPORTED_SERVICE     0x80U
 #define ZMESH_TLV_SEARCHED_SERVICE      0x81U
@@ -70,6 +75,7 @@ extern "C" {
 #define ZMESH_TLV_ASSOC_STA_LINK_METRIC 0x96U
 #define ZMESH_TLV_STEERING_REQ          0x9BU
 #define ZMESH_TLV_STEERING_BTM_RPT      0x9EU
+#define ZMESH_TLV_AP_CAP                0xA1U
 #define ZMESH_TLV_ASSOC_STA_TRAFFIC_STATS 0xA2U
 #define ZMESH_TLV_MULTIAP_PROFILE       0xB3U
 #define ZMESH_TLV_EXT_ASSOC_STA_METRIC  0xC8U
@@ -123,6 +129,8 @@ typedef enum {
 #define ZMESH_EXT_CAP_CONTROLLER_READY  (1U << 7)
 /* Agent takes one WSC TLV per band in an M2 (RF Bands of the TLV) */
 #define ZMESH_EXT_CAP_WSC_PER_BAND      (1U << 8)
+/* Agent can use an 802.11s backhaul (zmesh_wsc_backhaul in the M2) */
+#define ZMESH_EXT_CAP_BACKHAUL          (1U << 9)
 
 typedef enum {
 	ZMESH_2PC_PREPARE  = 1,
@@ -203,6 +211,30 @@ struct zmesh_btm_report_ev {
 };
 
 /*
+ * Wireless backhaul settings of the controller, a vendor extension (OUI
+ * 02:5A:4D) in the Encrypted Settings of an M2: mode, channel, ID length, ID,
+ * key.
+ */
+#define ZMESH_BH_MODE_WIRED    0U
+#define ZMESH_BH_MODE_AUTO     1U	/* wireless while there is no wired path */
+#define ZMESH_BH_MODE_WIRELESS 2U
+
+struct zmesh_wsc_backhaul {
+	bool    present;
+	uint8_t mode;
+	uint8_t channel;
+	char    mesh_id[33];
+	char    key[64];
+};
+
+/* No radar channels: a backhaul must not wait for a CAC or leave on a radar */
+static inline bool zmesh_bh_channel_ok(uint8_t ch)
+{
+	return (ch >= 36U && ch <= 48U && ch % 4U == 0U) ||
+	       (ch >= 149U && ch <= 165U && ch % 4U == 1U);
+}
+
+/*
  * Caller-owned WSC M1-M2 session state (keeps function stack frames < 700 B
  * to satisfy -Wframe-larger-than=1536 on embedded musl targets).
  */
@@ -225,6 +257,7 @@ struct zmesh_wsc_session {
 	char    peer_vendor[32];
 	char    peer_model[48];
 	char    peer_serial[32];
+	struct zmesh_wsc_backhaul bh; /* M2: to send once, or received */
 	bool    active;
 };
 

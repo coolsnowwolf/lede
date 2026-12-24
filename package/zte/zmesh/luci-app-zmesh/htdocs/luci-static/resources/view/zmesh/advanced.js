@@ -72,18 +72,16 @@ return view.extend({
 		var beaconIntIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '40', 'max': '1000', 'value': String(cfg.beacon_interval || 100), 'disabled': disAttr });
 
 		var bhModeSel = E('select', { 'class': 'zmesh-select', 'disabled': disAttr }, [
-			E('option', { 'value': 'auto', 'selected': cfg.backhaul_mode !== 'wired' && cfg.backhaul_mode !== 'wireless' ? 'selected' : null }, _('Wired first; auto-failover to wireless backhaul')),
-			E('option', { 'value': 'wired', 'selected': cfg.backhaul_mode === 'wired' ? 'selected' : null }, _('Wired Backhaul Only')),
-			E('option', { 'value': 'wireless', 'selected': cfg.backhaul_mode === 'wireless' ? 'selected' : null }, _('Wireless Backhaul Only (802.11s / WDS)'))
+			E('option', { 'value': 'auto', 'selected': cfg.backhaul_mode === 'auto' ? 'selected' : null }, _('Wired first; auto-failover to wireless backhaul')),
+			E('option', { 'value': 'wired', 'selected': cfg.backhaul_mode !== 'auto' && cfg.backhaul_mode !== 'wireless' ? 'selected' : null }, _('Wired Backhaul Only')),
+			E('option', { 'value': 'wireless', 'selected': cfg.backhaul_mode === 'wireless' ? 'selected' : null }, _('Wireless Backhaul Only (802.11s)'))
 		]);
 		var bhChSel = E('select', { 'class': 'zmesh-select', 'disabled': disAttr },
-			[ '36', '40', '44', '48', '52', '56', '60', '64', '100', '104', '108', '112', '116', '120', '124', '128', '132', '136', '140', '144', '149', '153', '157', '161', '165' ].map(function(c) {
-				var n = Number(c);
-				var isDfs = (n >= 52 && n <= 144);
+			[ '36', '40', '44', '48', '149', '153', '157', '161', '165' ].map(function(c) {
 				return E('option', { 'value': c, 'selected': String(cfg.backhaul_channel || '36') === c ? 'selected' : null },
-					(_('5G Channel') + ' ') + c + (isDfs ? ' (DFS)' : ''));
+					(_('5G Channel') + ' ') + c);
 			}));
-		var meshIdIn = E('input', { 'class': 'zmesh-input', 'value': cfg.mesh_id || 'ZMESH-11S-BACKHAUL', 'disabled': disAttr });
+		var meshIdIn = E('input', { 'class': 'zmesh-input', 'value': cfg.mesh_id || 'ZMesh-11S-BACKHAUL', 'disabled': disAttr });
 		var meshKeyIn = E('input', { 'class': 'zmesh-input', 'type': 'password', 'value': cfg.mesh_key || '', 'placeholder': _('8~63 character key; leave empty to keep current'), 'disabled': disAttr });
 		var meshRssiIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '-95', 'max': '-40', 'value': String(cfg.mesh_rssi_threshold || -78), 'disabled': disAttr });
 		var marketSignIn = E('input', { 'class': 'zmesh-input', 'value': cfg.market_sign || '8000', 'maxlength': '16', 'disabled': disAttr });
@@ -517,6 +515,8 @@ return view.extend({
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Beacon Interval (40~1000 ms)')), beaconIntIn ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Backhaul Link Policy')), bhModeSel ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Wireless Backhaul Channel')), bhChSel ]),
+					cfg.backhaul_available === false ? E('p', { 'class': 'alert-message warning' }, _('The package zmesh-backhaul is not installed: there is no wireless backhaul, only the wired one is used.')) : '',
+					E('p', { 'class': 'zmesh-sub' }, _('Wireless backhaul moves the 5G radio of the controller to this channel, and that of a node while it needs it. A move never starts a radar check, so 160 MHz may become 80 MHz; to keep 160 MHz, set the 5G radio itself to this channel. A node must have been connected by cable or fibre once to get the key.')),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11s Backhaul Mesh ID')), meshIdIn ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11s Backhaul Key')), meshKeyIn ]),
 					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('802.11s Min Join RSSI')), meshRssiIn ]),

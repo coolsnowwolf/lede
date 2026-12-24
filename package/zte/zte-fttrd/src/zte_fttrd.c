@@ -518,6 +518,64 @@ static void fttr_status_onu_dba(struct blob_buf *b, const struct fttr_onu *o)
 	blobmsg_close_table(b, t);
 }
 
+static const struct blobmsg_policy onu_stats_policy[] = {
+	{ .name = "onu_id", .type = BLOBMSG_TYPE_INT32 },
+};
+
+static int ubus_fttr_onu_stats(struct ubus_context *ctx, struct ubus_object *obj,
+			       struct ubus_request_data *req, const char *method,
+			       struct blob_attr *msg)
+{
+	struct blob_attr *tb[ARRAY_SIZE(onu_stats_policy)];
+	struct zx201_onu_stats stats;
+	static struct blob_buf b;
+	uint32_t id;
+	int ret;
+
+	(void)obj;
+	(void)method;
+	if (!msg || blobmsg_parse(onu_stats_policy, ARRAY_SIZE(tb), tb,
+				  blob_data(msg), blob_len(msg)) || !tb[0])
+		return UBUS_STATUS_INVALID_ARGUMENT;
+
+	id = blobmsg_get_u32(tb[0]);
+	ret = zx201_olt_onu_stats(&g_ctx, id, &stats);
+	switch (ret) {
+	case 0:
+		break;
+	case -EINVAL:
+		return UBUS_STATUS_INVALID_ARGUMENT;
+	case -ENOENT:
+		return UBUS_STATUS_NOT_FOUND;
+	case -ENETDOWN:
+		return UBUS_STATUS_NO_DATA;
+	case -EOPNOTSUPP:
+		return UBUS_STATUS_NOT_SUPPORTED;
+	default:
+		return UBUS_STATUS_SYSTEM_ERROR;
+	}
+
+	if (blob_buf_init(&b, 0))
+		return UBUS_STATUS_NO_MEMORY;
+	blobmsg_add_u32(&b, "onu_id", id);
+	blobmsg_add_u64(&b, "up_ploam_valid", stats.up_ploam_valid);
+	blobmsg_add_u64(&b, "up_ploam_errors", stats.up_ploam_errors);
+	blobmsg_add_u64(&b, "up_ploam_fifo_full", stats.up_ploam_fifo_full);
+	blobmsg_add_u64(&b, "up_fec_error_blocks", stats.up_fec_error_blocks);
+	blobmsg_add_u64(&b, "up_fec_error_bits", stats.up_fec_error_bits);
+	blobmsg_add_u64(&b, "up_fec_corrected_blocks", stats.up_fec_corrected_blocks);
+	blobmsg_add_u64(&b, "up_fec_code_blocks", stats.up_fec_code_blocks);
+	blobmsg_add_u64(&b, "up_burst_detected", stats.up_burst_detected);
+	blobmsg_add_u64(&b, "up_burst_lost", stats.up_burst_lost);
+	blobmsg_add_u64(&b, "up_bip_errors", stats.up_bip_errors);
+	blobmsg_add_u32(&b, "up_gem_ocg", stats.up_gem_ocg);
+	blobmsg_add_u32(&b, "up_gem_ogsl", stats.up_gem_ogsl);
+	blobmsg_add_u64(&b, "up_gem_bytes", stats.up_gem_bytes);
+	blobmsg_add_u64(&b, "down_gem_frames", stats.down_gem_frames);
+	blobmsg_add_u64(&b, "down_payload_bytes", stats.down_payload_bytes);
+	return ubus_send_reply(ctx, req, b.head);
+}
+
 static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 			    struct ubus_request_data *req, const char *method,
 			    struct blob_attr *msg)
@@ -863,6 +921,7 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 
 static const struct ubus_method fttr_methods[] = {
 	UBUS_METHOD_NOARG("status", ubus_fttr_status),
+	UBUS_METHOD("onu_stats", ubus_fttr_onu_stats, onu_stats_policy),
 	UBUS_METHOD("action", ubus_fttr_action, act_policy),
 	UBUS_METHOD_NOARG("reload", ubus_fttr_reload),
 };

@@ -1,0 +1,107 @@
+#!/bin/sh
+# Safe ZX279133 NPU / CCI / NPPT frequency helper with rollback timer & crash-loop guard
+
+SYSFS="/sys/bus/platform/devices/10e10000.clock-controller"
+META="/tmp/run/zte-oc-rollback.meta"
+PIDF="/tmp/run/zte-oc-rollback.pid"
+
+valid_npu() {
+	case "$1" in
+		688|750|800|900|1000|1100|1200) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+valid_cci() {
+	case "$1" in
+		auto|500|400|sync|half) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+valid_nppt() {
+	case "$1" in
+		416|500|625) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+apply_clocks() {
+	local npu="$1" cci="$2" nppt="$3"
+	[ -r "$SYSFS/oc_status" ] || return 19
+	valid_npu "$npu" || return 22
+	valid_cci "$cci" || return 22
+	valid_nppt "$nppt" || return 22
+
+	if [ "$cci" = "sync" ] && [ "$npu" -gt 800 ]; then
+		return 22
+	fi
+	if [ "$cci" = "half" ] && [ "$npu" -lt 1000 ]; then
+		return 22
+	fi
+
+	printf '%s\n' "$npu" > "$SYSFS/npu_freq_mhz" || return $?
+	printf '%s\n' "$cci" > "$SYSFS/cci_mode" || return $?
+	printf '%s\n' "$nppt" > "$SYSFS/nppt_freq_mhz" || return $?
+	return 0
+}
+
+cancel_timer() {
+	if [ -f "$PIDF" ]; then
+		local pid
+		pid="$(cat "$PIDF" 2>/dev/null)"
+		[ -n "$pid" ] && kill "$pid" 2>/dev/null
+		rm -f "$PIDF"
+	fi
+	rm -f "$META"
+}
+
+case "$1" in
+	apply)
+		apply_clocks "$2" "$3" "$4"
+		;;
+	arm-rollback)
+		# arm-rollback <timeout_sec> <prev_npu> <prev_cci> <prev_nppt>
+		timeout="${2:-20}"
+		prev_npu="${3:-688}"
+		prev_cci="${4:-auto}"
+		prev_nppt="${5:-416}"
+		mkdir -p /tmp/run
+		cancel_timer
+		now="$(date +%s)"
+		exp=$((now + timeout))
+		cat > "$META" <<EOF
+expires=$exp
+prev_npu=$prev_npu
+prev_cci=$prev_cci
+prev_nppt=$prev_nppt
+EOF
+		(
+			sleep "$timeout"
+			if [ -f "$META" ]; then
+				logger -t zte-oc "Confirm timeout (${timeout}s); rolling back to NPU=${prev_npu} CCI=${prev_cci} NPPT=${prev_nppt}"
+				/usr/sbin/zte-oc-apply apply "$prev_npu" "$prev_cci" "$prev_nppt" >/dev/null 2>&1 || \
+					/usr/sbin/zte-oc-apply apply 688 auto 416 >/dev/null 2>&1
+				rm -f "$META" "$PIDF"
+			fi
+		) >/dev/null 2>&1 &
+		echo "$!" > "$PIDF"
+		;;
+	cancel-rollback)
+		cancel_timer
+		;;
+	rollback)
+		prev_npu="688"
+		prev_cci="auto"
+		prev_nppt="416"
+		if [ "$2" != "stock" ] && [ -f "$META" ]; then
+			. "$META"
+		fi
+		cancel_timer
+		apply_clocks "$prev_npu" "$prev_cci" "$prev_nppt"
+		;;
+	*)
+		echo "Usage: $0 {apply <npu> <cci> <nppt>|arm-rollback <sec> <npu> <cci> <nppt>|cancel-rollback|rollback [stock]}" >&2
+		exit 2
+		;;
+esac

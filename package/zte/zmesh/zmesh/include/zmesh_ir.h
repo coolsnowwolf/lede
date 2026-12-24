@@ -29,7 +29,8 @@ typedef enum {
 	ZMESH_LINK_WIRED        = 0,
 	ZMESH_LINK_WIFI_4ADDR   = 1,
 	ZMESH_LINK_WIFI_MTK_IE  = 2,
-	ZMESH_LINK_L2TUN        = 3
+	ZMESH_LINK_L2TUN        = 3,
+	ZMESH_LINK_80211S       = 4
 } zmesh_backhaul_tier_t;
 
 typedef enum {
@@ -132,6 +133,7 @@ struct zmesh_node_ir {
 	char                  rx_ifname[16];
 	zmesh_role_t          role;
 	zmesh_backhaul_tier_t backhaul;
+	uint8_t               link_tier;	/* what the node reports + 1, 0: nothing */
 	uint8_t               hops;
 	int8_t                link_rssi_dbm;
 	int8_t                rssi_offset_db;

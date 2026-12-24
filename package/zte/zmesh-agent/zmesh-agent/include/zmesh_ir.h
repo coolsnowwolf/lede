@@ -37,7 +37,8 @@ typedef enum {
 	ZMESH_LINK_WIRED        = 0,
 	ZMESH_LINK_WIFI_4ADDR   = 1,
 	ZMESH_LINK_WIFI_MTK_IE  = 2,
-	ZMESH_LINK_L2TUN        = 3
+	ZMESH_LINK_L2TUN        = 3,
+	ZMESH_LINK_80211S       = 4
 } zmesh_backhaul_tier_t;
 
 typedef enum {

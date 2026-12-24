@@ -1434,6 +1434,8 @@ static zmesh_backhaul_tier_t zwrt_detect_backhaul(const uint8_t ctrl_mac[6],
 				if (read_small_file(path, pbuf, sizeof(pbuf)) &&
 				    (uint16_t)strtoul(pbuf, NULL, 0) == found_port) {
 					zmesh_backhaul_tier_t tier =
+						strncmp(de->d_name, "mesh", 4U) == 0 ?
+						ZMESH_LINK_80211S :
 						(strstr(de->d_name, "-sta") != NULL ||
 						 strncmp(de->d_name, "sta", 3U) == 0) ?
 						ZMESH_LINK_WIFI_4ADDR : ZMESH_LINK_WIRED;

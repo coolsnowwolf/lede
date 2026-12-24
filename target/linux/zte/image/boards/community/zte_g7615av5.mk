@@ -28,7 +28,8 @@ define Device/zte_g7615av5
 	zte-wlan-caldata \
 	zte-fttrd \
 	luci-app-zte-fttr \
-	zmesh-agent
+	zmesh-agent \
+	zmesh-backhaul
   SUPPORTED_DEVICES := zte,g7615av5 zte,zxhn-g7615av5
 endef
 TARGET_DEVICES += zte_g7615av5

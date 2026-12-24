@@ -120,6 +120,8 @@ typedef enum {
 #define ZMESH_EXT_CAP_CONTROLLER_READY  (1U << 7)
 /* Agent takes one WSC TLV per band in an M2 (RF Bands of the TLV) */
 #define ZMESH_EXT_CAP_WSC_PER_BAND      (1U << 8)
+/* Agent can use an 802.11s backhaul (zmesh_wsc_backhaul in the M2) */
+#define ZMESH_EXT_CAP_BACKHAUL          (1U << 9)
 
 typedef enum {
 	ZMESH_2PC_PREPARE  = 1,
@@ -185,6 +187,30 @@ struct zmesh_ext_roam_flush_msg {
 };
 
 /*
+ * Wireless backhaul settings of the controller, a vendor extension (OUI
+ * 02:5A:4D) in the Encrypted Settings of an M2: mode, channel, ID length, ID,
+ * key.
+ */
+#define ZMESH_BH_MODE_WIRED    0U
+#define ZMESH_BH_MODE_AUTO     1U	/* wireless while there is no wired path */
+#define ZMESH_BH_MODE_WIRELESS 2U
+
+struct zmesh_wsc_backhaul {
+	bool    present;
+	uint8_t mode;
+	uint8_t channel;
+	char    mesh_id[33];
+	char    key[64];
+};
+
+/* No radar channels: a backhaul must not wait for a CAC or leave on a radar */
+static inline bool zmesh_bh_channel_ok(uint8_t ch)
+{
+	return (ch >= 36U && ch <= 48U && ch % 4U == 0U) ||
+	       (ch >= 149U && ch <= 165U && ch % 4U == 1U);
+}
+
+/*
  * Caller-owned WSC M1-M2 session state (keeps function stack frames < 700 B
  * to satisfy -Wframe-larger-than=1536 on embedded musl targets).
  */
@@ -204,6 +230,7 @@ struct zmesh_wsc_session {
 	char    peer_vendor[32];
 	char    peer_model[48];
 	char    peer_serial[32];
+	struct zmesh_wsc_backhaul bh; /* M2: to send once, or received */
 	bool    active;
 };
 

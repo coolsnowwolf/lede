@@ -590,12 +590,24 @@ static int g_tp_tplink_adds;
 static int g_tp_sends;
 static uint8_t g_tp_last_disc[512];
 static size_t g_tp_last_disc_len;
+static uint16_t g_tp_last_tx_type;
+static uint16_t g_tp_last_tx_mid;
+static uint8_t g_tp_last_tx_tlv[512];
+static size_t g_tp_last_tx_len;
 
 static int tp_mock_send_frag(void *ctx, const uint8_t dst[6], uint16_t msg_type,
 			     uint16_t mid, uint8_t flags, const uint8_t *tlv, size_t tlv_len)
 {
-	(void)ctx; (void)dst; (void)mid; (void)flags;
+	(void)ctx; (void)dst; (void)flags;
 	g_tp_sends++;
+	g_tp_last_tx_type = msg_type;
+	g_tp_last_tx_mid = mid;
+	if (tlv && tlv_len <= sizeof(g_tp_last_tx_tlv)) {
+		memcpy(g_tp_last_tx_tlv, tlv, tlv_len);
+		g_tp_last_tx_len = tlv_len;
+	} else {
+		g_tp_last_tx_len = 0U;
+	}
 	if (msg_type == ZMESH_CMDU_TOPO_DISCOVERY && tlv_len <= sizeof(g_tp_last_disc)) {
 		memcpy(g_tp_last_disc, tlv, tlv_len);
 		g_tp_last_disc_len = tlv_len;
@@ -841,6 +853,153 @@ static void test_tplink_cap_announce_not_adopted(void)
 	zmeshd_ir_destroy(&ctx);
 	printf("[PASS] TP-Link TPDS: zmeshd CAP announce not adopted as RE, agent role silent\n");
 }
+
+static void test_tplink_topo_link_metric_ap_cap_replies(void)
+{
+	struct zmeshd_ir_ctx ctx;
+	struct zmesh_mod_host_api ctrl_h;
+	struct zmesh_cmdu_writer w;
+	struct zmesh_tlv_index ridx;
+	const struct zmesh_tlv_span *sp;
+	const uint8_t ctrl[6]   = { 0x76, 0xE3, 0x36, 0x7B, 0xB7, 0x48 };
+	const uint8_t tp_re[6]  = { 0x9C, 0x47, 0x82, 0x6F, 0x2C, 0x7F };
+	const uint8_t other[6]  = { 0x02, 0x44, 0x55, 0x66, 0x77, 0x88 };
+	const uint8_t tp_oui[3] = { 0x00, 0x0A, 0xEB };
+	uint8_t buf[256], body[16], lmq[8];
+	size_t blen = 0U;
+
+	memset(g_tp_nodes, 0, sizeof(g_tp_nodes));
+	g_tp_node_cnt = 0U;
+	g_tp_tplink_adds = 0;
+
+	zmeshd_ir_init(&ctx);
+	assert(zmeshd_ir_register_builtin(&ctx, zmesh_mod_tplink_tpds_desc()) == ZMESH_OK);
+	tp_mock_host(&ctrl_h, ctrl, true, 50000ULL);
+
+	/* 1. Plaintext 0x0002 with TP-Link sub=0x02 -> consumed + replies TPDS 0x0003 */
+	zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_TOPO_QUERY, 50969U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	body[0] = 0x02U; body[1] = 0x00U; body[2] = 0x03U;
+	body[3] = 0x00U; body[4] = 0x00U; body[5] = 0x06U;
+	assert(zmesh_cmdu_put_vendor_tlv(&w, tp_oui, body, 6U) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &blen) == ZMESH_OK);
+	g_tp_last_tx_type = 0U; g_tp_last_tx_mid = 0U; g_tp_last_tx_len = 0U;
+	assert(tp_feed(&ctx, &ctrl_h, tp_re, buf, blen) == 1);
+	assert(g_tp_last_tx_type == ZMESH_CMDU_TOPO_RESPONSE);
+	assert(g_tp_last_tx_mid == 50969U);
+	assert(zmesh_tlv_scan(g_tp_last_tx_tlv, g_tp_last_tx_len, &ridx) == ZMESH_OK);
+	sp = zmesh_tlv_find(&ridx, ZMESH_TLV_DEVICE_INFO);
+	assert(sp != NULL && sp->len == 16U && sp->val[6] == 1U);
+	sp = zmesh_tlv_find(&ridx, ZMESH_TLV_1905_NEIGHBOR);
+	assert(sp != NULL && sp->len >= 13U && memcmp(sp->val + 6U, tp_re, 6U) == 0);
+	sp = zmesh_tlv_find(&ridx, ZMESH_TLV_SUPPORTED_SERVICE);
+	assert(sp != NULL && sp->len == 2U && sp->val[0] == 1U && sp->val[1] == ZMESH_MAP_SVC_CONTROLLER);
+	sp = zmesh_tlv_find(&ridx, ZMESH_TLV_AP_OPER_BSS);
+	assert(sp != NULL && sp->len == 15U && sp->val[0] == 2U &&
+	       sp->val[7] == 0U && sp->val[14] == 0U);
+	assert(zmesh_tlv_find_vendor(&ridx, tp_oui) != NULL);
+
+	/* 2. Plaintext 0x0002 from non-TP-Link agent -> NOT consumed (falls through) */
+	zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_TOPO_QUERY, 101U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_cmdu_finish(&w, &blen) == ZMESH_OK);
+	assert(tp_feed(&ctx, &ctrl_h, other, buf, blen) == 0);
+
+	/* 3. Link Metric Query (0x0005, specific neighbor + TX&RX) -> 0x0006 with 0x09 + 0x0A */
+	zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_LINK_METRIC_QUERY, 50970U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	lmq[0] = 0x01U;
+	memcpy(lmq + 1U, tp_re, 6U);
+	lmq[7] = 0x02U; /* both TX and RX */
+	assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_LINK_METRIC_QUERY, lmq, sizeof(lmq)) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &blen) == ZMESH_OK);
+	g_tp_last_tx_type = 0U; g_tp_last_tx_mid = 0U; g_tp_last_tx_len = 0U;
+	assert(tp_feed(&ctx, &ctrl_h, tp_re, buf, blen) == 1);
+	assert(g_tp_last_tx_type == ZMESH_CMDU_LINK_METRIC_RESP);
+	assert(g_tp_last_tx_mid == 50970U);
+	assert(zmesh_tlv_scan(g_tp_last_tx_tlv, g_tp_last_tx_len, &ridx) == ZMESH_OK);
+	sp = zmesh_tlv_find(&ridx, ZMESH_TLV_TX_LINK_METRIC);
+	assert(sp != NULL && sp->len == 41U && memcmp(sp->val, ctrl, 6U) == 0 &&
+	       memcmp(sp->val + 6U, tp_re, 6U) == 0);
+	sp = zmesh_tlv_find(&ridx, ZMESH_TLV_RX_LINK_METRIC);
+	assert(sp != NULL && sp->len == 35U && sp->val[34] == 0xFFU);
+	assert(zmesh_tlv_find_vendor(&ridx, tp_oui) != NULL);
+
+	/* 4. Link Metric Query for unknown specific neighbor -> 0x0006 with TLV 0x0C */
+	zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_LINK_METRIC_QUERY, 50975U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	lmq[0] = 0x01U;
+	memcpy(lmq + 1U, other, 6U);
+	lmq[7] = 0x02U;
+	assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_LINK_METRIC_QUERY, lmq, sizeof(lmq)) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &blen) == ZMESH_OK);
+	assert(tp_feed(&ctx, &ctrl_h, tp_re, buf, blen) == 1);
+	assert(g_tp_last_tx_type == ZMESH_CMDU_LINK_METRIC_RESP);
+	assert(zmesh_tlv_scan(g_tp_last_tx_tlv, g_tp_last_tx_len, &ridx) == ZMESH_OK);
+	sp = zmesh_tlv_find(&ridx, ZMESH_TLV_LINK_METRIC_RESULT);
+	assert(sp != NULL && sp->len == 1U && sp->val[0] == 0x00U);
+
+	/* 5. AP Capability Query (0x8001) -> 0x8002 with TLV 0xA1 + TP common tail */
+	zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_AP_CAP_QUERY, 50971U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_cmdu_finish(&w, &blen) == ZMESH_OK);
+	g_tp_last_tx_type = 0U; g_tp_last_tx_mid = 0U; g_tp_last_tx_len = 0U;
+	assert(tp_feed(&ctx, &ctrl_h, tp_re, buf, blen) == 1);
+	assert(g_tp_last_tx_type == ZMESH_CMDU_AP_CAP_REPORT);
+	assert(g_tp_last_tx_mid == 50971U);
+	assert(zmesh_tlv_scan(g_tp_last_tx_tlv, g_tp_last_tx_len, &ridx) == ZMESH_OK);
+	sp = zmesh_tlv_find(&ridx, ZMESH_TLV_AP_CAP);
+	assert(sp != NULL && sp->len == 1U && sp->val[0] == 0xC0U);
+	assert(zmesh_tlv_find(&ridx, 0x85U) != NULL);
+	assert(zmesh_tlv_find(&ridx, ZMESH_TLV_MULTIAP_PROFILE) != NULL);
+	assert(zmesh_tlv_find(&ridx, 0xD4U) != NULL);
+	assert(zmesh_tlv_find_vendor(&ridx, tp_oui) != NULL);
+
+	/* 6. 0x0000 Discovery with TP-Link sub=0x00 probe -> immediate CAP 0x0000 reply */
+	zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_TOPO_DISCOVERY, 50972U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AL_MAC, tp_re, 6U) == ZMESH_OK);
+	assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_MAC_ADDR, tp_re, 6U) == ZMESH_OK);
+	body[0] = 0x00U; body[1] = 0x00U; body[2] = 0x00U;
+	assert(zmesh_cmdu_put_vendor_tlv(&w, tp_oui, body, 3U) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &blen) == ZMESH_OK);
+	g_tp_last_tx_type = 0U; g_tp_last_tx_len = 0U;
+	assert(tp_feed(&ctx, &ctrl_h, tp_re, buf, blen) == 1);
+	assert(g_tp_last_tx_type == ZMESH_CMDU_TOPO_DISCOVERY);
+	assert(zmesh_tlv_scan(g_tp_last_tx_tlv, g_tp_last_tx_len, &ridx) == ZMESH_OK);
+	assert(zmesh_tlv_find_vendor(&ridx, tp_oui) != NULL);
+
+	/* 7. 0x0000 Discovery without sub=0x00 -> consumed without spurious 0x0000 echo */
+	zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_TOPO_DISCOVERY, 50973U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AL_MAC, tp_re, 6U) == ZMESH_OK);
+	assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_MAC_ADDR, tp_re, 6U) == ZMESH_OK);
+	body[0] = 0x02U; body[1] = 0x00U; body[2] = 0x03U;
+	body[3] = 0x00U; body[4] = 0x00U; body[5] = 0x06U;
+	assert(zmesh_cmdu_put_vendor_tlv(&w, tp_oui, body, 6U) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &blen) == ZMESH_OK);
+	g_tp_last_tx_type = 0U; g_tp_last_tx_len = 0U;
+	assert(tp_feed(&ctx, &ctrl_h, tp_re, buf, blen) == 1);
+	assert(g_tp_last_tx_type == 0U);
+
+	/* 8. AP Metrics Query (0x800B) -> 0x800C & Assoc STA Metrics Query (0x800D) -> 0x800E */
+	zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_AP_METRICS_QUERY, 50974U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_cmdu_finish(&w, &blen) == ZMESH_OK);
+	g_tp_last_tx_type = 0U; g_tp_last_tx_mid = 0U;
+	assert(tp_feed(&ctx, &ctrl_h, tp_re, buf, blen) == 1);
+	assert(g_tp_last_tx_type == ZMESH_CMDU_AP_METRICS_RESP && g_tp_last_tx_mid == 50974U);
+
+	zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_ASSOC_STA_METRICS_Q, 50976U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_cmdu_finish(&w, &blen) == ZMESH_OK);
+	g_tp_last_tx_type = 0U; g_tp_last_tx_mid = 0U;
+	assert(tp_feed(&ctx, &ctrl_h, tp_re, buf, blen) == 1);
+	assert(g_tp_last_tx_type == ZMESH_CMDU_ASSOC_STA_METRICS_R && g_tp_last_tx_mid == 50976U);
+
+	zmeshd_ir_destroy(&ctx);
+	printf("[PASS] TP-Link TPDS: 0x0000(sub=0), 0x0002->0x0003, 0x0005->0x0006, 0x8001->0x8002, 0x800B/D replies\n");
+}
 #endif
 
 int main(int argc, char **argv)
@@ -855,6 +1014,7 @@ int main(int argc, char **argv)
 	test_translator_routing(mod_dir, prof_dir);
 #ifdef ZMESH_BUILTIN_MOD_TPLINK_TPDS
 	test_tplink_cap_announce_not_adopted();
+	test_tplink_topo_link_metric_ap_cap_replies();
 #endif
 	printf("[PASS] All zmesh controller & protocol tests passed!\n");
 	return 0;
