@@ -176,6 +176,14 @@ static void *mock_ubus_thread(void *arg)
 					 "\"default_radio0\":{\".type\":\"wifi-iface\",\"device\":\"radio0\",\"mode\":\"ap\",\"ssid\":\"OWRT-2G\"},"
 					 "\"cfg033579\":{\".type\":\"wifi-iface\",\"device\":\"radio1\",\"mode\":\"ap\",\"ssid\":\"OWRT-5G\"}"
 					 "}}]}");
+			} else if (srv->uci_mode == 3) {
+				snprintf(resp, sizeof(resp),
+					 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0,{\"values\":{"
+					 "\"wifi0\":{\".type\":\"wifi-device\",\"type\":\"qcawificfg80211\",\"hwmode\":\"11axa\",\"channel\":\"auto\",\"htmode\":\"HT160\"},"
+					 "\"wifi1\":{\".type\":\"wifi-device\",\"type\":\"qcawificfg80211\",\"hwmode\":\"11axg\",\"channel\":\"auto\",\"htmode\":\"HT40\"},"
+					 "\"ath0\":{\".type\":\"wifi-iface\",\"device\":\"wifi0\",\"mode\":\"ap\",\"ssid\":\"QWRT_5G\"},"
+					 "\"ath1\":{\".type\":\"wifi-iface\",\"device\":\"wifi1\",\"mode\":\"ap\",\"ssid\":\"QWRT_2G\"}"
+					 "}}]}");
 			} else {
 				snprintf(resp, sizeof(resp),
 					 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0,{\"values\":{"
@@ -202,6 +210,10 @@ static void *mock_ubus_thread(void *arg)
 					 "\"radio1\":{\"up\":true,\"config\":{\"band\":\"5g\",\"channel\":149,\"htmode\":\"HE80\"},"
 					 "\"interfaces\":[{\"section\":\"cfg033579\",\"ifname\":\"phy1-ap0\",\"config\":{\"mode\":\"ap\",\"ssid\":\"OWRT-5G\"}}]}"
 					 "}]}");
+			} else if (srv->uci_mode == 3) {
+				/* Real QWRT qcawificfg80211 returns [0] (no payload) for network.wireless status */
+				snprintf(resp, sizeof(resp),
+					 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0]}");
 			} else {
 				snprintf(resp, sizeof(resp),
 					 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0,{"
@@ -231,7 +243,7 @@ static void *mock_ubus_thread(void *arg)
 					 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0,{\"results\":["
 					 "{\"mac\":\"AA:BB:CC:00:11:22\",\"signal\":-51,"
 					 "\"connected_time\":420,"
-					 "\"tx\":{\"rate\":1200900},\"rx\":{\"rate\":866700}}"
+					 "\"tx\":{\"he\":true,\"rate\":1200900},\"rx\":{\"he\":true,\"rate\":866700}}"
 					 "]}]}");
 			} else {
 				snprintf(resp, sizeof(resp),
@@ -610,6 +622,83 @@ int main(void)
 		assert(strcmp(ond.radios[0].ifname, "phy0-ap0") == 0);
 		assert(strcmp(ond.radios[1].ifname, "phy1-ap0") == 0);
 		printf("[PASS] Stage Z3 CP-Z3-08 (#391): Standard OpenWrt default_radio0/cfg033579 isolation & phy0-ap0 verified\n");
+	}
+
+	/* 10. CP-Z3-09: QWRT qcawificfg80211 with wifi0=5G(11axa) / wifi1=2.4G(11axg),
+	 *     channel=auto, empty network.wireless status ([0]), STA assoclist telemetry,
+	 *     split-band SSID sync & no broken QCA 11r */
+	{
+		struct zmesh_node_ir q2;
+		const uint8_t q2mac[6] = { 0xF8, 0x8E, 0xA1, 0xCF, 0x2A, 0x50 };
+		unsigned prev_cli = henv.reported_clients;
+		int k;
+
+		memset(&q2, 0, sizeof(q2));
+		memcpy(q2.al_mac, q2mac, 6U);
+		snprintf(q2.proto_id, sizeof(q2.proto_id), "owrt_ubus");
+		snprintf(q2.mgmt_ip, sizeof(q2.mgmt_ip), "192.168.0.2");
+		q2.online = true;
+		henv.unbound = false;
+		pthread_mutex_lock(&srv.lock);
+		srv.uci_mode = 3;
+		srv.last_uci_set_2g[0] = '\0';
+		srv.last_uci_set_5g[0] = '\0';
+		pthread_mutex_unlock(&srv.lock);
+		for (k = 0; k < 40 && (q2.radio_count < 2U || henv.reported_clients <= prev_cli ||
+				       zmesh_mac_is_zero(q2.radios[0].bssid) || zmesh_mac_is_zero(q2.radios[1].bssid)); ++k) {
+			sleep_ms(5U);
+			hapi.now_ms = zmesh_mono_ms();
+			zmeshd_ir_dispatch_tick(&ir, &hapi, &q2, 1U);
+		}
+		assert(q2.radio_count >= 2U);
+		assert(q2.radios[0].band == 1U && strcmp(q2.radios[0].ifname, "ath0") == 0);
+		assert(q2.radios[1].band == 0U && strcmp(q2.radios[1].ifname, "ath1") == 0);
+		assert(henv.reported_clients > prev_cli);
+		assert(strcmp(henv.last_cli.phy_mode, "11ax") == 0);
+		assert((q2.caps_mask & ZMESH_CAP_11R_FT) == 0U);
+
+		/* Enable FT action + split-band sync: ath0(5G) must get Home-5G, ath1(2.4G) Home-2G */
+		{
+			unsigned prev_confirm;
+			pthread_mutex_lock(&srv.lock);
+			prev_confirm = srv.uci_confirm_calls;
+			srv.last_uci_set_2g[0] = '\0';
+			srv.last_uci_set_5g[0] = '\0';
+			pthread_mutex_unlock(&srv.lock);
+			q2.tx_status[0] = '\0';
+			hapi.split_band = true;
+			hapi.akm_mask_5g = 0U;
+			snprintf(hapi.ssid, sizeof(hapi.ssid), "Home-2G");
+			snprintf(hapi.ssid_5g, sizeof(hapi.ssid_5g), "Home-5G");
+			snprintf(hapi.passphrase_5g, sizeof(hapi.passphrase_5g), "pass5g5g");
+			memset(&act, 0, sizeof(act));
+			act.kind = ZMESH_ACT_SYNC_FT;
+			act.ft_enable = true;
+			act.mdid = 0x5A4DU;
+			hapi.now_ms = zmesh_mono_ms();
+			assert(zmeshd_ir_exec_action(&ir, &hapi, &q2, &act) == ZMESH_OK);
+			for (k = 0; k < 40; ++k) {
+				unsigned cur_confirm;
+				pthread_mutex_lock(&srv.lock);
+				cur_confirm = srv.uci_confirm_calls;
+				pthread_mutex_unlock(&srv.lock);
+				if (cur_confirm > prev_confirm && strcmp(q2.tx_status, "synced") == 0)
+					break;
+				sleep_ms(5U);
+				hapi.now_ms = zmesh_mono_ms();
+				zmeshd_ir_dispatch_tick(&ir, &hapi, &q2, 1U);
+			}
+			assert(strcmp(q2.tx_status, "synced") == 0);
+			pthread_mutex_lock(&srv.lock);
+			assert(srv.uci_confirm_calls > prev_confirm);
+			/* In uci_mode 3, ath0 is 5G (wifi0 11axa) and ath1 is 2.4G (wifi1 11axg) */
+			assert(strstr(srv.last_uci_set_2g, "\"Home-5G\"") != NULL);
+			assert(strstr(srv.last_uci_set_5g, "\"Home-2G\"") != NULL);
+			assert(strstr(srv.last_uci_set_2g, "\"ieee80211r\":\"1\"") == NULL);
+			assert(strstr(srv.last_uci_set_5g, "\"ieee80211r\":\"1\"") == NULL);
+			pthread_mutex_unlock(&srv.lock);
+		}
+		printf("[PASS] Stage Z3 CP-Z3-09: QWRT qcawificfg80211 hwmode band detection (wifi0=5G/wifi1=2.4G) + empty wifi status + safe FT verified\n");
 	}
 
 	pthread_mutex_lock(&srv.lock);
