@@ -11470,7 +11470,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
   *     PC 10800..10807, 100% disjoint from MAC buckets) = 2,028 flow buckets
   *   - 128-profile shared pool with logarithmic mantissa quantization under load
   */
-@@ -11,21 +11,41 @@
+@@ -11,21 +11,47 @@
  #include <linux/bitops.h>
  #include <linux/errno.h>
  #include <linux/export.h>
@@ -11505,12 +11505,18 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +#define METER_EXACT_QUOTA		36U
 +#define METER_LOG_TIER_QUOTA		64U
 +#define METER_DEFAULT_UNIT_BPS		44041U
++/* ZX279132 SE PLCR runs on pll_2458m / 5 (491.52 MHz stock): 491520000 / 62500 * 8 = 62914.56. */
++#define METER_ZX279132_DEFAULT_UNIT_BPS	62915U
 +
 +static u32 zx279133_meter_unit_bps(struct zx279133_eth *eth)
 +{
 +	unsigned long vco = zx279133_p1376_rate_get();
 +
-+	if (!eth || eth->is_zx279132 || !vco || vco == ZX279133_P1376_STOCK_HZ)
++	if (!eth)
++		return METER_DEFAULT_UNIT_BPS;
++	if (eth->is_zx279132)
++		return METER_ZX279132_DEFAULT_UNIT_BPS;
++	if (!vco || vco == ZX279133_P1376_STOCK_HZ)
 +		return METER_DEFAULT_UNIT_BPS;
 +	return max_t(u32,
 +		     (u32)div64_u64((u64)(vco / 4UL) * 8ULL + 62499ULL, 62500ULL),
@@ -11519,7 +11525,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  struct meter_profile {
  	struct zte_nppt_plcr_profile config;
-@@ -35,6 +55,7 @@
+@@ -35,6 +61,7 @@
  };
  
  struct zte_nppt_meter {
@@ -11527,7 +11533,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	u32 saved[4];
  	const void *scope;
  	u32 action_index;
-@@ -43,6 +64,7 @@
+@@ -43,6 +70,7 @@
  	u16 bucket;
  	u8 profile;
  	bool used;
@@ -11535,7 +11541,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	bool binding_restored;
  	bool uncertain;
  };
-@@ -50,12 +72,40 @@
+@@ -50,12 +78,40 @@
  struct zx279133_meter_pool {
  	struct meter_profile profiles[ZTE_NPPT_PLCR_PROFILES];
  	struct zte_nppt_meter buckets[METER_BUCKETS];
@@ -11576,7 +11582,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  static u16 meter_flow_id(unsigned int bucket)
  {
  	if (bucket < METER_FAST_BUCKETS)
-@@ -89,24 +139,28 @@
+@@ -89,24 +145,28 @@
  	return false;
  }
  
@@ -11620,7 +11626,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	}
  }
  
-@@ -157,6 +211,7 @@
+@@ -157,6 +217,7 @@
  		return 0;
  	}
  	profile = &p->profiles[m->profile];
@@ -11628,7 +11634,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	m->uncertain = true;
  	if (!m->binding_restored) {
  		ret = meter_binding_restore(eth, meter_flow_id(m->bucket), m->saved);
-@@ -187,8 +242,11 @@
+@@ -187,8 +248,11 @@
  			    struct zte_nppt_meter *m)
  {
  	if (p && m && m->bucket < METER_BUCKETS && m == &p->buckets[m->bucket] &&
@@ -11641,7 +11647,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  static int meter_reap(struct zx279133_meter_pool *p, struct zx279133_eth *eth)
-@@ -218,28 +276,39 @@
+@@ -218,28 +282,39 @@
  	ret = meter_reap(p, eth);
  	if (ret)
  		return ret;
@@ -11686,7 +11692,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	}
  	p->inventoried = true;
  	return 0;
-@@ -251,21 +320,37 @@
+@@ -251,21 +326,37 @@
  				      struct zte_nppt_meter **out_m)
  {
  	struct zte_nppt_plcr_binding binding;
@@ -11731,7 +11737,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	}
  	return 0;
  }
-@@ -296,6 +381,8 @@
+@@ -296,6 +387,8 @@
  		*pool = kvzalloc(sizeof(**pool), GFP_KERNEL);
  		if (!*pool)
  			return -ENOMEM;
@@ -11740,7 +11746,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	}
  	p = *pool;
  
-@@ -307,64 +394,87 @@
+@@ -307,64 +400,87 @@
  		if (ret)
  			return ret;
  	}
@@ -11874,7 +11880,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  
  	profile = &p->profiles[id];
  	ret = zx279133_native_binding_words(eth, meter_flow_id(m->bucket),
-@@ -416,6 +526,11 @@
+@@ -416,6 +532,11 @@
  		ret = -EIO;
  		goto rollback;
  	}
@@ -11886,7 +11892,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	*out = m;
  	return 0;
  rollback:
-@@ -461,14 +576,21 @@
+@@ -461,14 +582,21 @@
  
  bool zx279133_meter_profile_busy(struct zx279133_meter_pool *p, u8 id)
  {
@@ -11910,7 +11916,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  }
  
  void zx279133_meter_inventory_changed(struct zx279133_meter_pool *p)
-@@ -485,10 +607,109 @@
+@@ -485,10 +613,109 @@
  u32 zx279133_meter_flow_capacity(struct zx279133_eth *eth)
  {
  	if (eth && READ_ONCE(eth->ppu_sqm_ext_active))
@@ -12021,7 +12027,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  u16 zte_nppt_meter_bucket(const struct zte_nppt_meter *m)
  {
  	return m->bucket;
-@@ -500,3 +721,190 @@
+@@ -500,3 +727,190 @@
  	return meter_flow_id(m->bucket);
  }
  EXPORT_SYMBOL_GPL(zte_nppt_meter_flow_id);
