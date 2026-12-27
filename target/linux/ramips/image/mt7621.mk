@@ -3709,7 +3709,7 @@ define Device/xiaomi_mi-router-cr660x
   IMAGES += firmware.bin
   IMAGE/firmware.bin := append-kernel | pad-to $$(KERNEL_SIZE) | append-ubi | \
 	check-size
-  DEVICE_PACKAGES += kmod-mt7915e
+  DEVICE_PACKAGES += kmod-mt7915e kmod-mt7915-firmware
 endef
 
 # Modified U-Boot: directly decompress the legacy LZMA uImage.

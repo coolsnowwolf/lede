@@ -85,11 +85,7 @@ ramips_switch_map()
 	alfa-network,ax1800rm|\
 	confiabits,mt7621-v1|\
 	gehua,ghl-r-001|\
-	teltonika,rutm11|\
-	xiaomi,cr660x-uboot-mod|\
-	xiaomi,mi-router-cr6606|\
-	xiaomi,mi-router-cr6608|\
-	xiaomi,mi-router-cr6609)
+	teltonika,rutm11)
 		ramips_port_map="eth0=eth0 eth1=eth1 lan1=0 lan2=1 lan3=2 wan=eth1"
 		;;
 	renkforce,ws-wn530hp3-a)
