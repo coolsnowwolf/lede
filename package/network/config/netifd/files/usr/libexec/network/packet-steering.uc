@@ -236,6 +236,23 @@ function assign_dev_cpu(dev) {
 		length(dev.rx_tasks) > 1)
 		return assign_dev_queues_cpu(dev);
 
+	// AN7581 GDM ports share a dummy qdma_eth NAPI device, so no NAPI
+	// thread matches individual ports. Spread RPS across ports but keep
+	// each port's rings together since QDMA can select a ring by reason.
+	if (!disable && !all_cpus && dev.driver == "airoha_eth" &&
+	    !length(dev.tasks) && length(dev.netdev) > 1 &&
+	    split(readfile(dev.path + "/of_node/compatible") ?? "", "\x00", 2)[0] == "airoha,en7581-eth") {
+		let online = filter(cpus, (cpu) =>
+			trim(readfile(`/sys/bus/cpu/devices/cpu${cpu.id}/online`)) != "0");
+		if (!length(online))
+			return;
+
+		let base = get_next_cpu(rx_weight);
+		for (let netdev in dev.netdev)
+			set_netdev_cpu(netdev, online[base++ % length(online)].id);
+		return;
+	}
+
 	if (length(dev.tasks) > 0) {
 		let cpu = dev.napi_cpu = get_next_cpu(napi_weight);
 		for (let task in dev.tasks)
