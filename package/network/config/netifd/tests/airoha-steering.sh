@@ -55,13 +55,29 @@ echo 0 > "$tmp/sys/bus/cpu/devices/cpu1/online"
 ucode "$tmp/steer.uc" ''
 masks="$(port_masks)"
 [ "$(echo "$masks" | sort -u | tr -d '\n')" = 148 ]
-echo 1 > "$tmp/sys/bus/cpu/devices/cpu1/online"
+
+# The CPU mask must use the actual ID, not the index in the online list.
+for cpu in 0 1 2; do
+	echo 0 > "$tmp/sys/bus/cpu/devices/cpu$cpu/online"
+done
+ucode "$tmp/steer.uc" 1
+check_all rps_cpus 8
+for cpu in 0 1 2; do
+	echo 1 > "$tmp/sys/bus/cpu/devices/cpu$cpu/online"
+done
+ucode "$tmp/steer.uc" 1
+masks="$(port_masks)"
+[ "$(echo "$masks" | sort | tr -d '\n')" = 1248 ]
 ucode "$tmp/steer.uc" 2
 check_all rps_cpus f
 ucode "$tmp/steer.uc" 0
 check_all rps_cpus 0
 
 # Other chips and unrelated drivers retain the generic policy.
+rm "$tmp/fe/of_node/compatible"
+ucode "$tmp/steer.uc" 1
+check_all rps_cpus 1
+ucode "$tmp/steer.uc" 0
 printf 'airoha,an7583-eth\000airoha,en7581-eth\000' > "$tmp/fe/of_node/compatible"
 ucode "$tmp/steer.uc" 1
 check_all rps_cpus 1
