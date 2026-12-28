@@ -56,6 +56,26 @@ ucode "$tmp/steer.uc" ''
 masks="$(port_masks)"
 [ "$(echo "$masks" | sort -u | tr -d '\n')" = 148 ]
 
+# Two unrelated NICs precede the GDM ports. With CPU1 offline, the first
+# port must use a free online CPU, even when CPU IDs are not list indices.
+for dev in a b z; do
+	mkdir -p "$tmp/$dev" "$net/$dev/queues/rx-0"
+	ln -s /drivers/other "$tmp/$dev/driver"
+	ln -s "$tmp/$dev" "$net/$dev/device"
+	echo unset > "$net/$dev/queues/rx-0/rps_cpus"
+done
+mask() { cat "$net/$1/queues/rx-0/rps_cpus"; }
+ucode "$tmp/steer.uc" 1
+first="$(mask eth0)"
+case "$first" in 1|4|8) ;; *) exit 1 ;; esac
+[ "$first" != "$(mask a)" ] && [ "$first" != "$(mask b)" ] || exit 1
+unrelated="$(mask a) $(mask b) $(mask z)"
+ln -sf /drivers/other "$tmp/fe/driver"
+ucode "$tmp/steer.uc" 1
+[ "$unrelated" = "$(mask a) $(mask b) $(mask z)" ]
+ln -sf /drivers/airoha_eth "$tmp/fe/driver"
+for dev in a b z; do mv "$net/$dev" "$tmp/$dev/net"; done
+
 # The CPU mask must use the actual ID, not the index in the online list.
 for cpu in 0 1 2; do
 	echo 0 > "$tmp/sys/bus/cpu/devices/cpu$cpu/online"

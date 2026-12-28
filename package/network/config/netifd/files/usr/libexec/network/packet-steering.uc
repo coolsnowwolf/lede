@@ -247,9 +247,13 @@ function assign_dev_cpu(dev) {
 		if (!length(online))
 			return;
 
-		let base = get_next_cpu(rx_weight);
-		for (let netdev in dev.netdev)
-			set_netdev_cpu(netdev, online[base++ % length(online)].id);
+		// A CPU ID is not an index into the filtered list. Rank the online
+		// CPUs before charging the usual single weight for this device so
+		// subsequent, unrelated devices retain the generic assignment.
+		sort(online, (a, b) => a.load == b.load ? a.id - b.id : a.load - b.load);
+		get_next_cpu(rx_weight);
+		for (let i, netdev in dev.netdev)
+			set_netdev_cpu(netdev, online[i % length(online)].id);
 		return;
 	}
 
