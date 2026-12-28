@@ -1,0 +1,364 @@
+Subject: [PATCH] netfilter: flowtable: defer tagged AN7581 admission until classification
+
+Wait for a decision before taking IPS_OFFLOAD. Pass the selected class to
+the hardware driver for both directions. Never use software flowtable
+forwarding for selected flows. Gate admission and drain SQM flows before
+removing their flow block callbacks on firewall reload or device unbind.
+Untagged traffic keeps the normal path.
+
+diff --git a/include/net/netfilter/nf_flow_table.h b/include/net/netfilter/nf_flow_table.h
+index 9b66087..9cf830f 100644
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -85,6 +85,9 @@ struct nf_flowtable {
+ 	struct flow_block		flow_block;
+ 	struct rw_semaphore		flow_block_lock; /* Guards flow_block */
+ 	possible_net_t			net;
++#if IS_ENABLED(CONFIG_NET_AIROHA_AN_SQM)
++	bool				an_sqm_draining;
++#endif
+ };
+ 
+ static inline bool nf_flowtable_hw_offload(struct nf_flowtable *flowtable)
+@@ -174,6 +177,7 @@ enum nf_flow_flags {
+ 	NF_FLOW_HW_DEAD,
+ 	NF_FLOW_HW_BIDIRECTIONAL,
+ 	NF_FLOW_HW_ESTABLISHED,
++	NF_FLOW_AN_SQM,
+ };
+ 
+ enum flow_offload_type {
+diff --git a/net/netfilter/nf_flow_table_ip.c b/net/netfilter/nf_flow_table_ip.c
+index 30254f1..47668bb 100644
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: GPL-2.0-only
++#include <linux/airoha-sqm.h>
+ #include <linux/kernel.h>
+ #include <linux/init.h>
+ #include <linux/module.h>
+@@ -404,6 +405,16 @@ static int nf_flow_offload_forward(struct nf_flowtable_ctx *ctx,
+ 		return 0;
+ 	}
+ 
++	/* Keep hardware retries and expiry working. During PPE learning or
++	 * failed offload, let the normal forwarding hooks process the packet.
++	 */
++	if (AIROHA_SQM_AVAILABLE &&
++	    test_bit(NF_FLOW_AN_SQM, &flow->flags)) {
++		airoha_sqm_note(AIROHA_SQM_SLOWPATH);
++		flow_offload_refresh(flow_table, flow, false);
++		return 0;
++	}
++
+ 	if (skb_try_make_writable(skb, thoff + ctx->hdrsize))
+ 		return -1;
+ 
+@@ -701,6 +712,16 @@ static int nf_flow_offload_ipv6_forward(struct nf_flowtable_ctx *ctx,
+ 		return 0;
+ 	}
+ 
++	/* Keep hardware retries and expiry working. During PPE learning or
++	 * failed offload, let the normal forwarding hooks process the packet.
++	 */
++	if (AIROHA_SQM_AVAILABLE &&
++	    test_bit(NF_FLOW_AN_SQM, &flow->flags)) {
++		airoha_sqm_note(AIROHA_SQM_SLOWPATH);
++		flow_offload_refresh(flow_table, flow, false);
++		return 0;
++	}
++
+ 	if (skb_try_make_writable(skb, thoff + ctx->hdrsize))
+ 		return -1;
+ 
+diff --git a/net/netfilter/nf_flow_table_offload.c b/net/netfilter/nf_flow_table_offload.c
+index d4ec005..3d1b522 100644
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -1,4 +1,5 @@
+ #include <linux/kernel.h>
++#include <linux/airoha-sqm.h>
+ #include <linux/init.h>
+ #include <linux/module.h>
+ #include <linux/netfilter.h>
+@@ -13,7 +14,7 @@
+ #include <net/netfilter/nf_conntrack_core.h>
+ #include <net/netfilter/nf_conntrack_tuple.h>
+ 
+-#define NF_FLOW_RULE_ACTION_MAX	24
++#define NF_FLOW_RULE_ACTION_MAX	25
+ 
+ static struct workqueue_struct *nf_flow_offload_add_wq;
+ static struct workqueue_struct *nf_flow_offload_del_wq;
+@@ -701,6 +702,21 @@ nf_flow_rule_route_common(struct net *net, const struct flow_offload *flow,
+ 
+ 	tuple = &flow->tuplehash[dir].tuple;
+ 
++	if (AIROHA_SQM_AVAILABLE && test_bit(NF_FLOW_AN_SQM, &flow->flags)) {
++		struct flow_action_entry *entry = flow_action_entry_next(flow_rule);
++
++		if (!entry)
++			return -1;
++		entry->id = FLOW_ACTION_PRIORITY;
++		/* Opaque conntrack ID, identical on both directions and in
++		 * NFQA_CT. Do not expose flow pointers or change ct marks.
++		 */
++		entry->cookie = nf_ct_get_id(flow->ct);
++		entry->priority = airoha_sqm_priority(tuple->dscp);
++		if (dir == FLOW_OFFLOAD_DIR_REPLY)
++			entry->priority |= AIROHA_SQM_REPLY;
++	}
++
+ 	for (i = 0; i < tuple->encap_num; i++) {
+ 		struct flow_action_entry *entry;
+ 
+@@ -960,14 +976,29 @@ static void flow_offload_tuple_del(struct flow_offload_work *offload,
+ static int flow_offload_rule_add(struct flow_offload_work *offload,
+ 				 struct nf_flow_rule *flow_rule[])
+ {
+-	int ok_count = 0;
++	bool orig, reply = false;
+ 
+-	ok_count += flow_offload_tuple_add(offload, flow_rule[0],
+-					   FLOW_OFFLOAD_DIR_ORIGINAL);
++	orig = flow_offload_tuple_add(offload, flow_rule[0],
++				      FLOW_OFFLOAD_DIR_ORIGINAL) > 0;
+ 	if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags))
+-		ok_count += flow_offload_tuple_add(offload, flow_rule[1],
+-						   FLOW_OFFLOAD_DIR_REPLY);
+-	if (ok_count == 0)
++		reply = flow_offload_tuple_add(offload, flow_rule[1],
++					       FLOW_OFFLOAD_DIR_REPLY) > 0;
++
++	/* Multiple callbacks may accept a single direction. Later refreshes
++	 * can return -EEXIST for an already installed cookie. Count only
++	 * attempts made before the first acceptance.
++	 */
++	if (AIROHA_SQM_AVAILABLE &&
++	    test_bit(NF_FLOW_AN_SQM, &offload->flow->flags) &&
++	    !test_bit(IPS_HW_OFFLOAD_BIT, &offload->flow->ct->status)) {
++		if (orig && reply)
++			airoha_sqm_note(AIROHA_SQM_HW_ACCEPT);
++		else if (orig || reply)
++			airoha_sqm_note(AIROHA_SQM_HW_PARTIAL);
++		else
++			airoha_sqm_note(AIROHA_SQM_HW_ERROR);
++	}
++	if (!orig && !reply)
+ 		return -ENOENT;
+ 
+ 	return 0;
+@@ -979,8 +1010,13 @@ static void flow_offload_work_add(struct flow_offload_work *offload)
+ 	int err;
+ 
+ 	err = nf_flow_offload_alloc(offload, flow_rule);
+-	if (err < 0)
++	if (err < 0) {
++		if (AIROHA_SQM_AVAILABLE &&
++		    test_bit(NF_FLOW_AN_SQM, &offload->flow->flags) &&
++		    !test_bit(IPS_HW_OFFLOAD_BIT, &offload->flow->ct->status))
++			airoha_sqm_note(AIROHA_SQM_HW_ERROR);
+ 		return;
++	}
+ 
+ 	err = flow_offload_rule_add(offload, flow_rule);
+ 	if (err < 0)
+@@ -1093,6 +1129,10 @@ nf_flow_offload_work_alloc(struct nf_flowtable *flowtable,
+ 
+ 	offload = kmalloc(sizeof(struct flow_offload_work), GFP_ATOMIC);
+ 	if (!offload) {
++		if (AIROHA_SQM_AVAILABLE && cmd == FLOW_CLS_REPLACE &&
++		    test_bit(NF_FLOW_AN_SQM, &flow->flags) &&
++		    !test_bit(IPS_HW_OFFLOAD_BIT, &flow->ct->status))
++			airoha_sqm_note(AIROHA_SQM_HW_ERROR);
+ 		clear_bit(NF_FLOW_PENDING, &flow->flags);
+ 		return NULL;
+ 	}
+@@ -1253,6 +1293,62 @@ static int nf_flow_table_offload_cmd(struct flow_block_offload *bo,
+ 	return 0;
+ }
+ 
++#if IS_ENABLED(CONFIG_NET_AIROHA_AN_SQM)
++struct nf_flow_sqm_unbind {
++	struct net_device *dev;
++	bool matched;
++};
++
++static void nf_flow_sqm_teardown(struct nf_flowtable *table,
++				 struct flow_offload *flow, void *data)
++{
++	struct nf_flow_sqm_unbind *unbind = data;
++	struct net_device *dev = unbind->dev;
++
++	if (!test_bit(NF_FLOW_AN_SQM, &flow->flags) ||
++	    !net_eq(nf_ct_net(flow->ct), dev_net(dev)))
++		return;
++	if (flow->tuplehash[0].tuple.iifidx != dev->ifindex &&
++	    flow->tuplehash[1].tuple.iifidx != dev->ifindex)
++		return;
++
++	if (test_bit(NF_FLOW_HW_DEAD, &flow->flags))
++		return;
++	unbind->matched = true;
++	if (!test_bit(NF_FLOW_TEARDOWN, &flow->flags))
++		flow_offload_teardown(flow);
++}
++
++/* nftables can unbind the last callback before ->free() runs. Send
++ * DESTROY while it is still registered, outside flow_block_lock. The
++ * runtime gate may already be off. Leave unrelated flows alone.
++ */
++static void nf_flow_sqm_unbind(struct nf_flowtable *table, struct net_device *dev)
++{
++	struct nf_flow_sqm_unbind unbind = { .dev = dev };
++
++	/* The ruleset generation can change while a packet is between
++	 * the old nft flow expression and publication in the hash.
++	 * Stop new SQM admissions before dropping IPS_OFFLOAD.
++	 */
++	WRITE_ONCE(table->an_sqm_draining, true);
++	synchronize_net();
++	nf_flow_table_iterate(table, nf_flow_sqm_teardown, &unbind);
++	if (!unbind.matched)
++		return;
++
++	/* Finish readers and pending REPLACE/STATS before the GC pass.
++	 * Serialize with periodic GC, which skips NF_FLOW_PENDING.
++	 */
++	synchronize_net();
++	nf_flow_table_offload_flush(table);
++	flush_delayed_work(&table->gc_work);
++	nf_flow_table_offload_flush(table);
++	/* Retire the dead entries before a replacement can claim the CT. */
++	flush_delayed_work(&table->gc_work);
++}
++#endif
++
+ int nf_flow_table_offload_setup(struct nf_flowtable *flowtable,
+ 				struct net_device *dev,
+ 				enum flow_block_command cmd)
+@@ -1264,16 +1360,24 @@ int nf_flow_table_offload_setup(struct nf_flowtable *flowtable,
+ 	if (!nf_flowtable_hw_offload(flowtable))
+ 		return nf_flow_offload_xdp_setup(flowtable, dev, cmd);
+ 
++#if IS_ENABLED(CONFIG_NET_AIROHA_AN_SQM)
++	if (cmd == FLOW_BLOCK_UNBIND)
++		nf_flow_sqm_unbind(flowtable, dev);
++#endif
++
+ 	if (dev->netdev_ops->ndo_setup_tc)
+ 		err = nf_flow_table_offload_cmd(&bo, flowtable, dev, cmd,
+ 						&extack);
+ 	else
+ 		err = nf_flow_table_indr_offload_cmd(&bo, flowtable, dev, cmd,
+ 						     &extack);
+-	if (err < 0)
+-		return err;
+-
+-	return nf_flow_table_block_setup(flowtable, &bo, cmd);
++	if (err >= 0)
++		err = nf_flow_table_block_setup(flowtable, &bo, cmd);
++#if IS_ENABLED(CONFIG_NET_AIROHA_AN_SQM)
++	if (cmd == FLOW_BLOCK_UNBIND)
++		WRITE_ONCE(flowtable->an_sqm_draining, false);
++#endif
++	return err;
+ }
+ EXPORT_SYMBOL_GPL(nf_flow_table_offload_setup);
+ 
+diff --git a/net/netfilter/nft_flow_offload.c b/net/netfilter/nft_flow_offload.c
+index c50f820..6defea1 100644
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: GPL-2.0-only
++#include <linux/airoha-sqm.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/init.h>
+@@ -21,24 +22,17 @@ struct nft_flow_offload {
+ 	struct nft_flowtable	*flowtable;
+ };
+ 
+-static void nft_flow_set_dscp(const struct nft_pktinfo *pkt,
+-			      struct flow_offload *flow,
+-			      enum ip_conntrack_dir dir)
++static u8 nft_flow_dscp(const struct nft_pktinfo *pkt)
+ {
+-	struct flow_offload_tuple *tuple = &flow->tuplehash[dir].tuple;
+ 	struct sk_buff *skb = pkt->skb;
+ 
+ 	switch (skb->protocol) {
+ 	case htons(ETH_P_IP):
+-		tuple->dscp = FIELD_GET(INET_DSCP_MASK,
+-					ipv4_get_dsfield(ip_hdr(skb)));
+-		break;
++		return FIELD_GET(INET_DSCP_MASK, ipv4_get_dsfield(ip_hdr(skb)));
+ 	case htons(ETH_P_IPV6):
+-		tuple->dscp = FIELD_GET(INET_DSCP_MASK,
+-					ipv6_get_dsfield(ipv6_hdr(skb)));
+-		break;
++		return FIELD_GET(INET_DSCP_MASK, ipv6_get_dsfield(ipv6_hdr(skb)));
+ 	default:
+-		break;
++		return 0;
+ 	}
+ }
+ 
+@@ -80,6 +74,8 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
+ 	struct flow_offload *flow;
+ 	enum ip_conntrack_dir dir;
+ 	struct nf_conn *ct;
++	bool sqm = false;
++	u8 dscp;
+ 	int ret;
+ 
+ 	if (nft_flow_offload_skip(pkt->skb, nft_pf(pkt)))
+@@ -120,8 +116,22 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
+ 	    ct->status & (IPS_SEQ_ADJUST | IPS_NAT_CLASH))
+ 		goto out;
+ 
+-	if (!nf_ct_is_confirmed(ct))
++	if (!nf_ct_is_confirmed(ct) || test_bit(IPS_OFFLOAD_BIT, &ct->status))
++		goto out;
++
++	dscp = nft_flow_dscp(pkt);
++	if (AIROHA_SQM_AVAILABLE &&
++	    !airoha_sqm_admit(dscp, pkt->skb->priority,
++			      nf_flowtable_hw_offload(flowtable), &sqm))
++		goto out;
++
++#if IS_ENABLED(CONFIG_NET_AIROHA_AN_SQM)
++	/* Retiring the previous table releases IPS_OFFLOAD and can make
++	 * this connection eligible again before the last callback leaves.
++	 */
++	if (sqm && READ_ONCE(flowtable->an_sqm_draining))
+ 		goto out;
++#endif
+ 
+ 	if (test_and_set_bit(IPS_OFFLOAD_BIT, &ct->status))
+ 		goto out;
+@@ -134,8 +144,11 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
+ 	if (!flow)
+ 		goto err_flow_alloc;
+ 
+-	nft_flow_set_dscp(pkt, flow, dir);
+-	nft_flow_set_dscp(pkt, flow, !dir);
++	/* Capture the final classification for both directions. */
++	flow->tuplehash[dir].tuple.dscp = dscp;
++	flow->tuplehash[!dir].tuple.dscp = dscp;
++	if (sqm)
++		__set_bit(NF_FLOW_AN_SQM, &flow->flags);
+ 
+ 	flow_offload_route_init(flow, &route);
+ 	if (tcph)
+@@ -154,6 +167,8 @@ err_flow_alloc:
+ 	dst_release(route.tuple[dir].dst);
+ 	dst_release(route.tuple[!dir].dst);
+ err_flow_route:
++	if (AIROHA_SQM_AVAILABLE && sqm)
++		airoha_sqm_note(AIROHA_SQM_HW_ERROR);
+ 	clear_bit(IPS_OFFLOAD_BIT, &ct->status);
+ out:
+ 	regs->verdict.code = NFT_BREAK;

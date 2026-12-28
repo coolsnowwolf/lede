@@ -1,0 +1,1490 @@
+Subject: [PATCH] net: airoha: support tagged PPE queues and verify NPU counters
+
+Add an opt-in queue selector for exactly paired tc classids and DSCP
+values. Track descriptor generations across reuse, check actual readback
+and sample the NPU only for verified counted bindings. Do not interpret
+the upper halves of SRAM banks reserved by the statistics engine as FOEs.
+Use RCU-protected lookups during concurrent flow table rehashing.
+The AN7581 runtime gate defaults to off.
+
+diff --git a/drivers/net/ethernet/airoha/Kconfig b/drivers/net/ethernet/airoha/Kconfig
+index 5c54a07..4ced4ab 100644
+--- a/drivers/net/ethernet/airoha/Kconfig
++++ b/drivers/net/ethernet/airoha/Kconfig
+@@ -26,6 +26,16 @@ config NET_AIROHA
+ 	  This driver supports the gigabit ethernet MACs in the
+ 	  Airoha SoC family.
+ 
++config NET_AIROHA_AN_SQM
++	bool "AN7581 SQM tagged hardware queues"
++	depends on NET_AIROHA=y && DEBUG_FS
++	help
++	  Accept queue selection for explicitly tagged routed flows and
++	  account for verified NPU samples. Requires the AN SQM policy
++	  service and a hardware flowtable covering the WAN and LAN.
++	  Hardware hit counters additionally require NET_AIROHA_FLOW_STATS.
++	  The runtime switch defaults to off. Say N if unsure.
++
+ config NET_AIROHA_FLOW_STATS
+ 	default y
+ 	bool "Airoha flow stats"
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index fddbe36..fd9c8d7 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -513,8 +513,23 @@ struct airoha_foe_stats64 {
+ 	u64 packets;
+ };
+ 
++struct airoha_sqm_snapshot {
++	struct airoha_foe_entry entry;
++	struct airoha_foe_stats64 stats;
++	u64 created_ms;
++	u32 generation;
++	u32 ctid;
++	int ifindex;
++	u8 queue;
++	bool reply;
++	bool pon;
++	bool counted;
++};
++
+ struct airoha_flow_data {
+ 	struct ethhdr eth;
++	u32 sqm_priority;
++	u32 sqm_ctid;
+ 
+ 	union {
+ 		struct {
+@@ -564,6 +579,15 @@ struct airoha_flow_table_entry {
+ 
+ 	struct airoha_foe_stats64 stats;
+ 	enum airoha_flow_entry_type type;
++	u32 sqm_priority;
++	u32 foe_epoch;
++	u32 sqm_epoch;
++	u32 sqm_ctid;
++	u64 sqm_created_ms;
++	int sqm_ifindex;
++	bool sqm_reply;
++	bool sqm_pon;
++	bool sqm_hit;
+ 
+ 	struct rhash_head node;
+ 	unsigned long cookie;
+@@ -677,6 +701,9 @@ struct airoha_gdm_dev {
+ 	struct airoha_eth *eth;
+ 
+ 	DECLARE_BITMAP(qos_sq_bmap, AIROHA_NUM_QOS_CHANNELS);
++	DECLARE_BITMAP(ets_offloaded, AIROHA_NUM_QOS_CHANNELS);
++	u32 ets_handle[AIROHA_NUM_QOS_CHANNELS];
++	bool sqm_htb;
+ 	struct {
+ 		u32 cpu_tx_packets;
+ 		u32 fwd_tx_packets;
+@@ -729,6 +756,7 @@ struct airoha_ppe {
+ 
+ 	struct hlist_head *foe_flow;
+ 	u16 *foe_check_time;
++	u32 *sqm_epochs;
+ 
+ 	struct airoha_foe_stats *foe_stats;
+ 	dma_addr_t foe_stats_dma;
+@@ -858,9 +886,12 @@ int airoha_ppe_init(struct airoha_eth *eth);
+ void airoha_ppe_deinit(struct airoha_eth *eth);
+ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr);
+ u32 airoha_ppe_get_total_num_entries(struct airoha_ppe *ppe);
++int airoha_ppe_sqm_ports_show(struct seq_file *m, void *v);
++bool airoha_ppe_sqm_snapshot(struct airoha_ppe *ppe, u32 hash,
++			     struct airoha_sqm_snapshot *snap);
+ struct airoha_foe_entry *airoha_ppe_foe_get_entry(struct airoha_ppe *ppe,
+ 						  u32 hash);
+-void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
++bool airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
+ 				    struct airoha_foe_stats64 *stats);
+ 
+ #ifdef CONFIG_DEBUG_FS
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index 068d94a..64dd0e6 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -5,12 +5,18 @@
+  */
+ 
+ #include <linux/airoha-eth.h>
++#include <linux/airoha-sqm.h>
++#include <linux/moduleparam.h>
++#include <linux/rtnetlink.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
+ #include <linux/ip.h>
+ #include <linux/ipv6.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/rhashtable.h>
+ #include <net/ipv6.h>
++#include <net/net_namespace.h>
+ #include <net/pkt_cls.h>
+ #include <net/route.h>
+ 
+@@ -23,6 +29,34 @@
+ DEFINE_MUTEX(flow_offload_mutex);
+ static DEFINE_SPINLOCK(ppe_lock);
+ 
++static bool an_sqm;
++#if AIROHA_SQM_AVAILABLE
++module_param(an_sqm, bool, 0600);
++MODULE_PARM_DESC(an_sqm, "Accept AN7581 tagged DSCP queues on new routed flows");
++#endif
++
++bool airoha_sqm_enabled(void)
++{
++	return AIROHA_SQM_AVAILABLE && READ_ONCE(an_sqm);
++}
++EXPORT_SYMBOL_GPL(airoha_sqm_enabled);
++
++static atomic64_t sqm_events[AIROHA_SQM_EVENTS];
++
++void airoha_sqm_note(enum airoha_sqm_event event)
++{
++	if ((unsigned int)event < AIROHA_SQM_EVENTS)
++		atomic64_inc(&sqm_events[event]);
++}
++EXPORT_SYMBOL_GPL(airoha_sqm_note);
++
++u64 airoha_sqm_count(enum airoha_sqm_event event)
++{
++	if ((unsigned int)event >= AIROHA_SQM_EVENTS)
++		return 0;
++	return atomic64_read(&sqm_events[event]);
++}
++
+ static const struct rhashtable_params airoha_flow_table_params = {
+ 	.head_offset = offsetof(struct airoha_flow_table_entry, node),
+ 	.key_offset = offsetof(struct airoha_flow_table_entry, cookie),
+@@ -383,12 +417,17 @@ static int airoha_ppe_pon_select_flow(struct airoha_gdm_dev *dev,
+ 	if (!table)
+ 		return -EOPNOTSUPP;
+ 
+-	/* nf_flow_table orders VLAN_PUSH from upper devices toward hardware.
+-	 * The final VLAN is the outer service tag seen by pon0; untagged packets
+-	 * use VID_ANY and P-bit 0, matching ndo_start_xmit classification.
++	/* For SQM flowtable requests nf_flow_table_path enumerates upper
++	 * devices first, then flow_offload_fill_route reverses encap[].
++	 * The first VLAN_PUSH carries the outer service VID. Preserve the
++	 * existing selection for unrelated TC clients.
+ 	 */
+-	vlan_id = data->vlan.num ?
+-		data->vlan.hdr[data->vlan.num - 1].id : AIROHA_PON_VID_ANY;
++	vlan_id = AIROHA_PON_VID_ANY;
++	if (data->vlan.num) {
++		u8 index = data->sqm_priority ? 0 : data->vlan.num - 1;
++
++		vlan_id = data->vlan.hdr[index].id;
++	}
+ 	if (!data->vlan.num) {
+ 		tag = airoha_ppe_pon_lookup_tag(table, vlan_id, 0);
+ 		if (!(tag & AIROHA_PON_QDMA_VALID))
+@@ -417,6 +456,91 @@ static int airoha_ppe_pon_select_flow(struct airoha_gdm_dev *dev,
+ 	return 0;
+ }
+ 
++/* Reuse the real offload selector. A VLAN may be present in OMCI while
++ * still being unsuitable for a single hardware flow (split P-bit mapping).
++ * No subscriber/registration data or device name heuristics are needed.
++ */
++static void airoha_sqm_show_bearer(struct seq_file *m,
++				   struct airoha_gdm_dev *dev, int ifindex,
++				   u16 vid, bool tagged)
++{
++	struct airoha_flow_data data = {};
++	int channel = -1;
++	u32 tag = 0;
++
++	if (tagged) {
++		data.vlan.num = 1;
++		data.vlan.hdr[0].id = vid;
++		seq_printf(m, "ifindex=%d vid=%u ", ifindex, vid);
++	}
++	if (!airoha_ppe_pon_select_flow(dev, &data, &tag))
++		channel = FIELD_GET(AIROHA_PON_QDMA_TCONT_MASK, tag);
++	seq_printf(m, "channel=%d gem=%u\n", channel,
++		   (u32)FIELD_GET(AIROHA_PON_QDMA_GEM_MASK, tag));
++}
++
++int airoha_ppe_sqm_ports_show(struct seq_file *m, void *v)
++{
++	struct airoha_ppe *ppe = m->private;
++	struct net_device *netdev;
++
++	rtnl_lock();
++	mutex_lock(&flow_offload_mutex);
++	for_each_netdev(&init_net, netdev) {
++		const struct airoha_pon_flow_table *table;
++		struct net_device *out = netdev;
++		int dsa = airoha_get_dsa_port(&out);
++		struct airoha_gdm_dev *dev;
++		unsigned int i, j;
++		int idx;
++
++		if (!out)
++			continue;
++		dev = netdev_priv(out);
++		if (!airoha_is_valid_gdm_dev(ppe->eth, dev))
++			continue;
++		idx = netdev->ifindex;
++		seq_printf(m, "ifindex=%d lower=%d gdm=%d dsa=%d ",
++			   idx, out->ifindex, dev->port->id, dsa < 0 ? -1 : dsa);
++		seq_printf(m, "qdma=%d htb=%d ", !airoha_is_lan_gdm_dev(dev),
++			   !airoha_is_lan_gdm_dev(dev) || dev->port->id == 1);
++		if (!test_bit(AIROHA_DEV_F_PON, &dev->flags)) {
++			int channel = dsa >= 0 ? dsa : dev->port->id;
++
++			seq_printf(m, "kind=ethernet channel=%u\n",
++				   (unsigned int)channel % AIROHA_NUM_QOS_CHANNELS);
++			continue;
++		}
++		seq_printf(m, "kind=pon bearer=%s ",
++			   READ_ONCE(dev->pon_qdma_tag) & AIROHA_PON_QDMA_EPON ?
++			   "epon" : "gpon");
++		airoha_sqm_show_bearer(m, dev, idx, AIROHA_PON_VID_ANY, false);
++		/* The wildcard VLAN uses all PCP values, even if untagged
++		 * traffic could be accepted on PCP 0 alone.
++		 */
++		airoha_sqm_show_bearer(m, dev, idx, AIROHA_PON_VID_ANY, true);
++		table = rcu_dereference_protected(dev->pon_flow_table,
++						  lockdep_is_held(&flow_offload_mutex));
++		if (!table)
++			continue;
++		for (i = 0; i < table->count; i++) {
++			u16 vid = table->entries[i].vlan_id;
++
++			if (vid == AIROHA_PON_VID_ANY)
++				continue;
++			for (j = 0; j < i; j++)
++				if (table->entries[j].vlan_id == vid)
++					break;
++			if (i == j)
++				airoha_sqm_show_bearer(m, dev, idx, vid, true);
++		}
++	}
++	mutex_unlock(&flow_offload_mutex);
++	rtnl_unlock();
++
++	return 0;
++}
++
+ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 					struct airoha_foe_entry *hwe,
+ 					struct net_device *netdev, int type,
+@@ -492,6 +616,8 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 			}
+ 			priority = rt_tos2priority(dsfield);
+ 			priority = priority % AIROHA_NUM_QOS_QUEUES;
++			if (data->sqm_priority)
++				priority = data->sqm_priority & 7;
+ 			qdata |= FIELD_PREP(AIROHA_FOE_CHANNEL, channel) |
+ 				 FIELD_PREP(AIROHA_FOE_QID, priority);
+ 
+@@ -702,18 +828,28 @@ static u32 airoha_ppe_foe_get_entry_hash(struct airoha_ppe *ppe,
+ 	return hash;
+ }
+ 
++/* Each PPE has an 8192-slot SRAM bank. With NPU counters the upper
++ * half is reserved. Its indices must not alias the next PPE's counters.
++ * DRAM descriptors remain valid but have no NPU counter slot.
++ */
++static bool airoha_ppe_stats_reserved(struct airoha_ppe *ppe, u32 hash)
++{
++	return ppe->foe_stats &&
++	       hash < airoha_ppe_get_total_sram_num_entries(ppe) &&
++	       hash % PPE_SRAM_NUM_ENTRIES >= PPE_SRAM_NUM_ENTRIES - PPE_STATS_NUM_ENTRIES;
++}
++
+ static int airoha_ppe_foe_get_flow_stats_index(struct airoha_ppe *ppe,
+ 					       u32 hash, u32 *index)
+ {
+-	int ppe_num_stats_entries;
+-
+-	ppe_num_stats_entries = airoha_ppe_get_total_num_stats_entries(ppe);
+-	if (ppe_num_stats_entries < 0)
+-		return ppe_num_stats_entries;
++	u32 bank = hash / PPE_SRAM_NUM_ENTRIES;
++	u32 slot = hash % PPE_SRAM_NUM_ENTRIES;
+ 
+-	*index = hash >= ppe_num_stats_entries ? hash - PPE_STATS_NUM_ENTRIES
+-					       : hash;
++	if (!ppe->foe_stats || hash >= airoha_ppe_get_total_sram_num_entries(ppe) ||
++	    airoha_ppe_stats_reserved(ppe, hash))
++		return -EOPNOTSUPP;
+ 
++	*index = bank * PPE_STATS_NUM_ENTRIES + slot;
+ 	return 0;
+ }
+ 
+@@ -741,9 +877,9 @@ static void airoha_ppe_foe_flow_stats_reset(struct airoha_ppe *ppe,
+ static void airoha_ppe_foe_flow_stats_update(struct airoha_ppe *ppe,
+ 					     struct airoha_npu *npu,
+ 					     struct airoha_foe_entry *hwe,
+-					     u32 hash)
++					     u32 hash, u32 ib1)
+ {
+-	int type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1);
++	int type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, ib1);
+ 	u32 index, pse_port, val, *data, *ib2, *meter;
+ 	int ppe_num_stats_entries;
+ 	u8 nbq;
+@@ -804,6 +940,8 @@ airoha_ppe_foe_get_entry_locked(struct airoha_ppe *ppe, u32 hash)
+ 
+ 	lockdep_assert_held(&ppe_lock);
+ 
++	if (airoha_ppe_stats_reserved(ppe, hash))
++		return NULL;
+ 	if (hash < sram_num_entries) {
+ 		u32 *hwe = ppe->foe + hash * sizeof(struct airoha_foe_entry);
+ 		bool ppe2 = hash >= PPE_SRAM_NUM_ENTRIES;
+@@ -879,6 +1017,39 @@ static int airoha_ppe_foe_commit_sram_entry(struct airoha_ppe *ppe, u32 hash)
+ 					REG_PPE_RAM_CTRL(ppe2));
+ }
+ 
++/* A flow hash identifies a physical slot, not its current owner. The
++ * default AN7581 build has no statistics and even a counted build has
++ * many uncounted slots. Track every slot, independently of NPU counters.
++ * Readers and writers hold ppe_lock.
++ */
++static u32 *airoha_sqm_epoch(struct airoha_ppe *ppe, u32 hash)
++{
++	if (!ppe->sqm_epochs || hash >= airoha_ppe_get_total_num_entries(ppe))
++		return NULL;
++	return &ppe->sqm_epochs[hash];
++}
++
++static void airoha_sqm_claim(struct airoha_ppe *ppe,
++			     struct airoha_flow_table_entry *e, u32 hash)
++{
++	u32 *epoch = airoha_sqm_epoch(ppe, hash);
++
++	e->hash = hash;
++	e->foe_epoch = epoch ? *epoch : 0;
++	memset(&e->stats, 0, sizeof(e->stats));
++}
++
++static bool airoha_sqm_reused(struct airoha_ppe *ppe,
++			      struct airoha_flow_table_entry *e)
++{
++	u32 *epoch;
++
++	if (!e->foe_epoch)
++		return false;
++	epoch = airoha_sqm_epoch(ppe, e->hash);
++	return !epoch || *epoch != e->foe_epoch;
++}
++
+ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
+ 				       struct airoha_foe_entry *e,
+ 				       u32 hash, bool rx_wlan)
+@@ -887,26 +1058,40 @@ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
+ 	struct airoha_foe_entry *hwe = ppe->foe + hash * sizeof(*hwe);
+ 	u32 ts = airoha_ppe_get_timestamp(ppe);
+ 	struct airoha_eth *eth = ppe->eth;
++	u32 *epoch = airoha_sqm_epoch(ppe, hash);
++	bool bind = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, e->ib1) ==
++		    AIROHA_FOE_STATE_BIND;
+ 	struct airoha_npu *npu;
+ 	int err = 0;
+ 
++	rcu_read_lock();
++	npu = rcu_dereference(eth->npu);
++	if (bind && !npu) {
++		err = -ENODEV;
++		goto unlock;
++	}
++	if (epoch)
++		WRITE_ONCE(*epoch, *epoch + 1 ?: 1);
++
++	/* Finish the CDM3 redirect and its packed channel/QID before
++	 * publishing BIND to coherent DDR. Keep invalidation possible
++	 * during NPU detach.
++	 */
+ 	memcpy(&hwe->d, &e->d, sizeof(*hwe) - sizeof(hwe->ib1));
++	if (bind && !rx_wlan)
++		airoha_ppe_foe_flow_stats_update(ppe, npu, hwe, hash, e->ib1);
+ 	wmb();
+ 
+ 	e->ib1 &= ~AIROHA_FOE_IB1_BIND_TIMESTAMP;
+ 	e->ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_TIMESTAMP, ts);
+-	hwe->ib1 = e->ib1;
++	WRITE_ONCE(hwe->ib1, e->ib1);
+ 
+-	rcu_read_lock();
+-
+-	npu = rcu_dereference(eth->npu);
+ 	if (!npu) {
+ 		err = -ENODEV;
+ 		goto unlock;
+ 	}
+-
+-	if (!rx_wlan)
+-		airoha_ppe_foe_flow_stats_update(ppe, npu, hwe, hash);
++	if (!bind && !rx_wlan)
++		airoha_ppe_foe_flow_stats_update(ppe, npu, hwe, hash, e->ib1);
+ 
+ 	if (hash < sram_num_entries)
+ 		err = airoha_ppe_foe_commit_sram_entry(ppe, hash);
+@@ -922,6 +1107,8 @@ static void airoha_ppe_foe_remove_flow(struct airoha_ppe *ppe,
+ 	lockdep_assert_held(&ppe_lock);
+ 
+ 	hlist_del_init(&e->list);
++	if (e->hash != 0xffff && airoha_sqm_reused(ppe, e))
++		e->hash = 0xffff;
+ 	if (e->hash != 0xffff) {
+ 		e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
+ 		e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
+@@ -1007,7 +1194,7 @@ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
+ 	u32 mask = AIROHA_FOE_IB1_BIND_PACKET_TYPE | AIROHA_FOE_IB1_BIND_UDP;
+ 	struct airoha_foe_entry *hwe_p, hwe;
+ 	struct airoha_flow_table_entry *f;
+-	int type;
++	int type, err;
+ 
+ 	hwe_p = airoha_ppe_foe_get_entry_locked(ppe, hash);
+ 	if (!hwe_p)
+@@ -1019,7 +1206,6 @@ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
+ 
+ 	hlist_add_head(&f->l2_subflow_node, &e->l2_flows);
+ 	f->type = FLOW_TYPE_L2_SUBFLOW;
+-	f->hash = hash;
+ 
+ 	memcpy(&hwe, hwe_p, sizeof(*hwe_p));
+ 	hwe.ib1 = (hwe.ib1 & mask) | (e->data.ib1 & ~mask);
+@@ -1053,11 +1239,290 @@ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
+ 
+ 	hwe.bridge.data = e->data.bridge.data;
+ commit:
+-	airoha_ppe_foe_commit_entry(ppe, &hwe, hash, rx_wlan);
++	err = airoha_ppe_foe_commit_entry(ppe, &hwe, hash, rx_wlan);
++	if (err) {
++		hlist_del_init(&f->l2_subflow_node);
++		kfree(f);
++		return err;
++	}
++	airoha_sqm_claim(ppe, f, hash);
+ 
+ 	return 0;
+ }
+ 
++/* Check the installed descriptor. For SRAM this requires a fresh read
++ * through the PPE controller. DDR is a coherent table shared with PPE.
++ * A verified bind still does not imply that subsequent packets hit it.
++ */
++static enum airoha_sqm_event
++airoha_sqm_check_bind(struct airoha_flow_table_entry *e,
++		      struct airoha_foe_entry *hwe)
++{
++	const struct airoha_foe_mac_info_common *l2, *orig_l2;
++	u32 ib1, ib2, data, meter, type, port, qid;
++	u32 orig_data, orig_ib2;
++
++	if (!hwe)
++		return AIROHA_SQM_BIND_UNVERIFIED;
++	ib1 = READ_ONCE(hwe->ib1);
++	if (FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, ib1) != AIROHA_FOE_STATE_BIND ||
++	    ((ib1 ^ e->data.ib1) & (AIROHA_FOE_IB1_BIND_PACKET_TYPE |
++				      AIROHA_FOE_IB1_BIND_TTL |
++				      AIROHA_FOE_IB1_BIND_TUNNEL_DECAP |
++				      AIROHA_FOE_IB1_BIND_PPPOE |
++				      AIROHA_FOE_IB1_BIND_VPM |
++				      AIROHA_FOE_IB1_BIND_VLAN_LAYER)))
++		return AIROHA_SQM_BIND_UNVERIFIED;
++
++	dma_rmb();
++	if (!airoha_ppe_foe_compare_entry(e, hwe))
++		return AIROHA_SQM_BIND_UNVERIFIED;
++	type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, ib1);
++	if (type == PPE_PKT_TYPE_IPV6_ROUTE_5T) {
++		orig_l2 = &e->data.ipv6.l2;
++		l2 = &hwe->ipv6.l2;
++		if ((orig_l2->src_mac_hi ^ READ_ONCE(l2->src_mac_hi)) &
++		    (AIROHA_FOE_MAC_SMAC_ID |
++		     (ib1 & AIROHA_FOE_IB1_BIND_PPPOE ? AIROHA_FOE_MAC_PPPOE_ID : 0)))
++			return AIROHA_SQM_BIND_UNVERIFIED;
++		orig_data = e->data.ipv6.data;
++		orig_ib2 = e->data.ipv6.ib2;
++		data = READ_ONCE(hwe->ipv6.data);
++		ib2 = READ_ONCE(hwe->ipv6.ib2);
++		meter = READ_ONCE(hwe->ipv6.meter);
++	} else if (type == PPE_PKT_TYPE_IPV4_HNAPT) {
++		/* The ordinary PPE hash comparison stops before ib2, so it
++		 * does not cover the translated destination or NAT ports.
++		 * Do not attribute a reverse binding to an unverified client.
++		 */
++		if (memcmp(&e->data.ipv4.new_tuple, &hwe->ipv4.new_tuple,
++			   sizeof(hwe->ipv4.new_tuple)))
++			return AIROHA_SQM_BIND_UNVERIFIED;
++		orig_l2 = &e->data.ipv4.l2.common;
++		l2 = &hwe->ipv4.l2.common;
++		if (orig_l2->src_mac_hi != READ_ONCE(l2->src_mac_hi) ||
++		    e->data.ipv4.l2.src_mac_lo != READ_ONCE(hwe->ipv4.l2.src_mac_lo) ||
++		    ((ib1 & AIROHA_FOE_IB1_BIND_PPPOE) &&
++		     e->data.ipv4.l2.pppoe_id != READ_ONCE(hwe->ipv4.l2.pppoe_id)))
++			return AIROHA_SQM_BIND_UNVERIFIED;
++		orig_data = e->data.ipv4.data;
++		orig_ib2 = e->data.ipv4.ib2;
++		data = READ_ONCE(hwe->ipv4.data);
++		ib2 = READ_ONCE(hwe->ipv4.ib2);
++		meter = READ_ONCE(hwe->ipv4.l2.meter);
++	} else {
++		return AIROHA_SQM_BIND_UNVERIFIED;
++	}
++
++	port = FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, ib2);
++	if (!e->egress_dev)
++		return port == FE_PSE_PORT_CDM4 ? AIROHA_SQM_BIND_WDMA :
++						AIROHA_SQM_BIND_UNVERIFIED;
++
++	/* Verify the egress encapsulation including GPON GEM or DSA tag. */
++	if (orig_l2->dest_mac_hi != READ_ONCE(l2->dest_mac_hi) ||
++	    orig_l2->dest_mac_lo != READ_ONCE(l2->dest_mac_lo) ||
++	    orig_l2->etype != READ_ONCE(l2->etype) ||
++	    orig_l2->vlan1 != READ_ONCE(l2->vlan1) ||
++	    orig_l2->vlan2 != READ_ONCE(l2->vlan2) ||
++	    ((orig_data ^ data) & (AIROHA_FOE_CHANNEL | AIROHA_FOE_SHAPER_ID |
++				   AIROHA_FOE_TUNNEL)) ||
++	    ((orig_ib2 ^ ib2) & (AIROHA_FOE_IB2_DSCP | AIROHA_FOE_IB2_FAST_PATH |
++				  AIROHA_FOE_IB2_MULTICAST | AIROHA_FOE_IB2_PCP)))
++		return AIROHA_SQM_BIND_UNVERIFIED;
++	qid = FIELD_GET(AIROHA_FOE_QID, data);
++	if (port == FE_PSE_PORT_CDM3) {
++		u32 nbq = FIELD_GET(AIROHA_FOE_IB2_NBQ, ib2);
++
++		/* CDM3 redirects GDM1 to NBQ 6, the other ports to NBQ 5.
++		 * PSE_QOS must be in the saved word, not the redirect.
++		 */
++		if (nbq != (FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, orig_ib2) == 1 ? 6 : 5) ||
++		    (ib2 & AIROHA_FOE_IB2_PSE_QOS) ||
++		    FIELD_GET(AIROHA_FOE_ACTDP, data) !=
++		    FIELD_GET(AIROHA_FOE_CHANNEL | AIROHA_FOE_QID, data))
++			return AIROHA_SQM_BIND_UNVERIFIED;
++		ib2 = FIELD_GET(AIROHA_FOE_TUNNEL_MTU, meter);
++	}
++	if (((orig_ib2 ^ ib2) & (AIROHA_FOE_IB2_PSE_PORT |
++				  AIROHA_FOE_IB2_NBQ | AIROHA_FOE_IB2_FAST_PATH)) ||
++	    !(ib2 & AIROHA_FOE_IB2_PSE_QOS) ||
++	    (AIROHA_SQM_CLASS | qid) != e->sqm_priority)
++		return AIROHA_SQM_BIND_UNVERIFIED;
++	return AIROHA_SQM_BIND_Q0 + (7 - qid);
++}
++
++static bool airoha_sqm_counted(struct airoha_foe_entry *hwe)
++{
++	u32 type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1);
++	u32 ib2 = type == PPE_PKT_TYPE_IPV6_ROUTE_5T ? hwe->ipv6.ib2 :
++						      hwe->ipv4.ib2;
++
++	return FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, ib2) == FE_PSE_PORT_CDM3;
++}
++
++static unsigned int
++airoha_sqm_path_slot(const struct airoha_flow_table_entry *e, unsigned int q)
++{
++	return q + (e->sqm_reply ? 16 : e->sqm_pon ? 0 : 8);
++}
++
++static void airoha_sqm_bound(struct airoha_ppe *ppe,
++			     struct airoha_flow_table_entry *e,
++			     struct airoha_foe_entry *hwe)
++{
++	enum airoha_sqm_event event = airoha_sqm_check_bind(e, hwe);
++	u32 *epoch = airoha_sqm_epoch(ppe, e->hash);
++
++	e->sqm_epoch = 0;
++	e->sqm_hit = false;
++	airoha_sqm_note(event);
++	if (event >= AIROHA_SQM_BIND_Q0 && event < AIROHA_SQM_HIT_Q0) {
++		unsigned int slot = airoha_sqm_path_slot(e, event - AIROHA_SQM_BIND_Q0);
++
++		airoha_sqm_note(AIROHA_SQM_PATH_BIND + slot);
++		airoha_sqm_note(e->sqm_reply ? AIROHA_SQM_BIND_DOWN :
++				e->sqm_pon ? AIROHA_SQM_BIND_PON : AIROHA_SQM_BIND_ETH);
++	}
++	if (epoch && ppe->foe_stats && event >= AIROHA_SQM_BIND_Q0 &&
++	    event < AIROHA_SQM_HIT_Q0 &&
++	    airoha_sqm_counted(hwe))
++		e->sqm_epoch = *epoch;
++}
++
++/* A split read may straddle a carry or NPU update. Never credit
++ * packet-only, byte-only or decreasing samples. A new generation
++ * starts at zero; repeated equal samples are valid while idle.
++ */
++static bool airoha_sqm_sample(struct airoha_ppe *ppe,
++			      struct airoha_flow_table_entry *e,
++			      struct airoha_foe_stats64 *sample)
++{
++	u64 packets, bytes;
++
++	if (!airoha_ppe_foe_entry_get_stats(ppe, e->hash, sample) ||
++	    sample->packets < e->stats.packets || sample->bytes < e->stats.bytes)
++		return false;
++	packets = sample->packets - e->stats.packets;
++	bytes = sample->bytes - e->stats.bytes;
++
++	return packets ? bytes >= packets : !bytes;
++}
++
++/* Called under ppe_lock with a fresh FOE snapshot. Attribute deltas
++ * only to a verified binding. A short flow may expire before the first
++ * FLOW_CLS_STATS callback, so these are observed hardware totals.
++ */
++static void airoha_sqm_account(struct airoha_ppe *ppe,
++			       struct airoha_flow_table_entry *e,
++			       struct airoha_foe_entry *hwe,
++			       struct flow_stats *out)
++{
++	struct airoha_foe_stats64 stats = {};
++	enum airoha_sqm_event event;
++	unsigned int slot;
++	u64 packets, bytes;
++	unsigned int q;
++
++	if (!e->sqm_epoch || e->sqm_epoch != e->foe_epoch ||
++	    airoha_sqm_reused(ppe, e) || !airoha_sqm_counted(hwe))
++		return;
++	event = airoha_sqm_check_bind(e, hwe);
++	if (event < AIROHA_SQM_BIND_Q0 || event >= AIROHA_SQM_HIT_Q0)
++		return;
++
++	if (!airoha_sqm_sample(ppe, e, &stats)) {
++		airoha_sqm_note(AIROHA_SQM_COUNTER_REWIND);
++		return;
++	}
++	if (!stats.packets)
++		return;
++
++	q = event - AIROHA_SQM_BIND_Q0;
++	slot = airoha_sqm_path_slot(e, q);
++	if (!e->sqm_hit) {
++		airoha_sqm_note(AIROHA_SQM_HIT_Q0 + q);
++		airoha_sqm_note(AIROHA_SQM_PATH_HIT + slot);
++		airoha_sqm_note(e->sqm_reply ? AIROHA_SQM_HIT_DOWN :
++				e->sqm_pon ? AIROHA_SQM_HIT_PON : AIROHA_SQM_HIT_ETH);
++		e->sqm_hit = true;
++	}
++	packets = stats.packets - e->stats.packets;
++	bytes = stats.bytes - e->stats.bytes;
++	if (packets) {
++		atomic64_add(packets, &sqm_events[AIROHA_SQM_PACKETS_Q0 + q]);
++		atomic64_add(packets, &sqm_events[AIROHA_SQM_PATH_PACKETS + slot]);
++	}
++	if (bytes) {
++		atomic64_add(bytes, &sqm_events[AIROHA_SQM_BYTES_Q0 + q]);
++		atomic64_add(bytes, &sqm_events[AIROHA_SQM_PATH_BYTES + slot]);
++	}
++	out->pkts += packets;
++	out->bytes += bytes;
++	e->stats = stats;
++}
++
++/* Use the software hash only to locate possible owners. Read the actual
++ * descriptor and check both its generation and its current tuple under
++ * ppe_lock. A normal GDM flow with the same DSCP and QID is not an SQM
++ * flow. Reading this view never advances any accounting baseline.
++ */
++bool airoha_ppe_sqm_snapshot(struct airoha_ppe *ppe, u32 hash,
++			     struct airoha_sqm_snapshot *snap)
++{
++	struct airoha_flow_table_entry *e;
++	struct airoha_foe_entry *hwe;
++	u32 *epoch, type, index;
++	bool found = false;
++
++	epoch = airoha_sqm_epoch(ppe, hash);
++	if (!epoch || !READ_ONCE(*epoch))
++		return false;
++
++	spin_lock_bh(&ppe_lock);
++	if (!rcu_access_pointer(ppe->eth->npu))
++		goto out;
++	hwe = airoha_ppe_foe_get_entry_locked(ppe, hash);
++	if (!hwe || FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, READ_ONCE(hwe->ib1)) !=
++		    AIROHA_FOE_STATE_BIND)
++		goto out;
++	dma_rmb();
++	snap->entry = *hwe;
++	type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, snap->entry.ib1);
++	if (type != PPE_PKT_TYPE_IPV4_HNAPT && type != PPE_PKT_TYPE_IPV6_ROUTE_5T)
++		goto out;
++
++	index = airoha_ppe_foe_get_entry_hash(ppe, &snap->entry);
++	hlist_for_each_entry(e, &ppe->foe_flow[index], list) {
++		enum airoha_sqm_event event;
++
++		if (!e->sqm_priority || e->hash != hash || !e->foe_epoch ||
++		    e->foe_epoch != *epoch)
++			continue;
++		event = airoha_sqm_check_bind(e, &snap->entry);
++		if (event < AIROHA_SQM_BIND_Q0 || event >= AIROHA_SQM_HIT_Q0)
++			break;
++		snap->queue = event - AIROHA_SQM_BIND_Q0;
++		snap->ifindex = e->sqm_ifindex;
++		snap->ctid = e->sqm_ctid;
++		snap->created_ms = e->sqm_created_ms;
++		snap->reply = e->sqm_reply;
++		snap->pon = e->sqm_pon;
++		snap->generation = *epoch;
++		snap->counted = e->sqm_epoch == *epoch &&
++				airoha_sqm_counted(&snap->entry);
++		if (!snap->counted || !airoha_sqm_sample(ppe, e, &snap->stats)) {
++			snap->counted = false;
++			memset(&snap->stats, 0, sizeof(snap->stats));
++		}
++		found = true;
++		break;
++	}
++out:
++	spin_unlock_bh(&ppe_lock);
++	return found;
++}
++
+ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 					struct sk_buff *skb,
+ 					u32 hash, bool rx_wlan)
+@@ -1099,9 +1564,41 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 		if (!airoha_ppe_foe_compare_entry(e, hwe))
+ 			continue;
+ 
+-		airoha_ppe_foe_commit_entry(ppe, &e->data, hash, rx_wlan);
++		/* A template has just one hash. Never orphan a live SQM
++		 * entry if a second bank learns the tuple before it ages.
++		 * Reuse by another generation releases the old owner.
++		 */
++		if (e->sqm_priority && e->foe_epoch && e->hash != 0xffff &&
++		    e->hash != hash && !airoha_sqm_reused(ppe, e)) {
++			struct airoha_foe_entry *old;
++
++			old = airoha_ppe_foe_get_entry_locked(ppe, e->hash);
++			if (!old) {
++				airoha_sqm_note(AIROHA_SQM_BIND_FAIL);
++				goto unlock;
++			}
++			if (FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, READ_ONCE(old->ib1)) ==
++			    AIROHA_FOE_STATE_BIND)
++				goto unlock;
++		}
++
++		if (airoha_ppe_foe_commit_entry(ppe, &e->data, hash, rx_wlan)) {
++			if (e->sqm_priority)
++				airoha_sqm_note(AIROHA_SQM_BIND_FAIL);
++			goto unlock;
++		}
+ 		commit_done = true;
+-		e->hash = hash;
++		airoha_sqm_claim(ppe, e, hash);
++		if (e->sqm_priority) {
++			hwe = airoha_ppe_foe_get_entry_locked(ppe, hash);
++			airoha_sqm_bound(ppe, e, hwe);
++			break;
++		}
++		/* Newest matching rule owns this slot. An older pending
++		 * destroy must not overwrite it in the same list walk.
++		 */
++		if (ppe->sqm_epochs)
++			break;
+ 	}
+ 
+ 	if (commit_done)
+@@ -1191,6 +1688,11 @@ airoha_ppe_foe_flow_l2_entry_update(struct airoha_ppe *ppe,
+ 		u32 ib1, state;
+ 		int idle;
+ 
++		if (airoha_sqm_reused(ppe, iter)) {
++			iter->hash = 0xffff;
++			airoha_ppe_foe_remove_flow(ppe, iter);
++			continue;
++		}
+ 		hwe = airoha_ppe_foe_get_entry_locked(ppe, iter->hash);
+ 		if (!hwe)
+ 			continue;
+@@ -1214,7 +1716,8 @@ airoha_ppe_foe_flow_l2_entry_update(struct airoha_ppe *ppe,
+ }
+ 
+ static void airoha_ppe_foe_flow_entry_update(struct airoha_ppe *ppe,
+-					     struct airoha_flow_table_entry *e)
++					     struct airoha_flow_table_entry *e,
++					     struct flow_stats *stats)
+ {
+ 	struct airoha_foe_entry *hwe_p, hwe = {};
+ 
+@@ -1233,20 +1736,42 @@ static void airoha_ppe_foe_flow_entry_update(struct airoha_ppe *ppe,
+ 		goto unlock;
+ 
+ 	memcpy(&hwe, hwe_p, sizeof(*hwe_p));
+-	if (!airoha_ppe_foe_compare_entry(e, &hwe)) {
++	if (airoha_sqm_reused(ppe, e) ||
++	    ((e->sqm_priority || e->foe_epoch) &&
++	     (((e->data.ib1 ^ hwe.ib1) & AIROHA_FOE_IB1_BIND_PACKET_TYPE) ||
++	      FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe.ib1) != AIROHA_FOE_STATE_BIND)) ||
++	    !airoha_ppe_foe_compare_entry(e, &hwe)) {
+ 		e->hash = 0xffff;
+ 		goto unlock;
+ 	}
+ 
++	/* Sample under the same lock as tuple and owner validation. The
++	 * L2 parent has no counter slot and never reaches this point.
++	 */
++	if (e->sqm_priority) {
++		airoha_sqm_account(ppe, e, &hwe, stats);
++	} else if (ppe->foe_stats && airoha_sqm_counted(&hwe) &&
++		   rcu_access_pointer(ppe->eth->npu)) {
++		struct airoha_foe_stats64 sample = {};
++
++		airoha_ppe_foe_entry_get_stats(ppe, e->hash, &sample);
++		if (sample.packets >= e->stats.packets &&
++		    sample.bytes >= e->stats.bytes) {
++			stats->pkts += sample.packets - e->stats.packets;
++			stats->bytes += sample.bytes - e->stats.bytes;
++			e->stats = sample;
++		}
++	}
+ 	e->data.ib1 = hwe.ib1;
+ unlock:
+ 	spin_unlock_bh(&ppe_lock);
+ }
+ 
+ static int airoha_ppe_entry_idle_time(struct airoha_ppe *ppe,
+-				      struct airoha_flow_table_entry *e)
++				      struct airoha_flow_table_entry *e,
++				      struct flow_stats *stats)
+ {
+-	airoha_ppe_foe_flow_entry_update(ppe, e);
++	airoha_ppe_foe_flow_entry_update(ppe, e, stats);
+ 
+ 	return airoha_ppe_get_entry_idle_time(ppe, e->data.ib1);
+ }
+@@ -1261,12 +1786,16 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 	struct net_device *odev = NULL;
+ 	struct flow_action_entry *act;
+ 	u8 dsfield = 0, l4proto = 0;
++	bool has_dscp = false;
+ 	struct airoha_foe_entry hwe;
+ 	int err, i, offload_type;
+ 	u16 addr_type = 0;
+ 
+-	if (rhashtable_lookup(&eth->flow_table, &f->cookie,
+-			      airoha_flow_table_params))
++	/* flow_offload_mutex protects the entry lifetime. The hash table
++	 * itself can resize independently and needs an RCU read section.
++	 */
++	if (rhashtable_lookup_fast(&eth->flow_table, &f->cookie,
++				   airoha_flow_table_params))
+ 		return -EEXIST;
+ 
+ 	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
+@@ -1298,6 +1827,7 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 
+ 		flow_rule_match_ip(rule, &match);
+ 		dsfield = match.key->tos;
++		has_dscp = (match.mask->tos & INET_DSCP_MASK) == INET_DSCP_MASK;
+ 	}
+ 
+ 	switch (addr_type) {
+@@ -1325,6 +1855,16 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 
+ 	flow_action_for_each(i, act, &rule->action) {
+ 		switch (act->id) {
++		case FLOW_ACTION_PRIORITY:
++			if (offload_type == PPE_PKT_TYPE_BRIDGE || !has_dscp ||
++			    data.sqm_priority || !airoha_is_7581(eth) ||
++			    !airoha_sqm_enabled() ||
++			    !airoha_sqm_matches(dsfield >> 2,
++						act->priority & ~AIROHA_SQM_REPLY))
++				return -EOPNOTSUPP;
++			data.sqm_priority = act->priority;
++			data.sqm_ctid = act->cookie;
++			break;
+ 		case FLOW_ACTION_MANGLE:
+ 			if (offload_type == PPE_PKT_TYPE_BRIDGE)
+ 				return -EOPNOTSUPP;
+@@ -1360,6 +1900,9 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 		}
+ 	}
+ 
++	if (data.sqm_priority && (!odev || !eth->ppe->sqm_epochs))
++		return -EOPNOTSUPP;
++
+ 	if (!is_valid_ether_addr(data.eth.h_source) ||
+ 	    !is_valid_ether_addr(data.eth.h_dest))
+ 		return -EINVAL;
+@@ -1369,9 +1912,12 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 					   &egress_dev);
+ 	if (err) {
+ 		if (err == -EOPNOTSUPP && egress_dev &&
+-		    test_bit(AIROHA_DEV_F_PON, &egress_dev->flags))
++		    test_bit(AIROHA_DEV_F_PON, &egress_dev->flags)) {
++			if (data.sqm_priority)
++				airoha_sqm_note(AIROHA_SQM_PON_UNMAPPED);
+ 			NL_SET_ERR_MSG_MOD(f->common.extack,
+ 					   "PON egress has no unambiguous VLAN/P-bit to GEM mapping");
++		}
+ 		return err;
+ 	}
+ 
+@@ -1446,6 +1992,15 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 	INIT_LIST_HEAD(&e->gc_node);
+ 	e->cookie = f->cookie;
+ 	e->egress_dev = egress_dev;
++	e->sqm_priority = data.sqm_priority & ~AIROHA_SQM_REPLY;
++	if (e->sqm_priority) {
++		e->sqm_ifindex = READ_ONCE(odev->ifindex);
++		e->sqm_ctid = data.sqm_ctid;
++		e->sqm_created_ms = div_u64(ktime_get_boottime_ns(), NSEC_PER_MSEC);
++		e->sqm_reply = !!(data.sqm_priority & AIROHA_SQM_REPLY);
++		e->sqm_pon = egress_dev &&
++			     test_bit(AIROHA_DEV_F_PON, &egress_dev->flags);
++	}
+ 	memcpy(&e->data, &hwe, sizeof(e->data));
+ 
+ 	err = airoha_ppe_foe_flow_commit_entry(eth->ppe, e);
+@@ -1472,8 +2027,8 @@ static int airoha_ppe_flow_offload_destroy(struct airoha_eth *eth,
+ {
+ 	struct airoha_flow_table_entry *e;
+ 
+-	e = rhashtable_lookup(&eth->flow_table, &f->cookie,
+-			      airoha_flow_table_params);
++	e = rhashtable_lookup_fast(&eth->flow_table, &f->cookie,
++				   airoha_flow_table_params);
+ 	if (!e)
+ 		return -ENOENT;
+ 
+@@ -1485,46 +2040,56 @@ static int airoha_ppe_flow_offload_destroy(struct airoha_eth *eth,
+ 	return 0;
+ }
+ 
+-void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
++bool airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
+ 				    struct airoha_foe_stats64 *stats)
+ {
+ 	struct airoha_eth *eth = ppe->eth;
+ 	int ppe_num_stats_entries;
+ 	struct airoha_npu *npu;
+ 	struct airoha_foe_entry *hwe;
++	bool valid = false;
+ 	u32 index;
+ 
+ 	hwe = ppe->foe + hash * sizeof(*hwe);
+ 	if (airoha_is_7581(eth) &&
+ 	    FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, READ_ONCE(hwe->ib1)) ==
+ 	    PPE_PKT_TYPE_BRIDGE)
+-		return;
++		return false;
+ 
+ 	ppe_num_stats_entries = airoha_ppe_get_total_num_stats_entries(ppe);
+ 	if (ppe_num_stats_entries < 0)
+-		return;
++		return false;
+ 
+ 	if (airoha_ppe_foe_get_flow_stats_index(ppe, hash, &index))
+-		return;
++		return false;
+ 
+ 	if (index >= ppe_num_stats_entries)
+-		return;
++		return false;
+ 
+ 	rcu_read_lock();
+ 
+ 	npu = rcu_dereference(eth->npu);
+ 	if (npu) {
+-		u64 packets = ppe->foe_stats[index].packets;
+-		u64 bytes = ppe->foe_stats[index].bytes;
++		u64 packets = READ_ONCE(ppe->foe_stats[index].packets);
++		u64 bytes = READ_ONCE(ppe->foe_stats[index].bytes);
+ 		struct airoha_foe_stats npu_stats;
+ 
++		dma_rmb();
+ 		memcpy_fromio(&npu_stats, &npu->stats[index],
+ 			      sizeof(*npu->stats));
+-		stats->packets = packets << 32 | npu_stats.packets;
+-		stats->bytes = bytes << 32 | npu_stats.bytes;
++		dma_rmb();
++		/* A carry while sampling invalidates the split read. */
++		if (packets == READ_ONCE(ppe->foe_stats[index].packets) &&
++		    bytes == READ_ONCE(ppe->foe_stats[index].bytes)) {
++			valid = true;
++			stats->packets = packets << 32 | npu_stats.packets;
++			stats->bytes = bytes << 32 | npu_stats.bytes;
++		}
+ 	}
+ 
+ 	rcu_read_unlock();
++
++	return valid;
+ }
+ 
+ static int airoha_ppe_flow_offload_stats(struct airoha_eth *eth,
+@@ -1533,23 +2098,14 @@ static int airoha_ppe_flow_offload_stats(struct airoha_eth *eth,
+ 	struct airoha_flow_table_entry *e;
+ 	u32 idle;
+ 
+-	e = rhashtable_lookup(&eth->flow_table, &f->cookie,
+-			      airoha_flow_table_params);
++	e = rhashtable_lookup_fast(&eth->flow_table, &f->cookie,
++				   airoha_flow_table_params);
+ 	if (!e)
+ 		return -ENOENT;
+ 
+-	idle = airoha_ppe_entry_idle_time(eth->ppe, e);
++	idle = airoha_ppe_entry_idle_time(eth->ppe, e, &f->stats);
+ 	f->stats.lastused = jiffies - idle * HZ;
+ 
+-	if (e->hash != 0xffff) {
+-		struct airoha_foe_stats64 stats = {};
+-
+-		airoha_ppe_foe_entry_get_stats(eth->ppe, e->hash, &stats);
+-		f->stats.pkts += (stats.packets - e->stats.packets);
+-		f->stats.bytes += (stats.bytes - e->stats.bytes);
+-		e->stats = stats;
+-	}
+-
+ 	return 0;
+ }
+ 
+@@ -1782,6 +2338,11 @@ void airoha_ppe_put_dev(struct airoha_ppe_dev *dev)
+ }
+ EXPORT_SYMBOL_GPL(airoha_ppe_put_dev);
+ 
++static void airoha_sqm_release_epochs(void *data)
++{
++	kvfree(data);
++}
++
+ int airoha_ppe_init(struct airoha_eth *eth)
+ {
+ 	int foe_size, err, ppe_num_stats_entries;
+@@ -1821,6 +2382,20 @@ int airoha_ppe_init(struct airoha_eth *eth)
+ 			return -ENOMEM;
+ 	}
+ 
++	/* No high-order contiguous allocation requirement. Keep Ethernet
++	 * available on allocation failure but do not admit tagged flows.
++	 */
++	if (airoha_is_7581(eth) && AIROHA_SQM_AVAILABLE) {
++		ppe->sqm_epochs = kvcalloc(ppe_num_entries, sizeof(*ppe->sqm_epochs),
++					   GFP_KERNEL);
++		if (ppe->sqm_epochs &&
++		    devm_add_action_or_reset(eth->dev, airoha_sqm_release_epochs,
++					     ppe->sqm_epochs))
++			ppe->sqm_epochs = NULL;
++		if (!ppe->sqm_epochs)
++			dev_warn(eth->dev, "AN SQM unavailable: no FOE owner tracking\n");
++	}
++
+ 	ppe->foe_check_time = devm_kzalloc(eth->dev,
+ 					   ppe_num_entries * sizeof(*ppe->foe_check_time),
+ 					   GFP_KERNEL);
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+index 5f47144..87a1f9d 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -4,6 +4,8 @@
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
+ 
++#include <linux/airoha-sqm.h>
++
+ #include "airoha_regs.h"
+ #include "airoha_eth.h"
+ 
+@@ -68,8 +70,12 @@ static int airoha_ppe_debugfs_foe_show(struct seq_file *m, void *private,
+ 		unsigned char h_dest[ETH_ALEN];
+ 		struct airoha_foe_entry *hwe;
+ 		u32 type, state, ib2, data;
+-		bool ipv6 = false;
++		bool ipv6 = false, counted, qos;
+ 
++		/* single_open retries the whole dump with a larger buffer. */
++		if (seq_has_overflowed(m))
++			break;
++		cond_resched();
+ 		hwe = airoha_ppe_foe_get_entry(ppe, i);
+ 		if (!hwe)
+ 			continue;
+@@ -157,18 +163,38 @@ static int airoha_ppe_debugfs_foe_show(struct seq_file *m, void *private,
+ 				cpu_to_be16(hwe->ipv4.l2.src_mac_lo);
+ 		}
+ 
++		/* Mirrors airoha_ppe_foe_flow_stats_update(): for entries
++		 * redirected through CDM3, the original QoS bit is kept in
++		 * meter. The QID and channel are also retained in data.
++		 */
++		counted = ppe->foe_stats && rcu_access_pointer(ppe->eth->npu) &&
++			  state == AIROHA_FOE_STATE_BIND &&
++			  type != PPE_PKT_TYPE_BRIDGE &&
++			  FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, ib2) == FE_PSE_PORT_CDM3 &&
++			  (FIELD_GET(AIROHA_FOE_IB2_NBQ, ib2) == 5 ||
++			   FIELD_GET(AIROHA_FOE_IB2_NBQ, ib2) == 6);
++		qos = !!(ib2 & AIROHA_FOE_IB2_PSE_QOS);
++		if (counted) {
++			u32 meter = type >= PPE_PKT_TYPE_IPV6_ROUTE_3T ?
++				hwe->ipv6.meter : hwe->ipv4.l2.meter;
++
++			qos = !!(FIELD_GET(AIROHA_FOE_TUNNEL_MTU, meter) &
++				 AIROHA_FOE_IB2_PSE_QOS);
++		}
++
+ 		airoha_ppe_foe_entry_get_stats(ppe, i, &stats);
+ 
+ 		*((__be32 *)h_dest) = cpu_to_be32(l2->dest_mac_hi);
+ 		*((__be16 *)&h_dest[4]) = cpu_to_be16(l2->dest_mac_lo);
+ 		*((__be32 *)h_source) = cpu_to_be32(l2->src_mac_hi);
+ 
+-		seq_printf(m, " eth=%pM->%pM etype=%04x data=%08x"
+-			      " vlan=%d,%d ib1=%08x ib2=%08x"
+-			      " packets=%llu bytes=%llu\n",
++		seq_printf(m, " eth=%pM->%pM etype=%04x data=%08x vlan=%d,%d ib1=%08x ib2=%08x packets=%llu bytes=%llu qos=%u qid=%u channel=%u dscp=%u counted=%u\n",
+ 			   h_source, h_dest, l2->etype, data,
+ 			   l2->vlan1, l2->vlan2, hwe->ib1, ib2,
+-			   stats.packets, stats.bytes);
++			   stats.packets, stats.bytes, qos,
++			   (u32)FIELD_GET(AIROHA_FOE_QID, data),
++			   (u32)FIELD_GET(AIROHA_FOE_CHANNEL, data),
++			   (u32)FIELD_GET(AIROHA_FOE_IB2_DSCP, ib2) >> 2, counted);
+ 	}
+ 
+ 	return 0;
+@@ -197,6 +223,59 @@ static int airoha_ppe_debugfs_config_show(struct seq_file *m, void *private)
+ 	 */
+ 	seq_printf(m, "npu_attached: %u\n",
+ 		   !!rcu_access_pointer(eth->npu));
++	seq_printf(m, "an_sqm: %u\n",
++		   airoha_is_7581(eth) && airoha_sqm_enabled());
++	seq_printf(m, "an_sqm_l7: %u\n", !!ppe->sqm_epochs);
++	seq_printf(m, "an_sqm_v21: %u\n", !!ppe->sqm_epochs);
++	seq_printf(m, "an_sqm_v31: %u\n", !!ppe->sqm_epochs);
++	seq_printf(m, "sqm_pon_unmapped: %llu\n",
++		   airoha_sqm_count(AIROHA_SQM_PON_UNMAPPED));
++	seq_printf(m, "sqm_bind_pon: %llu\n",
++		   airoha_sqm_count(AIROHA_SQM_BIND_PON));
++	seq_printf(m, "sqm_bind_eth: %llu\n",
++		   airoha_sqm_count(AIROHA_SQM_BIND_ETH));
++	seq_printf(m, "sqm_bind_down: %llu\n",
++		   airoha_sqm_count(AIROHA_SQM_BIND_DOWN));
++	seq_printf(m, "sqm_hit_pon: %llu\n",
++		   airoha_sqm_count(AIROHA_SQM_HIT_PON));
++	seq_printf(m, "sqm_hit_eth: %llu\n",
++		   airoha_sqm_count(AIROHA_SQM_HIT_ETH));
++	seq_printf(m, "sqm_hit_down: %llu\n",
++		   airoha_sqm_count(AIROHA_SQM_HIT_DOWN));
++	seq_printf(m, "sqm_counter_rewind: %llu\n",
++		   airoha_sqm_count(AIROHA_SQM_COUNTER_REWIND));
++	seq_printf(m, "sqm_hit_capable: %u\n", !!ppe->sqm_epochs && !!ppe->foe_stats);
++	seq_printf(m, "sqm_deferred: %llu\n",
++		   airoha_sqm_count(AIROHA_SQM_DEFERRED));
++	seq_printf(m, "sqm_rejected: %llu\n",
++		   airoha_sqm_count(AIROHA_SQM_REJECTED));
++	seq_printf(m, "sqm_hw_error: %llu\n",
++		   airoha_sqm_count(AIROHA_SQM_HW_ERROR));
++	seq_printf(m, "sqm_hw_partial: %llu\n",
++		   airoha_sqm_count(AIROHA_SQM_HW_PARTIAL));
++	seq_printf(m, "sqm_hw_accept: %llu\n",
++		   airoha_sqm_count(AIROHA_SQM_HW_ACCEPT));
++	seq_printf(m, "sqm_slowpath: %llu\n",
++		   airoha_sqm_count(AIROHA_SQM_SLOWPATH));
++	seq_printf(m, "sqm_bind_fail: %llu\n",
++		   airoha_sqm_count(AIROHA_SQM_BIND_FAIL));
++	seq_printf(m, "sqm_bind_unverified: %llu\n",
++		   airoha_sqm_count(AIROHA_SQM_BIND_UNVERIFIED));
++	seq_printf(m, "sqm_bind_wdma: %llu\n",
++		   airoha_sqm_count(AIROHA_SQM_BIND_WDMA));
++	for (i = 0; i < 8; i++) {
++		seq_printf(m, "sqm_bind_q%u: %llu\n", i,
++			   airoha_sqm_count(AIROHA_SQM_BIND_Q0 + i));
++		seq_printf(m, "sqm_hit_q%u: %llu\n", i,
++			   airoha_sqm_count(AIROHA_SQM_HIT_Q0 + i));
++		seq_printf(m, "sqm_packets_q%u: %llu\n", i,
++			   airoha_sqm_count(AIROHA_SQM_PACKETS_Q0 + i));
++		seq_printf(m, "sqm_bytes_q%u: %llu\n", i,
++			   airoha_sqm_count(AIROHA_SQM_BYTES_Q0 + i));
++	}
++	seq_printf(m, "flow_stats: %u\n", !!ppe->foe_stats);
++	seq_printf(m, "foe_entries: %u\n",
++		   airoha_ppe_get_total_num_entries(ppe));
+ 	seq_printf(m, "gdm2_fwd_cfg: %08x\n",
+ 		   airoha_fe_rr(eth, REG_GDM_FWD_CFG(AIROHA_GDM2_IDX)));
+ 	seq_printf(m, "fe_wan_port: %08x\n",
+@@ -222,11 +301,162 @@ static int airoha_ppe_debugfs_config_show(struct seq_file *m, void *private)
+ }
+ DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_config);
+ 
++static int airoha_sqm_counters_show(struct seq_file *m, void *v)
++{
++	static const char * const paths[] = { "pon", "ethernet", "down" };
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(paths) * 8; i++)
++		seq_printf(m, "%s %u %llu %llu %llu %llu\n",
++			   paths[i / 8], i % 8,
++			   airoha_sqm_count(AIROHA_SQM_PATH_BIND + i),
++			   airoha_sqm_count(AIROHA_SQM_PATH_HIT + i),
++			   airoha_sqm_count(AIROHA_SQM_PATH_PACKETS + i),
++			   airoha_sqm_count(AIROHA_SQM_PATH_BYTES + i));
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_sqm_counters);
++
++/* Read only the packet counters configured by airoha_qdma_init_qos_stats().
++ * Do not consume ETS deltas, reprogram the selectors or assume a channel
++ * belongs exclusively to one subscriber or even one physical port.
++ */
++static bool airoha_sqm_read_channel(struct airoha_qdma *qdma, unsigned int ch,
++				    u32 *cpu, u32 *fwd)
++{
++	unsigned int n = ch * 2;
++	u32 c, h;
++
++	if (ch >= AIROHA_NUM_QOS_CHANNELS)
++		return false;
++
++	c = CNTR_EN_MASK | CNTR_ALL_QUEUE_EN_MASK |
++	    CNTR_ALL_DSCP_RING_EN_MASK | FIELD_PREP(CNTR_CHAN_MASK, ch);
++	h = c | FIELD_PREP(CNTR_SRC_MASK, 1);
++	if (airoha_qdma_rr(qdma, REG_CNTR_CFG(n)) != c ||
++	    airoha_qdma_rr(qdma, REG_CNTR_CFG(n + 1)) != h)
++		return false;
++
++	*cpu = airoha_qdma_rr(qdma, REG_CNTR_VAL(n));
++	*fwd = airoha_qdma_rr(qdma, REG_CNTR_VAL(n + 1));
++
++	return airoha_qdma_rr(qdma, REG_CNTR_CFG(n)) == c &&
++	       airoha_qdma_rr(qdma, REG_CNTR_CFG(n + 1)) == h;
++}
++
++static int airoha_sqm_channels_show(struct seq_file *m, void *v)
++{
++	struct airoha_ppe *ppe = m->private;
++	struct airoha_eth *eth = ppe->eth;
++	unsigned int i, ch;
++
++	if (!test_bit(DEV_STATE_INITIALIZED, &eth->state))
++		return 0;
++
++	for (i = 0; i < ARRAY_SIZE(eth->qdma); i++) {
++		for (ch = 0; ch < AIROHA_NUM_QOS_CHANNELS; ch++) {
++			u32 cpu, fwd;
++
++			if (airoha_sqm_read_channel(&eth->qdma[i], ch,
++						    &cpu, &fwd))
++				seq_printf(m, "%u %u %u %u\n", i, ch, cpu, fwd);
++		}
++	}
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_sqm_channels);
++
++/* A seq iterator keeps memory bounded even when the FOE table is full.
++ * The position is the physical index. No spinlock spans a seq_printf or
++ * a copy to the userspace reader.
++ */
++static void *airoha_sqm_seq_start(struct seq_file *m, loff_t *pos)
++{
++	struct airoha_ppe *ppe = m->private;
++
++	if (*pos < 0 || *pos >= airoha_ppe_get_total_num_entries(ppe))
++		return NULL;
++	return pos;
++}
++
++static void *airoha_sqm_seq_next(struct seq_file *m, void *v, loff_t *pos)
++{
++	++*pos;
++	if (!(*pos & 63))
++		cond_resched();
++	return airoha_sqm_seq_start(m, pos);
++}
++
++static void airoha_sqm_seq_stop(struct seq_file *m, void *v)
++{
++}
++
++static int airoha_sqm_seq_show(struct seq_file *m, void *v)
++{
++	struct airoha_sqm_snapshot snap;
++	struct airoha_foe_entry *e = &snap.entry;
++	u32 id = *(loff_t *)v, data, ib2;
++
++	if (!airoha_ppe_sqm_snapshot(m->private, id, &snap))
++		return SEQ_SKIP;
++
++	seq_printf(m, "%05x BND proto=%s orig=", id,
++		   e->ib1 & AIROHA_FOE_IB1_BIND_UDP ? "udp" : "tcp");
++	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, e->ib1) ==
++	    PPE_PKT_TYPE_IPV6_ROUTE_5T) {
++		__be32 src[IPV6_ADDR_WORDS], dst[IPV6_ADDR_WORDS];
++
++		ipv6_addr_cpu_to_be32(src, e->ipv6.src_ip);
++		ipv6_addr_cpu_to_be32(dst, e->ipv6.dest_ip);
++		seq_printf(m, "[%pI6c]:%u->[%pI6c]:%u", src, e->ipv6.src_port,
++			   dst, e->ipv6.dest_port);
++		data = e->ipv6.data;
++		ib2 = e->ipv6.ib2;
++	} else {
++		seq_printf(m, "%pI4h:%u->%pI4h:%u",
++			   &e->ipv4.orig_tuple.src_ip, e->ipv4.orig_tuple.src_port,
++			   &e->ipv4.orig_tuple.dest_ip, e->ipv4.orig_tuple.dest_port);
++		seq_printf(m, " xlate=%pI4h:%u->%pI4h:%u",
++			   &e->ipv4.new_tuple.src_ip, e->ipv4.new_tuple.src_port,
++			   &e->ipv4.new_tuple.dest_ip, e->ipv4.new_tuple.dest_port);
++		data = e->ipv4.data;
++		ib2 = e->ipv4.ib2;
++	}
++	seq_printf(m, " ctid=%08x created_ms=%llu", snap.ctid, snap.created_ms);
++	seq_printf(m, " generation=%u queue=%u packets=%llu bytes=%llu qos=1 qid=%u channel=%u dscp=%u counted=%u dir=%s path=%s ifindex=%d\n",
++		   snap.generation, snap.queue, snap.stats.packets, snap.stats.bytes,
++		   (u32)FIELD_GET(AIROHA_FOE_QID, data),
++		   (u32)FIELD_GET(AIROHA_FOE_CHANNEL, data),
++		   (u32)FIELD_GET(AIROHA_FOE_IB2_DSCP, ib2) >> 2, snap.counted,
++		   snap.reply ? "down" : "up", snap.pon ? "pon" : "ethernet",
++		   snap.ifindex);
++	return 0;
++}
++
++static const struct seq_operations airoha_sqm_sops = {
++	.start = airoha_sqm_seq_start,
++	.next = airoha_sqm_seq_next,
++	.stop = airoha_sqm_seq_stop,
++	.show = airoha_sqm_seq_show,
++};
++DEFINE_SEQ_ATTRIBUTE(airoha_sqm);
++DEFINE_SHOW_ATTRIBUTE(airoha_ppe_sqm_ports);
++
+ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
+ {
+ 	ppe->debugfs_dir = debugfs_create_dir("ppe", NULL);
+ 	debugfs_create_file("config", 0444, ppe->debugfs_dir, ppe,
+ 			    &airoha_ppe_debugfs_config_fops);
++	if (ppe->sqm_epochs) {
++		debugfs_create_file("an_sqm_channels", 0400, ppe->debugfs_dir,
++				    ppe, &airoha_sqm_channels_fops);
++		debugfs_create_file("an_sqm_counters", 0400, ppe->debugfs_dir,
++				    ppe, &airoha_sqm_counters_fops);
++		debugfs_create_file("an_sqm_ports", 0400, ppe->debugfs_dir, ppe,
++				    &airoha_ppe_sqm_ports_fops);
++		debugfs_create_file("an_sqm_flows", 0400, ppe->debugfs_dir, ppe,
++				    &airoha_sqm_fops);
++	}
+ 	debugfs_create_file("entries", 0444, ppe->debugfs_dir, ppe,
+ 			    &airoha_ppe_debugfs_foe_all_fops);
+ 	debugfs_create_file("bind", 0444, ppe->debugfs_dir, ppe,
+diff --git a/include/linux/airoha-sqm.h b/include/linux/airoha-sqm.h
+new file mode 100644
+index 0000000..e4adf01
+--- /dev/null
++++ b/include/linux/airoha-sqm.h
+@@ -0,0 +1,107 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_AIROHA_SQM_H
++#define _LINUX_AIROHA_SQM_H
++
++#include <linux/types.h>
++
++#define AIROHA_SQM_AVAILABLE (IS_BUILTIN(CONFIG_NET_AIROHA) && \
++			      IS_ENABLED(CONFIG_NET_AIROHA_AN_SQM))
++
++/* Reserved tc classids. Untagged DSCP, including CS0, is never sufficient.
++ * ETS maps strict band 0 to the highest physical queue, QID 7.
++ */
++#define AIROHA_SQM_CLASS	0xa7580000U
++#define AIROHA_SQM_PENDING	(AIROHA_SQM_CLASS | 0xffU)
++/* Internal FLOW_ACTION_PRIORITY metadata only, never accepted on the skb. */
++#define AIROHA_SQM_REPLY	0x100U
++#define AIROHA_SQM_HTB		0xa510U
++
++static inline u32 airoha_sqm_priority(u8 dscp)
++{
++	switch (dscp) {
++	case 46:
++		return AIROHA_SQM_CLASS | 7;
++	case 40:
++		return AIROHA_SQM_CLASS | 6;
++	case 32:
++		return AIROHA_SQM_CLASS | 5;
++	case 24:
++		return AIROHA_SQM_CLASS | 4;
++	case 0:
++		return AIROHA_SQM_CLASS | 3;
++	case 16:
++		return AIROHA_SQM_CLASS | 2;
++	case 10:
++		return AIROHA_SQM_CLASS | 1;
++	case 8:
++		return AIROHA_SQM_CLASS;
++	default:
++		return 0;
++	}
++}
++
++static inline bool airoha_sqm_matches(u8 dscp, u32 priority)
++{
++	return priority && priority == airoha_sqm_priority(dscp);
++}
++
++bool airoha_sqm_enabled(void);
++
++/* System-wide diagnostics. Never infer traffic volume from bind counts. */
++enum airoha_sqm_event {
++	AIROHA_SQM_DEFERRED,
++	AIROHA_SQM_REJECTED,
++	AIROHA_SQM_HW_ERROR,
++	AIROHA_SQM_HW_PARTIAL,
++	AIROHA_SQM_HW_ACCEPT,
++	AIROHA_SQM_SLOWPATH,
++	AIROHA_SQM_BIND_FAIL,
++	AIROHA_SQM_BIND_UNVERIFIED,
++	AIROHA_SQM_BIND_WDMA,
++	AIROHA_SQM_BIND_Q0,
++	AIROHA_SQM_HIT_Q0 = AIROHA_SQM_BIND_Q0 + 8,
++	AIROHA_SQM_PACKETS_Q0 = AIROHA_SQM_HIT_Q0 + 8,
++	AIROHA_SQM_BYTES_Q0 = AIROHA_SQM_PACKETS_Q0 + 8,
++	AIROHA_SQM_COUNTER_REWIND = AIROHA_SQM_BYTES_Q0 + 8,
++	AIROHA_SQM_PON_UNMAPPED,
++	AIROHA_SQM_BIND_PON,
++	AIROHA_SQM_BIND_ETH,
++	AIROHA_SQM_BIND_DOWN,
++	AIROHA_SQM_HIT_PON,
++	AIROHA_SQM_HIT_ETH,
++	AIROHA_SQM_HIT_DOWN,
++	/* Eight queues for each of PON uplink, Ethernet uplink and LAN. */
++	AIROHA_SQM_PATH_BIND,
++	AIROHA_SQM_PATH_HIT = AIROHA_SQM_PATH_BIND + 24,
++	AIROHA_SQM_PATH_PACKETS = AIROHA_SQM_PATH_HIT + 24,
++	AIROHA_SQM_PATH_BYTES = AIROHA_SQM_PATH_PACKETS + 24,
++	AIROHA_SQM_EVENTS = AIROHA_SQM_PATH_BYTES + 24,
++};
++
++void airoha_sqm_note(enum airoha_sqm_event event);
++u64 airoha_sqm_count(enum airoha_sqm_event event);
++
++/* Called before IPS_OFFLOAD is acquired. Rejecting an admission leaves
++ * the packet on the normal forwarding path, including the firewall.
++ */
++static inline bool airoha_sqm_admit(u8 dscp, u32 priority, bool hw, bool *tagged)
++{
++	*tagged = false;
++	if ((priority & 0xffff0000U) != AIROHA_SQM_CLASS ||
++	    !airoha_sqm_enabled())
++		return true;
++
++	if (priority == AIROHA_SQM_PENDING) {
++		airoha_sqm_note(AIROHA_SQM_DEFERRED);
++		return false;
++	}
++	if (!hw || !airoha_sqm_matches(dscp, priority)) {
++		airoha_sqm_note(AIROHA_SQM_REJECTED);
++		return false;
++	}
++
++	*tagged = true;
++	return true;
++}
++
++#endif

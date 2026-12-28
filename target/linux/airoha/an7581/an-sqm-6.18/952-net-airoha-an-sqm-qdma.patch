@@ -1,0 +1,342 @@
+Subject: [PATCH] net: airoha: validate AN7581 HTB ownership and ETS offload
+
+Reserve a root handle for AN SQM, reject destructive GDM3/4 mode changes
+and check the installed ETS handle before reporting hardware success.
+Check both rate encodings before programming a byte meter. Clean up
+failed rate-limit operations while the channel is still held.
+
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index de8eed3..54827d5 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -4,6 +4,7 @@
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
+ #include <linux/airoha-eth.h>
++#include <linux/airoha-sqm.h>
+ #include <linux/of.h>
+ #include <linux/of_net.h>
+ #include <linux/of_reserved_mem.h>
+@@ -2754,6 +2755,9 @@ static u16 airoha_dev_select_queue(struct net_device *netdev,
+ 	channel = netdev_uses_dsa(netdev) ? skb_get_queue_mapping(skb) : port->id;
+ 	channel = channel % AIROHA_NUM_QOS_CHANNELS;
+ 	queue = skb->priority % AIROHA_NUM_QOS_QUEUES;
++	/* Pending packets have no class yet. Avoid ff selecting QID 7. */
++	if (skb->priority == AIROHA_SQM_PENDING && airoha_sqm_enabled())
++		queue = airoha_sqm_priority(0) & 7;
+ 	queue = channel * AIROHA_NUM_QOS_QUEUES + queue;
+ 
+ 	return queue < netdev->num_tx_queues ? queue : 0;
+@@ -3382,20 +3386,47 @@ static int airoha_qdma_get_tx_ets_stats(struct net_device *netdev, int channel,
+ static int airoha_tc_setup_qdisc_ets(struct net_device *dev,
+ 				     struct tc_ets_qopt_offload *opt)
+ {
+-	int channel;
++	struct airoha_gdm_dev *priv = netdev_priv(dev);
++	int channel, err;
+ 
+ 	if (opt->parent == TC_H_ROOT)
+-		return -EINVAL;
++		return -EOPNOTSUPP;
+ 
+ 	channel = TC_H_MIN(opt->parent) % AIROHA_NUM_QOS_CHANNELS;
++	/* ETS can receive a late destroy after HTB releases its channel.
++	 * Never reset or reprogram a channel held by a different GDM.
++	 */
++	if (!test_bit(channel, priv->qos_sq_bmap) &&
++	    test_bit(channel, airoha_qdma_deref(priv)->qos_channel_map))
++		return -EBUSY;
++	if (priv->sqm_htb && opt->command == TC_ETS_REPLACE &&
++	    !test_bit(channel, priv->qos_sq_bmap))
++		return -EINVAL;
+ 
+ 	switch (opt->command) {
+ 	case TC_ETS_REPLACE:
+-		return airoha_qdma_set_tx_ets_sched(dev, channel, opt);
++		/* sch_ets ignores the return code here and later infers
++		 * offload from TC_ETS_STATS. Never confirm a failed write.
++		 */
++		clear_bit(channel, priv->ets_offloaded);
++		err = airoha_qdma_set_tx_ets_sched(dev, channel, opt);
++		if (!err) {
++			priv->ets_handle[channel] = opt->handle;
++			set_bit(channel, priv->ets_offloaded);
++		}
++		return err;
+ 	case TC_ETS_DESTROY:
++		/* A replacement may have been programmed before destroy. */
++		if (test_bit(channel, priv->ets_offloaded) &&
++		    priv->ets_handle[channel] != opt->handle)
++			return 0;
++		clear_bit(channel, priv->ets_offloaded);
+ 		/* PRIO is default qdisc scheduler */
+ 		return airoha_qdma_set_tx_prio_sched(dev, channel);
+ 	case TC_ETS_STATS:
++		if (!test_bit(channel, priv->ets_offloaded) ||
++		    priv->ets_handle[channel] != opt->handle)
++			return -EOPNOTSUPP;
+ 		return airoha_qdma_get_tx_ets_stats(dev, channel, opt);
+ 	default:
+ 		return -EOPNOTSUPP;
+@@ -3670,22 +3701,189 @@ static int airoha_qdma_set_tx_rate_limit(struct net_device *netdev,
+ 	return 0;
+ }
+ 
++/* SQM exposes kbit/s. Check both meter banks before touching either:
++ * a stale packet meter changes the units, and a slow tick may overflow
++ * the 18-bit integer part of the token rate even on a valid 10G link.
++ */
++static int airoha_sqm_check_rate(struct airoha_qdma *qdma, int channel,
++				 u32 rate, bool alloc)
++{
++	u32 val = airoha_qdma_rr(qdma, REG_EGRESS_TRTCM_CFG);
++	int i;
++
++	if (!(val & EGRESS_TRTCM_EN_MASK))
++		return -EOPNOTSUPP;
++
++	for (i = 0; i <= TRTCM_PEAK_MODE; i++) {
++		u32 config, tick, unit;
++		int err;
++
++		err = airoha_qdma_get_trtcm_param(qdma, channel,
++						  REG_EGRESS_TRTCM_CFG,
++						  TRTCM_MISC_MODE, i,
++						  &config, NULL);
++		if (err)
++			return err;
++		/* The QDMA bitmap need not include meters set up outside
++		 * this driver. A fresh SQM leaf must not take them over.
++		 */
++		if (alloc && (config & TRTCM_METER_MODE))
++			return -EBUSY;
++		if (!alloc && !(config & TRTCM_METER_MODE))
++			return -EINVAL;
++		if (config & TRTCM_PKT_MODE)
++			return -EOPNOTSUPP;
++
++		tick = FIELD_GET(EGRESS_FAST_TICK_MASK, val);
++		if (config & TRTCM_TICK_SEL)
++			tick *= FIELD_GET(EGRESS_SLOW_TICK_RATIO_MASK, val);
++		if (!tick)
++			return -EINVAL;
++
++		unit = 8000 / tick;
++		if (!unit || rate / unit > FIELD_MAX(TRTCM_TOKEN_RATE_MASK))
++			return -ERANGE;
++	}
++
++	return 0;
++}
++
++/* A failed allocation has no qos_sq_bmap bit for HTB destroy to
++ * unwind. Keep the channel reserved during best-effort meter cleanup.
++ */
++static void airoha_sqm_rollback_leaf(struct net_device *netdev,
++				     struct airoha_qdma *qdma, u32 channel,
++				     u32 quantum, int cause)
++{
++	int err, commit, peak;
++
++	err = airoha_qdma_set_tx_rate_limit(netdev, channel, 0, quantum);
++	if (!err)
++		return;
++
++	/* The regular helper stops at the first error. Retry both enable
++	 * bits independently so a broken bucket cannot prevent the other
++	 * meter from being disabled. Report failures without hiding cause.
++	 */
++	commit = airoha_qdma_set_trtcm_config(qdma, channel, REG_EGRESS_TRTCM_CFG,
++					      TRTCM_COMMIT_MODE, false,
++					      TRTCM_METER_MODE);
++	peak = airoha_qdma_set_trtcm_config(qdma, channel, REG_EGRESS_TRTCM_CFG,
++					    TRTCM_PEAK_MODE, false,
++					    TRTCM_METER_MODE);
++	netdev_warn(netdev,
++		    "AN SQM HTB channel %u meter error %d, rollback %d, disable commit %d peak %d\n",
++		    channel, cause, err, commit, peak);
++}
++
++/* A rejected HTB change leaves the old class installed. Snapshot the
++ * actual hardware values, including different fast/slow tick encodings,
++ * before either bucket is touched. Both meter enables stay set on MODIFY.
++ */
++static int airoha_sqm_change_rate(struct net_device *netdev,
++				  struct airoha_qdma *qdma, int channel,
++				  u32 rate, u32 quantum)
++{
++	u32 old_rate[2], old_size[2];
++	int err, i;
++
++	for (i = 0; i <= TRTCM_PEAK_MODE; i++) {
++		err = airoha_qdma_get_trtcm_param(qdma, channel,
++						  REG_EGRESS_TRTCM_CFG,
++						  TRTCM_TOKEN_RATE_MODE, i,
++						  &old_rate[i], NULL);
++		if (err)
++			return err;
++		err = airoha_qdma_get_trtcm_param(qdma, channel,
++						  REG_EGRESS_TRTCM_CFG,
++						  TRTCM_BUCKETSIZE_SHIFT_MODE,
++						  i, &old_size[i], NULL);
++		if (err)
++			return err;
++	}
++
++	err = airoha_qdma_set_tx_rate_limit(netdev, channel, rate, quantum);
++	if (!err)
++		return 0;
++
++	/* A timed-out write can still have reached the device. Attempt
++	 * every field even if the first restoration fails.
++	 */
++	for (i = 0; i <= TRTCM_PEAK_MODE; i++) {
++		int token, bucket;
++
++		token = airoha_qdma_set_trtcm_param(qdma, channel,
++						    REG_EGRESS_TRTCM_CFG,
++						    TRTCM_TOKEN_RATE_MODE, i,
++						    old_rate[i]);
++		bucket = airoha_qdma_set_trtcm_param(qdma, channel,
++						     REG_EGRESS_TRTCM_CFG,
++						     TRTCM_BUCKETSIZE_SHIFT_MODE,
++						     i, old_size[i]);
++		if (token || bucket)
++			netdev_warn(netdev,
++				    "AN SQM HTB channel %u update %d, rollback bank %d rate %d size %d\n",
++				    channel, err, i, token, bucket);
++	}
++	return err;
++}
++
+ static int airoha_tc_htb_modify_queue(struct net_device *dev,
+ 				      struct tc_htb_qopt_offload *opt)
+ {
+ 	u32 channel = TC_H_MIN(opt->classid) % AIROHA_NUM_QOS_CHANNELS;
+ 	u32 rate = div_u64(opt->rate, 1000) << 3; /* kbps */
++	struct airoha_gdm_dev *priv = netdev_priv(dev);
+ 	int err;
+ 
+-	if (opt->parent_classid != TC_HTB_CLASSID_ROOT) {
++	/* ALLOC reserves the global channel before programming the
++	 * meters. MODIFY must already own the local leaf as well.
++	 */
++	if (opt->command == TC_HTB_NODE_MODIFY &&
++	    !test_bit(channel, priv->qos_sq_bmap)) {
++		NL_SET_ERR_MSG_MOD(opt->extack, "htb channel not owned");
++		return -EBUSY;
++	}
++
++	/* sch_htb supplies the root on ALLOC and leaves the parent
++	 * zero on MODIFY. Only allow the latter for an owned SQM leaf.
++	 */
++	if (opt->parent_classid != TC_HTB_CLASSID_ROOT &&
++	    !(priv->sqm_htb && opt->command == TC_HTB_NODE_MODIFY &&
++	      !opt->parent_classid)) {
+ 		NL_SET_ERR_MSG_MOD(opt->extack, "invalid parent classid");
+ 		return -EINVAL;
+ 	}
+ 
+-	err = airoha_qdma_set_tx_rate_limit(dev, channel, rate, opt->quantum);
+-	if (err)
++	if (priv->sqm_htb) {
++		if (!rate || (u64)rate * 125 != opt->rate) {
++			NL_SET_ERR_MSG_MOD(opt->extack, "unrepresentable AN SQM rate");
++			return -ERANGE;
++		}
++		err = airoha_sqm_check_rate(airoha_qdma_deref(priv), channel,
++					    rate, opt->command == TC_HTB_LEAF_ALLOC_QUEUE);
++		if (err) {
++			NL_SET_ERR_MSG_MOD(opt->extack, "AN SQM meter unavailable or out of range");
++			return err;
++		}
++	}
++
++	if (priv->sqm_htb && opt->command == TC_HTB_NODE_MODIFY)
++		err = airoha_sqm_change_rate(dev, airoha_qdma_deref(priv),
++					     channel, rate, opt->quantum);
++	else
++		err = airoha_qdma_set_tx_rate_limit(dev, channel, rate,
++						    opt->quantum);
++	if (err) {
++		/* Never attempt rollback for a rejected preflight. The
++		 * previous profile may belong to a different service.
++		 */
++		if (priv->sqm_htb && opt->command == TC_HTB_LEAF_ALLOC_QUEUE)
++			airoha_sqm_rollback_leaf(dev, airoha_qdma_deref(priv),
++						 channel, opt->quantum, err);
+ 		NL_SET_ERR_MSG_MOD(opt->extack,
+ 				   "failed configuring htb offload");
++	}
+ 
+ 	return err;
+ }
+@@ -3715,8 +3913,12 @@ static int airoha_tc_htb_alloc_leaf_queue(struct net_device *netdev,
+ 	if (num_tx_queues > netdev->real_num_tx_queues) {
+ 		err = netif_set_real_num_tx_queues(netdev, num_tx_queues);
+ 		if (err) {
+-			airoha_qdma_set_tx_rate_limit(netdev, channel, 0,
+-						      opt->quantum);
++			if (dev->sqm_htb)
++				airoha_sqm_rollback_leaf(netdev, qdma, channel,
++							 opt->quantum, err);
++			else
++				airoha_qdma_set_tx_rate_limit(netdev, channel, 0,
++							      opt->quantum);
+ 			NL_SET_ERR_MSG_MOD(opt->extack,
+ 					   "failed setting real_num_tx_queues");
+ 			goto error;
+@@ -3913,12 +4115,15 @@ static void airoha_tc_remove_htb_queue(struct net_device *netdev, int queue)
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 	int num_tx_queues = AIROHA_NUM_TX_RING;
+ 	struct airoha_qdma *qdma;
+-
+-	airoha_qdma_set_tx_rate_limit(netdev, queue, 0, 0);
++	int err;
+ 
+ 	qdma = airoha_qdma_deref(dev);
++	err = airoha_qdma_set_tx_rate_limit(netdev, queue, 0, 0);
++	if (err && dev->sqm_htb)
++		airoha_sqm_rollback_leaf(netdev, qdma, queue, 0, err);
+ 	clear_bit(queue, qdma->qos_channel_map);
+ 	clear_bit(queue, dev->qos_sq_bmap);
++	clear_bit(queue, dev->ets_offloaded);
+ 
+ 	if (!bitmap_empty(dev->qos_sq_bmap, AIROHA_NUM_QOS_CHANNELS))
+ 		num_tx_queues += find_last_bit(dev->qos_sq_bmap,
+@@ -4043,6 +4248,7 @@ static int airoha_tc_htb_destroy(struct net_device *netdev)
+ 	for_each_set_bit(q, dev->qos_sq_bmap, AIROHA_NUM_QOS_CHANNELS)
+ 		airoha_tc_remove_htb_queue(netdev, q);
+ 
++	dev->sqm_htb = false;
+ 	clear_bit(AIROHA_DEV_F_TX_QOS, &dev->flags);
+ 
+ 	return 0;
+@@ -4072,10 +4278,27 @@ static int airoha_tc_setup_qdisc_htb(struct net_device *netdev,
+ 		struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 		int err;
+ 
++		/* HTB supplies the unshifted major as parent_classid on
++		 * CREATE. Never move a LAN port to WAN for the AN SQM root.
++		 */
++		if (opt->parent_classid == AIROHA_SQM_HTB &&
++		    airoha_sqm_enabled() && airoha_is_lan_gdm_dev(dev) &&
++		    (dev->port->id == AIROHA_GDM3_IDX ||
++		     dev->port->id == AIROHA_GDM4_IDX)) {
++			NL_SET_ERR_MSG_MOD(opt->extack,
++					   "AN SQM will not switch a GDM3/4 LAN port to WAN");
++			return -EOPNOTSUPP;
++		}
++
+ 		err = airoha_enable_qos_for_gdm34(netdev, opt->extack);
+ 		if (err)
+ 			return err;
+ 
++		/* Leaf commands carry only a u16 class minor. Remember the
++		 * reserved major here while RTNL serializes qdisc setup.
++		 */
++		dev->sqm_htb = opt->parent_classid == AIROHA_SQM_HTB &&
++			       airoha_sqm_enabled();
+ 		set_bit(AIROHA_DEV_F_TX_QOS, &dev->flags);
+ 		break;
+ 	}
