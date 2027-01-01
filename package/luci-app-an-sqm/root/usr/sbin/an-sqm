@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+umask 077
+dir=/var/run/an-sqm
+mkdir -p "$dir" || exit 1
+exec 9>"$dir/lock" || exit 1
+case "$1" in
+ status|history|config|probe) ;;
+ flows|catalog|icons)
+    # Only one request mailbox in the classifier. Keep concurrent snapshots
+    # separate from configuration changes and the procd health guard.
+    exec 8>"$dir/$1.lock" || exit 1
+    # Both util-linux and BusyBox support -n. OpenWrt can expose the
+    # BusyBox applet first even when the flock package is installed.
+    retries=2
+    until flock -n 8; do
+        [ "$retries" -gt 0 ] || { echo '{"error":"另一份快照仍在读取，请稍后重试"}'; exit 1; }
+        retries=$((retries - 1))
+        sleep 1
+    done
+    ;;
+ guard|reconcile|sample) flock -n 9 || exit 1 ;;
+ *) flock 9 || { echo '{"error":"无法取得配置锁"}'; exit 1; } ;;
+esac
+exec /usr/bin/lua /usr/lib/an-sqm/main.lua "$@"
