@@ -154,10 +154,8 @@ build_Request() {
 	string=$(echo -n "$__URLARGS" | sed 's/\'"${__SEPARATOR}"'/\n/g' | sort | sed ':label; N; s/\n/\'"${__SEPARATOR}"'/g; b label')
 	# 构造用于计算签名的字符串
 	string="${HTTP_METHOD}${__SEPARATOR}"$(percentEncode "/")"${__SEPARATOR}"$(percentEncode "$string")
-	# 字符串计算签名HMAC值
-	local signature=$(echo -n "$string" | openssl dgst -sha1 -hmac "${password}&" -binary)
-	# HMAC值编码成字符串，得到签名值
-	signature=$(echo -n "$signature" | openssl base64)
+	# 计算签名HMAC值并编码成字符串，HMAC含二进制数据，不能存入变量
+	local signature=$(echo -n "$string" | openssl dgst -sha1 -hmac "${password}&" -binary | openssl base64)
 
 	# 附加签名参数
 	string="Signature=$signature"; __URLARGS="$__URLARGS${__SEPARATOR}"$(percentEncode "${string%%=*}")"="$(percentEncode "${string#*=}")
